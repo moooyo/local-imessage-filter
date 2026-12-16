@@ -220,16 +220,8 @@ extension SourceRepository {
                 }
             }
             // A batch of N new codes changes one owner once, not N copies of an N-member list.
-            for (members, codes) in pairings {
-                guard let id = members.first, var owner = try EntitlementRecord.fetchOne(db, key: id), owner.deletedAt == nil else { continue }
-                var group = owner.rewardMetadata.voucherGroup ?? .init(members: members, codes: [])
-                guard group.members == members, !codes.isSubset(of: group.codes) else { continue }
-                group.codes = codes.union(group.codes).sorted()
-                owner.rewardMetadata.voucherGroup = group
-                owner.systemUpdatedAt = FieldClock.next(now, after: owner.systemUpdatedAt)
-                owner.syncDirty = true
-                owner.localRevision += 1
-                try owner.update(db)
+            for evidence in pairings.values {
+                try WalletRepository.supplementVoucherGroup(evidence, in: db, now: now)
             }
             current.factStatus = .done
             current.failureReason = nil

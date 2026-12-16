@@ -29,14 +29,14 @@ struct VoucherGroupReviewTests {
     }
 
     private func submit(_ lib: Library, _ labels: [String], count: Int = 3, polarity: FactPolarity = .confirmed,
-                        source: String = "s") throws {
+                        source: String = "s", expiry: String? = "2026-12-21") throws {
         let message = try lib.sources.captureSource(.init(id: source, kind: .messages, streamKey: "test", upstreamId: source,
             receivedAt: t, discoverStatus: .done, rawText: "已发放\(count)张券 A B C"))
         let values: [String?] = labels.isEmpty ? [nil] : labels
         let plans = values.map { code in
             SourceRepository.FactPlan(fact: .init(src: "B1", category: .awardDelivered, polarity: polarity, issuer: "Bank",
                 summary: "Gift", quantity: code == nil ? count : 1, amount: 10, unit: .cny, credentialCode: code,
-                expiresAt: "2026-12-21", rewardKind: .voucher))
+                expiresAt: expiry, rewardKind: .voucher))
         }
         try lib.sources.markSourceLaneStatus(sourceId: source, factStatus: .pending)
         _ = try lib.sources.commitFacts(plans, source: message, now: t)
@@ -71,6 +71,83 @@ struct VoucherGroupReviewTests {
         #expect(rows.allSatisfy { $0.rewardMetadata.pairing?.codes == ["A", "B", "C"] })
         try submit(lib, ["C", "B", "A"])
         #expect(try lib.rows() == rows)
+    }
+
+    @Test(arguments: [true, false]) func codeSpecificExpiryFollowsTheDecision(_ pairFirst: Bool) throws {
+        let lib = try Library(), peer = try Library()
+        try submit(lib, [], expiry: nil)
+        try useFirst(lib)
+        try submit(lib, ["A", "B", "C"], expiry: nil)
+        if !pairFirst {
+            try submit(lib, ["B"])
+            #expect(try lib.rows().allSatisfy { $0.expiresAt == nil })
+        }
+        try lib.wallet.pairVoucherCode("C", basedOn: lib.rows()[0], now: t)
+        try lib.wallet.pairVoucherCode("B", basedOn: lib.rows()[2], now: t)
+        if pairFirst { try submit(lib, ["B"]) }
+        let rows = try lib.rows()
+        #expect(rows.map(\.expiresAt) == [nil, nil, "2026-12-21"])
+        #expect(try lib.wallet.fetchActiveEntitlements().first?.credentialCode == "B")
+        try submit(lib, ["B"])
+        #expect(try lib.rows() == rows)
+        #expect(rows.allSatisfy { CloudKitRecordCodec.encode($0)["expires_at"] == nil })
+        try peer.receive(rows.reversed())
+        #expect(try peer.rows().map(\.expiresAt) == [nil, nil, "2026-12-21"])
+    }
+
+    @Test func concurrentEvidenceFollowsCodeWithoutOverridingPersonalExpiry() throws {
+        let a = try Library(), b = try Library()
+        try submit(a, [], expiry: nil)
+        try useFirst(a)
+        try submit(a, ["A", "B", "C"], expiry: nil)
+        try b.receive(a.rows())
+        try a.wallet.pairVoucherCode("A", basedOn: a.rows()[0], now: t)
+        try submit(a, ["A"], expiry: "2026-12-19")
+        try b.wallet.pairVoucherCode("A", basedOn: b.rows()[2], now: "2026-12-15T11:00:00Z")
+        let left = try a.rows(), right = try b.rows()
+        try a.receive(right)
+        try b.receive(left)
+        for lib in [a, b] {
+            let rows = try lib.rows()
+            #expect(rows.map(\.credentialCode) == [nil, nil, "A"])
+            #expect(rows.map(\.expiresAt) == [nil, nil, "2026-12-19"])
+        }
+        var manual = try a.rows()[2]
+        manual.expiresAt = "2026-12-18"
+        manual.userFieldTimestamps["expires_at"] = t
+        try b.receive([manual])
+        #expect(try b.rows()[2].expiresAt == "2026-12-18")
+        manual.expiresAt = nil
+        manual.userFieldTimestamps["expires_at"] = "2026-12-15T12:00:00Z"
+        try b.receive([manual])
+        #expect(try b.rows()[2].expiresAt == nil)
+        try submit(a, ["A"], expiry: "2026-12-20")
+        #expect(try a.rows()[2].expiresAt == nil)
+    }
+
+    @Test func secondReceiptCannotWriteASecondCode() throws {
+        let lib = try Library(), peer = try Library()
+        try submit(lib, [], expiry: nil)
+        try useFirst(lib)
+        try submit(lib, ["A", "B", "C"], expiry: nil)
+        let id = try lib.rows()[1].id
+        let muted = try lib.wallet.setEntitlementMuted(entitlementId: id, muted: true)
+        #expect(try muted == lib.wallet.fetchEntitlement(id: id))
+        try lib.wallet.pairVoucherCode("B", basedOn: muted, now: t)
+        try submit(lib, ["B"], count: 1, source: "another", expiry: nil)
+        try submit(lib, ["B"], count: 1, source: "another")
+        let rows = try lib.rows()
+        #expect(rows.allSatisfy { $0.storedCode == nil })
+        try peer.receive(rows)
+        let copy = try peer.rows()
+        #expect(copy[0].rewardMetadata.pairing?.codes == ["A", "C"])
+        #expect(copy[1].credentialCode == "B" && copy[1].expiresAt == "2026-12-21")
+        #expect(copy[2].rewardMetadata.pairing?.codes == ["A", "C"])
+        let use = EntitlementLogEntry(kind: .use, deltaMinorUnits: -100, unit: .count, effectiveAt: t, origin: .manualIphone)
+        let used = try peer.wallet.recordEntitlementUse(entitlementId: id, entry: use)
+        #expect(try used == peer.wallet.fetchEntitlement(id: id))
+        let undone = try peer.wallet.softDeleteEntitlementLog(entitlementId: id, logId: use.id)
+        #expect(try undone == peer.wallet.fetchEntitlement(id: id))
     }
 
     @Test(arguments: [true, false]) func interleavedDecisionsConvergeAsAWhole(_ tie: Bool) throws {

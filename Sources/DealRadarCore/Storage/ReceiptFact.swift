@@ -210,6 +210,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             updated.bind(&grants)
             for (target, incoming) in zip(entitlementIDs, grants) {
                 guard var row = try EntitlementRecord.fetchOne(db, key: target), row.deletedAt == nil else { continue }
+                if incoming.storedCode != nil { row = try WalletRepository.resolved(row, in: db) }
                 let conflicts = try WalletRepository.lateCredentialMatch(applying: incoming, to: row, in: db).candidates
                 if !conflicts.isEmpty {
                     updated.review.fact = enriched

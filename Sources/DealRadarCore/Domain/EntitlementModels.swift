@@ -187,20 +187,32 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     public struct VoucherPairing: Codable, Hashable, Sendable {
         public let entitlementIDs: [String]
         public let codes: [String]
+        public let hasExpiryEvidence: Bool
     }
     public internal(set) var pairing: VoucherPairing?
     /// One atomic value on the first stable member. Peers never merge individual choices.
     struct VoucherGroup: Codable, Hashable, Sendable {
         let members: [String]
-        var codes: [String]
+        var codes: [String] = []
+        // Only credential-specific evidence belongs here. Conflicting dates imply no deadline.
+        var expiriesByCode: [String: [String]]?
         var assignments: [String: String] = [:]
         var decidedAt: String?
+
+        mutating func observe(_ code: String, expiry: String?) {
+            guard let expiry else { return }
+            if expiriesByCode == nil { expiriesByCode = [:] }
+            let dates = expiriesByCode?[code] ?? []
+            expiriesByCode?[code] = Set(dates + [expiry]).sorted()
+        }
 
         static func merge(_ a: Self?, _ b: Self?) -> Self? {
             guard let a, let b else { return a ?? b }
             guard a.members == b.members else { return FieldClock.pick(a, b, at: a.decidedAt, b.decidedAt) }
             // Resolve the decision, not individual codes. New evidence cannot break a tie.
+            let dates = (a.expiriesByCode ?? [:]).merging(b.expiriesByCode ?? [:]) { Set($0 + $1).sorted() }
             return Self(members: a.members, codes: Set(a.codes + b.codes).sorted(),
+                expiriesByCode: dates.isEmpty ? nil : dates,
                 assignments: FieldClock.pick(a.assignments, b.assignments, at: a.decidedAt, b.decidedAt),
                 decidedAt: FieldClock.latest(a.decidedAt, b.decidedAt))
         }
@@ -210,7 +222,8 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
             let available = codes.filter { !assigned.contains($0) }
             let unmatched = members.filter { assignments[$0] == nil }
             guard !available.isEmpty, !unmatched.isEmpty else { return nil }
-            return VoucherPairing(entitlementIDs: unmatched, codes: available)
+            return VoucherPairing(entitlementIDs: unmatched, codes: available,
+                hasExpiryEvidence: available.contains { expiriesByCode?[$0]?.isEmpty == false })
         }
     }
     var voucherGroup: VoucherGroup?
@@ -272,9 +285,17 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var valueDisplay: String
     // Read projections are never persisted as a second credential or sent to CloudKit.
     var storedCode: String?
-    var projectedGroup: RewardMetadata.VoucherGroup?
+    // A single unit's result, not a second copy of the group's decision.
+    struct VoucherView: Hashable, Sendable {
+        let members: [String]
+        let decidedAt: String?
+        let code: String?
+        let expiry: String?
+        let pairing: RewardMetadata.VoucherPairing?
+    }
+    var voucherView: VoucherView?
     public var credentialCode: String? {
-        get { projectedGroup?.assignments[id] ?? storedCode }
+        get { voucherView?.code ?? storedCode }
         set { storedCode = newValue }
     }
     public var entryURL: String?
@@ -284,7 +305,15 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var linkedParticipationId: String?
     public var periodKey: String?
     public var issuanceBatchId: String?
-    public var expiresAt: String?
+    var storedExpiry: String?
+    public var expiresAt: String? {
+        get {
+            guard storedExpiry == nil, let expiry = voucherView?.expiry,
+                  userFieldTimestamps["expires_at"] == nil else { return storedExpiry }
+            return expiry
+        }
+        set { storedExpiry = newValue }
+    }
     public var expectedPayoutDeadline: String?
     public var bucketsJSON: String
     public var metadataJSON: String
@@ -316,7 +345,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         case linkedParticipationId = "linked_participation_id"
         case periodKey = "period_key"
         case issuanceBatchId = "issuance_batch_id"
-        case expiresAt = "expires_at"
+        case storedExpiry = "expires_at"
         case expectedPayoutDeadline = "expected_payout_deadline"
         case bucketsJSON = "buckets_json"
         case metadataJSON = "metadata_json"
@@ -389,7 +418,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         self.linkedParticipationId = linkedParticipationId
         self.periodKey = periodKey
         self.issuanceBatchId = issuanceBatchId
-        self.expiresAt = expiresAt
+        self.storedExpiry = expiresAt
         self.expectedPayoutDeadline = expectedPayoutDeadline
         self.bucketsJSON = CoreJSON.encode(buckets)
         if let airlineMetadata {
@@ -560,7 +589,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         get {
             guard family != .pointsMilesAccount else { return RewardMetadata() }
             var value = CoreJSON.decode(RewardMetadata.self, from: metadataJSON, default: RewardMetadata())
-            if let projectedGroup, projectedGroup.assignments[id] == nil { value.pairing = projectedGroup.remaining }
+            value.pairing = voucherView?.pairing
             return value
         }
         set {

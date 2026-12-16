@@ -3,13 +3,14 @@ import GRDB
 
 extension FactReadItem {
     /// Supplemental observations are not edits. Never erase a known field with a partial read.
-    func fillingMissing(from other: Self, singleVoucher: Bool = false) -> Self {
+    func fillingMissing(from other: Self, singleVoucher: Bool = false, excludingCredential: Bool = false) -> Self {
         .init(src: src, category: category, polarity: polarity, issuer: issuer,
               campaignName: campaignName ?? other.campaignName, summary: summary,
               quantity: singleVoucher ? 1 : quantity ?? other.quantity,
               amount: amount ?? other.amount, unit: unit ?? other.unit,
               progressKind: progressKind ?? other.progressKind, cutoffDate: cutoffDate ?? other.cutoffDate,
-              credentialCode: credentialCode ?? other.credentialCode, expiresAt: expiresAt ?? other.expiresAt,
+              credentialCode: credentialCode ?? (excludingCredential ? nil : other.credentialCode),
+              expiresAt: expiresAt ?? (excludingCredential ? nil : other.expiresAt),
               period: usablePeriod ?? other.usablePeriod ?? period ?? other.period, cardLast4: cardLast4 ?? other.cardLast4,
               rewardKind: rewardKind ?? other.rewardKind, payoutDeadline: payoutDeadline ?? other.payoutDeadline,
               evidenceQuote: evidenceQuote ?? other.evidenceQuote)
@@ -84,7 +85,7 @@ extension SourceRepository {
     /// Combine duplicate proposals before looking up prior decisions. Distinct codes occupy
     /// separate units of the same issuance, not additional units on top of its stated count.
     static func observations(_ plans: [FactPlan], source: SourceRecord, in db: Database) throws
-        -> (ordered: [Observation], pairings: [[String]: Set<String>]) {
+        -> (ordered: [Observation], pairings: [[String]: RewardMetadata.VoucherGroup]) {
         guard !plans.isEmpty else { return ([], [:]) }
         let stored = try ReceiptFact.filter(Column("source_id") == source.id).order(Column("id")).fetchAll(db)
         var result: [Observation] = []
@@ -125,7 +126,7 @@ extension SourceRepository {
             result[i].previous = remaining.removeValue(forKey: result[i].evidence.key)
         }
         var deferred = Set<Int>()
-        var groups: [[String]: Set<String>] = [:]
+        var groups: [[String]: RewardMetadata.VoucherGroup] = [:]
         var assets: [String: EntitlementRecord] = [:]
         if !remaining.isEmpty, result.contains(where: { $0.previous == nil && $0.evidence.code != nil }) {
             let ids = Set(remaining.values.flatMap(\.entitlementIDs))
@@ -143,8 +144,13 @@ extension SourceRepository {
             guard !compatible.isEmpty else { continue }
             let match: ReceiptFact?
             if let code = evidence.code, evidence.item.category == .awardDelivered,
-               compatible.count > 1 || compatible.contains(where: { $0.entitlementIDs.contains { assets[$0]?.projectedGroup != nil } }) {
-                match = matchVoucher(code, among: compatible, assets: assets, groups: &groups)
+               compatible.count > 1 || compatible.contains(where: { $0.entitlementIDs.contains { assets[$0]?.voucherView != nil } }) {
+                match = matchVoucher(code, expiry: evidence.expiry, among: compatible, assets: assets, groups: &groups)
+                if let match, match.entitlementIDs.contains(where: { assets[$0]?.voucherView != nil }) {
+                    // Keep independent fields on the original fact, never the user's chosen code or its date.
+                    let fields = match.review.fact.fillingMissing(from: evidence.item, excludingCredential: true)
+                    result[i].evidence = EvidenceGuard.ResolvedFact(fields, source: source)
+                }
             } else if compatible.count == 1 { match = compatible[0] }
             else {
                 let precise = compatible.filter { $0.evidenceOffset == evidence.offset && $0.review.fact.expiresAt == evidence.expiry }
@@ -172,13 +178,17 @@ extension SourceRepository {
 
     /// A quantity establishes inventory, not which of the anonymous units was consumed.
     private static func matchVoucher(
-        _ code: String, among facts: [ReceiptFact], assets: [String: EntitlementRecord],
-        groups: inout [[String]: Set<String>]
+        _ code: String, expiry: String?, among facts: [ReceiptFact], assets: [String: EntitlementRecord],
+        groups: inout [[String]: RewardMetadata.VoucherGroup]
     ) -> ReceiptFact? {
         let rows = facts.flatMap(\.entitlementIDs).compactMap { assets[$0] }
-        if let assigned = rows.first(where: { $0.credentialCode == code }) {
-            // The group owns manual assignments. Do not copy them into individual facts on replay.
-            guard assigned.projectedGroup == nil else { return nil }
+        let assignedRows = rows.filter { $0.credentialCode == code }
+        if let assigned = assignedRows.first {
+            guard assignedRows.count == 1 else { return nil }
+            // Terms follow the credential even if another device later wins the pairing decision.
+            if let members = assigned.voucherView?.members {
+                groups[members, default: .init(members: members)].observe(code, expiry: expiry)
+            }
             return facts.first { $0.entitlementIDs.contains(assigned.id) }
         }
         let unassigned = rows.filter { $0.credentialCode == nil && $0.deletedAt == nil }
@@ -189,12 +199,13 @@ extension SourceRepository {
             $0.periodKey == first.periodKey && $0.holdingID == first.holdingID && $0.review.fact == first.review.fact &&
             $0.review.selections == first.review.selections } && unassigned.allSatisfy {
                 $0.state == unassigned.first?.state && $0.expiresAt == unassigned.first?.expiresAt &&
-                $0.logs == unassigned.first?.logs && $0.projectedGroup == nil
+                $0.logs == unassigned.first?.logs && $0.voucherView == nil
             }
         if equivalent { return options.min { $0.id < $1.id } }
         guard !ids.isEmpty, options.allSatisfy({ $0.decision == .applied }) else { return nil }
-        let members = unassigned.first?.projectedGroup?.members ?? ids.sorted()
-        groups[members, default: []].insert(code)
+        let members = unassigned.first?.voucherView?.members ?? ids.sorted()
+        groups[members, default: .init(members: members)].codes.append(code)
+        groups[members]?.observe(code, expiry: expiry)
         return nil
     }
 }
