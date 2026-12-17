@@ -1544,13 +1544,22 @@ function perform(d, command) {
     case "open":
       if (v === "fuel" && scenario !== "scan") return sheet(d, "poster", v);
       return sheet(d, "open", v);
+    case "entryQr":
+      if (d.sheet === "entryQr" && d.target === v) return close(d, true);
+      return sheet(d, "entryQr", v);
     case "copyEntry": {
-      const url = entryUrl(v);
+      const info = entryInfo(v);
       try {
-        navigator.clipboard?.writeText(url).catch(() => {});
+        navigator.clipboard?.writeText(info.value).catch(() => {});
       } catch {}
-      return notify(d, "已复制链接");
+      if (d.sheet === "entryQr") close(d, true);
+      if (info.kind === "url") return notify(d, "已复制链接", "openBrowser:" + v, "浏览器打开");
+      if (info.kind === "wxaLink") return notify(d, "已复制小程序码 · 粘贴到微信即可打开");
+      return notify(d, `已复制「${info.value}」· 打开 ${info.appName || "对应 App"} 粘贴或搜索`);
     }
+    case "openBrowser":
+      if (d.sheet === "entryQr") close(d, true);
+      return notify(d, "将在本机默认浏览器打开官方页面");
     case "close":
       close(d, !d.panels.some((p) => isAccountPanel(p.sheet)));
       return;
@@ -1587,83 +1596,6 @@ function perform(d, command) {
 document.addEventListener("pointerdown", () => {
   lastInputWasKeyboard = false;
 });
-
-let qrHoverTimer = 0;
-let qrHoverOfferId = "";
-function hideQrHover() {
-  clearTimeout(qrHoverTimer);
-  qrHoverTimer = 0;
-  qrHoverOfferId = "";
-  $(".qrHover", rootFor())?.remove();
-}
-function scheduleHideQrHover() {
-  clearTimeout(qrHoverTimer);
-  qrHoverTimer = setTimeout(hideQrHover, 140);
-}
-function showQrHover(btn) {
-  const cmd = btn?.dataset?.action || "";
-  if (!cmd.startsWith("open:") || mac.sheet) return;
-  const offerId = cmd.slice(5);
-  const x = offers[offerId];
-  if (!x) return;
-  clearTimeout(qrHoverTimer);
-  qrHoverTimer = 0;
-  const root = rootFor();
-  if (qrHoverOfferId === offerId && $(".qrHover", root)) return;
-  hideQrHover();
-  qrHoverOfferId = offerId;
-  const pop = document.createElement("div");
-  pop.className = "qrHover";
-  pop.setAttribute("role", "tooltip");
-  pop.dataset.qrOffer = offerId;
-  pop.innerHTML = `<img class="qrHoverImg" alt="${esc(x.entry)}二维码" src="${qr}">`;
-  root.appendChild(pop);
-  const rootRect = root.getBoundingClientRect();
-  const scale = rootRect.width / root.offsetWidth || 1;
-  const r = btn.getBoundingClientRect();
-  const btnLeft = (r.left - rootRect.left) / scale;
-  const btnTop = (r.top - rootRect.top) / scale;
-  const btnBottom = (r.bottom - rootRect.top) / scale;
-  const btnCenterX = btnLeft + r.width / scale / 2;
-  const popW = pop.offsetWidth || 156;
-  const popH = pop.offsetHeight || 156;
-  const margin = 12;
-  const gap = 10;
-  const left = Math.max(margin, Math.min(root.offsetWidth - popW - margin, btnCenterX - popW / 2));
-  let top = btnTop - popH - gap;
-  if (top < 54) {
-    top = Math.min(root.offsetHeight - popH - margin, btnBottom + gap);
-    pop.classList.add("below");
-  }
-  const caretX = Math.max(20, Math.min(popW - 20, btnCenterX - left));
-  pop.style.left = Math.round(left) + "px";
-  pop.style.top = Math.round(top) + "px";
-  pop.style.setProperty("--caret-x", Math.round(caretX) + "px");
-}
-document.addEventListener("mouseover", (e) => {
-  if (e.target.closest(".qrHover")) {
-    clearTimeout(qrHoverTimer);
-    qrHoverTimer = 0;
-    return;
-  }
-  const btn = e.target.closest('.device [data-action^="open:"]');
-  if (btn) showQrHover(btn);
-});
-document.addEventListener("mouseout", (e) => {
-  const fromTrigger = e.target.closest('.device [data-action^="open:"], .qrHover');
-  if (!fromTrigger) return;
-  const toTrigger = e.relatedTarget?.closest?.('.device [data-action^="open:"], .qrHover');
-  if (!toTrigger) scheduleHideQrHover();
-});
-document.addEventListener("focusin", (e) => {
-  if (!lastInputWasKeyboard) return;
-  const btn = e.target.closest('.device [data-action^="open:"]');
-  if (btn) showQrHover(btn);
-});
-document.addEventListener("focusout", (e) => {
-  if (e.target.closest('.device [data-action^="open:"]')) hideQrHover();
-});
-document.addEventListener("scroll", hideQrHover, true);
 
 function pointAnchor(e, fallbackEl) {
   const root = rootFor();
@@ -1711,13 +1643,12 @@ document.addEventListener("contextmenu", (e) => {
 });
 
 document.addEventListener("click", (e) => {
-  hideQrHover();
   if (e.target.matches(".overlay")) return perform(mac, "close");
   const b = e.target.closest("[data-action]");
   if (!b) return;
   const cmd = b.dataset.action;
   const head = cmd.split(":")[0];
-  if (["more", "add", "pending", "offerMenu", "trackMenu", "walletItemMenu"].includes(head)) {
+  if (["more", "add", "pending", "offerMenu", "trackMenu", "walletItemMenu", "entryQr"].includes(head)) {
     const root = rootFor();
     const rootRect = root.getBoundingClientRect();
     const scale = rootRect.width / root.offsetWidth || 1;
@@ -1850,10 +1781,6 @@ document.addEventListener("keydown", (e) => {
   const keyLower = e.key.toLowerCase();
 
   if (e.key === "Escape") {
-    if ($(".qrHover", rootFor())) {
-      hideQrHover();
-      return;
-    }
     if (d.sheet === "validity" && d.airFromPeek) perform(d, "backToAccount");
     else if (d.sheet) perform(d, "panelBack");
     else if (d.globalSearch) perform(d, "exitGlobal");

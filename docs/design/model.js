@@ -688,24 +688,71 @@ let db = initial(),
   contrast = false,
   larger = false,
   seq = 0;
-const entryUrls = {
-  market: "https://creditcard.bankcomm.example/events/super-friday/2026-12/enroll",
-  coffee: "https://credit.ccb.example/benefits/coffee-25/claim?period=2026-12",
-  trip: "https://market.cmbchina.example/activity/winter-spend-challenge-2026",
-  fly: "https://www.cathaypacific.example/cx/zh_CN/offers/asia-miles-winter-2026.html",
-  winterFlight: "https://ffp.airchina.example/campaigns/2026-winter-bonus-register",
-  lounge: "https://market.cmbchina.example/privileges/classic-platinum-lounge",
-  cinema: "https://campaign.icbc.example/weekend-cinema-2026",
-  supermarket: "https://pay.weixin.example/activity/weekend-mart-coupon",
-  dinner: "https://promo.unionpay.example/dining/december-friday",
-  transit: "https://render.alipay.example/p/s/transit-pass-2026",
-  fuel: "https://credit.ccb.example/events/fuel-200-30",
+const entryMeta = {
+  market: {
+    kind: "url",
+    value: "https://creditcard.bankcomm.example/events/super-friday/2026-12/enroll",
+  },
+  coffee: {
+    kind: "url",
+    value: "https://credit.ccb.example/benefits/coffee-25/claim?period=2026-12",
+  },
+  trip: {
+    kind: "url",
+    value: "https://market.cmbchina.example/activity/winter-spend-challenge-2026",
+  },
+  fly: {
+    kind: "url",
+    value: "https://www.cathaypacific.example/cx/zh_CN/offers/asia-miles-winter-2026.html",
+  },
+  winterFlight: {
+    kind: "url",
+    value: "https://ffp.airchina.example/campaigns/2026-winter-bonus-register",
+  },
+  cinema: {
+    kind: "url",
+    value: "https://render.alipay.example/p/s/weekend-cinema-2026",
+  },
+  dining: {
+    kind: "wxaLink",
+    value: "#小程序://掌上生活/周末餐饮礼遇/8xK9m2Pq",
+    appName: "微信",
+  },
+  ride: {
+    kind: "wxaLink",
+    value: "#小程序://微信支付有优惠/周三出行/9kM2pQ",
+    appName: "微信",
+  },
+  fuel: {
+    kind: "posterSun",
+    value: "海报原图微信小程序太阳码",
+    appName: "微信",
+  },
+  metro: {
+    kind: "appCode",
+    value: "地铁出行礼",
+    path: "建行生活 App 搜索「地铁出行礼」",
+    appName: "建行生活 App",
+  },
 };
-const entryUrl = (id) => {
+const entryInfo = (id) => {
   const x = offers[id];
-  if (!x) return "";
-  return x.url || entryUrls[id] || `https://offers.example/${x.bank || "activity"}/${encodeURIComponent(id)}`;
+  if (!x) return { kind: "url", value: "", label: "" };
+  const raw = x.entrySpec || entryMeta[id];
+  if (raw) {
+    if (raw.kind === "posterSun" && id === "fuel" && scenario === "scan") {
+      return { kind: "url", value: "https://credit.ccb.example/events/fuel-200-30", label: x.entry || "查看活动页" };
+    }
+    return { ...raw, label: x.entry || "打开报名页" };
+  }
+  const fallbackVal = x.url || `https://offers.example/${x.bank || "activity"}/${encodeURIComponent(id)}`;
+  if (fallbackVal.startsWith("#小程序://")) {
+    return { kind: "wxaLink", value: fallbackVal, appName: "微信", label: "复制小程序码" };
+  }
+  return { kind: "url", value: fallbackVal, label: x.entry || "打开报名页" };
 };
+const entryUrl = (id) => entryInfo(id).value;
+const sunCodeSvg = `<svg class="sunCodeImg" viewBox="0 0 120 120" role="img" aria-label="原图微信小程序太阳码"><circle cx="60" cy="60" r="56" fill="#fff" stroke="#07c160" stroke-width="4" stroke-dasharray="6 4"/><circle cx="60" cy="60" r="44" fill="none" stroke="#141c2b" stroke-width="5" stroke-dasharray="10 5 3 5"/><circle cx="60" cy="60" r="30" fill="none" stroke="#141c2b" stroke-width="4" stroke-dasharray="7 5"/><circle cx="60" cy="60" r="16" fill="#07c160"/><text x="60" y="64" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">小程序</text></svg>`;
 const orgName = (x) => issuers[x.bank] + (x.other ? " × " + issuers[x.other] : "");
 const fitOf = (id) => db.fit[id] ?? offers[id].fit;
 const cardName = (id) =>

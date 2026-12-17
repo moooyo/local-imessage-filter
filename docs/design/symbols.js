@@ -49,5 +49,6 @@ const symbols = {
   trash: "M4 6h16M7 6l1 15h8l1-15M9 5V2h6v3M11 10v7m3-7v7",
   flag: "M5 3v18M5 4h11l-2 4.5L16 13H5",
   download: "M4 15v4q0 2 2 2h12q2 0 2-2v-4M12 3v12m-4-4 4 4 4-4",
+  qr: "M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h3v3h-3ZM18 18h3v3h-3ZM14 20h2M20 14v2",
   spark: "M12 2l2.1 6.4L20.5 10.5l-6.4 2.1L12 19l-2.1-6.4L3.5 10.5l6.4-2.1ZM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z",
 };
