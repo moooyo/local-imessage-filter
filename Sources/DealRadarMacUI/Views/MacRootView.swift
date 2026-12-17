@@ -71,6 +71,7 @@ public struct MacRootView: View {
             sidebarView
         } content: {
             contentColumnView
+                .overlay(alignment: .top) { workspaceHeaderSeparator }
                 .navigationSplitViewColumnWidth(
                     min: isCalendarWideMode ? 430 : 330,
                     ideal: isCalendarWideMode ? 500 : 400,
@@ -79,6 +80,7 @@ public struct MacRootView: View {
         } detail: {
             detailColumnView
                 .background(DRColor.paper)
+                .overlay(alignment: .top) { workspaceHeaderSeparator }
         }
         .navigationTitle("")
         .toolbar { workspaceToolbar }
@@ -201,36 +203,53 @@ public struct MacRootView: View {
         .animation(.easeInOut(duration: 0.18), value: store.activeToast?.id)
     }
 
+    private var workspaceHeaderSeparator: some View {
+        Rectangle().fill(DRColor.line).frame(height: 1).allowsHitTesting(false)
+    }
+
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .navigation) {
+        ToolbarItem(placement: .navigation) {
             workspaceToolbarTitle
+                .padding(.leading, 14)
         }
+        .sharedBackgroundVisibility(.hidden)
 
-        ToolbarItemGroup(placement: .automatic) {
-            inlineSearchToolbarControl(focus: $isSearchFocused)
+        ToolbarItem(placement: .automatic) {
+            workspaceToolbarControls(focus: $isSearchFocused, pendingIsPresented: $showPendingPopover)
+                .padding(.trailing, 14)
+        }
+        .sharedBackgroundVisibility(.hidden)
+    }
 
-            toolbarActions(pendingIsPresented: $showPendingPopover)
+    func workspaceToolbarControls(focus: FocusState<Bool>.Binding, pendingIsPresented: Binding<Bool>) -> some View {
+        HStack(spacing: 12) {
+            inlineSearchToolbarControl(focus: focus)
+            toolbarActions(pendingIsPresented: pendingIsPresented)
         }
     }
 
-    @ViewBuilder
     var workspaceToolbarTitle: some View {
-        if store.canNavigateBack {
-            Button {
-                store.navigateBack()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 14, weight: .semibold))
+        HStack(spacing: 12) {
+            if store.canNavigateBack {
+                Button {
+                    store.navigateBack()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(store.backButtonTitle)
+                .accessibilityLabel(store.backButtonTitle)
             }
-            .help(store.backButtonTitle)
-            .accessibilityLabel(store.backButtonTitle)
-        }
 
-        HStack(spacing: 10) {
             Text(store.currentNavigationTitle())
                 .accessibilityIdentifier("workspace.toolbar.title")
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
+                .tracking(-0.4)
                 .foregroundStyle(DRColor.ink)
                 .lineLimit(1)
 
@@ -477,7 +496,8 @@ public struct MacRootView: View {
                     onEditHolding: { holding in
                         showAirlinePopover = false
                         editingHolding = IdentifiableHolding(holding: holding)
-                    }
+                    },
+                    onClose: { showAirlinePopover = false }
                 )
                 .frame(width: 404, height: 500)
             }
@@ -497,7 +517,7 @@ public struct MacRootView: View {
     func inlineSearchToolbarControl(focus: FocusState<Bool>.Binding) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(store.isGlobalSearch ? DRColor.accent : DRColor.dim)
 
             TextField(
@@ -508,7 +528,7 @@ public struct MacRootView: View {
             .font(.system(size: 13))
             .focused(focus)
             .accessibilityIdentifier("workspace.search.field")
-            .frame(width: 152)
+            .frame(maxWidth: .infinity)
 
             if !store.searchQuery.isEmpty {
                 Button {
@@ -540,11 +560,13 @@ public struct MacRootView: View {
         }
         .padding(.leading, 11)
         .padding(.trailing, 5)
-        .frame(height: 32)
-        .background(
-            store.isGlobalSearch ? DRColor.tint.opacity(0.55) : DRColor.hover,
-            in: Capsule()
-        )
+        .frame(width: 236, height: 36)
+        .background {
+            Capsule().fill(store.isGlobalSearch || focus.wrappedValue ? DRColor.paper : DRColor.hover)
+                .overlay {
+                    if store.isGlobalSearch { Capsule().fill(DRColor.tint.opacity(0.58)) }
+                }
+        }
         .overlay(
             Capsule()
                 .strokeBorder(
@@ -1278,7 +1300,8 @@ public struct MacRootView: View {
                     contextHoldingId: parsed.contextHoldingId,
                     onEditHolding: { holding in
                         editingHolding = IdentifiableHolding(holding: holding)
-                    }
+                    },
+                    onOpenAirlineMember: { openAirlineAccount($0) }
                 )
             } else if store.filteredWalletCardGroups().isEmpty && store.walletExpiryRows().isEmpty {
                 DRColor.paper

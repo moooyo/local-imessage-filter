@@ -18,13 +18,10 @@ public struct InstitutionSpaceSwitcherView: View {
             ? [.discovery, .tracking]
             : PrimarySpace.allCases
 
-        Picker("机构子空间", selection: $store.institutionSpace) {
-            ForEach(spaces) { space in
-                Text(space.institutionTabTitle).tag(space)
-            }
+        DRSegmentedControl(selection: $store.institutionSpace, options: spaces, fillsWidth: true) {
+            $0.institutionTabTitle
         }
-        .labelsHidden()
-        .pickerStyle(.segmented)
+        .accessibilityLabel("机构子空间")
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 2)
@@ -262,14 +259,10 @@ public struct DiscoveryFilterHeaderView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Picker("发现范围", selection: $store.discoveryScope) {
-                    ForEach(DiscoveryScope.allCases) { scope in
-                        Text(scope.title).tag(scope)
-                    }
+                DRSegmentedControl(selection: $store.discoveryScope, options: DiscoveryScope.allCases) {
+                    $0.title
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 124)
+                .accessibilityLabel("发现范围")
 
                 Spacer()
 
@@ -379,7 +372,7 @@ public struct DiscoveryFilterSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("筛选条件")
+                Text("筛选发现")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
                 Spacer()
@@ -859,41 +852,58 @@ public struct OfferDetailView: View {
             }
 
             EditorialDisclosure("参与入口和材料", isExpanded: $showMaterialsSection) {
+                let posterURL = store.posterImageURL(for: detail.offer)
                 if detail.offer.entries.isEmpty {
-                    Text("当前记录未提取到外部链接，请按规则路径参与。")
+                    Text("当前记录未提取到参与入口，请按活动规则参与。")
                         .font(.system(size: 12.5))
                         .foregroundStyle(DRColor.dim)
                 } else {
                     ForEach(detail.offer.entries, id: \.self) { entry in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(entry.value)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(DRColor.ink)
-                                .textSelection(.enabled)
-                                .padding(9)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-                            HStack(spacing: 12) {
-                                EntrySplitActionControl(
-                                    entry: entry,
-                                    prominent: false,
-                                    compact: true,
-                                    onCopied: { msg, url in store.showToast(msg, openURL: url) },
-                                    posterImageURL: store.posterImageURL(for: detail.offer),
-                                    onOpenPoster: { showPosterSheet = true }
-                                )
-                                Button("查看详情") { entryPreviewSheet = entry }
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(DRColor.accent)
-                                    .buttonStyle(.plain)
-                            }
-                        }
+                        entryMaterial(entry, posterURL: posterURL)
                     }
                 }
             }
         }
         .padding(.top, 16)
+    }
+
+    private func entryMaterial(_ entry: OfferEntry, posterURL: URL?) -> some View {
+        let isPoster = EntryPresentationMode.classify(entry) == .posterSunCode
+        return VStack(alignment: .leading, spacing: 6) {
+            if isPoster {
+                Text(posterURL != nil ? "原始海报 · 报名码" : "此报名码的原始海报尚未缓存。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(DRColor.dim)
+            } else {
+                Text(entry.value)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(DRColor.ink)
+                    .textSelection(.enabled)
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 9))
+            }
+
+            HStack(spacing: 12) {
+                EntrySplitActionControl(
+                    entry: entry,
+                    prominent: false,
+                    compact: true,
+                    onCopied: { msg, url in store.showToast(msg, openURL: url) },
+                    posterImageURL: posterURL,
+                    onOpenPoster: { showPosterSheet = true }
+                )
+                if isPoster, posterURL != nil {
+                    Button("查看完整海报") { showPosterSheet = true }
+                        .buttonStyle(.plain)
+                } else if !isPoster {
+                    Button("查看详情") { entryPreviewSheet = entry }
+                        .buttonStyle(.plain)
+                }
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(DRColor.accent)
+        }
     }
 
     private func inspectOriginal(_ proxy: ScrollViewProxy) {

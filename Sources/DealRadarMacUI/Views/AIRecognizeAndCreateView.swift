@@ -148,28 +148,18 @@ public struct AIRecognizeSheetView: View {
                 TextEditor(text: $draft.text)
                     .font(.system(size: 13.5))
                     .scrollContentBackground(.hidden)
-                    .frame(minHeight: 112, maxHeight: 150)
-                    .padding(10)
-                    .background(isDropTargeted ? DRColor.tint.opacity(0.45) : DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(
-                                isDropTargeted ? DRColor.accent : DRColor.line,
-                                style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: isDropTargeted ? [6, 4] : [])
-                            )
-                    )
+                    .frame(minHeight: 78, maxHeight: 104)
+                    .accessibilityLabel("待识别材料")
 
                 if draft.text.isEmpty {
                     Text("粘贴或输入活动文案、短信、链接，或拖入海报 / 银行卡截图…")
                         .font(.system(size: 13))
                         .foregroundStyle(DRColor.dim)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 16)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 7)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
-            }
-            .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
-                handleImageDrop(providers)
             }
 
             if let imageName = draft.imageName {
@@ -179,12 +169,12 @@ public struct AIRecognizeSheetView: View {
                         Image(nsImage: nsImage)
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 44, height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .frame(width: 56, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     } else {
                         Image(systemName: "photo")
-                            .frame(width: 44, height: 44)
-                            .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .frame(width: 56, height: 44)
+                            .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     #endif
                     VStack(alignment: .leading, spacing: 2) {
@@ -193,17 +183,20 @@ public struct AIRecognizeSheetView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    Button("移除") {
+                    Button {
                         draft.imageData = nil
                         draft.imageName = nil
                         clearRecognitionResult()
+                    } label: {
+                        Label("移除图片", systemImage: "xmark")
                     }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DRColor.dim)
                     .buttonStyle(.plain)
                 }
-                .padding(9)
-                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
             // Quick synthetic sample chips (preview mode only)
@@ -288,6 +281,20 @@ public struct AIRecognizeSheetView: View {
                 .buttonStyle(.drPrimary)
                 .disabled(!draft.hasInput || realOutcome != nil)
             }
+        }
+        .padding(12)
+        .background(isDropTargeted ? DRColor.tint.opacity(0.48) : DRColor.page,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(DRColor.accent, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
+            guard !isRunningRealAI else { return false }
+            return handleImageDrop(providers)
         }
         .disabled(isRunningRealAI)
         .onChange(of: draft.text) {

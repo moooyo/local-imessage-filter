@@ -209,6 +209,27 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(Set(store.globalSearchResults.offers.map(\.offer.id)), [offerA.id, offerB.id, offerC.id])
     }
 
+    func testSwitchingPrimarySpacesReturnsToTheRootWithoutAddingBackHistory() throws {
+        let store = WorkspaceStore(container: try DatabaseContainer(inMemory: true))
+        store.openSpace(.tracking)
+        XCTAssertEqual(store.activeSpace, .tracking)
+        XCTAssertFalse(store.canNavigateBack)
+
+        store.openInstitution("cmb")
+        XCTAssertTrue(store.canNavigateBack)
+        store.navigateBack()
+        XCTAssertEqual(store.activeSpace, .tracking)
+
+        store.openInstitution("ccb")
+        store.isGlobalSearch = true
+        store.searchQuery = "previous search"
+        store.openSpace(.wallet)
+        XCTAssertEqual(store.activeSpace, .wallet)
+        XCTAssertFalse(store.canNavigateBack)
+        XCTAssertFalse(store.isGlobalSearch)
+        XCTAssertTrue(store.searchQuery.isEmpty)
+    }
+
     func testReanalysisIncludesEndDateButExcludesFollowingMidnight() throws {
         let container = try DatabaseContainer(inMemory: true)
         let sources = SourceRepository(container: container)

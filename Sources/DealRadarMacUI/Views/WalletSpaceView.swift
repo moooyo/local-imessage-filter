@@ -14,14 +14,8 @@ public struct WalletHeaderControlsView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Picker("卡包视图", selection: $store.walletDisplayMode) {
-                    ForEach(WalletDisplayMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 176)
+                DRSegmentedControl(selection: $store.walletDisplayMode, options: WalletDisplayMode.allCases, title: \.title)
+                    .accessibilityLabel("卡包视图")
 
                 Spacer()
 
@@ -67,6 +61,9 @@ public struct WalletEntitlementRowView: View {
     let onOpenAirlineMember: ((String) -> Void)?
 
     @State private var isHovered = false
+    @State private var confirmMarkUsed = false
+    @State private var confirmDelete = false
+    @State private var showCredentialSheet = false
 
     public init(
         row: WalletEntitlementRow,
@@ -139,55 +136,75 @@ public struct WalletEntitlementRowView: View {
         .onHover { isHovered = $0 }
         .contextMenu {
             if let store {
-                if row.entitlement.family == .pointsMilesAccount, let onOpenAirlineMember {
+                let entitlement = row.entitlement
+                if canMarkWalletVoucherUsed(entitlement) {
+                    if entitlement.credentialCode != nil {
+                        Button { showCredentialSheet = true } label: { Label("查看券码", systemImage: "ticket") }
+                    }
+                    Button { confirmMarkUsed = true } label: { Label("标记已用…", systemImage: "checkmark.circle") }
+                }
+
+                if canToggleWalletMute(entitlement) {
                     Button {
-                        onOpenAirlineMember(row.entitlement.id)
+                        performWalletRowWrite(store) { try store.toggleEntitlementMute(id: entitlement.id) }
                     } label: {
-                        Label("打开会员账户速览", systemImage: "person.crop.circle")
+                        Label(entitlement.muted ? "恢复此项提醒" : "静音此项提醒", systemImage: entitlement.muted ? "bell" : "bell.slash")
                     }
                 }
 
-                if canToggleWalletMute(row.entitlement) {
-                    Button {
-                        do {
-                            try store.toggleEntitlementMute(id: row.entitlement.id)
-                            store.scheduleNotificationReconcile()
-                        } catch {
-                            store.showToast(error.localizedDescription)
+                if canMarkWalletVoucherUsed(entitlement) || canToggleWalletMute(entitlement) {
+                    if entitlement.family != .pointsMilesAccount || onOpenAirlineMember != nil { Divider() }
+                }
+                if entitlement.family == .pointsMilesAccount {
+                    if let onOpenAirlineMember {
+                        Button {
+                            onOpenAirlineMember(entitlement.id)
+                        } label: {
+                            Label("打开会员账户速览", systemImage: "person.crop.circle")
                         }
-                    } label: {
-                        Label(row.entitlement.muted ? "恢复到期提醒" : "静音此权益提醒", systemImage: row.entitlement.muted ? "bell" : "bell.slash")
                     }
-                }
-
-                if row.entitlement.family == .voucherInstance, row.entitlement.state == .available,
-                   row.entitlement.rewardMetadata.pairing == nil {
-                    Button {
-                        do {
-                            try store.markVoucherUsed(entitlementId: row.entitlement.id)
-                            store.scheduleNotificationReconcile()
-                        } catch {
-                            store.showToast(error.localizedDescription)
-                        }
-                    } label: {
-                        Label("标记已使用", systemImage: "checkmark.circle")
-                    }
-                }
-
-                if row.entitlement.family != .pointsMilesAccount {
-                    Divider()
+                } else {
                     Button(role: .destructive) {
-                        do {
-                            try store.softDeleteEntitlement(id: row.entitlement.id)
-                            store.scheduleNotificationReconcile()
-                        } catch {
-                            store.showToast(error.localizedDescription)
-                        }
+                        confirmDelete = true
                     } label: {
-                        Label("移入回收站", systemImage: "trash")
+                        Label("移入回收站…", systemImage: "trash")
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showCredentialSheet) {
+            if let store, let code = row.entitlement.credentialCode {
+                VoucherCredentialSheet(store: store, entitlement: row.entitlement, code: code)
+            }
+        }
+        .confirmationDialog("确认标记为已使用？", isPresented: $confirmMarkUsed, titleVisibility: .visible) {
+            if let store {
+                Button("确认已使用", role: .destructive) {
+                    performWalletRowWrite(store) { _ = try store.markVoucherUsed(entitlementId: row.entitlement.id) }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(row.entitlement.title)
+        }
+        .confirmationDialog("移入回收站？", isPresented: $confirmDelete, titleVisibility: .visible) {
+            if let store {
+                Button("移入回收站", role: .destructive) {
+                    performWalletRowWrite(store) { _ = try store.softDeleteEntitlement(id: row.entitlement.id) }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("\(row.entitlement.title) · 将保留 30 天，可在回收站恢复。")
+        }
+    }
+
+    private func performWalletRowWrite(_ store: WorkspaceStore, write: () throws -> Void) {
+        do {
+            try write()
+            store.scheduleNotificationReconcile()
+        } catch {
+            store.showToast(error.localizedDescription)
         }
     }
 
@@ -251,15 +268,23 @@ public struct WalletExpiryRowView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
-                    Text(row.title)
+                    Text(expiryTitle)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(row.detail)
+                    Text(expiryAmount)
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(DRColor.ink)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                if case .airlineValidity(let event) = row.source {
+                    Text(event.kind == .redeemableExpiry ? "可兑换里程批次" : row.detail)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
                 }
 
@@ -274,8 +299,8 @@ public struct WalletExpiryRowView: View {
                         .foregroundStyle(DRColor.dim)
                         .monospacedDigit()
                     if row.isMuted {
-                        Image(systemName: "bell.slash")
-                            .font(.system(size: 10.5))
+                        Text("· 已静音")
+                            .font(.system(size: 11.5))
                             .foregroundStyle(DRColor.dim)
                     }
                 }
@@ -318,6 +343,18 @@ public struct WalletExpiryRowView: View {
             }
         }
     }
+
+    private var expiryTitle: String {
+        if case .airlineValidity(let event) = row.source { return event.accountTitle }
+        return row.title
+    }
+
+    private var expiryAmount: String {
+        guard case .airlineValidity(let event) = row.source else { return row.detail }
+        if let miles = event.redeemableMiles { return "\(miles.formattedString)到期" }
+        let count = [event.qualifyingMilesRolloff, event.qualifyingSegmentsRolloff].compactMap { $0 }.count
+        return count == 0 ? "本期考核截止" : "定级变化 \(count) 项"
+    }
 }
 
 /// Editorial Wallet Detail view matching `benefitDetail()` in `docs/design/views.js` + `airlineDetail()` in `airline.js`.
@@ -326,6 +363,7 @@ public struct WalletDetailView: View {
     let entitlementId: String
     let contextHoldingId: String?
     let onEditHolding: ((HoldingRecord) -> Void)?
+    let onOpenAirlineMember: ((String) -> Void)?
 
     @State private var showDeductionSheet = false
     @State private var showCalibrationSheet = false
@@ -340,12 +378,14 @@ public struct WalletDetailView: View {
         store: WorkspaceStore,
         entitlementId: String,
         contextHoldingId: String?,
-        onEditHolding: ((HoldingRecord) -> Void)? = nil
+        onEditHolding: ((HoldingRecord) -> Void)? = nil,
+        onOpenAirlineMember: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.entitlementId = entitlementId
         self.contextHoldingId = contextHoldingId
         self.onEditHolding = onEditHolding
+        self.onOpenAirlineMember = onOpenAirlineMember
     }
 
     public var body: some View {
@@ -363,19 +403,7 @@ public struct WalletDetailView: View {
                             ) {
                                 HStack(spacing: 8) {
                                     EntitlementStateBadge(state: detail.entitlement.state)
-                                    if detail.entitlement.family != .pointsMilesAccount {
-                                        Menu {
-                                            Button("移入回收站…", role: .destructive) { confirmDelete = true }
-                                        } label: {
-                                            Image(systemName: "ellipsis")
-                                                .font(.system(size: 14, weight: .semibold))
-                                                .foregroundStyle(DRColor.ink)
-                                                .frame(width: 34, height: 34)
-                                                .background(DRColor.hover, in: Circle())
-                                        }
-                                        .menuStyle(.borderlessButton)
-                                        .menuIndicator(.hidden)
-                                    }
+                                    walletItemMenu(detail.entitlement)
                                 }
                             }
 
@@ -405,6 +433,13 @@ public struct WalletDetailView: View {
                                     .padding(.top, 6)
                             }
 
+                            if detail.entitlement.family == .allowancePool, detail.remainingBalance?.minorUnits == 0 {
+                                Label("余额已用完，可随时校准或查看流水。", systemImage: "info.circle")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(DRColor.dim)
+                                    .padding(.top, 12)
+                            }
+
                             // Airline stale-login warning + verified timeline
                             if detail.entitlement.family == .pointsMilesAccount {
                                 airlineDetailSection(detail)
@@ -413,24 +448,37 @@ public struct WalletDetailView: View {
 
                             // Flat KV rows
                             VStack(spacing: 0) {
-                                EditorialKVRow("状态", value: stateDisplayText(detail.entitlement.state))
-                                if let exp = detail.entitlement.expiresAt {
-                                    EditorialKVRow("到期日", value: String(exp.prefix(10)))
-                                } else if let payout = detail.entitlement.expectedPayoutDeadline {
-                                    EditorialKVRow("最晚发放", value: String(payout.prefix(10)))
+                                if detail.entitlement.family == .pointsMilesAccount {
+                                    airlineMetadataRows(detail.entitlement.airlineMetadata)
+                                } else {
+                                    if detail.entitlement.state == .claimable || detail.entitlement.state == .promised {
+                                        EditorialKVRow("当前状态", value: stateDisplayText(detail.entitlement.state))
+                                    }
+                                    if detail.entitlement.state == .promised, let payout = detail.entitlement.expectedPayoutDeadline {
+                                        EditorialKVRow("最晚发放", value: walletDateDisplay(payout))
+                                    } else if let exp = detail.entitlement.expiresAt {
+                                        EditorialKVRow(detail.entitlement.state == .claimable ? "领取期限" : "到期日", value: walletDateDisplay(exp))
+                                    }
+                                    if let code = detail.entitlement.credentialCode, !code.isEmpty {
+                                        EditorialKVRow("凭证尾号", value: String(code.suffix(4)))
+                                    }
+                                    if let offerTitle = detail.linkedOfferTitle {
+                                        EditorialKVRow("所属活动", value: offerTitle)
+                                    }
                                 }
-                                if detail.entitlement.family == .pointsMilesAccount,
-                                   let tierExpiry = detail.entitlement.airlineMetadata.tierExpiresAt {
-                                    EditorialKVRow("等级有效期", value: tierExpiry.isoString)
-                                }
-                                if let code = detail.entitlement.credentialCode, !code.isEmpty {
-                                    EditorialKVRow("凭证尾号", value: String(code.suffix(4)))
-                                }
-                                if let offerTitle = detail.linkedOfferTitle {
-                                    EditorialKVRow("关联活动", value: offerTitle)
+                                if detail.linkedHoldings.isEmpty, detail.entitlement.family != .pointsMilesAccount {
+                                    EditorialKVRow("归属", value: "独立权益 · 未关联卡片")
                                 }
                             }
                             .padding(.top, 14)
+
+                            if let offerId = detail.entitlement.linkedOfferId, store.trackedCampaign(offerId: offerId) != nil {
+                                Button("查看跟踪") { store.openTrackedOffer(id: offerId, fromTitle: "卡包") }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(DRColor.accent)
+                                    .padding(.top, 8)
+                            }
 
                             if detail.entitlement.family == .voucherInstance,
                                let pairing = detail.entitlement.rewardMetadata.pairing {
@@ -448,75 +496,14 @@ public struct WalletDetailView: View {
                                 }
                             }
 
-                            // Latest ledger entry + Full Ledger sheet link
-                            if let latest = detail.activeLogs.first {
-                                EditorialSectionHeading("最近变动", trailing: "共 \(detail.activeLogs.count) 条")
-                                    .padding(.top, 10)
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(logKindTitle(latest))
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundStyle(DRColor.ink)
-                                        Text(String(latest.effectiveAt.prefix(10)))
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
-                                    }
-                                    Spacer()
-                                    Text(logDeltaDisplay(latest))
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(latest.kind == .use ? DRColor.gold : DRColor.ink)
-                                        .monospacedDigit()
-                                }
-                                .padding(12)
-                                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                                Button {
-                                    showLedgerSheet = true
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text("查看全部流水")
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(DRColor.accent)
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.top, 8)
+                            if detail.entitlement.family == .allowancePool {
+                                linkedHoldingsSection(detail)
                             }
-
-                            // Linked holdings
-                            if !detail.linkedHoldings.isEmpty {
-                                EditorialSectionHeading("归属卡片 / 账户")
-                                    .padding(.top, 12)
-                                VStack(spacing: 6) {
-                                    ForEach(detail.linkedHoldings, id: \.id) { holding in
-                                        Button {
-                                            onEditHolding?(holding)
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                IssuerMarkView(issuer: holding.institution, size: 24)
-                                                VStack(alignment: .leading, spacing: 1) {
-                                                    Text("\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")")
-                                                        .font(.system(size: 13.5, weight: .medium))
-                                                        .foregroundStyle(DRColor.ink)
-                                                    Text(holding.institution)
-                                                        .font(.system(size: 11.5))
-                                                        .foregroundStyle(DRColor.dim)
-                                                }
-                                                Spacer()
-                                                Image(systemName: "chevron.right")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundStyle(DRColor.dim)
-                                            }
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 9)
-                                            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
+                            if let latest = detail.activeLogs.first {
+                                latestLedgerSection(latest)
+                            }
+                            if detail.entitlement.family != .allowancePool {
+                                linkedHoldingsSection(detail)
                             }
 
                             // Bottom mute toggle link (only when reminder is schedulable)
@@ -589,6 +576,158 @@ public struct WalletDetailView: View {
     }
 
     @ViewBuilder
+    private func walletItemMenu(_ entitlement: EntitlementRecord) -> some View {
+        if entitlement.family != .pointsMilesAccount || canToggleWalletMute(entitlement) || onOpenAirlineMember != nil {
+            Menu {
+                if canMarkWalletVoucherUsed(entitlement) {
+                    if entitlement.credentialCode != nil {
+                        Button("查看券码") { showCredentialSheet = true }
+                    }
+                    Button("标记已用…") { confirmMarkUsed = true }
+                }
+                if canToggleWalletMute(entitlement) {
+                    Button(entitlement.muted ? "恢复此项提醒" : "静音此项提醒") {
+                        performWalletWrite { try store.toggleEntitlementMute(id: entitlement.id) }
+                    }
+                }
+                if canMarkWalletVoucherUsed(entitlement) || canToggleWalletMute(entitlement) {
+                    if entitlement.family != .pointsMilesAccount || onOpenAirlineMember != nil { Divider() }
+                }
+                if entitlement.family == .pointsMilesAccount {
+                    if let onOpenAirlineMember {
+                        Button("打开会员账户速览") { onOpenAirlineMember(entitlement.id) }
+                    }
+                } else {
+                    Button("移入回收站…", role: .destructive) { confirmDelete = true }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
+                    .frame(width: 34, height: 34)
+                    .background(DRColor.hover, in: Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("权益操作")
+        }
+    }
+
+    private func latestLedgerSection(_ latest: EntitlementLogEntry) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("最近变动")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DRColor.dim)
+                Spacer()
+                Button { showLedgerSheet = true } label: {
+                    HStack(spacing: 4) {
+                        Text("全部流水")
+                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                    }
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DRColor.accent)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.bottom, 6)
+            HStack {
+                Text(logKindTitle(latest))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(DRColor.ink)
+                Text(walletDateDisplay(latest.effectiveAt))
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+                Spacer()
+                Text(logDeltaDisplay(latest))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(latest.kind == .use ? DRColor.gold : DRColor.ink)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.top, 14)
+    }
+
+    @ViewBuilder
+    private func linkedHoldingsSection(_ detail: EntitlementDetailProjection) -> some View {
+        let isAirline = detail.entitlement.family == .pointsMilesAccount
+        let airlineAction = isAirline ? onOpenAirlineMember : nil
+        if !detail.linkedHoldings.isEmpty || airlineAction != nil {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(isAirline ? "归属与账户" : detail.entitlement.family == .allowancePool ? "关联卡片" : "归属")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                    Spacer()
+                    if let airlineAction {
+                        Button { airlineAction(detail.id) } label: {
+                            HStack(spacing: 4) {
+                                Text("账户速览")
+                                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                            }
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(DRColor.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.bottom, 6)
+                ForEach(detail.linkedHoldings, id: \.id) { holding in
+                    if let onEditHolding {
+                        Button { onEditHolding(holding) } label: {
+                            linkedHoldingRow(holding, isInteractive: true)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        linkedHoldingRow(holding, isInteractive: false)
+                    }
+                }
+            }
+            .padding(.top, 14)
+        }
+    }
+
+    private func linkedHoldingRow(_ holding: HoldingRecord, isInteractive: Bool) -> some View {
+        HStack(spacing: 10) {
+            IssuerMarkView(issuer: holding.institution, size: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(DRColor.ink)
+                Text(holding.institution)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DRColor.dim)
+            }
+            Spacer()
+            if isInteractive {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DRColor.dim)
+            }
+        }
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
+        .overlay(alignment: .top) { Rectangle().fill(DRColor.line).frame(height: 1) }
+    }
+
+    @ViewBuilder
+    private func airlineMetadataRows(_ meta: AirlineMetadata) -> some View {
+        EditorialKVRow("会员等级", value: meta.eliteTier ?? "未记录")
+        if let tierExpiry = meta.tierExpiresAt {
+            EditorialKVRow("等级有效期", value: tierExpiry.isoString)
+        }
+        EditorialKVRow("定级里程", value: meta.qualifyingMiles?.formattedString ?? "未刷新")
+        EditorialKVRow("定级航段", value: meta.qualifyingSegments.map { "\($0.decimalValue.formatted()) 航段" } ?? "未刷新")
+        if let calibration = meta.calibratedAt {
+            EditorialKVRow("手动校准", value: walletDateDisplay(calibration))
+        }
+        if let refreshed = meta.lastRefreshedAt {
+            EditorialKVRow(meta.sessionNeedsReauth ? "上次确认" : "官方刷新", value: walletDateDisplay(refreshed))
+        }
+    }
+
+    @ViewBuilder
     private func airlineDetailSection(_ detail: EntitlementDetailProjection) -> some View {
         let meta = detail.entitlement.airlineMetadata
         if meta.sessionNeedsReauth {
@@ -647,8 +786,10 @@ public struct WalletDetailView: View {
             ActionDockBar {
                 Button("校准余额") { showCalibrationSheet = true }
                     .buttonStyle(.drSecondary)
-                Button("记录使用") { showDeductionSheet = true }
-                    .buttonStyle(.drPrimary)
+                if let balance = detail.remainingBalance, balance.minorUnits > 0 {
+                    Button("记录使用") { showDeductionSheet = true }
+                        .buttonStyle(.drPrimary)
+                }
             }
 
         case .pointsMilesAccount:
@@ -657,7 +798,7 @@ public struct WalletDetailView: View {
                     .buttonStyle(.drPrimary)
             }
 
-        case .voucherInstance where ent.state == .available && ent.rewardMetadata.pairing == nil:
+        case .voucherInstance where canMarkWalletVoucherUsed(ent):
             ActionDockBar {
                 Button("标记已用") { confirmMarkUsed = true }
                     .buttonStyle(.drSecondary)
@@ -670,6 +811,11 @@ public struct WalletDetailView: View {
         default:
             if ent.state == .claimable {
                 ActionDockBar {
+                    if let rawURL = ent.entryURL, let url = URL(string: rawURL),
+                       let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil {
+                        EntrySplitActionControl(entry: OfferEntry(label: "打开领取页", kind: .url, value: rawURL, purpose: .claim),
+                                                onCopied: { message, link in store.showToast(message, openURL: link) })
+                    }
                     Button("我已领取") {
                         performWalletWrite {
                             try store.recordManualClaim(entitlementId: ent.id, expectedPayoutDeadline: nil)
@@ -706,6 +852,23 @@ public struct WalletDetailView: View {
         case .credited: return "已入账"
         }
     }
+}
+
+private func walletDateDisplay(_ raw: String) -> String {
+    switch CalendarPlanner.parseDeadline(raw) {
+    case .dateOnly(let day): return day.isoString
+    case .timed(let date):
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    case nil: return raw
+    }
+}
+
+private func canMarkWalletVoucherUsed(_ entitlement: EntitlementRecord) -> Bool {
+    entitlement.family == .voucherInstance && entitlement.state == .available && entitlement.rewardMetadata.pairing == nil
 }
 
 private func canToggleWalletMute(_ entitlement: EntitlementRecord) -> Bool {
