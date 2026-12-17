@@ -466,6 +466,12 @@ public struct TrackingDetailView: View {
                                     }
                                     Spacer()
                                     if occurrence.canConfirmNow {
+                                        if let primaryEntry = row.offer.entries.first {
+                                            EntryQRHoverButton(entry: primaryEntry, prominent: false, compact: true) {
+                                                copyTextToPasteboard(primaryEntry.value)
+                                            }
+                                        }
+
                                         Button("跳过本场") {
                                             do {
                                                 try store.skipOccurrence(identity: occurrence.identity)

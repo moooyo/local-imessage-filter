@@ -671,20 +671,15 @@ public struct OfferDetailView: View {
             if !detail.offer.entries.isEmpty {
                 Divider()
                 ForEach(detail.offer.entries, id: \.self) { entry in
-                    Button {
-                        entryPreviewAlert = entry
-                    } label: {
-                        HStack {
-                            Image(systemName: "arrow.up.right.square")
-                            Text(entry.label)
-                            Spacer()
-                            Text("受控预览")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    HStack {
+                        EntryQRHoverButton(entry: entry, prominent: false, compact: false) {
+                            entryPreviewAlert = entry
                         }
-                        .frame(minHeight: 28)
+                        Spacer()
+                        Text("悬停扫码 · 受控预览")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -807,6 +802,12 @@ public struct OfferDetailView: View {
 
     private func bottomActionFooter(_ detail: OfferDetailProjection) -> some View {
         HStack(spacing: 10) {
+            if let primaryEntry = detail.offer.entries.first {
+                EntryQRHoverButton(entry: primaryEntry, prominent: true, compact: false) {
+                    entryPreviewAlert = primaryEntry
+                }
+            }
+
             Button {
                 _ = store.toggleTracking(offerId: detail.offer.id)
             } label: {
@@ -815,7 +816,7 @@ public struct OfferDetailView: View {
                     systemImage: detail.isTracked ? "checkmark.circle.fill" : "plus.circle"
                 )
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .tint(detail.isTracked ? .secondary : .accentColor)
 
             Button {

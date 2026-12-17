@@ -211,6 +211,102 @@ public struct QuietCard<Content: View>: View {
     }
 }
 
+/// Displays an official external entry button (e.g. "打开报名页") that previews a scannable QR code on Mac hover.
+public struct EntryQRHoverButton: View {
+    let entry: OfferEntry
+    let titleOverride: String?
+    let prominent: Bool
+    let compact: Bool
+    let onTap: () -> Void
+
+    @State private var showQRPopover = false
+    @State private var hoverLeaveTask: Task<Void, Never>?
+
+    public init(
+        entry: OfferEntry,
+        titleOverride: String? = nil,
+        prominent: Bool = false,
+        compact: Bool = false,
+        onTap: @escaping () -> Void
+    ) {
+        self.entry = entry
+        self.titleOverride = titleOverride
+        self.prominent = prominent
+        self.compact = compact
+        self.onTap = onTap
+    }
+
+    public var body: some View {
+        Group {
+            if prominent {
+                Button(action: handleTap) {
+                    buttonLabel
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button(action: handleTap) {
+                    buttonLabel
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .controlSize(compact ? .small : .regular)
+        .onHover { hovering in
+            hoverLeaveTask?.cancel()
+            if hovering {
+                showQRPopover = true
+            } else {
+                hoverLeaveTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(160))
+                    guard !Task.isCancelled else { return }
+                    showQRPopover = false
+                }
+            }
+        }
+        .popover(isPresented: $showQRPopover, arrowEdge: .top) {
+            VStack(spacing: 8) {
+                if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 148) {
+                    Image(decorative: cgImage, scale: 1.0)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 140, height: 140)
+                        .padding(10)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                Text("手机扫码打开")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(titleOverride ?? entry.label)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(12)
+            .frame(width: 184)
+            .onHover { hovering in
+                hoverLeaveTask?.cancel()
+                if !hovering {
+                    hoverLeaveTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(160))
+                        guard !Task.isCancelled else { return }
+                        showQRPopover = false
+                    }
+                }
+            }
+        }
+    }
+
+    private var buttonLabel: some View {
+        Label(titleOverride ?? entry.label, systemImage: "arrow.up.right.square")
+    }
+
+    private func handleTap() {
+        hoverLeaveTask?.cancel()
+        showQRPopover = false
+        onTap()
+    }
+}
+
 /// Copies a string to the system pasteboard on macOS.
 @MainActor
 public func copyTextToPasteboard(_ text: String) {

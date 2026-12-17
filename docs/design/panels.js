@@ -730,8 +730,7 @@ function sheetData(d) {
     case "open":
       return [
         "打开官方入口",
-        `<h3>${esc(x.name)}</h3>` +
-          helpText("将在浏览器打开官方活动页面。") +
+        `<div class="coupon"><h3>${esc(x.name)}</h3><img class="qr" alt="${esc(x.entry)}二维码" src="${qr}"><p>手机扫码直达，或在浏览器打开官方活动页面。</p></div>` +
           primary("close", "返回活动"),
       ];
     case "fit":
