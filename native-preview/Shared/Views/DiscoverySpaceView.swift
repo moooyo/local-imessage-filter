@@ -1004,8 +1004,10 @@ private struct OfferNotesSheet: View {
                 .foregroundStyle(.secondary)
             TextEditor(text: $notes)
                 .font(.body)
+                .scrollContentBackground(.hidden)
                 .frame(minHeight: 120)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12)))
+                .padding(8)
+                .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
@@ -1039,71 +1041,69 @@ private struct OfferMergeSplitSheet: View {
             Text("合并重复活动 / 拆分来源")
                 .font(.headline)
 
-            GroupBox("吸收合并到另一条活动") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("合并目标", selection: $mergeTargetId) {
-                        Text("选择目标活动…").tag("")
-                        ForEach(mergeCandidates, id: \.id) { cand in
-                            Text("\(cand.issuer) · \(cand.title)").tag(cand.id)
+            QuietCard {
+                Text("吸收合并到另一条活动")
+                    .font(.subheadline.weight(.semibold))
+                Picker("合并目标", selection: $mergeTargetId) {
+                    Text("选择目标活动…").tag("")
+                    ForEach(mergeCandidates, id: \.id) { cand in
+                        Text("\(cand.issuer) · \(cand.title)").tag(cand.id)
+                    }
+                }
+                Button("将当前活动合并到目标") {
+                    do {
+                        try store.mergeOffer(sourceOfferId: detail.id, into: mergeTargetId)
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .disabled(mergeTargetId.isEmpty)
+                .buttonStyle(.bordered)
+            }
+
+            QuietCard {
+                Text("从当前活动拆分部分来源")
+                    .font(.subheadline.weight(.semibold))
+                if distinctSourceIds.count < 2 {
+                    Text("当前活动仅包含 1 条来源，无法拆分。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("勾选需要拆出成为独立活动的来源（至少保留 1 条在原活动）：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(distinctSourceIds, id: \.self) { sid in
+                        let note = detail.offer.evidence.first(where: { $0.sourceId == sid })?.note ?? sid
+                        Toggle(isOn: Binding(
+                            get: { selectedSplitSourceIds.contains(sid) },
+                            set: { on in
+                                if on { selectedSplitSourceIds.insert(sid) } else { selectedSplitSourceIds.remove(sid) }
+                            }
+                        )) {
+                            Text("\(sid)：\(note)")
+                                .font(.caption)
+                                .lineLimit(2)
                         }
                     }
-                    Button("将当前活动合并到目标") {
+                    TextField("拆出后的新活动标题（选填）", text: $splitTitle)
+                        .textFieldStyle(.roundedBorder)
+                    Button("拆分为独立活动") {
                         do {
-                            try store.mergeOffer(sourceOfferId: detail.id, into: mergeTargetId)
+                            _ = try store.splitOfferEvidence(
+                                offerId: detail.id,
+                                sourceIds: selectedSplitSourceIds,
+                                newTitle: splitTitle,
+                                newBenefit: nil
+                            )
                             dismiss()
                         } catch {
                             errorMessage = error.localizedDescription
                         }
                     }
-                    .disabled(mergeTargetId.isEmpty)
-                    .buttonStyle(.bordered)
+                    .disabled(selectedSplitSourceIds.isEmpty || selectedSplitSourceIds.count >= distinctSourceIds.count)
+                    .buttonStyle(.borderedProminent)
                 }
-                .padding(6)
-            }
-
-            GroupBox("从当前活动拆分部分来源") {
-                VStack(alignment: .leading, spacing: 8) {
-                    if distinctSourceIds.count < 2 {
-                        Text("当前活动仅包含 1 条来源，无法拆分。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("勾选需要拆出成为独立活动的来源（至少保留 1 条在原活动）：")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        ForEach(distinctSourceIds, id: \.self) { sid in
-                            let note = detail.offer.evidence.first(where: { $0.sourceId == sid })?.note ?? sid
-                            Toggle(isOn: Binding(
-                                get: { selectedSplitSourceIds.contains(sid) },
-                                set: { on in
-                                    if on { selectedSplitSourceIds.insert(sid) } else { selectedSplitSourceIds.remove(sid) }
-                                }
-                            )) {
-                                Text("\(sid)：\(note)")
-                                    .font(.caption)
-                                    .lineLimit(2)
-                            }
-                        }
-                        TextField("拆出后的新活动标题（选填）", text: $splitTitle)
-                            .textFieldStyle(.roundedBorder)
-                        Button("拆分为独立活动") {
-                            do {
-                                _ = try store.splitOfferEvidence(
-                                    offerId: detail.id,
-                                    sourceIds: selectedSplitSourceIds,
-                                    newTitle: splitTitle,
-                                    newBenefit: nil
-                                )
-                                dismiss()
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
-                        }
-                        .disabled(selectedSplitSourceIds.isEmpty || selectedSplitSourceIds.count >= distinctSourceIds.count)
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
-                .padding(6)
             }
 
             if let errorMessage {

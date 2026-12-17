@@ -95,11 +95,9 @@ public struct AIRecognizeSheetView: View {
         QuietCard {
             TextEditor(text: $draft.text)
                 .font(.body)
+                .scrollContentBackground(.hidden)
                 .frame(height: 84)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                )
+                .padding(4)
 
             if draft.imageData != nil || draft.imageName != nil {
                 HStack(spacing: 10) {
@@ -218,7 +216,9 @@ public struct AIRecognizeSheetView: View {
 
     @ViewBuilder
     private func reviewCard(_ result: AIRecognitionResult) -> some View {
-        QuietCard {
+        VStack(alignment: .leading, spacing: 10) {
+            Divider()
+
             HStack(spacing: 8) {
                 SemanticTag(result.kind == .card ? "银行卡资料" : "优惠活动", tone: .accent)
                 dedupTag(result.dedupStatus)
@@ -227,6 +227,7 @@ public struct AIRecognizeSheetView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            .padding(.top, 2)
 
             if result.kind == .card {
                 VStack(alignment: .leading, spacing: 8) {
