@@ -62,7 +62,8 @@ let package = Package(
         .testTarget(
             name: "DealRadarMacUITests",
             dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarMacEngine", "DealRadarMacUI"],
-            path: "Tests/DealRadarMacUITests"
+            path: "Tests/DealRadarMacUITests",
+            resources: [.copy("Snapshots")]
         )
     ]
 )
