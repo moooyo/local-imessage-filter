@@ -217,7 +217,7 @@ function trackRow(d, id) {
     if (stopped) {
       info = `12 月 · 已记 ${db.quant} / 5 笔（已停止）`;
       detail =
-        pastPhase !== 4 ? `11 月奖励${pastLabel} · 停止跟踪不删除未结奖励` : "11 月奖励已结清 · 已归档";
+        pastPhase !== 4 ? `11 月奖励${pastLabel}` : "11 月奖励已结清";
       badges =
         pastPhase !== 4
           ? `<span class="tagGroup">${tag(phases[pastPhase], phaseTone(pastPhase))}${tag("已停止", "muted")}</span>`
@@ -414,7 +414,7 @@ function trackDetail(d, id) {
           body = `<p>10:00 开抢 · 12:00 报名截止</p><div class="inlineactions">${action("resume:" + k, `恢复 ${dayText} 场`)}</div>`;
         } else if (done) {
           state = tag("已报名", "positive");
-          body = `<p>10:00 开抢 · 12:00 报名截止</p><p>仅确认 12/18 场报名，尚未确认达标。</p>`;
+          body = `<p>10:00 开抢 · 12:00 报名截止</p>`;
         } else if (fit === 2) {
           state = tag("不适用", "muted");
           body = `<p>当前判为不适用，已停止新增 ${dayText} 场报名任务。</p><div class="inlineactions">${action("fit:market", "调整资格")}</div>`;
@@ -447,7 +447,7 @@ function trackDetail(d, id) {
           "current",
           "12 月期 · 已停止后续跟踪",
           tag("已停止", "muted"),
-          `<p>已记 ${db.quant} / 5 笔（截至 12/${db.cutoff}）· 停止跟踪不撤销已完成报名，不删除历史记录。</p>`,
+          `<p>已记 ${db.quant} / 5 笔（截至 12/${db.cutoff}）</p>`,
         )
       : periodBlock(
           d,
@@ -502,7 +502,7 @@ function trackDetail(d, id) {
       ? `手动记录 · ${x.pace}`
       : `${esc(db.edits[id] || x.value)} · ${x.pace}`;
   const stoppedBanner = stopped
-    ? `<div class="callout stoppedNote">已停止后续跟踪 · 不撤销已完成报名，保留历史记录和未结奖励。如需继续未来场次，可手动恢复跟踪。</div>`
+    ? `<div class="callout stoppedNote">已停止后续跟踪，已保留历史与未结奖励。</div>`
     : "";
   const headerAction = stopped ? tag("已停止", "muted") : tool("dots", "trackMenu:" + id, "跟踪操作");
   const remActive = reminderLevel(id) !== "关" || hasActivePersonal(id);
@@ -538,7 +538,7 @@ function reminderSheet(d, id) {
     return (
       `<h3>${esc(x.name)}</h3>` +
       helpText(`${x.period} · ${x.when}`) +
-      `<div class="callout">已停止后续跟踪，未执行的官方与个人提醒计划已清理。</div>` +
+      `<div class="callout">已停止后续跟踪。</div>` +
       primary("track:" + id, "恢复跟踪")
     );
   }
@@ -548,8 +548,7 @@ function reminderSheet(d, id) {
       `<h3>${esc(x.name)}</h3>` +
       helpText(`${x.period} · ${x.when}`) +
       `<div class="callout">当前判为不适用，已停止新增报名提醒。</div>` +
-      `<div class="inlineactions">${action("fit:" + id, "调整资格")}</div>` +
-      helpText("调整为适用后，可重新安排该活动的官方提醒。")
+      `<div class="inlineactions">${action("fit:" + id, "调整资格")}</div>`
     );
   }
 
@@ -574,7 +573,7 @@ function reminderSheet(d, id) {
   } else if (id === "coffee") {
     return (
       `<h3>${esc(x.name)}</h3>` +
-      helpText("冬日咖啡礼的领取资格在卡包独立提醒与静音，不在跟踪页重复设置。") +
+      helpText("请在卡包中管理该领取资格的提醒。") +
       primary("direct:2:claim", "前往卡包管理提醒")
     );
   } else if (id === "trip") {
@@ -597,7 +596,7 @@ function reminderSheet(d, id) {
 
   const fitNotice =
     fit === 1 && !joined && hasOfficialPlan
-      ? `<div class="callout">资格待核对 · 请先确认条件，已按防漏策略安排提醒</div><div class="inlineactions">${action("evidence:" + id, "核对条件")}${action("fit:" + id, "调整资格")}</div>`
+      ? `<div class="callout">资格待核对 · 请核实活动条件</div><div class="inlineactions">${action("evidence:" + id, "核对条件")}${action("fit:" + id, "调整资格")}</div>`
       : "";
 
   const deviceLine =
@@ -607,7 +606,7 @@ function reminderSheet(d, id) {
     ? heading("官方规则提醒") +
       (available ? segment("level", levels, Math.max(0, levels.indexOf(level))) : helpText(unavailableReason)) +
       (available && level !== "关" ? `<div class="callout">${autoPlan}<br>${deviceLine}</div>` : "")
-    : helpText("手动跟踪暂无官方规则时间，可直接设置个人提醒时间。");
+    : helpText("暂无官方规则，可设置个人提醒时间。");
 
   // Additive personal reminder block: independent of db.rem[id], preserved when official is Off.
   const personalStatus = p?.time
@@ -616,8 +615,7 @@ function reminderSheet(d, id) {
 
   const personalForm =
     personalStatus +
-    `<label class="input">我的个人提醒时间（与官方规则叠加，互不覆盖）<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(p?.time || "")}" autocomplete="off"></label>` +
-    helpText("需晚于当前时间（12/18 10:05）。关闭官方提醒不会删除个人时间。") +
+    `<label class="input">个人提醒时间<input id="personal" type="datetime-local" min="${DEMO_MIN_PERSONAL}" value="${esc(p?.time || "")}" autocomplete="off"></label>` +
     primary("personal:" + id, p?.time ? "更新个人时间" : "保存并开启个人时间");
 
   const personalSection = available
@@ -631,7 +629,6 @@ function reminderSheet(d, id) {
     helpText(`${x.period} · ${x.when}`) +
     fitNotice +
     officialSection +
-    personalSection +
-    helpText("官方与个人提醒相互独立；停止跟踪时清理未执行的个人提醒。")
+    personalSection
   );
 }

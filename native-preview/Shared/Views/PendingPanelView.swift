@@ -75,11 +75,6 @@ public struct PendingPanelView: View {
                         if !projection.progressItems.isEmpty {
                             activeProgressSection(projection.progressItems)
                         }
-
-                        Text("角标只计算前三组行动项。关闭提醒或静音，不会移除待办。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 2)
                     }
                     .padding(14)
                 }
@@ -393,7 +388,7 @@ public struct PendingPanelView: View {
     private func activeProgressSection(_ items: [PendingActionItem]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("进行中进度 · 不计角标")
+                Text("进行中")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()

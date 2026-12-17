@@ -253,7 +253,7 @@ assert(
   "tracked fit===1 offer appears in Pending Section 2 with verification note",
 );
 m("space:1", "select:fly", "reminder:fly");
-assert(text().includes("资格待核对 · 请先确认条件，已按防漏策略安排提醒"), "M1=B verification notice in reminder sheet");
+assert(text().includes("资格待核对 · 请核实活动条件"), "M1=B verification notice in reminder sheet");
 m("level:1");
 assert(reminderLevel("fly") === "开", "opt-in official reminder enabled for fit===1 tracked offer");
 m("close", "fit:fly", "override:2");

@@ -229,7 +229,7 @@ public struct DiscoveryFilterHeaderView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "sparkles")
                         .foregroundStyle(Color.accentColor)
-                    Text("有新活动到达，当前阅读位置保持不变")
+                    Text("有新活动到达")
                         .font(.caption.weight(.medium))
                     Spacer()
                     Button("查看新活动") {
@@ -507,7 +507,7 @@ public struct OfferDetailView: View {
             Button("知道了", role: .cancel) { entryPreviewAlert = nil }
         } message: {
             if let entry = entryPreviewAlert {
-                Text("不会自动打开外部链接或代为报名。\n目标地址：\(entry.value)")
+                Text("目标地址：\(entry.value)")
             }
         }
         .alert("操作提示", isPresented: Binding(
@@ -785,7 +785,7 @@ public struct OfferDetailView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "bubble.left.and.bubble.right")
                             .foregroundStyle(.orange)
-                        Text("社区反馈（与官方条款严格分离）")
+                        Text("社区反馈 · 非官方")
                             .font(.subheadline.weight(.semibold))
                     }
                     ForEach(detail.communityEvidence, id: \.dedupKey) { item in
@@ -909,7 +909,7 @@ private struct OfferEditWithLockSheet: View {
             Text("编辑活动字段与 AI 锁定")
                 .font(.headline)
 
-            Text("手动修改后的字段会自动加锁，后续本地分析不会覆盖；解锁仅放行未来更新，不会回退当前文字。")
+            Text("修改后将锁定该字段。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -999,9 +999,6 @@ private struct OfferNotesSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("个人备注 · \(detail.offer.title)")
                 .font(.headline)
-            Text("备注仅保存在本机并参与本地全文搜索，不会被模型覆盖。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
             TextEditor(text: $notes)
                 .font(.body)
                 .scrollContentBackground(.hidden)

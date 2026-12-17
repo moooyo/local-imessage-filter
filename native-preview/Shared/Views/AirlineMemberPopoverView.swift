@@ -174,32 +174,24 @@ public struct AirlineMemberPopoverView: View {
     private func staleOrCalibrationBanner(_ account: AirlineAccountProjection) -> some View {
         let meta = account.entitlement.airlineMetadata
         if meta.sessionNeedsReauth {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("航司登录已过期，当前展示上次官方快照")
-                        .font(.caption.weight(.semibold))
-                    Text("过期快照的到期与定级事件已暂停计入待办与「按到期」，重新登录后自动恢复。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("航司登录已过期，当前展示上次官方快照")
+                    .font(.caption.weight(.semibold))
             }
             .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else if meta.redeemableBatchesPendingVerification {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "info.circle.fill")
                     .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("可兑换里程已手动校准，旧到期批次待下次官方核验")
-                        .font(.caption.weight(.semibold))
-                    Text("定级里程与定级航段事件保持独立，不受手动校准影响。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
+                Text("可兑换里程已手动校准，兑换批次待下次刷新")
+                    .font(.caption.weight(.semibold))
             }
             .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }

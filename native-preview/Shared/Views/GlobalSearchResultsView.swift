@@ -20,7 +20,7 @@ public struct GlobalSearchResultsView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("全局搜索 · 跨发现、跟踪与卡包")
                         .font(.subheadline.weight(.semibold))
-                    Text("共命中 \(results.totalCount) 条记录（支持拼音、同义词与别称）")
+                    Text("共命中 \(results.totalCount) 条记录")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()

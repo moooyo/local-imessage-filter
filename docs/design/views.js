@@ -436,7 +436,7 @@ function benefitDetail(d, id) {
   if (id === "pool") {
     unit = "共享剩余";
     info =
-      `<div class="callout">${db.pool > 0 ? "两张卡共用一份余额，使用只扣一次。" : "当前共享余额已用完（0 点），仍保留在可用池中以便校准或回看流水。"}</div>` +
+      (db.pool > 0 ? "" : `<div class="callout">余额已用完，可随时校准或查看流水。</div>`) +
       kv("到期日", "2026/12/23 · 18:00") +
       heading("关联卡片") +
       x.owners
