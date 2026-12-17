@@ -97,6 +97,13 @@ final class OffscreenSnapshotTests: XCTestCase {
             Snapshot("ai-recognize-input", width: 560, height: 540) {
                 AIRecognizeSheetView(store: store, onOpenSettingsTab: { _ in })
             },
+            Snapshot("ai-recognize-running", width: 560, height: 540) {
+                AIRecognizeSheetView(store: store, draft: importedDraft, isRunning: true, onOpenSettingsTab: { _ in })
+            },
+            Snapshot("ai-recognize-failed", width: 560, height: 540) {
+                AIRecognizeSheetView(store: store, draft: importedDraft,
+                                     errorMessage: "识别请求超时，请重试。", onOpenSettingsTab: { _ in })
+            },
             Snapshot("ai-recognize-imported", width: 560, height: 540) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, outcome: outcome, onOpenSettingsTab: { _ in })
             },

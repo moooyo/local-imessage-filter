@@ -27,19 +27,23 @@ public struct AIRecognizeSheetView: View {
         store: WorkspaceStore,
         onOpenSettingsTab: @escaping (SettingsTab) -> Void
     ) {
-        self.init(store: store, draft: AIRecognitionDraft(), outcome: nil, onOpenSettingsTab: onOpenSettingsTab)
+        self.init(store: store, draft: AIRecognitionDraft(), onOpenSettingsTab: onOpenSettingsTab)
     }
 
     init(
         store: WorkspaceStore,
         draft: AIRecognitionDraft,
-        outcome: ManualAIRecognitionOutcome?,
+        outcome: ManualAIRecognitionOutcome? = nil,
+        isRunning: Bool = false,
+        errorMessage: String? = nil,
         onOpenSettingsTab: @escaping (SettingsTab) -> Void
     ) {
         self.store = store
         self.onOpenSettingsTab = onOpenSettingsTab
         _draft = State(initialValue: draft)
+        _isRunningRealAI = State(initialValue: isRunning)
         _realOutcome = State(initialValue: outcome)
+        _errorMessage = State(initialValue: errorMessage)
     }
 
     public var body: some View {
