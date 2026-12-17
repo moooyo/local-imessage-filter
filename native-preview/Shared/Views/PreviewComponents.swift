@@ -186,6 +186,7 @@ public struct IssuerMarkView: View {
 
 /// Quiet reading card surface for Chinese text, quantities, and source evidence.
 public struct QuietCard<Content: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let content: Content
 
     public init(@ViewBuilder content: () -> Content) {
@@ -199,6 +200,12 @@ public struct QuietCard<Content: View>: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay {
+            if contrast == .increased {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
+            }
+        }
     }
 }
 

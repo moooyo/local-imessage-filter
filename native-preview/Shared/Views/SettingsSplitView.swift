@@ -186,7 +186,7 @@ public struct SettingsSplitView: View {
 
             QuietCard {
                 LabeledContent("短信权限") {
-                    SemanticTag("已授权（合成预览）", tone: .positive)
+                    SemanticTag("已授权", tone: .positive)
                 }
                 LabeledContent("本机识别管线") {
                     SemanticTag(

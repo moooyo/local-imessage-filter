@@ -260,10 +260,12 @@ function panelState(d) {
     airKind: d.airKind,
     airFromPeek: d.airFromPeek,
     settingsTab: d.settingsTab,
+    popoverAnchor: d.popoverAnchor || null,
   };
 }
 
 function sheet(d, key, target = "") {
+  const isAnchoredPopover = ["more", "add", "offerMenu", "trackMenu", "walletItemMenu", "pending"].includes(key);
   // Prevent circular panel stacks (e.g. health <-> sources).
   const existingIdx = d.panels.findIndex((p) => p.sheet === key && (p.target || "") === (target || ""));
   if (existingIdx !== -1) {
@@ -276,6 +278,7 @@ function sheet(d, key, target = "") {
   if (d.sheet && d.sheet !== key) {
     d.panels.push({ ...panelState(d), trigger: triggerFor() });
   } else if (!d.sheet) focusOrigin = triggerFor();
+  if (!isAnchoredPopover) d.popoverAnchor = null;
   Object.assign(d, { sheet: key, target });
   if (key === "progress") d.qty = db.quant;
   if (key === "trash") d.trashPicked = [];
@@ -299,6 +302,7 @@ function close(d, all = false) {
   d.consumedEdit = "";
   d.trashPicked = [];
   d.airFromPeek = false;
+  d.popoverAnchor = null;
   $(".overlay", rootFor())?.remove();
   if (wasOpen) restoreFocus(focusOrigin);
 }

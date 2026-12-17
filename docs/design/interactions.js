@@ -552,7 +552,9 @@ function guide() {
       .join(
         "",
       )}</div><p class="fine">支持 ↑ ↓ 浏览、⌘1/2/3 切换空间、⌘K 全局搜索、⌘, 设置、⌘N 新建、⌘I AI 识别、⌘Z 撤销、右键菜单与 Esc 返回。</p>`;
-  $("#help").showModal();
+  const help = $("#help");
+  help.showModal();
+  if (!lastInputWasKeyboard) help.focus({ preventScroll: true });
 }
 function jump(j) {
   $("#help").close();
@@ -691,18 +693,21 @@ function perform(d, command) {
       studio();
       fit();
       if (isAccountPanel(mac.sheet)) showAirPanel(mac);
+      else if ($(".overlay.popover", root)) positionPopover(mac, root, $(".overlay.popover", root), $(".overlay.popover .sheet", root));
       return;
     case "contrast":
       contrast = !contrast;
       studio();
       fit();
       if (isAccountPanel(mac.sheet)) showAirPanel(mac);
+      else if ($(".overlay.popover", root)) positionPopover(mac, root, $(".overlay.popover", root), $(".overlay.popover .sheet", root));
       return;
     case "size":
       larger = !larger;
       studio();
       fit();
       if (isAccountPanel(mac.sheet)) showAirPanel(mac);
+      else if ($(".overlay.popover", root)) positionPopover(mac, root, $(".overlay.popover", root), $(".overlay.popover .sheet", root));
       return;
     case "guide":
       guide();
@@ -1576,20 +1581,42 @@ document.addEventListener("pointerdown", () => {
   lastInputWasKeyboard = false;
 });
 
+function pointAnchor(e, fallbackEl) {
+  const root = rootFor();
+  const rootRect = root.getBoundingClientRect();
+  const scale = rootRect.width / root.offsetWidth || 1;
+  if (e.clientX || e.clientY) {
+    return {
+      kind: "point",
+      x: (e.clientX - rootRect.left) / scale,
+      y: (e.clientY - rootRect.top) / scale,
+    };
+  }
+  const r = fallbackEl.getBoundingClientRect();
+  return {
+    kind: "point",
+    x: (r.left + Math.min(r.width * 0.5, 120) - rootRect.left) / scale,
+    y: (r.top + Math.min(r.height * 0.5, 28) - rootRect.top) / scale,
+  };
+}
+
 document.addEventListener("contextmenu", (e) => {
   const offerEl = e.target.closest(".offer");
   if (offerEl) {
     e.preventDefault();
+    mac.popoverAnchor = pointAnchor(e, offerEl);
     return perform(mac, "offerMenu:" + offerEl.dataset.offer);
   }
   const trackEl = e.target.closest(".trackrow");
   if (trackEl?.dataset.track) {
     e.preventDefault();
+    mac.popoverAnchor = pointAnchor(e, trackEl);
     return perform(mac, "trackMenu:" + trackEl.dataset.track);
   }
   const walletEl = e.target.closest(".walletrow");
   if (walletEl?.dataset.wallet) {
     e.preventDefault();
+    mac.popoverAnchor = pointAnchor(e, walletEl);
     return perform(mac, "walletItemMenu:" + walletEl.dataset.wallet);
   }
   const cardEl = e.target.closest(".cardhead");
@@ -1603,8 +1630,24 @@ document.addEventListener("click", (e) => {
   if (e.target.matches(".overlay")) return perform(mac, "close");
   const b = e.target.closest("[data-action]");
   if (!b) return;
+  const cmd = b.dataset.action;
+  const head = cmd.split(":")[0];
+  if (["more", "add", "pending", "offerMenu", "trackMenu", "walletItemMenu"].includes(head)) {
+    const root = rootFor();
+    const rootRect = root.getBoundingClientRect();
+    const scale = rootRect.width / root.offsetWidth || 1;
+    const r = b.getBoundingClientRect();
+    mac.popoverAnchor = {
+      kind: "rect",
+      action: cmd,
+      left: (r.left - rootRect.left) / scale,
+      right: (r.right - rootRect.left) / scale,
+      top: (r.top - rootRect.top) / scale,
+      bottom: (r.bottom - rootRect.top) / scale,
+    };
+  }
   if (b.closest(".device")) b.focus({ preventScroll: true });
-  perform(mac, b.dataset.action);
+  perform(mac, cmd);
 });
 
 document.addEventListener("change", (e) => {

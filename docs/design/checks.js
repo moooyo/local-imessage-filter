@@ -533,3 +533,80 @@ enter("cut", "17");
 m("saveProgress");
 assert(db.quant === 3 && db.cutoff === 18, "older progress snapshot does not overwrite newer cutoff");
 
+// HIG walkthrough regressions: compact macbar fit, compact settings top-tab strip, anchored context/toolbar menus, large-text hierarchy
+{
+  reset();
+  layout = 1;
+  render();
+  m("sidebar", "institution:airchina");
+  const macbar = find(".macbar");
+  const h2 = $(".macbar h2", $("#mac"));
+  assert(
+    macbar.scrollWidth <= macbar.clientWidth + 1 &&
+      h2.clientWidth >= 60 &&
+      h2.scrollWidth <= h2.clientWidth + 1,
+    "compact airline macbar keeps h2 uncrushed",
+  );
+  assert(getComputedStyle(find(".macbar .importBtn")).display === "none", "compact macbar hides redundant Import button");
+  m("more", "consumed");
+  const nav = find(".settingsNav");
+  const pane = find(".settingsPane");
+  assert(
+    getComputedStyle(nav).flexDirection === "row" &&
+      nav.scrollWidth <= nav.clientWidth + 1 &&
+      pane.clientWidth > 500,
+    "compact settings uses wrapping top nav strip with full-width pane and no horizontal overflow",
+  );
+  m("close");
+  layout = 0;
+  reset();
+
+  // Right-click context menu anchors near pointer, not top-right corner
+  const rootRect = $("#mac").getBoundingClientRect();
+  const scale = rootRect.width / $("#mac").offsetWidth || 1;
+  const offerRow = find('.offer[data-offer="dining"]');
+  const rr = offerRow.getBoundingClientRect();
+  const px = rr.left + 80;
+  const py = rr.top + 30;
+  offerRow.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: px, clientY: py }));
+  const ctxSheet = find(".sheet.menuSheet.offerMenu");
+  const sr = ctxSheet.getBoundingClientRect();
+  assert(
+    Math.abs((sr.left - px) / scale) < 20 && Math.abs((sr.top - py) / scale) < 20,
+    "right-click context menu anchors near pointer",
+  );
+  key("Escape");
+
+  // Detail "..." menu anchors below its trigger button
+  const detailDots = find('[data-action^="offerMenu:"]');
+  const dbr = detailDots.getBoundingClientRect();
+  detailDots.click();
+  const dsr = find(".sheet.menuSheet.offerMenu").getBoundingClientRect();
+  assert((dsr.top - dbr.bottom) / scale >= 2 && Math.abs((dsr.right - dbr.right) / scale) <= 4, "detail dots menu anchors below trigger");
+  key("Escape");
+
+  // Toolbar "+" menu aligns right edge with "+" button
+  const addBtn = target("add");
+  const abr = addBtn.getBoundingClientRect();
+  addBtn.click();
+  const asr = find(".sheet.menuSheet.add").getBoundingClientRect();
+  assert(Math.abs((asr.right - abr.right) / scale) <= 4 && (asr.top - abr.bottom) / scale >= 2, "toolbar + menu aligns with + button");
+  key("Escape");
+
+  // Large text keeps Trash bold title larger than subtitle and menu items single-line
+  $('[data-action="size"]').click();
+  m("more");
+  assert(
+    $$(".menuItem", $("#mac")).every((el) => el.scrollWidth <= el.clientWidth + 2),
+    "large-text menuSheet fits all labels without clipping",
+  );
+  db.trash.push("dining");
+  m("trash");
+  const bSize = parseFloat(getComputedStyle(find(".trashRow b")).fontSize);
+  const sSize = parseFloat(getComputedStyle(find(".trashRow small")).fontSize);
+  assert(bSize > sSize, "large-text trash title stays larger than subtitle");
+  $('[data-action="size"]').click();
+  m("close");
+}
+
+

@@ -70,31 +70,14 @@ struct MacRootView: View {
                     }
                 }
 
-                inlineSearchToolbarControl
-
-                Menu {
-                    Button {
-                        ui.showAIRecognize = true
-                    } label: {
-                        Label("AI 识别（文本 / 截图 / 海报）", systemImage: "sparkles")
-                    }
-                    Divider()
-                    ForEach(ManualCreateKind.allCases) { kind in
-                        Button(kind.title) {
-                            ui.manualCreateKind = kind
-                        }
-                    }
-                } label: {
-                    Label("新建", systemImage: "plus")
-                }
-                .help("新建或启动 AI 识别 (⌘N)")
-
                 Button {
                     ui.showAIRecognize = true
                 } label: {
                     Label("导入", systemImage: "square.and.arrow.down")
                 }
                 .help("AI 识别导入 (⌘I)")
+
+                inlineSearchToolbarControl
 
                 Button {
                     showPendingPopover.toggle()
@@ -122,6 +105,23 @@ struct MacRootView: View {
                     )
                     .frame(width: 420, height: 520)
                 }
+
+                Menu {
+                    Button {
+                        ui.showAIRecognize = true
+                    } label: {
+                        Label("AI 识别（文本 / 截图 / 海报）", systemImage: "sparkles")
+                    }
+                    Divider()
+                    ForEach(ManualCreateKind.allCases) { kind in
+                        Button(kind.title) {
+                            ui.manualCreateKind = kind
+                        }
+                    }
+                } label: {
+                    Label("新建", systemImage: "plus")
+                }
+                .help("新建或启动 AI 识别 (⌘N)")
 
                 Menu {
                     Button {
@@ -153,9 +153,9 @@ struct MacRootView: View {
                     Divider()
 
                     Button {
-                        store.simulateNewArrival()
+                        ui.openSettings(.operations)
                     } label: {
-                        Label("模拟新活动到达", systemImage: "sparkles")
+                        Label("设置…", systemImage: "gearshape")
                     }
 
                     Button {
@@ -165,6 +165,12 @@ struct MacRootView: View {
                     }
 
                     Divider()
+
+                    Button {
+                        store.simulateNewArrival()
+                    } label: {
+                        Label("模拟新活动到达", systemImage: "sparkles")
+                    }
 
                     Button {
                         store.resetSyntheticLibrary()
