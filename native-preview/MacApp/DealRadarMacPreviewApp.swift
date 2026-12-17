@@ -1,3 +1,4 @@
+import DealRadarMacUI
 import SwiftUI
 
 @main

@@ -42,9 +42,9 @@ public struct WalletSummaryHeaderView: View {
 
 /// Unified Wallet mode switcher (`按卡片 / 账户` vs `按到期`) + 8-state status filter chips.
 public struct WalletHeaderControlsView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
 
-    public init(store: SyntheticWorkspaceStore) {
+    public init(store: WorkspaceStore) {
         self.store = store
     }
 
@@ -79,9 +79,9 @@ public struct WalletHeaderControlsView: View {
 /// Wallet row rendered under a holding group or Independent Benefits, with context menu.
 public struct WalletEntitlementRowView: View {
     let row: WalletEntitlementRow
-    let store: SyntheticWorkspaceStore?
+    let store: WorkspaceStore?
 
-    public init(row: WalletEntitlementRow, store: SyntheticWorkspaceStore? = nil) {
+    public init(row: WalletEntitlementRow, store: WorkspaceStore? = nil) {
         self.row = row
         self.store = store
     }
@@ -212,7 +212,7 @@ public struct WalletExpiryRowView: View {
 /// copy-first voucher credential sheet, 1A voucher pairing, manual claim/grant transitions,
 /// card profile editing, mute, soft-delete, and airline member details.
 public struct WalletDetailView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let entitlementId: String
     let contextHoldingId: String?
 
@@ -230,7 +230,7 @@ public struct WalletDetailView: View {
     @State private var showAirlinePopover = false
 
     public init(
-        store: SyntheticWorkspaceStore,
+        store: WorkspaceStore,
         entitlementId: String,
         contextHoldingId: String? = nil
     ) {
@@ -728,7 +728,7 @@ public struct WalletDetailView: View {
 
 /// Copy-first Credential Sheet: primary Copy button, real QR via `QRCodeRenderer`, and secondary confirm-before-mark-used.
 private struct VoucherCredentialSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let detail: EntitlementDetailProjection
     @Environment(\.dismiss) private var dismiss
 
@@ -819,14 +819,14 @@ private struct VoucherCredentialSheet: View {
 }
 
 private struct BalanceCalibrationSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let detail: EntitlementDetailProjection
     @Environment(\.dismiss) private var dismiss
 
     @State private var inputText: String
     @State private var errorMessage: String?
 
-    init(store: SyntheticWorkspaceStore, detail: EntitlementDetailProjection) {
+    init(store: WorkspaceStore, detail: EntitlementDetailProjection) {
         self.store = store
         self.detail = detail
         let val = detail.remainingBalance.map { NSDecimalNumber(decimal: $0.decimalValue).doubleValue } ?? 0
@@ -886,7 +886,7 @@ public struct IdentifiableHolding: Identifiable, Hashable, Sendable {
 }
 
 public struct HoldingProfileEditorSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let holding: HoldingRecord
     @Environment(\.dismiss) private var dismiss
 
@@ -895,7 +895,7 @@ public struct HoldingProfileEditorSheet: View {
     @State private var region: String
     @State private var errorMessage: String?
 
-    public init(store: SyntheticWorkspaceStore, holding: HoldingRecord) {
+    public init(store: WorkspaceStore, holding: HoldingRecord) {
         self.store = store
         self.holding = holding
         _name = State(initialValue: holding.name)
@@ -940,7 +940,7 @@ public struct HoldingProfileEditorSheet: View {
 }
 
 private struct ManualDeliverySheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let entitlement: EntitlementRecord
     @Binding var code: String
     @Binding var expiry: String

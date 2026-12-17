@@ -1,4 +1,5 @@
 import DealRadarCore
+@testable import DealRadarMacUI
 import XCTest
 
 @MainActor

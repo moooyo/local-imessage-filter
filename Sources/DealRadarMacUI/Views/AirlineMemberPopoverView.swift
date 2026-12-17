@@ -14,7 +14,7 @@ public struct AirlineMemberPopoverView: View {
         public var id: String { rawValue }
     }
 
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let institutionKey: String?
     let onOpenInWallet: ((String) -> Void)?
 
@@ -25,7 +25,7 @@ public struct AirlineMemberPopoverView: View {
     @State private var errorMessage: String?
 
     public init(
-        store: SyntheticWorkspaceStore,
+        store: WorkspaceStore,
         institutionKey: String? = nil,
         onOpenInWallet: ((String) -> Void)? = nil
     ) {
