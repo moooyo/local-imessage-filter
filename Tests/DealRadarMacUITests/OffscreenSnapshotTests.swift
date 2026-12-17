@@ -9,7 +9,7 @@ import XCTest
 @MainActor
 final class OffscreenSnapshotTests: XCTestCase {
     // macOS ships the fonts, SF Symbols, and SwiftUI renderer used by these images.
-    private static let referenceMacOS = "27.3"
+    private static let referenceMacOS: Set<String> = ["27.3", "27.4"]
     private static let timestamp = "2026-12-18T02:00:00Z"
 
     func testOffscreenRendering() throws {
@@ -21,6 +21,21 @@ final class OffscreenSnapshotTests: XCTestCase {
             XCTAssertGreaterThan(dark.nonBackgroundPixelCount, area / 100, "Blank dark snapshot: \(snapshot.name)")
             // Posters and QR panels intentionally retain the original artwork in both appearances.
             XCTAssertGreaterThan(light.changedPixelCount(from: dark), area / 10, "Appearance did not change: \(snapshot.name)")
+        }
+    }
+
+    func testWebEntryKeepsIntrinsicHeightInATallDock() throws {
+        let entry = OfferEntry(label: "打开报名页", kind: .url,
+                               value: "https://example.invalid/enroll", purpose: .enrollment)
+        for (compact, height) in [(false, 36.0), (true, 32.0)] {
+            let renderer = ImageRenderer(content: EntrySplitActionControl(
+                entry: entry, prominent: !compact, compact: compact, onCopied: { _, _ in }
+            ))
+            // A bottom safe-area inset can propose the height of the whole detail column.
+            renderer.proposedSize = ProposedViewSize(width: 350, height: 700)
+            renderer.render { size, _ in
+                XCTAssertEqual(size.height, height, accuracy: 1)
+            }
         }
     }
 
@@ -59,7 +74,14 @@ final class OffscreenSnapshotTests: XCTestCase {
         )
         let container = try DatabaseContainer(inMemory: true)
         _ = try OfferRepository(container: container).insertOffer(offer)
-        let store = WorkspaceStore(container: container, fixedReferenceDate: CivilDate(year: 2026, month: 12, day: 18))
+        let referenceDate = CivilDate(year: 2026, month: 12, day: 18)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: referenceDate)
+        let enrollmentDB = try DatabaseContainer(inMemory: true)
+        var eligibleOffer = offer
+        eligibleOffer.fitOverride = .eligible
+        _ = try OfferRepository(container: enrollmentDB).insertOffer(eligibleOffer)
+        let enrollmentStore = WorkspaceStore(container: enrollmentDB, fixedReferenceDate: referenceDate)
+        XCTAssertEqual(enrollmentStore.offerDetail(offerId: offer.id)?.fitStatus, .eligible)
         let discovery = OfferSummary(
             offer: offer, fitStatus: .eligible, conditionSummary: "周末餐饮 · 每月限 2 次",
             deadlineDisplay: "2026-12-31", isTracked: true, openOccurrence: nil
@@ -128,6 +150,9 @@ final class OffscreenSnapshotTests: XCTestCase {
             },
             Snapshot("offer-detail", width: 610, height: 560) {
                 OfferDetailView(store: store, offerId: offer.id)
+            },
+            Snapshot("offer-detail-enrollment", width: 610, height: 730) {
+                OfferDetailView(store: enrollmentStore, offerId: offer.id)
             },
             Snapshot("empty-state", width: 400, height: 280) {
                 WorkspaceEmptyStateView(title: "暂无跟踪记录", message: "在优惠详情中加入跟踪，或手动记录。",
@@ -289,7 +314,7 @@ final class OffscreenSnapshotTests: XCTestCase {
     private func verifySnapshots(colorScheme: ColorScheme, appearance: String) throws {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         let macOS = "\(version.majorVersion).\(version.minorVersion)"
-        try XCTSkipUnless(macOS == Self.referenceMacOS, "Pixel baselines require macOS \(Self.referenceMacOS); offscreen rendering is still tested separately.")
+        try XCTSkipUnless(Self.referenceMacOS.contains(macOS), "Pixel baselines require macOS 27.3 or 27.4; offscreen rendering is still tested separately.")
         let recording = ProcessInfo.processInfo.environment["DEALRADAR_RECORD_SNAPSHOTS"] == "1"
         let sourceDirectory = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Snapshots")
 
