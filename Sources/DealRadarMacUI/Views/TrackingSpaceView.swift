@@ -1,96 +1,137 @@
 import DealRadarCore
 import SwiftUI
 
-/// One row per tracked campaign, ordered newest-added first, with unsettled prior periods inline & context menu.
+/// Compact 2-line tracked campaign row matching `trackRow()` in `docs/design/tracking.js`.
 public struct TrackedCampaignRowView: View {
     let row: TrackedCampaignRow
     let store: WorkspaceStore?
+    let isSelected: Bool
+    let onSelect: (() -> Void)?
     let onOpenReminder: (() -> Void)?
     let onOpenProgress: (() -> Void)?
+    let onOpenPriorPeriod: (() -> Void)?
+
+    @State private var isHovered = false
 
     public init(
         row: TrackedCampaignRow,
         store: WorkspaceStore? = nil,
+        isSelected: Bool = false,
+        onSelect: (() -> Void)? = nil,
         onOpenReminder: (() -> Void)? = nil,
-        onOpenProgress: (() -> Void)? = nil
+        onOpenProgress: (() -> Void)? = nil,
+        onOpenPriorPeriod: (() -> Void)? = nil
     ) {
         self.row = row
         self.store = store
+        self.isSelected = isSelected
+        self.onSelect = onSelect
         self.onOpenReminder = onOpenReminder
         self.onOpenProgress = onOpenProgress
+        self.onOpenPriorPeriod = onOpenPriorPeriod
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                IssuerMarkView(issuer: row.offer.issuer, size: 20)
-                Text(row.offer.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text(row.offer.issuer)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                SemanticTag(
-                    reminderLevelDisplay(row.currentParticipation.reminderLevel),
-                    tone: row.currentParticipation.reminderLevel == .mustGrab ? .warning : .neutral
-                )
-            }
+        HStack(alignment: .top, spacing: 10) {
+            IssuerMarkView(issuer: row.offer.issuer, size: 24)
+                .padding(.top, 1)
 
-            HStack(spacing: 6) {
-                Text("\(row.periodLabel) · \(row.statusText)")
-                    .font(.caption)
-                    .foregroundStyle(statusColor)
+            VStack(alignment: .leading, spacing: 4) {
+                // Line 1: Title + Issuer + Phase Badge
+                HStack(spacing: 6) {
+                    Text(row.offer.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
+                        .lineLimit(1)
+
+                    Text(row.offer.issuer)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
+                }
+
+                // Line 2: Merged period + status + compact inline quick action
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Text(row.statusText)
+                            .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
+                        Text("·")
+                            .foregroundStyle(DRColor.dim.opacity(0.6))
+                        Text(row.periodLabel)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    .font(.system(size: 12.5))
                     .monospacedDigit()
                     .lineLimit(1)
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-                let activePersonalCount = row.currentParticipation.personalReminders.filter(\.isActive).count
-                if activePersonalCount > 0 {
-                    SemanticTag("个人提醒 \(activePersonalCount)", systemImage: "alarm", tone: .accent)
+                    quickActionButton
                 }
-            }
 
-            if let prior = row.priorPeriodNote {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Text("\(prior.label) · \(prior.statusText)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                // Optional Line 3: Clickable plum prior-period unsettled award link
+                if let prior = row.priorPeriodNote {
+                    Button {
+                        onOpenPriorPeriod?()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("\(prior.label) · \(prior.statusText)")
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(DRColor.plum)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(DRColor.lav, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isSelected ? DRColor.accent.opacity(0.24) : .clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSelect?()
+        }
+        .onHover { isHovered = $0 }
         .contextMenu {
             if let store {
                 if let occ = row.openOccurrence, occ.canConfirmNow {
                     Button {
-                        _ = try? store.confirmOpenOccurrence(identity: occ.identity)
+                        writeOccurrence(store) { _ = try store.confirmOpenOccurrence(identity: occ.identity) }
                     } label: {
                         Label("记录本期报名", systemImage: "checkmark.circle")
                     }
                     Button {
-                        try? store.skipOccurrence(identity: occ.identity)
+                        writeOccurrence(store) { try store.skipOccurrence(identity: occ.identity) }
                     } label: {
                         Label("跳过本场", systemImage: "forward")
                     }
                 }
-                if let onOpenProgress {
+                if let onOpenProgress, !row.isStopped {
                     Button {
                         onOpenProgress()
                     } label: {
                         Label("记录当期进度…", systemImage: "chart.bar.doc.horizontal")
                     }
                 }
-                if let onOpenReminder {
+                if let onOpenReminder, !row.isStopped {
                     Button {
                         onOpenReminder()
                     } label: {
@@ -101,27 +142,69 @@ public struct TrackedCampaignRowView: View {
                 Button {
                     store.openOffer(id: row.offer.id, fromTitle: "跟踪")
                 } label: {
-                    Label("在发现中查看原活动", systemImage: "sparkles")
+                    Label("在发现中查看原活动", systemImage: "safari")
                 }
-                Button(role: .destructive) {
+                Button(role: row.isStopped ? nil : .destructive) {
                     _ = store.toggleTracking(offerId: row.offer.id)
                 } label: {
-                    Label("停止跟踪", systemImage: "xmark.circle")
+                    Label(row.isStopped ? "恢复跟踪" : "停止跟踪", systemImage: row.isStopped ? "arrow.clockwise" : "xmark.circle")
                 }
             }
         }
     }
 
-    private var statusColor: Color {
-        switch row.statusCategory {
-        case .needsEnrollment: return .orange
-        case .claimable: return .green
-        case .inProgress, .all: return .secondary
+    @ViewBuilder
+    private var quickActionButton: some View {
+        if !row.isStopped {
+            if let occ = row.openOccurrence, occ.canConfirmNow, let store {
+                Button("我已报名") {
+                    writeOccurrence(store) { _ = try store.confirmOpenOccurrence(identity: occ.identity) }
+                }
+                .buttonStyle(.drCompactSecondary)
+            } else if let store,
+                      let award = store.linkedEntitlements(offerId: row.id, periodKey: row.currentParticipation.periodKey)
+                        .first(where: { $0.state == .claimable }) {
+                Button("去领取") {
+                    store.openEntitlement(id: award.id, fromTitle: "跟踪")
+                }
+                .buttonStyle(.drCompactSecondary)
+            } else if let onOpenProgress, row.offer.category == .taskCampaign {
+                Button("记进度") {
+                    onOpenProgress()
+                }
+                .buttonStyle(.drCompactSecondary)
+            }
         }
+    }
+
+    private func writeOccurrence(_ store: WorkspaceStore, perform: () throws -> Void) {
+        do {
+            try perform()
+            store.scheduleNotificationReconcile()
+        } catch {
+            store.showToast(error.localizedDescription)
+        }
+    }
+
+    private var phaseBadgeTitle: String {
+        if row.isStopped { return "已停止" }
+        if row.phases.contains(.needsEnrollment) { return "待报名" }
+        if row.phases.contains(.claimable) { return "待领取" }
+        if row.phases.contains(.promised) { return "待发放" }
+        if row.phases.contains(.inProgress) { return "进行中" }
+        return "历史"
+    }
+
+    private var phaseBadgeTone: SemanticTag.Tone {
+        if row.isStopped { return .neutral }
+        if row.phases.contains(.needsEnrollment) || row.phases.contains(.claimable) { return .warning }
+        if row.phases.contains(.promised) { return .accent }
+        if row.phases.contains(.inProgress) { return .positive }
+        return .neutral
     }
 }
 
-/// Tracking space header: `列表 / 日历` switcher + multi-select phase filter chips.
+/// Header controls for Tracking (`列表 | 日历` + `"最近加入优先"` + borderless horizontal phase pills).
 public struct TrackingHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
 
@@ -131,52 +214,72 @@ public struct TrackingHeaderControlsView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("跟踪视图", selection: $store.trackingDisplayMode) {
-                ForEach(TrackingDisplayMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+            HStack {
+                Picker("跟踪视图", selection: $store.trackingDisplayMode) {
+                    ForEach(TrackingDisplayMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 124)
+
+                Spacer()
+
+                if store.trackingDisplayMode == .list {
+                    Text("最近加入优先")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
                 }
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Button("全部") {
+                HStack(spacing: 4) {
+                    chipButton("全部", isSelected: store.selectedTrackingPhases.isEmpty) {
                         store.selectedTrackingPhases.removeAll()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(store.selectedTrackingPhases.isEmpty ? .accentColor : .secondary)
-
                     ForEach(TrackingPhaseFilter.allCases) { phase in
                         let isOn = store.selectedTrackingPhases.contains(phase)
-                        Button(phase.title) {
+                        chipButton(phase.title, isSelected: isOn) {
                             if isOn {
                                 store.selectedTrackingPhases.remove(phase)
                             } else {
                                 store.selectedTrackingPhases.insert(phase)
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(isOn ? .accentColor : .secondary)
                     }
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    private func chipButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? DRColor.accent : DRColor.dim)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(isSelected ? DRColor.tint : .clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 
-/// Interactive multi-month Tracking Calendar backed by `CalendarPlanner.planCalendarEvents(..., options: .trackingWorkspace)`.
+/// Interactive multi-month Tracking Calendar matching `calendar()` in `docs/design/tracking.js` + `tracking.css`.
+/// Renders 62pt day cells with inline Chinese event labels and active filter bar.
 public struct TrackingCalendarView: View {
     @Bindable var store: WorkspaceStore
+    let onSelectEventOffer: ((String, String?) -> Void)?
 
     private let weekdayHeaders = ["一", "二", "三", "四", "五", "六", "日"]
 
-    public init(store: WorkspaceStore) {
+    public init(store: WorkspaceStore, onSelectEventOffer: ((String, String?) -> Void)? = nil) {
         self.store = store
+        self.onSelectEventOffer = onSelectEventOffer
     }
 
     public var body: some View {
@@ -186,418 +289,543 @@ public struct TrackingCalendarView: View {
         let selectedEvents = eventsByDay[store.selectedCalendarDay] ?? []
 
         VStack(spacing: 0) {
-            // Month controls
-            HStack {
+            // Compact month navigation bar: [<] 2026 年 12 月 [>]   今天
+            HStack(spacing: 8) {
                 Button {
                     store.shiftCalendarMonth(by: -1)
+                    focusSelectedDay()
                 } label: {
                     Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                        .frame(width: 26, height: 26)
+                        .background(DRColor.hover, in: Circle())
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("上个月")
+                .buttonStyle(.plain)
 
-                Spacer()
-
-                Text("\(store.calendarYear) 年 \(store.calendarMonth) 月")
-                    .font(.subheadline.weight(.semibold))
+                Text("\(String(store.calendarYear)) 年 \(store.calendarMonth) 月")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
+
+                Button {
+                    store.shiftCalendarMonth(by: 1)
+                    focusSelectedDay()
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                        .frame(width: 26, height: 26)
+                        .background(DRColor.hover, in: Circle())
+                }
+                .buttonStyle(.plain)
 
                 Spacer()
 
                 Button("今天") {
                     store.jumpCalendarToToday()
+                    focusSelectedDay()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button {
-                    store.shiftCalendarMonth(by: 1)
-                } label: {
-                    Image(systemName: "chevron.right")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("下个月")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DRColor.accent)
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
             .padding(.vertical, 8)
 
-            // Weekday header
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 7), spacing: 4) {
+            // Active phase filter banner (`.calFilterBar`)
+            if !store.selectedTrackingPhases.isEmpty {
+                let names = store.selectedTrackingPhases.map(\.title).sorted().joined(separator: " / ")
+                HStack {
+                    Text("已按「\(names)」筛选 · 本月 \(events.count) 项")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DRColor.accent)
+                    Spacer()
+                    Button("显示全部") {
+                        store.selectedTrackingPhases.removeAll()
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DRColor.accent)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(DRColor.tint.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+
+            // Weekday row
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 7), spacing: 5) {
                 ForEach(weekdayHeaders, id: \.self) { label in
                     Text(label)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
                         .frame(maxWidth: .infinity)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 4)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 5)
 
-            // Calendar day cells
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: 7), spacing: 4) {
-                ForEach(Array(monthDays.enumerated()), id: \.offset) { _, day in
-                    if let day {
-                        let dayEvents = eventsByDay[day] ?? []
-                        let isSelected = day == store.selectedCalendarDay
-                        let isToday = day == store.referenceDate
-                        Button {
-                            store.selectedCalendarDay = day
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text("\(day.day)")
-                                    .font(.caption.weight(isToday || isSelected ? .bold : .regular))
-                                    .foregroundStyle(isSelected ? Color.white : (isToday ? Color.accentColor : Color.primary))
-                                    .monospacedDigit()
-                                HStack(spacing: 2) {
-                                    ForEach(Array(dayEvents.prefix(3).enumerated()), id: \.offset) { _, ev in
-                                        Circle()
-                                            .fill(eventDotColor(ev, isSelected: isSelected))
-                                            .frame(width: 4.5, height: 4.5)
-                                    }
+            // 62pt day cells with Chinese labels
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 7), spacing: 5) {
+                    ForEach(Array(monthDays.enumerated()), id: \.offset) { _, maybeDate in
+                        if let date = maybeDate {
+                            let dayEvents = eventsByDay[date] ?? []
+                            let isSelected = date == store.selectedCalendarDay
+                            let isToday = date == store.referenceDate
+
+                            Button {
+                                store.selectedCalendarDay = date
+                                if let first = dayEvents.first {
+                                    focusCalendarEvent(first)
+                                } else {
+                                    store.selectedTrackedOfferId = nil
                                 }
-                                .frame(height: 6)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Text("\(date.day)")
+                                            .font(.system(size: 12, weight: isToday || isSelected ? .bold : .medium))
+                                            .foregroundStyle(isSelected ? DRColor.accent : (isToday ? DRColor.solid : DRColor.ink))
+                                            .monospacedDigit()
+                                        Spacer()
+                                    }
+
+                                    if let first = dayEvents.first {
+                                        Text(shortCalendarLabel(first))
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(first.isInformational ? DRColor.plum : DRColor.accent)
+                                            .lineLimit(1)
+                                    }
+
+                                    if dayEvents.count > 1 {
+                                        Text("+\(dayEvents.count - 1) 项")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(DRColor.dim)
+                                    }
+
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(6)
+                                .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
+                                .background(
+                                    isSelected ? DRColor.tint : DRColor.hover,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(
+                                            isSelected ? DRColor.accent : (isToday ? DRColor.accent.opacity(0.45) : .clear),
+                                            lineWidth: 1
+                                        )
+                                )
                             }
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                            .background(
-                                isSelected
-                                    ? Color.accentColor
-                                    : (isToday ? Color.accentColor.opacity(0.12) : Color.clear),
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
+                            .buttonStyle(.plain)
+                        } else {
+                            Color.clear.frame(height: 62)
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        Color.clear.frame(height: 34)
                     }
                 }
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
+                .padding(.horizontal, 14)
 
-            Divider()
+                // Selected day event agenda
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("\(store.selectedCalendarDay.month) 月 \(store.selectedCalendarDay.day) 日 · \(selectedEvents.count) 项日程")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                        Spacer()
+                    }
+                    .padding(.top, 12)
 
-            // Selected day agenda
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("\(store.selectedCalendarDay.month) 月 \(store.selectedCalendarDay.day) 日 · 日程（\(selectedEvents.count)）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    Spacer()
-                    Text("共本月 \(events.count) 项")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-
-                if selectedEvents.isEmpty {
-                    Text("当日无跟踪场次、截止日期或个人提醒。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                    Spacer()
-                } else {
-                    List(selectedEvents, id: \.identity.stableID) { ev in
-                        Button {
-                            selectCalendarEvent(ev)
-                        } label: {
-                            HStack(spacing: 8) {
-                                if let issuer = ev.issuer {
-                                    IssuerMarkView(issuer: issuer, size: 20)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(ev.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    HStack(spacing: 6) {
-                                        Text(ev.subtitle)
-                                            .font(.caption)
-                                            .foregroundStyle(ev.isInformational ? Color.secondary : Color.orange)
-                                        if ev.isInformational {
-                                            SemanticTag("仅供参考", tone: .neutral)
+                    if selectedEvents.isEmpty {
+                        Text("当日无跟踪场次、截止日期或个人提醒。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(DRColor.dim)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(selectedEvents, id: \.identity.stableID) { ev in
+                            Button {
+                                selectCalendarEvent(ev)
+                            } label: {
+                                HStack(spacing: 9) {
+                                    if let issuer = ev.issuer {
+                                        IssuerMarkView(issuer: issuer, size: 22)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(ev.title)
+                                            .font(.system(size: 13.5, weight: .medium))
+                                            .foregroundStyle(DRColor.ink)
+                                            .lineLimit(1)
+                                        HStack(spacing: 6) {
+                                            Text(ev.subtitle)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(ev.isInformational ? DRColor.plum : DRColor.dim)
+                                            if ev.isInformational {
+                                                SemanticTag("仅供参考", tone: .plum)
+                                            }
                                         }
                                     }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(DRColor.dim)
                                 }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .contentShape(Rectangle())
                             }
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
-                    .listStyle(.inset)
                 }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 20)
             }
         }
     }
 
-    private func eventDotColor(_ ev: CalendarEvent, isSelected: Bool) -> Color {
-        if isSelected { return .white }
-        if ev.isInformational { return .secondary }
+    private func shortCalendarLabel(_ ev: CalendarEvent) -> String {
+        if ev.isInformational { return "预计发放" }
         switch ev.identity {
         case .trackedOccurrence(let occ):
-            return occ.kind == .personalReminder ? .purple : .orange
-        case .walletExpiry:
-            return .green
+            switch occ.kind {
+            case .personalReminder: return "个人提醒"
+            case .timedDrop: return "开抢场次"
+            case .enrollmentWindow: return "报名截止"
+            case .campaignDeadline: return "达标截止"
+            }
+        case .overduePayoutCheck:
+            return "未发复查"
         default:
-            return .accentColor
+            return ev.subtitle
         }
     }
 
-    private func selectCalendarEvent(_ ev: CalendarEvent) {
-        switch ev.identity {
-        case .trackedOccurrence(let occ):
-            store.selectedTrackedOfferId = occ.offerID
-        case .walletExpiry(let entId), .estimatedPayout(let entId):
-            if let ent = store.entitlementDetail(entitlementId: entId, contextHoldingId: nil)?.entitlement,
-               let oid = ent.linkedOfferId {
-                store.selectedTrackedOfferId = oid
-            } else {
-                store.openEntitlement(id: entId, fromTitle: "跟踪日历")
+    private func focusSelectedDay() {
+        if let event = store.calendarEvents().first(where: { $0.localDate == store.selectedCalendarDay }) {
+            focusCalendarEvent(event)
+        } else {
+            store.selectedTrackedOfferId = nil
+        }
+    }
+
+    @discardableResult
+    private func focusCalendarEvent(_ event: CalendarEvent) -> Bool {
+        switch event.identity {
+        case .trackedOccurrence(let occurrence):
+            selectOffer(occurrence.offerID, periodKey: occurrence.periodKey)
+            return true
+        case .walletExpiry(let id), .overduePayoutCheck(let id), .estimatedPayout(let id):
+            if let entitlement = store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement,
+               let offerID = entitlement.linkedOfferId, store.trackedCampaign(offerId: offerID) != nil {
+                selectOffer(offerID, periodKey: entitlement.periodKey)
+                return true
             }
-        default:
+        case .airlineValidity, .pendingFactConfirmation, .activeProgress:
             break
         }
+        store.selectedTrackedOfferId = nil
+        return false
+    }
+
+    private func selectCalendarEvent(_ event: CalendarEvent) {
+        if !focusCalendarEvent(event) {
+            switch event.identity {
+            case .walletExpiry(let id), .overduePayoutCheck(let id), .estimatedPayout(let id):
+                store.openEntitlement(id: id, fromTitle: "跟踪日历")
+            case .airlineValidity(let validity):
+                store.openEntitlement(id: validity.entitlementID, fromTitle: "跟踪日历")
+            case .trackedOccurrence, .pendingFactConfirmation, .activeProgress:
+                break
+            }
+        }
+    }
+
+    private func selectOffer(_ id: String, periodKey: String?) {
+        store.selectedTrackedOfferId = id
+        onSelectEventOffer?(id, periodKey)
     }
 
     private func buildMonthCells(year: Int, month: Int) -> [CivilDate?] {
         var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        guard let first = cal.date(from: DateComponents(year: year, month: month, day: 1, hour: 12)),
-              let range = cal.range(of: .day, in: .month, for: first) else {
+        cal.timeZone = .gmt
+        guard let firstOfMonth = cal.date(from: DateComponents(year: year, month: month, day: 1)),
+              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else {
             return []
         }
-        let weekday = cal.component(.weekday, from: first) // 1=Sun, 2=Mon...
-        let lead = (weekday + 5) % 7 // Mon=0 ... Sun=6
-        var cells: [CivilDate?] = Array(repeating: nil, count: lead)
-        for day in 1...range.count {
+        let weekday = cal.component(.weekday, from: firstOfMonth)
+        let leadingBlanks = (weekday + 5) % 7
+        var cells: [CivilDate?] = Array(repeating: nil, count: leadingBlanks)
+        for day in range {
             cells.append(CivilDate(year: year, month: month, day: day))
         }
+        while cells.count % 7 != 0 { cells.append(nil) }
         return cells
     }
 }
 
-/// Detail surface for a tracked campaign: occurrence confirm/skip, manual progress editor, and additive reminder sheet.
+/// Editorial Tracking Detail view matching `trackDetail()` in `docs/design/tracking.js`.
+/// Pure paper canvas, distinct `.period` tinted blocks with focus highlight, progress logs disclosure,
+/// stopped banner, and fixed bottom `ActionDockBar`.
 public struct TrackingDetailView: View {
     let store: WorkspaceStore
     let offerId: String
+    let focusedPeriodKey: String?
     let onOpenOfferInDiscovery: ((String) -> Void)?
 
     @State private var errorMessage: String?
     @State private var showProgressSheet = false
     @State private var showReminderSheet = false
-    @State private var entryPreviewSheet: OfferEntry?
+    @State private var showProgressLogs = false
 
     public init(
         store: WorkspaceStore,
         offerId: String,
+        focusedPeriodKey: String? = nil,
         onOpenOfferInDiscovery: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.offerId = offerId
+        self.focusedPeriodKey = focusedPeriodKey
         self.onOpenOfferInDiscovery = onOpenOfferInDiscovery
     }
 
     public var body: some View {
-        let rows = store.trackedCampaigns(filter: .all)
+        let row = store.trackedCampaign(offerId: offerId)
+
         Group {
-            if let row = rows.first(where: { $0.offer.id == offerId }) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        QuietCard {
-                            HStack(spacing: 8) {
-                                IssuerMarkView(issuer: row.offer.issuer, size: 28)
-                                Text(row.offer.issuer)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    showReminderSheet = true
-                                } label: {
-                                    SemanticTag(
-                                        reminderLevelDisplay(row.currentParticipation.reminderLevel),
-                                        systemImage: "bell.badge",
-                                        tone: row.currentParticipation.reminderLevel == .mustGrab ? .warning : .accent
-                                    )
+            if let row {
+                let activePersonal = row.currentParticipation.personalReminders.filter(\.isActive)
+                let remLabel = reminderSummaryText(level: row.currentParticipation.reminderLevel, personalCount: activePersonal.count)
+
+                VStack(spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            RecordIdentityHeaderView(
+                                issuer: row.offer.issuer,
+                                subtitle: row.offer.title,
+                                onTapIssuer: {
+                                    store.openInstitution(IssuerRegistry.canonicalKey(for: row.offer.issuer))
                                 }
-                                .buttonStyle(.plain)
-                            }
-                            Text(row.offer.title)
-                                .font(.title3.weight(.semibold))
-                            Text(row.offer.benefit)
-                                .font(.subheadline)
-                                .monospacedDigit()
-                        }
-
-                        QuietCard {
-                            HStack {
-                                Text("当期进度 · \(row.periodLabel)")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Button("记录进度") {
-                                    showProgressSheet = true
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-
-                            Text(row.statusText)
-                                .font(.subheadline)
-                                .foregroundStyle(.primary)
-
-                            if let occurrence = row.openOccurrence {
-                                Divider()
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("手动报名场次：\(occurrence.periodLabel)")
-                                            .font(.footnote.weight(.medium))
-                                        Text(occurrence.deadlineLabel)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                            ) {
+                                if row.isStopped {
+                                    SemanticTag("已停止", tone: .neutral)
+                                } else {
+                                    Menu {
+                                        Button("设置提醒…") { showReminderSheet = true }
+                                        Button("记录当期进度…") { showProgressSheet = true }
+                                        Divider()
+                                        Button("停止后续跟踪", role: .destructive) {
+                                            _ = store.toggleTracking(offerId: row.offer.id)
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(DRColor.ink)
+                                            .frame(width: 34, height: 34)
+                                            .background(DRColor.hover, in: Circle())
                                     }
-                                    Spacer()
-                                    if occurrence.canConfirmNow {
-                                        if let primaryEntry = row.offer.entries.first {
-                                            EntrySplitActionControl(
-                                                entry: primaryEntry,
-                                                prominent: false,
-                                                compact: true,
-                                                onCopied: { message, url in
-                                                    store.showToast(message, openURL: url)
+                                    .menuStyle(.borderlessButton)
+                                    .menuIndicator(.hidden)
+                                    .help("跟踪操作")
+                                }
+                            }
+
+                            Text(row.offer.title)
+                                .font(.system(size: 25, weight: .bold))
+                                .tracking(-0.5)
+                                .foregroundStyle(DRColor.ink)
+                                .padding(.top, 18)
+
+                            Text("\(row.offer.benefit)\(row.offer.cadence.map { " · \($0)" } ?? "")")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
+                                .padding(.top, 4)
+
+                            if row.isStopped {
+                                Text("已停止后续跟踪，已保留历史与未结奖励。")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(DRColor.dim)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .padding(.top, 14)
+                            }
+
+                            // Prior unsettled period card (if any)
+                            if let prior = row.priorPeriodNote {
+                                let isFocused = focusedPeriodKey == prior.periodKey
+                                periodCard(
+                                    title: prior.label,
+                                    tagText: "上期未结",
+                                    tagTone: .plum,
+                                    isFocused: isFocused
+                                ) {
+                                    Text(prior.statusText)
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(DRColor.ink)
+                                    linkedAwards(for: row, periodKey: prior.periodKey)
+                                }
+                                .padding(.top, 16)
+                            }
+
+                            // Current period card
+                            let currentFocused = focusedPeriodKey == row.currentParticipation.periodKey
+                            periodCard(
+                                title: row.periodLabel,
+                                tagText: row.isStopped ? "已停止" : row.statusText,
+                                tagTone: row.isStopped ? .neutral : (row.statusCategory == .needsEnrollment ? .warning : .positive),
+                                isFocused: currentFocused
+                            ) {
+                                linkedAwards(for: row, periodKey: row.currentParticipation.periodKey)
+                                if let progress = row.headlineProgress {
+                                    Text(progress.label)
+                                        .font(.system(size: 22, weight: .bold))
+                                        .foregroundStyle(DRColor.ink)
+                                        .monospacedDigit()
+                                    if let cutoff = progress.cutoffDate {
+                                        Text("截至 \(cutoff.isoString)")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                    }
+                                    if !row.isStopped {
+                                        Button("记录进度") {
+                                            showProgressSheet = true
+                                        }
+                                        .buttonStyle(.drSecondary)
+                                    }
+                                } else if let occ = row.openOccurrence {
+                                    Text("\(occ.periodLabel) · \(occ.deadlineLabel)")
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
+
+                                    if occ.canConfirmNow {
+                                        HStack(spacing: 8) {
+                                            if let primaryEntry = row.offer.entries.first {
+                                                EntrySplitActionControl(
+                                                    entry: primaryEntry,
+                                                    prominent: true,
+                                                    compact: true,
+                                                    onCopied: { msg, url in store.showToast(msg, openURL: url) },
+                                                    posterImageURL: store.posterImageURL(for: row.offer),
+                                                    onOpenPoster: { store.openOffer(id: row.id, fromTitle: "跟踪") }
+                                                )
+                                            }
+                                            Button("我已报名") {
+                                                do {
+                                                    _ = try store.confirmOpenOccurrence(identity: occ.identity)
+                                                    store.scheduleNotificationReconcile()
+                                                } catch {
+                                                    errorMessage = error.localizedDescription
                                                 }
-                                            )
-                                        }
-
-                                        Button("跳过本场") {
-                                            do {
-                                                try store.skipOccurrence(identity: occurrence.identity)
-                                            } catch {
-                                                errorMessage = error.localizedDescription
                                             }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                            .buttonStyle(.drCompactSecondary)
 
-                                        Button("记录本期报名") {
-                                            do {
-                                                _ = try store.confirmOpenOccurrence(identity: occurrence.identity)
-                                            } catch {
-                                                errorMessage = error.localizedDescription
+                                            Button("跳过本场") {
+                                                do {
+                                                    try store.skipOccurrence(identity: occ.identity)
+                                                    store.scheduleNotificationReconcile()
+                                                } catch {
+                                                    errorMessage = error.localizedDescription
+                                                }
                                             }
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(DRColor.dim)
+                                            .buttonStyle(.plain)
                                         }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(.green)
-                                        .controlSize(.small)
                                     } else {
                                         SemanticTag(
-                                            occurrence.enrollmentState == .skipped ? "已跳过" : "已报名",
-                                            systemImage: occurrence.enrollmentState == .skipped ? "forward" : "checkmark",
-                                            tone: occurrence.enrollmentState == .skipped ? .neutral : .positive
+                                            occ.enrollmentState == .skipped ? "已跳过" : "已报名",
+                                            tone: occ.enrollmentState == .skipped ? .neutral : .positive
                                         )
                                     }
-                                }
-                            }
-
-                            if let progress = row.headlineProgress {
-                                Divider()
-                                LabeledContent("最新进度", value: progress.label)
-                                    .font(.footnote)
-                                if let cutoff = progress.cutoffDate {
-                                    LabeledContent("统计截止", value: cutoff.isoString)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-
-                        // Personal reminders preview card
-                        let activePersonal = row.currentParticipation.personalReminders.filter { $0.deletedAt == nil }
-                        QuietCard {
-                            HStack {
-                                Label("提醒与个人定时", systemImage: "alarm")
-                                    .font(.subheadline.weight(.semibold))
-                                Spacer()
-                                Button("管理提醒") {
-                                    showReminderSheet = true
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            Text("官方规则：\(reminderLevelDisplay(row.currentParticipation.reminderLevel)) · 个人提醒 \(activePersonal.filter(\.enabled).count) 条（独立叠加）")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            ForEach(activePersonal, id: \.id) { pr in
-                                HStack {
-                                    Image(systemName: pr.enabled ? "bell.fill" : "bell.slash")
-                                        .font(.caption)
-                                        .foregroundStyle(pr.enabled ? Color.accentColor : Color.secondary)
-                                    Text(pr.label ?? "个人提醒")
-                                        .font(.footnote.weight(.medium))
-                                    Spacer()
-                                    Text(String(pr.fireAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                            }
-                        }
-
-                        if let prior = row.priorPeriodNote {
-                            QuietCard {
-                                Text("历史未结清周期")
-                                    .font(.subheadline.weight(.semibold))
-                                LabeledContent(prior.label, value: prior.statusText)
-                                    .font(.footnote)
-                            }
-                        }
-
-                        QuietCard {
-                            HStack(spacing: 10) {
-                                if let onOpenOfferInDiscovery {
-                                    Button("在发现中查看原活动") {
-                                        onOpenOfferInDiscovery(row.offer.id)
+                                } else {
+                                    Text(row.offer.path ?? row.statusText)
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(DRColor.dim)
+                                    if !row.isStopped {
+                                        HStack(spacing: 8) {
+                                            if let entry = row.offer.entries.first {
+                                                EntrySplitActionControl(
+                                                    entry: entry,
+                                                    prominent: false,
+                                                    compact: true,
+                                                    onCopied: { msg, url in store.showToast(msg, openURL: url) },
+                                                    posterImageURL: store.posterImageURL(for: row.offer),
+                                                    onOpenPoster: { store.openOffer(id: row.id, fromTitle: "跟踪") }
+                                                )
+                                            }
+                                            Button("记录进度") { showProgressSheet = true }
+                                                .buttonStyle(.drCompactSecondary)
+                                        }
                                     }
-                                    .buttonStyle(.bordered)
                                 }
-
-                                Button("停止跟踪", role: .destructive) {
-                                    _ = store.toggleTracking(offerId: row.offer.id)
-                                }
-                                .buttonStyle(.bordered)
                             }
+                            .padding(.top, 16)
+
+                            // Progress logs disclosure
+                            if !row.currentParticipation.logs.isEmpty {
+                                EditorialDisclosure("进度记录（\(row.currentParticipation.logs.count)）", isExpanded: $showProgressLogs) {
+                                    ForEach(row.currentParticipation.logs.reversed(), id: \.id) { snap in
+                                        HStack {
+                                            Text(snap.label)
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(DRColor.ink)
+                                            Spacer()
+                                            if let cutoff = snap.cutoffDate {
+                                                Text(cutoff.isoString)
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(DRColor.dim)
+                                                    .monospacedDigit()
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(.top, 16)
+                            }
+                        }
+                        .padding(.horizontal, 30)
+                        .padding(.top, 24)
+                        .padding(.bottom, 32)
+                    }
+
+                    // Fixed bottom ActionDockBar
+                    ActionDockBar {
+                        Button("查看原活动") {
+                            onOpenOfferInDiscovery?(row.offer.id)
+                        }
+                        .buttonStyle(.drSecondary)
+
+                        if row.isStopped {
+                            Button("恢复跟踪") {
+                                _ = store.toggleTracking(offerId: row.offer.id)
+                            }
+                            .buttonStyle(.drPrimary)
+                        } else {
+                            Button {
+                                showReminderSheet = true
+                            } label: {
+                                Label("提醒 · \(remLabel)", systemImage: "bell")
+                            }
+                            .buttonStyle(remLabel == "关" ? .drSecondary : .drPrimary)
                         }
                     }
-                    .padding(16)
                 }
-                .navigationTitle(row.offer.title)
+                .background(DRColor.paper)
                 .sheet(isPresented: $showProgressSheet) {
                     ManualProgressEditorSheet(store: store, offerId: row.offer.id, offerTitle: row.offer.title)
                 }
                 .sheet(isPresented: $showReminderSheet) {
                     TrackingReminderSheet(store: store, offerId: row.offer.id)
                 }
-                .sheet(isPresented: Binding(
-                    get: { entryPreviewSheet != nil },
-                    set: { if !$0 { entryPreviewSheet = nil } }
-                )) {
-                    if let entry = entryPreviewSheet {
-                        EntryLinkSheet(entry: entry, campaignTitle: row.offer.title)
-                    }
-                }
-            } else {
-                ContentUnavailableView(
-                    "请选择跟踪活动",
-                    systemImage: "calendar.badge.checkmark",
-                    description: Text("在列表中选择正在跟踪的活动以记录报名、进度或管理提醒。")
-                )
             }
         }
         .alert("操作提示", isPresented: Binding(
@@ -609,81 +837,171 @@ public struct TrackingDetailView: View {
             Text(errorMessage ?? "")
         }
     }
+
+    private func linkedAwards(for row: TrackedCampaignRow, periodKey: String) -> some View {
+        ForEach(store.linkedEntitlements(offerId: row.id, periodKey: periodKey), id: \.id) { award in
+            Button {
+                store.openEntitlement(id: award.id, fromTitle: "跟踪")
+            } label: {
+                Label(award.title, systemImage: "wallet.bifold")
+            }
+            .buttonStyle(.drSecondary)
+        }
+    }
+
+    private func periodCard<Content: View>(
+        title: String,
+        tagText: String,
+        tagTone: SemanticTag.Tone,
+        isFocused: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
+                Spacer()
+                SemanticTag(tagText, tone: tagTone)
+            }
+            content()
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(isFocused ? DRColor.accent : .clear, lineWidth: 1.5)
+        )
+    }
+
+    private func reminderSummaryText(level: ReminderLevel, personalCount: Int) -> String {
+        let base: String
+        switch level {
+        case .off: base = "关"
+        case .normal: base = "开"
+        case .mustGrab: base = "必抢"
+        }
+        if base != "关" && personalCount > 0 { return "\(base) + 个人" }
+        if base != "关" { return base }
+        if personalCount > 0 { return "个人" }
+        return "关"
+    }
 }
 
-// MARK: - Tracking Sheets (Progress & Additive Reminder Sheet)
+// MARK: - Tracking Sheets (Stepper Progress & Dynamic Additive Reminder Sheet)
 
-private struct ManualProgressEditorSheet: View {
+public struct ManualProgressEditorSheet: View {
     let store: WorkspaceStore
     let offerId: String
     let offerTitle: String
     @Environment(\.dismiss) private var dismiss
 
+    @State private var countValue: Int = 1
     @State private var label = ""
-    @State private var numericValue = ""
-    @State private var unit: MeasureUnit = .count
+    @State private var cutoffDate = Date()
     @State private var errorMessage: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("记录当期进度 · \(offerTitle)")
-                .font(.headline)
+    public init(store: WorkspaceStore, offerId: String, offerTitle: String) {
+        self.store = store
+        self.offerId = offerId
+        self.offerTitle = offerTitle
+    }
 
-            Form {
-                TextField("进度说明（如：已完成 3 / 5 笔）", text: $label)
-                TextField("数值（选填）", text: $numericValue)
-                Picker("单位", selection: $unit) {
-                    Text("次 / 笔").tag(MeasureUnit.count)
-                    Text("人民币 (¥)").tag(MeasureUnit.cny)
-                    Text("积分 / 点").tag(MeasureUnit.points)
-                }
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("记录当期进度")
+                    .font(.system(size: 17, weight: .semibold))
+                Spacer()
+                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
-            .formStyle(.grouped)
+
+            Text(offerTitle)
+                .font(.system(size: 13))
+                .foregroundStyle(DRColor.dim)
+
+            // Large circular stepper matching `.stepper` in design.css
+            HStack(spacing: 22) {
+                Spacer()
+                Button {
+                    countValue = max(0, countValue - 1)
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                        .frame(width: 40, height: 40)
+                        .background(DRColor.page, in: Circle())
+                }
+                .buttonStyle(.plain)
+
+                Text("\(countValue) 笔")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .frame(minWidth: 72)
+
+                Button {
+                    countValue += 1
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(DRColor.accent)
+                        .frame(width: 40, height: 40)
+                        .background(DRColor.tint, in: Circle())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .padding(.vertical, 6)
+
+            VStack(spacing: 10) {
+                TextField("补充说明（选填，留空自动记为「已记 \(countValue) 笔」）", text: $label)
+                    .textFieldStyle(.roundedBorder)
+                DatePicker("截至日期", selection: $cutoffDate, displayedComponents: .date)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.danger)
             }
 
             HStack {
-                Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(.drNeutral)
+                Spacer()
                 Button("保存进度") {
-                    let qty: ScaledQuantity? = Double(numericValue.trimmingCharacters(in: .whitespacesAndNewlines)).map {
-                        ScaledQuantity(double: $0, unit: unit)
-                    }
+                    let civil = CalendarPlanner.civilDate(of: cutoffDate, in: .current)
+                    let qty = ScaledQuantity(double: Double(countValue), unit: .count)
+                    let finalLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "已记 \(countValue) 笔"
+                        : label.trimmingCharacters(in: .whitespacesAndNewlines)
                     do {
-                        try store.recordProgress(
-                            offerId: offerId,
-                            label: label.isEmpty ? "手动记录进度" : label,
-                            value: qty,
-                            cutoffDate: store.referenceDate
-                        )
+                        try store.recordProgress(offerId: offerId, label: finalLabel, value: qty, cutoffDate: civil)
                         dismiss()
                     } catch {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
             }
         }
-        .padding(18)
-        .frame(width: 420)
+        .padding(20)
+        .frame(width: 410)
+        .background(DRColor.paper)
     }
 }
 
-/// Full Reminder Sheet supporting official `关 / 开 / 必抢` (including opt-in for `fit == .pending` M1=B)
-/// plus independent additive personal reminders (persisted via `WalletRepository.savePersonalReminder`).
+/// Additive reminder sheet (M1/M3) with segmented official rule picker + dynamic default personal date.
 public struct TrackingReminderSheet: View {
     let store: WorkspaceStore
     let offerId: String
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showAddPersonalForm = false
-    @State private var personalFireDate: Date =
-        CivilDate(year: 2026, month: 12, day: 19).date(in: "Asia/Shanghai", hour: 9, minute: 30) ?? Date()
-    @State private var personalLabel = "提醒自己提前检查名额"
+    @State private var showPersonalPicker = false
+    @State private var personalFireDate = Date().addingTimeInterval(7200)
+    @State private var personalLabel: String = ""
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore, offerId: String) {
@@ -693,150 +1011,133 @@ public struct TrackingReminderSheet: View {
 
     public var body: some View {
         let detail = store.offerDetail(offerId: offerId)
-        let currentLevel = detail?.reminderLevel ?? .off
-        let isTimedDrop = detail?.offer.category == .timedDrop
-        let isPendingFit = detail?.fitStatus == .pending
+        let activeReminders = detail?.personalReminders ?? []
 
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("提醒设置 · \(detail?.offer.title ?? "")")
-                    .font(.headline)
+                Text("提醒设置")
+                    .font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Button("完成") { dismiss() }
+                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
 
-            if isPendingFit {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "questionmark.circle.fill")
-                        .foregroundStyle(.orange)
-                    Text("当前活动资格为「待定」，仍可主动开启提醒；触发前请先核实是否收到定向邀请或满足持卡条件。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(10)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
+            if let detail {
+                Text("\(detail.offer.issuer) · \(detail.offer.title)")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DRColor.dim)
 
-            // Official reminder rule selector
-            QuietCard {
-                Text("官方规则提醒")
-                    .font(.subheadline.weight(.semibold))
-                HStack(spacing: 8) {
-                    levelButton("关", level: .off, current: currentLevel)
-                    levelButton("开（常规）", level: .normal, current: currentLevel)
-                    if isTimedDrop {
-                        levelButton("必抢（免打扰穿透）", level: .mustGrab, current: currentLevel)
-                    }
-                }
-                Text(
-                    isTimedDrop
-                        ? "截止前 1 天、1 小时提醒，开抢前 10 分钟提醒；「必抢」在免打扰时段按时提醒。"
-                        : "截止前 1 天、1 小时提醒（纯日期按白天提醒）。"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            // Independent additive personal reminders
-            QuietCard {
-                HStack {
-                    Label("个人定时提醒", systemImage: "alarm")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Button(showAddPersonalForm ? "收起" : "添加个人提醒") {
-                        showAddPersonalForm.toggle()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if showAddPersonalForm {
-                    VStack(alignment: .leading, spacing: 8) {
-                        DatePicker("提醒时间", selection: $personalFireDate, displayedComponents: [.date, .hourAndMinute])
-                        TextField("备注标签", text: $personalLabel)
-                            .textFieldStyle(.roundedBorder)
-                        HStack {
-                            Spacer()
-                            Button("保存个人提醒") {
-                                do {
-                                    _ = try store.savePersonalReminder(
-                                        offerId: offerId,
-                                        fireAt: personalFireDate,
-                                        label: personalLabel
-                                    )
-                                    showAddPersonalForm = false
-                                    errorMessage = nil
-                                } catch {
-                                    errorMessage = error.localizedDescription
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
+                if detail.fitStatus == .pending {
+                    HStack(spacing: 8) {
+                        Image(systemName: "questionmark.circle")
+                            .foregroundStyle(DRColor.gold)
+                        Text("当前资格为「待定」，开启提醒后请在参与前核实适用条件。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(DRColor.gold)
                     }
                     .padding(10)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
-                let reminders = detail?.personalReminders ?? []
-                if reminders.isEmpty {
-                    Text("尚未设置个人定时提醒。添加后会自动投影到跟踪日历。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(reminders, id: \.id) { pr in
-                        HStack(spacing: 8) {
-                            Toggle("", isOn: Binding(
-                                get: { pr.enabled },
-                                set: { next in
-                                    try? store.togglePersonalReminder(offerId: offerId, id: pr.id, enabled: next)
-                                }
-                            ))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
+                if detail.offer.deadline != nil || detail.offer.planningRules?.enrollmentDeadline != nil
+                    || detail.offer.planningRules?.additionalEnrollmentDeadlines?.isEmpty == false
+                    || detail.offer.planningRules?.dropSchedule != nil {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("官方规则提醒")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DRColor.ink)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(pr.label ?? "个人提醒")
-                                    .font(.footnote.weight(.medium))
-                                Text(String(pr.fireAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
+                        Picker("官方规则提醒", selection: Binding(
+                            get: { detail.reminderLevel },
+                            set: { level in updateReminder { try store.setReminderLevel(offerId: offerId, level: level) } }
+                        )) {
+                            Text("关").tag(ReminderLevel.off)
+                            Text("开").tag(ReminderLevel.normal)
+                            if detail.fitStatus == .eligible && detail.offer.planningRules?.dropSchedule != nil {
+                                Text("必抢").tag(ReminderLevel.mustGrab)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+
+                        if detail.reminderLevel != .off {
+                            Text(detail.reminderLevel == .mustGrab
+                                 ? "开抢前 10 分钟 · 时间敏感通知，免打扰期间也会提醒"
+                                 : "按官方日期或时间安排 · 遵循免打扰时段")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DRColor.accent)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(DRColor.tint.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                }
+
+                EditorialDisclosure("个人提醒时间（独立叠加 · \(activeReminders.count)）", isExpanded: $showPersonalPicker) {
+                    ForEach(activeReminders, id: \.id) { pr in
+                        HStack {
+                            Toggle(isOn: Binding(
+                                get: { pr.isActive },
+                                set: { enabled in
+                                    updateReminder { try store.togglePersonalReminder(offerId: offerId, id: pr.id, enabled: enabled) }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(pr.label ?? "个人提醒")
+                                        .font(.system(size: 13, weight: .medium))
+                                    if let fireDate = ISO8601Timestamp.date(from: pr.fireAt) {
+                                        Text(fireDate.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                    }
+                                }
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                try? store.deletePersonalReminder(offerId: offerId, id: pr.id)
+                                updateReminder { try store.deletePersonalReminder(offerId: offerId, id: pr.id) }
                             } label: {
                                 Image(systemName: "trash")
-                                    .font(.caption)
+                                    .font(.system(size: 12))
                             }
                             .buttonStyle(.borderless)
                         }
                     }
+
+                    DatePicker("提醒时间", selection: $personalFireDate, displayedComponents: [.date, .hourAndMinute])
+                    TextField("备注（选填）", text: $personalLabel)
+                        .textFieldStyle(.roundedBorder)
+
+                    Button("添加个人提醒") {
+                        updateReminder {
+                            try store.savePersonalReminder(offerId: offerId, fireAt: personalFireDate, label: personalLabel)
+                            personalLabel = ""
+                        }
+                    }
+                    .buttonStyle(.drCompactSecondary)
                 }
             }
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.danger)
             }
         }
-        .padding(18)
-        .frame(width: 480)
+        .padding(20)
+        .frame(width: 450)
+        .background(DRColor.paper)
+        .onAppear {
+            showPersonalPicker = detail?.reminderLevel == .off || !activeReminders.isEmpty
+        }
     }
 
-    private func levelButton(_ title: String, level: ReminderLevel, current: ReminderLevel) -> some View {
-        Button(title) {
-            do {
-                try store.setReminderLevel(offerId: offerId, level: level)
-                errorMessage = nil
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+    private func updateReminder(_ update: () throws -> Void) {
+        do {
+            try update()
+            store.scheduleNotificationReconcile()
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
         }
-        .buttonStyle(.bordered)
-        .tint(current == level ? .accentColor : .secondary)
     }
 }

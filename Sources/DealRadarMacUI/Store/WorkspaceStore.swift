@@ -29,7 +29,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public private(set) var holdings: [HoldingRecord] = []
     public private(set) var userProfile = UserProfileRecord(catalogInitialized: false)
-    public private(set) var activeToast: WorkspaceToast?
+    public private(set) var activeToast: WorkspaceToast? {
+        didSet {
+            toastDismissTask?.cancel()
+            guard let current = activeToast else { return }
+            let toastID = current.id
+            toastDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(6500))
+                guard !Task.isCancelled, self?.activeToast?.id == toastID else { return }
+                self?.activeToast = nil
+            }
+        }
+    }
+    @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     public private(set) var trashedOffers: [OfferRecord] = []
     public private(set) var trashedEntitlements: [EntitlementRecord] = []
     public private(set) var sourceHealthStats = SourceHealthStats(
@@ -58,16 +70,24 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public private(set) var navigationBackStack: [NavigationSnapshot] = []
 
-    // M4 In-Place Search & 4-Dimension Filters
+    // M4 In-Place Search & 4-Dimension Filters (multi-select aligned with design mockup)
     public var searchQuery: String = ""
     public var isGlobalSearch: Bool = false
+    public var discoverySearchExpanded: Bool = false
     public var sortOrder: DiscoverySortOrder = .byTime
-    public var selectedIssuerFilter: String? = nil
-    public var selectedCategoryFilter: OfferCategory? = nil
-    public var favoriteOnlyFilter: Bool = false
-    public var selectedFitFilter: FitStatus? = nil
-    public var includeIneligible: Bool = false
+    public var selectedIssuerFilters: Set<String> = []
+    public var selectedCategoryFilters: Set<OfferCategory> = []
+    public var discoveryFitMode: DiscoveryFitMode = .defaultRelevant
     public private(set) var pendingNewArrivalOfferId: String? = nil
+
+    private var selectedFitFilter: FitStatus? {
+        switch discoveryFitMode {
+        case .eligibleOnly: .eligible
+        case .pendingOnly: .pending
+        case .ineligibleOnly: .ineligible
+        case .defaultRelevant, .all: nil
+        }
+    }
 
     // M7 Tracking State
     public var trackingDisplayMode: TrackingDisplayMode = .list
@@ -214,11 +234,16 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // MARK: - Computed Properties
 
-    public var canNavigateBack: Bool { !navigationBackStack.isEmpty }
+    public var canNavigateBack: Bool { !navigationBackStack.isEmpty || selectedInstitutionKey != nil }
 
     public var backButtonTitle: String {
-        guard let last = navigationBackStack.last else { return "返回上一页" }
-        return "返回「\(last.title)」"
+        if let last = navigationBackStack.last {
+            return "返回 \(last.title)"
+        }
+        if selectedInstitutionKey != nil {
+            return "返回 \(selectedSpace.title)"
+        }
+        return "返回上一页"
     }
 
     public var activeSpace: PrimarySpace {
@@ -272,11 +297,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public var hasActiveDiscoveryFilters: Bool {
-        selectedIssuerFilter != nil
-            || selectedCategoryFilter != nil
-            || favoriteOnlyFilter
-            || selectedFitFilter != nil
-            || includeIneligible
+        !selectedIssuerFilters.isEmpty
+            || !selectedCategoryFilters.isEmpty
+            || discoveryFitMode != .defaultRelevant
     }
 
     public var globalSearchResults: WorkspaceSearchResults {
@@ -284,7 +307,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         return searchEngine.searchWorkspace(
             query: trimmed,
-            tokens: buildDiscoverySearchTokens(institutionKey: nil),
             scope: .global,
             catalogInitialized: userProfile.catalogInitialized,
             includeIneligible: true,
@@ -298,10 +320,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func currentNavigationTitle() -> String {
         if isGlobalSearch { return "全局搜索" }
         if let name = selectedInstitutionName {
-            return "\(name) · \(institutionSpace.institutionTabTitle)"
+            return name
         }
         switch selectedSpace {
-        case .discovery: return discoveryScope.title
+        case .discovery: return "发现"
         case .tracking: return "跟踪"
         case .wallet: return "卡包"
         }
@@ -328,15 +350,18 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func navigateBack() {
-        guard let snap = navigationBackStack.popLast() else { return }
-        selectedSpace = snap.space
-        selectedInstitutionKey = snap.institutionKey
-        institutionSpace = snap.institutionSpace
-        discoveryScope = snap.discoveryScope
-        selectedOfferId = snap.selectedOfferId
-        selectedTrackedOfferId = snap.selectedTrackedOfferId
-        selectedWalletRowId = snap.selectedWalletRowId
-        isGlobalSearch = snap.isGlobalSearch
+        if let snap = navigationBackStack.popLast() {
+            selectedSpace = snap.space
+            selectedInstitutionKey = snap.institutionKey
+            institutionSpace = snap.institutionSpace
+            discoveryScope = snap.discoveryScope
+            selectedOfferId = snap.selectedOfferId
+            selectedTrackedOfferId = snap.selectedTrackedOfferId
+            selectedWalletRowId = snap.selectedWalletRowId
+            isGlobalSearch = snap.isGlobalSearch
+        } else if selectedInstitutionKey != nil {
+            selectedInstitutionKey = nil
+        }
     }
 
     public func openSpace(_ space: PrimarySpace) {
@@ -400,11 +425,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func resetDiscoveryFilters() {
-        selectedIssuerFilter = nil
-        selectedCategoryFilter = nil
-        favoriteOnlyFilter = false
-        selectedFitFilter = nil
-        includeIneligible = false
+        selectedIssuerFilters = []
+        selectedCategoryFilters = []
+        discoveryFitMode = .defaultRelevant
+        discoverySearchExpanded = false
     }
 
     // MARK: - Read Projections
@@ -501,19 +525,104 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
-    /// Full 4-dimension filtered and sorted Discovery query for the Mac workspace.
+    /// Full 4-dimension filtered and sorted Discovery query for the Mac workspace (supports multi-select issuers & categories).
     public func filteredDiscoveryOffers() -> [OfferSummary] {
-        discoveryOffers(
-            scope: discoveryScope,
+        let effectiveScope: DiscoveryScope = (discoveryScope == .favorites && !discoverySearchExpanded)
+            ? .favorites
+            : .discovery
+        var list = discoveryOffers(
+            scope: effectiveScope,
             institutionKey: selectedInstitutionKey,
-            includeIneligible: includeIneligible || selectedFitFilter == .ineligible,
+            includeIneligible: discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all,
             searchQuery: isGlobalSearch ? "" : searchQuery,
-            issuerFilter: selectedIssuerFilter,
-            categoryFilter: selectedCategoryFilter,
-            favoriteOnly: favoriteOnlyFilter,
+            issuerFilter: nil,
+            categoryFilter: nil,
+            favoriteOnly: false,
             fitFilter: selectedFitFilter,
             sortOrder: sortOrder
         )
+        if !selectedIssuerFilters.isEmpty {
+            list = list.filter { summary in
+                selectedIssuerFilters.contains { matchesInstitution(summary.offer.issuer, filterKey: $0) }
+            }
+        }
+        if !selectedCategoryFilters.isEmpty {
+            list = list.filter { selectedCategoryFilters.contains($0.offer.category) }
+        }
+        return list
+    }
+
+    /// Date- or institution-grouped Discovery sections matching `feed()` in `docs/design/views.js`.
+    public func groupedDiscoveryOffers() -> [DiscoveryOfferGroup] {
+        let items = filteredDiscoveryOffers()
+        guard !items.isEmpty else { return [] }
+        var groups: [DiscoveryOfferGroup] = []
+        var indexByKey: [String: Int] = [:]
+
+        for item in items {
+            let key: String
+            let title: String
+            if sortOrder == .byInstitution {
+                key = item.offer.canonicalIssuer
+                title = item.offer.issuer
+            } else {
+                let dayKey = String(item.offer.publishedAt.prefix(10))
+                key = dayKey
+                title = formatPublishedDayHeading(dayKey)
+            }
+            if let idx = indexByKey[key] {
+                let existing = groups[idx]
+                groups[idx] = DiscoveryOfferGroup(id: existing.id, title: existing.title, items: existing.items + [item])
+            } else {
+                indexByKey[key] = groups.count
+                groups.append(DiscoveryOfferGroup(id: key, title: title, items: [item]))
+            }
+        }
+        return groups
+    }
+
+    /// Extra Discovery hits available when searching inside Favorites (`发现里另有 N 条匹配 · 展开`).
+    public func additionalDiscoveryMatchesCount() -> Int {
+        guard discoveryScope == .favorites,
+              !discoverySearchExpanded,
+              !isGlobalSearch,
+              !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return 0
+        }
+        let favIds = Set(filteredDiscoveryOffers().map(\.id))
+        var all = discoveryOffers(
+            scope: .discovery,
+            institutionKey: selectedInstitutionKey,
+            includeIneligible: discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all,
+            searchQuery: searchQuery,
+            issuerFilter: nil,
+            categoryFilter: nil,
+            favoriteOnly: false,
+            fitFilter: selectedFitFilter,
+            sortOrder: sortOrder
+        )
+        if !selectedIssuerFilters.isEmpty {
+            all = all.filter { s in selectedIssuerFilters.contains { matchesInstitution(s.offer.issuer, filterKey: $0) } }
+        }
+        if !selectedCategoryFilters.isEmpty {
+            all = all.filter { selectedCategoryFilters.contains($0.offer.category) }
+        }
+        return all.filter { !favIds.contains($0.id) }.count
+    }
+
+    private func formatPublishedDayHeading(_ isoDay: String) -> String {
+        let today = referenceDate
+        if isoDay == today.isoString {
+            return "今天 · \(today.month) 月 \(today.day) 日"
+        }
+        let yesterday = today.addingDays(-1)
+        if isoDay == yesterday.isoString {
+            return "昨天 · \(yesterday.month) 月 \(yesterday.day) 日"
+        }
+        if let parsed = CivilDate(isoString: isoDay) {
+            return "\(parsed.month) 月 \(parsed.day) 日"
+        }
+        return isoDay
     }
 
     public func discoveryOffers(
@@ -582,7 +691,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 offer: offer,
                 fitStatus: FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: userProfile.catalogInitialized),
                 conditionSummary: meta?.conditionSummary ?? offer.path ?? "",
-                deadlineDisplay: meta?.deadlineDisplay ?? offer.deadline ?? "长期有效",
+                deadlineDisplay: offer.deadline ?? meta?.deadlineDisplay ?? "未记录",
                 isTracked: part?.trackingEnabled == true,
                 openOccurrence: makeOpenOccurrence(for: offer, participation: part)
             )
@@ -604,20 +713,54 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let meta = catalog.offerMeta[offer.id]
         let part = activeParticipation(for: offer.id)
         let activePersonalReminders = (part?.personalReminders ?? []).filter { $0.deletedAt == nil }
+        let effectiveFit = FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: userProfile.catalogInitialized)
+        var autoCopy = offer
+        autoCopy.fitOverride = nil
+        let automaticFit = FitEvaluator.evaluate(offer: autoCopy, holdings: holdings, catalogInitialized: userProfile.catalogInitialized)
+        let audience: String = switch offer.audience {
+        case .all: "所有客户"
+        case .newCustomer: "仅限新客户"
+        case .existingCustomer: "仅限现有客户"
+        case .invited: "仅限受邀客户"
+        case .unknown: "未记录"
+        }
+        let condition = meta?.conditionSummary ?? audience
+        let deadline = offer.deadline ?? meta?.deadlineDisplay ?? "未记录"
+        let quota = offer.planningRules?.periodQuota.map { quota in
+            let period: String = switch quota.period {
+            case .daily: "每日"
+            case .weekly: "每周"
+            case .monthly: "每月"
+            case .quarterly: "每季"
+            case .yearly: "每年"
+            case .total: "累计"
+            }
+            return "\(period)最多 \(quota.count) 次"
+        }
+        let ruleFacts: [OfferRuleFact] = [
+            OfferRuleFact(index: 0, label: "适用条件", value: condition),
+            OfferRuleFact(index: 1, label: "活动时间", value: deadline),
+            OfferRuleFact(index: 2, label: "参与方式", value: offer.path ?? offer.entries.first?.label ?? "未记录"),
+            OfferRuleFact(index: 3, label: "次数与限制", value: quota ?? "未记录"),
+            OfferRuleFact(index: 4, label: "奖励发放", value: "详见原文"),
+        ]
         return OfferDetailProjection(
             offer: offer,
-            fitStatus: FitEvaluator.evaluate(offer: offer, holdings: holdings, catalogInitialized: userProfile.catalogInitialized),
+            fitStatus: effectiveFit,
+            automaticFitStatus: automaticFit,
+            isManualFitOverride: offer.fitOverride != nil,
             matchedHoldingsSummary: meta?.matchedHoldingsSummary ?? matchedHoldingsSummary(for: offer),
             eligibilityExplanation: meta?.eligibilityExplanation ?? "根据当前已录入卡片自动判断。",
-            conditionSummary: meta?.conditionSummary ?? offer.path ?? "",
-            deadlineDisplay: meta?.deadlineDisplay ?? offer.deadline ?? "以官方说明为准",
+            conditionSummary: condition,
+            deadlineDisplay: deadline,
             periodDisplay: meta?.periodDisplay ?? part?.periodKey ?? "当期",
             isTracked: part?.trackingEnabled == true,
             reminderLevel: part?.reminderLevel ?? .off,
             openOccurrence: makeOpenOccurrence(for: offer, participation: part),
             officialEvidence: offer.evidence.filter { $0.kind == .official },
             communityEvidence: offer.evidence.filter { $0.kind == .community },
-            personalReminders: activePersonalReminders
+            personalReminders: activePersonalReminders,
+            ruleFacts: ruleFacts
         )
     }
 
@@ -628,20 +771,42 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return all.filter { $0.statusCategory == filter }
     }
 
-    /// Multi-select phase-filtered tracking query for the Mac workspace (M7).
-    public func filteredTrackedCampaigns() -> [TrackedCampaignRow] {
-        let all = allTrackedCampaignRows(
-            institutionKey: selectedInstitutionKey,
-            searchQuery: isGlobalSearch ? "" : searchQuery
-        )
-        guard !selectedTrackingPhases.isEmpty else { return all }
-        return all.filter { !$0.phases.isDisjoint(with: selectedTrackingPhases) }
+    public func trackedCampaign(offerId: String) -> TrackedCampaignRow? {
+        allTrackedCampaignRows(institutionKey: nil, searchQuery: "", includeStopped: true)
+            .first { $0.id == offerId }
     }
 
-    private func allTrackedCampaignRows(institutionKey: String?, searchQuery: String) -> [TrackedCampaignRow] {
+    public func linkedEntitlements(offerId: String, periodKey: String) -> [EntitlementRecord] {
+        entitlements.filter { $0.linkedOfferId == offerId && $0.periodKey == periodKey }
+    }
+
+    /// Multi-select phase-filtered tracking query for the Mac workspace (M7).
+    /// Includes stopped campaigns that retain unsettled prior awards or appear under the `历史` filter.
+    public func filteredTrackedCampaigns() -> [TrackedCampaignRow] {
+        let includeHistory = selectedTrackingPhases.contains(.history)
+        let all = allTrackedCampaignRows(
+            institutionKey: selectedInstitutionKey,
+            searchQuery: isGlobalSearch ? "" : searchQuery,
+            includeStopped: true
+        )
+        let visible = all.filter { row in
+            if !row.isStopped { return true }
+            if includeHistory { return true }
+            return row.priorPeriodNote != nil
+        }
+        guard !selectedTrackingPhases.isEmpty else { return visible }
+        return visible.filter { !$0.phases.isDisjoint(with: selectedTrackingPhases) }
+    }
+
+    private func allTrackedCampaignRows(
+        institutionKey: String?,
+        searchQuery: String,
+        includeStopped: Bool = false
+    ) -> [TrackedCampaignRow] {
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
-            guard offer.deletedAt == nil, let part = activeParticipation(for: offer.id), part.trackingEnabled else { return nil }
+            guard offer.deletedAt == nil, let part = activeParticipation(for: offer.id) else { return nil }
+            if !part.trackingEnabled && !includeStopped { return nil }
             if let key = institutionKey, !key.isEmpty, !matchesInstitution(offer.issuer, filterKey: key) {
                 return nil
             }
@@ -659,22 +824,38 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         .compactMap { offer, part in
             let headline = BalanceCalculator.headlineProgressSnapshot(from: part.logs)
             let open = makeOpenOccurrence(for: offer, participation: part)
-            let (statusText, category, phases) = classifyTrackingStatus(offer: offer, participation: part, headline: headline, openOccurrence: open)
+            let (rawStatus, category, rawPhases) = classifyTrackingStatus(offer: offer, participation: part, headline: headline, openOccurrence: open)
+            let stopped = !part.trackingEnabled
+            var phases = rawPhases
+            if stopped {
+                phases.insert(.history)
+            }
+            let priorNote = entitlements.compactMap { item -> PriorPeriodInlineNote? in
+                guard item.linkedOfferId == offer.id, let key = item.periodKey, key < part.periodKey,
+                      item.state == .promised || item.state == .claimable else { return nil }
+                return PriorPeriodInlineNote(
+                    periodKey: key,
+                    label: "\(key) · \(item.title)",
+                    statusText: item.state == .promised ? "待发放" : "待领取"
+                )
+            }.max { $0.periodKey < $1.periodKey }
             return TrackedCampaignRow(
                 offer: offer,
                 currentParticipation: part,
                 periodLabel: catalog.offerMeta[offer.id]?.periodDisplay ?? part.periodKey,
-                statusText: statusText,
+                statusText: stopped ? "已停止后续跟踪" : rawStatus,
                 statusCategory: category,
                 phases: phases,
                 headlineProgress: headline,
-                priorPeriodNote: catalog.priorPeriodNotes[offer.id],
-                openOccurrence: open
+                priorPeriodNote: catalog.priorPeriodNotes[offer.id] ?? priorNote,
+                openOccurrence: stopped ? nil : open,
+                isStopped: stopped
             )
         }
     }
 
-    /// Tracking space calendar events powered by real `CalendarPlanner.planCalendarEvents(..., options: .trackingWorkspace)`.
+    /// Tracking space calendar events powered by real `CalendarPlanner.planCalendarEvents(..., options: .trackingWorkspace)`,
+    /// honoring institution scope, inline search query, and active Tracking phase filter chips.
     public func calendarEvents(year: Int? = nil, month: Int? = nil) -> [CalendarEvent] {
         let y = year ?? calendarYear
         let m = month ?? calendarMonth
@@ -689,13 +870,75 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             localTimeZone: previewZone,
             options: .trackingWorkspace
         )
-        guard let instKey = selectedInstitutionKey, !instKey.isEmpty else { return raw }
+        let instKey = selectedInstitutionKey
+        let query = isGlobalSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let phaseMap: [String: Set<TrackingPhaseFilter>] = selectedTrackingPhases.isEmpty
+            ? [:]
+            : Dictionary(uniqueKeysWithValues: allTrackedCampaignRows(institutionKey: instKey, searchQuery: "", includeStopped: true).map { ($0.id, $0.phases) })
+
         return raw.filter { event in
-            if let issuer = event.issuer, matchesInstitution(issuer, filterKey: instKey) {
-                return true
+            if let instKey, !instKey.isEmpty {
+                guard let issuer = event.issuer, matchesInstitution(issuer, filterKey: instKey) else { return false }
             }
-            return false
+            if !query.isEmpty {
+                let hay = "\(event.issuer ?? "") \(event.title) \(event.subtitle)".lowercased()
+                if !hay.contains(query) { return false }
+            }
+            if !selectedTrackingPhases.isEmpty {
+                let offerID: String? = switch event.identity {
+                case .trackedOccurrence(let occurrence): occurrence.offerID
+                case .estimatedPayout(let id), .overduePayoutCheck(let id):
+                    entitlements.first { $0.id == id }?.linkedOfferId
+                default: nil
+                }
+                if let offerID {
+                    return phaseMap[offerID]?.isDisjoint(with: selectedTrackingPhases) == false
+                }
+            }
+            return true
         }
+    }
+
+    /// Grouped Wallet `按到期` buckets matching `walletRows()` in `docs/design/views.js`.
+    public func walletExpiryBuckets(institutionKey: String? = nil) -> [WalletExpiryBucket] {
+        let rows = walletExpiryRows(institutionKey: institutionKey)
+        guard !rows.isEmpty else { return [] }
+        let today = referenceDate
+        var buckets: [(id: String, title: String, rows: [WalletExpiryRow])] = []
+
+        func appendRow(_ row: WalletExpiryRow, key: String, title: String) {
+            if let idx = buckets.firstIndex(where: { $0.id == key }) {
+                buckets[idx].rows.append(row)
+            } else {
+                buckets.append((id: key, title: title, rows: [row]))
+            }
+        }
+
+        for row in rows {
+            if let st = row.state, [.used, .expired, .fulfilled, .credited].contains(st) {
+                let label: String
+                switch st {
+                case .used: label = "已使用"
+                case .expired: label = "已过期"
+                case .fulfilled: label = "已兑现"
+                case .credited: label = "已入账"
+                default: label = "历史"
+                }
+                appendRow(row, key: "state:\(st.rawValue)", title: label)
+            } else {
+                if row.localDate <= today.addingDays(7) {
+                    appendRow(row, key: "7d", title: "未来 7 天")
+                } else if row.localDate.year == today.year && row.localDate.month == today.month {
+                    appendRow(row, key: "thisMonth", title: "\(today.month) 月底")
+                } else if (row.localDate.year == today.year && row.localDate.month == today.month + 1)
+                    || (today.month == 12 && row.localDate.year == today.year + 1 && row.localDate.month == 1) {
+                    appendRow(row, key: "nextMonth", title: "次月")
+                } else {
+                    appendRow(row, key: "later", title: "更晚到期")
+                }
+            }
+        }
+        return buckets.map { WalletExpiryBucket(id: $0.id, title: $0.title, rows: $0.rows) }
     }
 
     public func shiftCalendarMonth(by delta: Int) {
@@ -978,14 +1221,35 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             let day = "\(item.localDate.month)/\(item.localDate.day)"
             switch item.identity {
             case .trackedOccurrence(let slot):
+                let issuer = offers.first(where: { $0.id == slot.offerID })?.issuer ?? ""
                 deadlines.append(PreviewPendingItem(
-                    eventIdentity: item.identity, kind: .trackedDeadline(offerId: slot.offerID),
-                    title: item.title, subtitle: item.detail, dueDisplay: day
+                    eventIdentity: item.identity,
+                    kind: .trackedDeadline(offerId: slot.offerID),
+                    issuer: issuer,
+                    title: item.title,
+                    subtitle: item.detail,
+                    dueDisplay: day
                 ))
-            case .walletExpiry, .airlineValidity:
+            case .walletExpiry:
+                let entId = item.identity.targetRecordID
+                let issuer = entitlements.first(where: { $0.id == entId })?.issuer ?? ""
                 expiries.append(PreviewPendingItem(
-                    eventIdentity: item.identity, kind: .expiringEntitlement(entitlementId: item.identity.targetRecordID),
-                    title: item.title, subtitle: item.detail, dueDisplay: day
+                    eventIdentity: item.identity,
+                    kind: .expiringEntitlement(entitlementId: entId),
+                    issuer: issuer,
+                    title: item.title,
+                    subtitle: item.detail,
+                    dueDisplay: day
+                ))
+            case .airlineValidity(let air):
+                let issuer = entitlements.first(where: { $0.id == air.entitlementID })?.issuer ?? ""
+                expiries.append(PreviewPendingItem(
+                    eventIdentity: item.identity,
+                    kind: .airlineValidity(air),
+                    issuer: issuer,
+                    title: item.title,
+                    subtitle: item.detail,
+                    dueDisplay: day
                 ))
             case .pendingFactConfirmation, .overduePayoutCheck, .activeProgress, .estimatedPayout:
                 continue
@@ -998,6 +1262,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             expiryItems: expiries,
             progressItems: summary.items(in: .activeProgress)
         )
+    }
+
+    func pendingProgressRoute(for identity: ActionEventIdentity) -> ParticipationRecord? {
+        guard case .activeProgress(let id) = identity else { return nil }
+        return participations.first { $0.id == id }
     }
 
     public var pendingProgressItems: [PendingActionItem] {
@@ -1125,7 +1394,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             offerId: offerId, periodKey: periodKey, subjectHoldingId: holdingId,
             existedBefore: existing != nil, previousTrackingEnabled: prevEnabled, previousReminderLevel: prevReminder
         ))
-        activeToast = WorkspaceToast(message: prevEnabled ? "已停止跟踪" : "已加入跟踪（提醒默认关闭）", undoToken: token)
+        activeToast = WorkspaceToast(
+            message: prevEnabled ? "已停止跟踪" : "已加入跟踪 · 提醒关",
+            undoToken: token,
+            secondaryAction: prevEnabled ? nil : .openReminder(offerId: offerId)
+        )
+        scheduleNotificationReconcile()
         return token
     }
 
@@ -1948,7 +2222,30 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let ids = Array(Set(offer.sourceIds + offer.evidence.map(\.sourceId)))
         let count = (try? sourceRepo.requeueSourcesForReanalysis(ids: ids, now: nextTimestamp())) ?? 0
         reload()
+        if count > 0, let runtime {
+            Task { await runtime.processPendingQueue() }
+        }
         activeToast = WorkspaceToast(message: count > 0 ? "已将 \(count) 条原始来源加入重分析队列" : "已排队重新分析当前活动")
+    }
+
+    public func requeueSourcesInDateRange(from startDate: Date, to endDate: Date) throws -> Int {
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: startDate)
+        let end = calendar.startOfDay(for: endDate)
+        let nextDay = calendar.date(byAdding: .day, value: 1, to: end)!
+        let matching = try sourceRepo.fetchSources(
+            from: ISO8601Timestamp.string(from: start),
+            to: ISO8601Timestamp.string(from: nextDay)
+        )
+        let ids = matching.compactMap { source in
+            ISO8601Timestamp.date(from: source.receivedAt) == nextDay ? nil : source.id
+        }
+        let count = try sourceRepo.requeueSourcesForReanalysis(ids: ids, now: nextTimestamp())
+        reload()
+        if count > 0, let runtime {
+            Task { await runtime.processPendingQueue() }
+        }
+        return count
     }
 
     public func updateNotificationSettings(quietStartHour: Int, quietEndHour: Int, daytimeReminderHour: Int) {
@@ -2504,28 +2801,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             holdings: holdings
         )
         revision += 1
-    }
-
-    private func buildDiscoverySearchTokens(institutionKey: String?) -> [SearchTokenFilter] {
-        var tokens: [SearchTokenFilter] = []
-        if let key = institutionKey, !key.isEmpty {
-            let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
-            tokens.append(.issuer(name))
-        }
-        if let issuer = selectedIssuerFilter, !issuer.isEmpty {
-            let name = IssuerRegistry.allIssuers.first(where: { $0.key == issuer })?.canonicalName ?? issuer
-            tokens.append(.issuer(name))
-        }
-        if let cat = selectedCategoryFilter {
-            tokens.append(.category(cat))
-        }
-        if favoriteOnlyFilter {
-            tokens.append(.favoriteOnly)
-        }
-        if let fit = selectedFitFilter {
-            tokens.append(.fitStatus(fit))
-        }
-        return tokens
     }
 
     private func recordManualUse(

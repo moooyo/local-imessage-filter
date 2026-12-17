@@ -186,6 +186,46 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertNotNil(reconcile)
     }
 
+    func testDiscoveryMultiSelectIntersectsDimensionsWithoutRestrictingGlobalSearch() throws {
+        let store = WorkspaceStore(container: try DatabaseContainer(inMemory: true))
+        let offerA = try store.createManualOffer(issuer: "微信支付", title: "样例 饮品优惠", benefit: "立减", category: .directDiscount, deadline: nil, cadence: nil, path: nil, notes: nil)
+        let offerB = try store.createManualOffer(issuer: "支付宝", title: "样例 出行奖励", benefit: "赠积分", category: .pointsBonus, deadline: nil, cadence: nil, path: nil, notes: nil)
+        let offerC = try store.createManualOffer(issuer: "银联", title: "样例 消费任务", benefit: "赠券", category: .taskCampaign, deadline: nil, cadence: nil, path: nil, notes: nil)
+
+        store.selectedIssuerFilters = ["wechatpay", "alipay"]
+        store.selectedCategoryFilters = [.directDiscount, .pointsBonus]
+        store.discoveryFitMode = .all
+        store.searchQuery = "样例"
+        XCTAssertEqual(Set(store.filteredDiscoveryOffers().map(\.id)), [offerA.id, offerB.id])
+
+        _ = store.toggleFavorite(offerId: offerA.id)
+        store.discoveryScope = .favorites
+        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [offerA.id])
+        XCTAssertEqual(store.additionalDiscoveryMatchesCount(), 1)
+        store.discoverySearchExpanded = true
+        XCTAssertEqual(Set(store.filteredDiscoveryOffers().map(\.id)), [offerA.id, offerB.id])
+
+        store.isGlobalSearch = true
+        XCTAssertEqual(Set(store.globalSearchResults.offers.map(\.offer.id)), [offerA.id, offerB.id, offerC.id])
+    }
+
+    func testReanalysisIncludesEndDateButExcludesFollowingMidnight() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let sources = SourceRepository(container: container)
+        let calendar = Calendar.current
+        let start = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 18)))
+        let nextDay = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: start))
+        for (id, receivedAt) in [("inside", nextDay.addingTimeInterval(-1)), ("outside", nextDay)] {
+            try sources.captureSource(SourceRecord(
+                id: id, kind: .messages, streamKey: "fixture",
+                receivedAt: ISO8601Timestamp.string(from: receivedAt), discoverStatus: .done, factStatus: .done
+            ))
+        }
+        let store = WorkspaceStore(container: container)
+        XCTAssertEqual(try store.requeueSourcesInDateRange(from: start, to: start), 1)
+        XCTAssertEqual(try sources.fetchPendingSources().map(\.id), ["inside"])
+    }
+
     func testEntryPresentationModeClassifiesAllFourRealTypesWithoutFabricatingQR() {
         XCTAssertEqual(
             EntryPresentationMode.classify(OfferEntry(label: "打开报名页", kind: .url, value: "https://example.invalid/enroll", purpose: .enrollment)),

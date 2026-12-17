@@ -9,6 +9,10 @@ public struct SettingsSplitView: View {
     @Bindable var store: WorkspaceStore
     @Binding var activeTab: SettingsTab
     let onOpenOffer: (String) -> Void
+    let onOpenReprocess: (() -> Void)?
+    let onOpenOnboarding: (() -> Void)?
+    let onOpenAI: (() -> Void)?
+    let onOpenManualCreate: ((ManualCreateKind) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     // Consumed messages inline error flagging state
@@ -29,6 +33,7 @@ public struct SettingsSplitView: View {
     @State private var purgeCandidate: PurgeCandidate?
 
     // Notification settings state
+    @State private var quietHoursEnabled: Bool = true
     @State private var quietStartHour: Int = 23
     @State private var quietEndHour: Int = 8
     @State private var daytimeReminderHour: Int = 9
@@ -55,62 +60,83 @@ public struct SettingsSplitView: View {
     public init(
         store: WorkspaceStore,
         activeTab: Binding<SettingsTab>,
-        onOpenOffer: @escaping (String) -> Void
+        onOpenOffer: @escaping (String) -> Void,
+        onOpenReprocess: (() -> Void)? = nil,
+        onOpenOnboarding: (() -> Void)? = nil,
+        onOpenAI: (() -> Void)? = nil,
+        onOpenManualCreate: ((ManualCreateKind) -> Void)? = nil
     ) {
         self.store = store
         self._activeTab = activeTab
         self.onOpenOffer = onOpenOffer
+        self.onOpenReprocess = onOpenReprocess
+        self.onOpenOnboarding = onOpenOnboarding
+        self.onOpenAI = onOpenAI
+        self.onOpenManualCreate = onOpenManualCreate
     }
 
     public var body: some View {
         let flagCounts = store.flaggedErrorCounts()
-        let trashCount = store.trashedOffers.count + store.trashedEntitlements.count
 
         VStack(spacing: 0) {
             HStack {
                 Text("设置")
-                    .font(.headline)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
                 Spacer()
-                Button("完成") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.bar)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DRColor.paper)
 
-            Divider()
+            Rectangle().fill(DRColor.line).frame(height: 1)
 
             HStack(spacing: 0) {
-                // Left navigation pane
-                List(SettingsTab.allCases, selection: $activeTab) { tab in
-                    HStack(spacing: 8) {
-                        Image(systemName: tab.systemImage)
-                            .frame(width: 18)
-                            .foregroundStyle(activeTab == tab ? Color.accentColor : Color.secondary)
-                        Text(tab.title)
-                            .font(.subheadline)
-                        Spacer()
-                        if tab == .consumed && flagCounts.total > 0 {
-                            Text("\(flagCounts.total)")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.red.opacity(0.16), in: Capsule())
-                                .foregroundStyle(.red)
-                                .monospacedDigit()
-                        } else if tab == .hiddenTrash && trashCount > 0 {
-                            Text("\(trashCount)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
+                // Left navigation pane (184pt rounded .settingsTab buttons, red badge only on Consumed)
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(SettingsTab.allCases) { tab in
+                        let isSelected = activeTab == tab
+                        Button {
+                            activeTab = tab
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .frame(width: 18)
+                                    .foregroundStyle(isSelected ? DRColor.accent : DRColor.dim)
+                                Text(tab.title)
+                                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? DRColor.accent : DRColor.ink)
+                                    .lineLimit(1)
+                                Spacer()
+                                if tab == .consumed && flagCounts.total > 0 {
+                                    Text("\(flagCounts.total)")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(DRColor.dangerTint, in: Capsule())
+                                        .foregroundStyle(DRColor.danger)
+                                        .monospacedDigit()
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSelected ? DRColor.tint : .clear,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
-                    .tag(tab)
+                    Spacer()
                 }
-                .listStyle(.sidebar)
-                .frame(width: 196)
+                .padding(10)
+                .frame(width: 188)
+                .background(DRColor.listBackground)
 
-                Divider()
+                Rectangle().fill(DRColor.line).frame(width: 1)
 
                 // Right detail pane
                 ScrollView {
@@ -130,15 +156,17 @@ public struct SettingsSplitView: View {
                             hiddenAndTrashPane
                         }
                     }
-                    .padding(18)
+                    .padding(20)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DRColor.paper)
             }
         }
-        .frame(width: 780, height: 560)
+        .frame(width: 760, height: 630)
         .onAppear {
             quietStartHour = store.userProfile.quietStartHour
             quietEndHour = store.userProfile.quietEndHour
+            quietHoursEnabled = (quietStartHour != quietEndHour)
             daytimeReminderHour = store.userProfile.daytimeReminderHour
             if let runtime = store.runtime {
                 aiPrefs = runtime.aiPreferences
@@ -289,6 +317,13 @@ public struct SettingsSplitView: View {
                         activeTab = .consumed
                     }
                     .buttonStyle(.bordered)
+
+                    if let onOpenReprocess {
+                        Button("按日期重新分析…") {
+                            onOpenReprocess()
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
             }
         }
@@ -453,37 +488,37 @@ public struct SettingsSplitView: View {
         let outcome = sourceOutcomeDisplay(summary.outcome)
         let isEditing = editingErrorSourceId == src.id
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 6) {
                 Text(src.senderId ?? src.streamKey)
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-
-            HStack(spacing: 6) {
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
                 SemanticTag(outcome.label, tone: outcome.tone)
                 if src.errorFlag, let cat = src.errorCategory {
                     SemanticTag("错例 · \(sourceErrorCategoryDisplay(cat))", systemImage: "flag.fill", tone: .destructive)
                 }
-                if !summary.linkedOfferIds.isEmpty {
-                    SemanticTag("关联 \(summary.linkedOfferIds.count) 条活动", tone: .accent)
-                }
+                Spacer()
+                Text(String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
             }
+
+            // Clear 1-line Chinese verdict summary (`.consumedNote`)
+            Text(verdictSummaryLine(summary))
+                .font(.system(size: 13))
+                .foregroundStyle(DRColor.ink)
 
             if let fail = src.failureReason, !fail.isEmpty {
                 Text("失败原因：\(fail)")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.gold)
             }
 
             if let note = src.errorNote, !note.isEmpty {
                 Text("错例备注：\(note)")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.danger)
             }
 
             DisclosureGroup("查看原始消息") {
@@ -737,12 +772,17 @@ public struct SettingsSplitView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                HStack {
-                    Stepper("免打扰开始：\(quietStartHour):00", value: $quietStartHour, in: 0...23)
-                    Spacer()
-                    Stepper("免打扰结束：\(quietEndHour):00", value: $quietEndHour, in: 0...23)
+                Toggle("开启免打扰时段", isOn: $quietHoursEnabled)
+                    .font(.system(size: 13))
+
+                if quietHoursEnabled {
+                    HStack {
+                        Stepper("免打扰开始：\(quietStartHour):00", value: $quietStartHour, in: 0...23)
+                        Spacer()
+                        Stepper("免打扰结束：\(quietEndHour):00", value: $quietEndHour, in: 0...23)
+                    }
+                    .monospacedDigit()
                 }
-                .monospacedDigit()
                 Stepper("纯日期白天提醒时刻：\(daytimeReminderHour):00", value: $daytimeReminderHour, in: 6...21)
                     .monospacedDigit()
 
@@ -761,8 +801,8 @@ public struct SettingsSplitView: View {
                     Spacer()
                     Button("保存提醒设置") {
                         store.updateNotificationSettings(
-                            quietStartHour: quietStartHour,
-                            quietEndHour: quietEndHour,
+                            quietStartHour: quietHoursEnabled ? quietStartHour : 0,
+                            quietEndHour: quietHoursEnabled ? quietEndHour : 0,
                             daytimeReminderHour: daytimeReminderHour
                         )
                         store.scheduleNotificationReconcile()
@@ -781,6 +821,8 @@ public struct SettingsSplitView: View {
                     .font(.caption)
                 LabeledContent("定时开抢", value: "提前 10 分钟")
                     .font(.caption)
+                LabeledContent("未发复查", value: "逾期次日及第 8 天")
+                    .font(.caption)
             }
         }
     }
@@ -790,7 +832,7 @@ public struct SettingsSplitView: View {
     private var walletExportPane: some View {
         let exportedText = exportFormat == .markdown ? store.exportLibraryMarkdown() : store.exportLibraryJSON()
         return VStack(alignment: .leading, spacing: 14) {
-            Text("卡包资料与本地导出（F5）")
+            Text("卡包与本地导出")
                 .font(.title3.weight(.semibold))
 
             QuietCard {
@@ -803,9 +845,23 @@ public struct SettingsSplitView: View {
                 )
                 .font(.subheadline)
 
-                Text("已录入 \(store.holdings.count) 张卡片与账户")
+                Text("活动 \(store.activeOffers.count) · 跟踪 \(store.trackedCampaigns(filter: .all).count) · 卡片与账户 \(store.holdings.count)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
+
+                if onOpenManualCreate != nil || onOpenAI != nil {
+                    HStack(spacing: 8) {
+                        if let onOpenManualCreate {
+                            Button("新增卡片 / 账户") { onOpenManualCreate(.card) }
+                                .buttonStyle(.drCompactSecondary)
+                        }
+                        if let onOpenAI {
+                            Button("AI 识别银行卡截图") { onOpenAI() }
+                                .buttonStyle(.drCompactSecondary)
+                        }
+                    }
+                }
             }
 
             QuietCard {
@@ -973,7 +1029,7 @@ public struct SettingsSplitView: View {
                                 IssuerMarkView(issuer: offer.issuer, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(offer.title).font(.footnote.weight(.medium))
-                                    Text("\(offer.issuer) · \(offer.benefit)").font(.caption2).foregroundStyle(.secondary)
+                                    Text("\(offer.issuer) · \(offer.benefit) · 30 天内可恢复").font(.caption2).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Button("恢复") {
@@ -1008,7 +1064,7 @@ public struct SettingsSplitView: View {
                                 IssuerMarkView(issuer: ent.issuer, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(ent.title).font(.footnote.weight(.medium))
-                                    Text("\(ent.issuer) · \(ent.valueDisplay)").font(.caption2).foregroundStyle(.secondary)
+                                    Text("\(ent.issuer) · \(ent.valueDisplay) · 30 天内可恢复").font(.caption2).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Button("恢复") {
@@ -1054,6 +1110,26 @@ public struct SettingsSplitView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func verdictSummaryLine(_ summary: ConsumedSourceSummary) -> String {
+        switch summary.outcome {
+        case .ingested:
+            if let firstID = summary.linkedOfferIds.first,
+               let title = store.offerDetail(offerId: firstID)?.offer.title {
+                return "已提取并入库 · \(title)"
+            }
+            if !summary.linkedReceiptFactIds.isEmpty {
+                return "已提取个人回执事实（\(summary.linkedReceiptFactIds.count) 条）"
+            }
+            return "已完成识别并入库"
+        case .filteredOut:
+            return "JointGate / 规则预过滤 · 判为非优惠或营销广告"
+        case .failed:
+            return "识别失败 · 可在运行状态重新排队或标记错例"
+        case .pending:
+            return "待本机识别队列处理"
         }
     }
 }

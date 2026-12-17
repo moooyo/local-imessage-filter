@@ -1,0 +1,465 @@
+import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
+
+/// Semantic adaptive color tokens matching `docs/design/design.css` across Light, Dark, and Increase Contrast modes.
+public enum DRColor {
+    private static func dynamic(light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> Color {
+        #if canImport(AppKit)
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+        })
+        #else
+        Color(red: light.0, green: light.1, blue: light.2, opacity: light.3)
+        #endif
+    }
+
+    /// Primary reading surface (`--paper`: #FFFFFF / #202126)
+    public static let paper = dynamic(
+        light: (1.0, 1.0, 1.0, 1.0),
+        dark: (0.125, 0.129, 0.149, 1.0)
+    )
+
+    /// Recessed tonal surface (`--page`: #F4F5F8 / #15161B)
+    public static let page = dynamic(
+        light: (0.957, 0.961, 0.973, 1.0),
+        dark: (0.082, 0.086, 0.106, 1.0)
+    )
+
+    /// Master list column subtle backdrop (32% `--page` blended into `--paper`)
+    public static let listBackground = dynamic(
+        light: (0.985, 0.987, 0.992, 1.0),
+        dark: (0.111, 0.115, 0.135, 1.0)
+    )
+
+    /// Subtle hover / tonal container fill (`--hover`)
+    public static let hover = dynamic(
+        light: (0.082, 0.153, 0.267, 0.055),
+        dark: (1.0, 1.0, 1.0, 0.075)
+    )
+
+    /// Hairline divider (`--line`)
+    public static let line = dynamic(
+        light: (0.082, 0.153, 0.267, 0.095),
+        dark: (1.0, 1.0, 1.0, 0.11)
+    )
+
+    /// Primary ink (`--ink`)
+    public static let ink = dynamic(
+        light: (0.078, 0.114, 0.173, 1.0),
+        dark: (0.941, 0.949, 0.965, 1.0)
+    )
+
+    /// Secondary ink (`--dim`)
+    public static let dim = dynamic(
+        light: (0.376, 0.431, 0.514, 1.0),
+        dark: (0.620, 0.659, 0.725, 1.0)
+    )
+
+    /// Primary interactive accent text (`--accent`: #075FC7 / #80BDFF)
+    public static let accent = dynamic(
+        light: (0.027, 0.373, 0.780, 1.0),
+        dark: (0.502, 0.741, 1.0, 1.0)
+    )
+
+    /// Primary solid pill fill (`--solid`: #086AD9 / #095EBA)
+    public static let solid = dynamic(
+        light: (0.031, 0.416, 0.851, 1.0),
+        dark: (0.035, 0.369, 0.729, 1.0)
+    )
+
+    /// Soft accent tint fill (`--tint`: #E5F0FF / #233D5A)
+    public static let tint = dynamic(
+        light: (0.898, 0.941, 1.0, 1.0),
+        dark: (0.137, 0.239, 0.353, 1.0)
+    )
+
+    /// Positive ink (`--good`: #076952 / #6CE0BA)
+    public static let good = dynamic(
+        light: (0.027, 0.412, 0.322, 1.0),
+        dark: (0.424, 0.878, 0.729, 1.0)
+    )
+
+    /// Positive soft fill (`--mint`: #E0F5EF / #17382F)
+    public static let mint = dynamic(
+        light: (0.878, 0.961, 0.937, 1.0),
+        dark: (0.090, 0.220, 0.184, 1.0)
+    )
+
+    /// Warning / pending ink (`--gold`: #91520A / #FFC773)
+    public static let gold = dynamic(
+        light: (0.569, 0.322, 0.039, 1.0),
+        dark: (1.0, 0.780, 0.451, 1.0)
+    )
+
+    /// Warning / pending soft fill (`--sand`: #FFF0DB / #3E2D15)
+    public static let sand = dynamic(
+        light: (1.0, 0.941, 0.859, 1.0),
+        dark: (0.243, 0.176, 0.082, 1.0)
+    )
+
+    /// Material change / prior period ink (`--plum`: #7041A2 / #D2A8FF)
+    public static let plum = dynamic(
+        light: (0.439, 0.255, 0.635, 1.0),
+        dark: (0.824, 0.659, 1.0, 1.0)
+    )
+
+    /// Material change / prior period soft fill (`--lav`: #F1E9FF / #302246)
+    public static let lav = dynamic(
+        light: (0.945, 0.914, 1.0, 1.0),
+        dark: (0.188, 0.133, 0.275, 1.0)
+    )
+
+    /// Destructive / error ink (`--danger`: #C03336 / #FF8D87)
+    public static let danger = dynamic(
+        light: (0.753, 0.200, 0.212, 1.0),
+        dark: (1.0, 0.553, 0.529, 1.0)
+    )
+
+    /// Destructive soft fill
+    public static let dangerTint = dynamic(
+        light: (0.753, 0.200, 0.212, 0.12),
+        dark: (1.0, 0.553, 0.529, 0.16)
+    )
+}
+
+// MARK: - Capsule Pill Button Styles (Matching `.primary` / `.secondary` / `.neutral` in design.css)
+
+public struct DRPillButtonStyle: ButtonStyle {
+    public enum Variant {
+        case primary
+        case secondary
+        case neutral
+        case destructive
+    }
+
+    let variant: Variant
+    let compact: Bool
+    @State private var isHovered = false
+
+    public init(_ variant: Variant, compact: Bool = false) {
+        self.variant = variant
+        self.compact = compact
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: compact ? 12 : 13.5, weight: .semibold))
+            .foregroundStyle(foreground)
+            .padding(.horizontal, compact ? 11 : 17)
+            .frame(minHeight: compact ? 26 : 36)
+            .background(background(pressed: configuration.isPressed), in: Capsule())
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .onHover { isHovered = $0 }
+    }
+
+    private var foreground: Color {
+        switch variant {
+        case .primary: return .white
+        case .secondary: return DRColor.accent
+        case .neutral: return DRColor.ink
+        case .destructive: return DRColor.danger
+        }
+    }
+
+    private func background(pressed: Bool) -> Color {
+        switch variant {
+        case .primary:
+            return DRColor.solid.opacity(isHovered ? 0.92 : 1.0)
+        case .secondary:
+            return isHovered ? DRColor.accent.opacity(0.18) : DRColor.tint
+        case .neutral:
+            return isHovered ? DRColor.hover : DRColor.page
+        case .destructive:
+            return isHovered ? DRColor.danger.opacity(0.20) : DRColor.dangerTint
+        }
+    }
+}
+
+public extension ButtonStyle where Self == DRPillButtonStyle {
+    static var drPrimary: DRPillButtonStyle { DRPillButtonStyle(.primary, compact: false) }
+    static var drSecondary: DRPillButtonStyle { DRPillButtonStyle(.secondary, compact: false) }
+    static var drNeutral: DRPillButtonStyle { DRPillButtonStyle(.neutral, compact: false) }
+    static var drDestructive: DRPillButtonStyle { DRPillButtonStyle(.destructive, compact: false) }
+    static var drCompactSecondary: DRPillButtonStyle { DRPillButtonStyle(.secondary, compact: true) }
+    static var drCompactNeutral: DRPillButtonStyle { DRPillButtonStyle(.neutral, compact: true) }
+}
+
+// MARK: - Editorial Layout Chrome Helpers
+
+/// Fixed non-occluding bottom action dock matching `.actiondock` in `design.css`.
+public struct ActionDockBar<Content: View>: View {
+    let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                content
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+            .background(DRColor.paper)
+        }
+    }
+}
+
+/// Optical centered empty state matching `.blank` in `views.js` / `design.css`.
+public struct WorkspaceEmptyStateView: View {
+    let title: String
+    let message: String
+    let systemImage: String
+    let actionTitle: String?
+    let action: (() -> Void)?
+
+    public init(
+        title: String,
+        message: String,
+        systemImage: String = "square.stack.3d.up",
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
+        self.title = title
+        self.message = message
+        self.systemImage = systemImage
+        self.actionTitle = actionTitle
+        self.action = action
+    }
+
+    public var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(DRColor.dim)
+            Text(title)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(DRColor.ink)
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(DRColor.dim)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 260)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.drSecondary)
+                    .padding(.top, 4)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Editorial record identity header matching `recHeader()` in `views.js`.
+public struct RecordIdentityHeaderView<Trailing: View>: View {
+    let issuer: String
+    let subtitle: String
+    let onTapIssuer: (() -> Void)?
+    let trailing: Trailing
+
+    @State private var isOrgHovered = false
+
+    public init(
+        issuer: String,
+        subtitle: String,
+        onTapIssuer: (() -> Void)? = nil,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) {
+        self.issuer = issuer
+        self.subtitle = subtitle
+        self.onTapIssuer = onTapIssuer
+        self.trailing = trailing()
+    }
+
+    public var body: some View {
+        HStack(spacing: 12) {
+            IssuerMarkView(issuer: issuer, size: 40)
+            VStack(alignment: .leading, spacing: 2) {
+                if let onTapIssuer {
+                    Button(action: onTapIssuer) {
+                        HStack(spacing: 4) {
+                            Text(issuer)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(DRColor.ink)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(isOrgHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, -7)
+                    .onHover { isOrgHovered = $0 }
+                } else {
+                    Text(issuer)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                }
+
+                Text(subtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(DRColor.dim)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            trailing
+        }
+    }
+}
+
+/// Circular subtle toolbar/header icon button matching `.identity .icon` in `design.css`.
+public struct CircularIconButton: View {
+    let systemImage: String
+    let isActive: Bool
+    let helpText: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    public init(
+        systemImage: String,
+        isActive: Bool = false,
+        help: String,
+        action: @escaping () -> Void
+    ) {
+        self.systemImage = systemImage
+        self.isActive = isActive
+        self.helpText = help
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(isActive ? DRColor.accent : DRColor.ink)
+                .frame(width: 34, height: 34)
+                .background(
+                    isActive ? DRColor.tint : (isHovered ? DRColor.line : DRColor.hover),
+                    in: Circle()
+                )
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Clean section heading matching `heading()` in `views.js`.
+public struct EditorialSectionHeading: View {
+    let title: String
+    let trailing: String?
+
+    public init(_ title: String, trailing: String? = nil) {
+        self.title = title
+        self.trailing = trailing
+    }
+
+    public var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DRColor.dim)
+            Spacer()
+            if let trailing {
+                Text(trailing)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+    }
+}
+
+/// Hairline disclosure group matching `<details>` in `views.js` / `design.css`.
+public struct EditorialDisclosure<Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    let content: Content
+
+    public init(_ title: String, isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self._isExpanded = isExpanded
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .padding(.vertical, 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    content
+                }
+                .padding(.bottom, 14)
+            }
+        }
+    }
+}
+
+/// Flat key-value row matching `.kv` in `views.js` / `design.css`.
+public struct EditorialKVRow: View {
+    let label: String
+    let value: String
+
+    public init(_ label: String, value: String) {
+        self.label = label
+        self.value = value
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(DRColor.dim)
+                    .frame(width: 96, alignment: .leading)
+                Text(value)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 9)
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
+        }
+    }
+}
