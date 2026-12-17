@@ -413,7 +413,7 @@ function trashSheet(d) {
     const on = picked.includes(key);
     return `<div class="trashRow">${button(
       `trashToggle:${kind}:${id}`,
-      icon(on ? "check" : "minus", 15),
+      on ? icon("tick", 14) : "",
       `trashCheck${on ? " on" : ""}`,
       on ? "取消选择" : "选择此项",
     )}${logo(bank)}<div class="grow"><b>${esc(name)}</b><small>${esc(sub)} · 30 天内可恢复</small></div><div class="trashBtns">${button(`restoreTrash:${kind}:${id}`, "恢复", "text")}${button(`purgeConfirm:${kind}:${id}`, "彻底删除", "text dangerText")}</div></div>`;
@@ -1095,6 +1095,72 @@ function sheetData(d) {
   }
 }
 
+function positionPopover(d, root, overlay, panel) {
+  if (!overlay || !panel || d.sheet === "menubar") return;
+  const rootRect = root.getBoundingClientRect();
+  const scale = rootRect.width / root.offsetWidth || 1;
+  const rootW = root.offsetWidth;
+  const rootH = root.offsetHeight;
+  const margin = 12;
+
+  let anchor = d.popoverAnchor;
+  if (anchor?.action) {
+    const liveEl = $(`[data-action="${CSS.escape(anchor.action)}"]`, root);
+    if (liveEl) {
+      const r = liveEl.getBoundingClientRect();
+      anchor = {
+        kind: "rect",
+        action: anchor.action,
+        left: (r.left - rootRect.left) / scale,
+        right: (r.right - rootRect.left) / scale,
+        top: (r.top - rootRect.top) / scale,
+        bottom: (r.bottom - rootRect.top) / scale,
+      };
+    }
+  } else if (!anchor) {
+    const fallbackAction = ["add", "more", "pending"].includes(d.sheet)
+      ? d.sheet
+      : d.target
+        ? `${d.sheet}:${d.target}`
+        : "";
+    const liveEl = fallbackAction ? $(`[data-action="${CSS.escape(fallbackAction)}"]`, root) : null;
+    if (liveEl) {
+      const r = liveEl.getBoundingClientRect();
+      anchor = {
+        kind: "rect",
+        action: fallbackAction,
+        left: (r.left - rootRect.left) / scale,
+        right: (r.right - rootRect.left) / scale,
+        top: (r.top - rootRect.top) / scale,
+        bottom: (r.bottom - rootRect.top) / scale,
+      };
+    }
+  }
+  if (!anchor) return;
+
+  overlay.classList.add("anchored");
+  panel.style.maxHeight = `${Math.max(160, rootH - margin * 2)}px`;
+  const panelW = panel.offsetWidth;
+  const panelH = Math.min(panel.offsetHeight, rootH - margin * 2);
+
+  let left, top;
+  if (anchor.kind === "point") {
+    left = anchor.x + panelW <= rootW - margin ? anchor.x : anchor.x - panelW;
+    top = anchor.y + panelH <= rootH - margin ? anchor.y : anchor.y - panelH;
+  } else {
+    left = anchor.right - panelW;
+    top = anchor.bottom + 6;
+    if (top + panelH > rootH - margin && anchor.top - panelH - 6 >= margin) {
+      top = anchor.top - panelH - 6;
+    }
+  }
+
+  left = Math.min(Math.max(left, margin), Math.max(margin, rootW - panelW - margin));
+  top = Math.min(Math.max(top, margin), Math.max(margin, rootH - panelH - margin));
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.top = `${Math.round(top)}px`;
+}
+
 function showSheet(d) {
   const root = $("#mac");
   const prior = $(".overlay", root);
@@ -1118,7 +1184,9 @@ function showSheet(d) {
     ? `<div class="overlay popover"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet menuSheet ${d.sheet}"><div class="scroll menuBody">${namedMenu ? `<div class="menuTitle">${esc(title)}</div>` : ""}${body}</div></section></div>`
     : `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${esc(title)}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`;
   root.insertAdjacentHTML("beforeend", markup);
-  $(".overlay", root).dataset.target = d.target;
+  const overlay = $(".overlay", root);
+  overlay.dataset.target = d.target;
+  if (pop) positionPopover(d, root, overlay, $(".sheet", overlay));
   focusPanel(d, retained);
   if (d.sheet === "use") previewDebit(d);
 }

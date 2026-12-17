@@ -507,7 +507,7 @@ public struct OfferDetailView: View {
             Button("知道了", role: .cancel) { entryPreviewAlert = nil }
         } message: {
             if let entry = entryPreviewAlert {
-                Text("不会自动打开外部链接或代为报名。\n示例地址：\(entry.value)")
+                Text("不会自动打开外部链接或代为报名。\n目标地址：\(entry.value)")
             }
         }
         .alert("操作提示", isPresented: Binding(

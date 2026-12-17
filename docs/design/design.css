@@ -79,9 +79,20 @@ body.opaque .period,
 body.opaque .matchbox,
 body.opaque .settingsPane .stack,
 body.opaque .aiDropArea,
+body.opaque .aiImgPreview,
 body.opaque .consumedSummaryBar,
-body.opaque .exportPreview {
+body.opaque .consumedCard.flagged,
+body.opaque .flagForm,
+body.opaque .exportPreview,
+body.opaque .guideGrid .menurow,
+body.opaque .input input,
+body.opaque .input select,
+body.opaque .searchbox,
+body.opaque .sheet textarea {
   border: 1px solid var(--line);
+}
+body.opaque .sheet .aiDropArea textarea {
+  border: 0;
 }
 h1,
 h2,
@@ -1199,8 +1210,15 @@ aside.sidebar .issuer {
   padding-inline: 16px;
   gap: 8px;
 }
+.compact .macbar h2 {
+  font-size: 17px;
+  min-width: 72px;
+}
+.compact .macbar .importBtn {
+  display: none;
+}
 .compact .macbar .searchField {
-  width: 176px;
+  width: 152px;
 }
 .compact .macbar .lightbtn {
   padding: 7px 8px;
@@ -1499,6 +1517,13 @@ body.night .overlay {
   backdrop-filter: none;
   background: #0e18300e;
 }
+.mac .overlay.popover.anchored {
+  display: block;
+  padding: 0;
+}
+.mac .overlay.popover.anchored .sheet {
+  position: absolute;
+}
 body.night .mac .overlay.popover {
   background: #04070e2a;
 }
@@ -1543,7 +1568,9 @@ body.night .mac .popover .sheet {
   padding: 2px 4px;
 }
 .mac .popover .sheet.menuSheet {
-  width: min(252px, calc(100% - 36px));
+  width: max-content;
+  min-width: 244px;
+  max-width: min(320px, calc(100% - 28px));
   border-radius: 14px;
   padding: 6px;
 }
@@ -1572,7 +1599,7 @@ body.night .mac .popover .sheet {
   color: var(--ink);
   justify-content: flex-start;
   text-align: left;
-  white-space: normal;
+  white-space: nowrap;
 }
 .menuItem .menuIcon {
   display: inline-grid;
@@ -2112,6 +2139,9 @@ blockquote {
   color: var(--ink);
   padding: 22px 25px;
 }
+#help:focus {
+  outline: none;
+}
 #help::backdrop {
   background: #131f3755;
   backdrop-filter: blur(9px);
@@ -2347,7 +2377,7 @@ blockquote {
 }
 .settingsNav {
   flex: none;
-  width: 176px;
+  width: 184px;
   padding: 12px 10px;
   background: color-mix(in srgb, var(--page) 55%, var(--paper));
   border-right: 1px solid var(--line);
@@ -2355,8 +2385,30 @@ blockquote {
   flex-direction: column;
   gap: 3px;
 }
+.large .settingsNav {
+  width: 210px;
+}
+.compact .settingsLayout {
+  flex-direction: column;
+}
 .compact .settingsNav {
-  width: 146px;
+  width: 100%;
+  flex-direction: row;
+  flex-wrap: wrap;
+  overflow-x: visible;
+  border-right: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 8px 12px;
+  gap: 4px;
+}
+.compact .settingsTab {
+  width: auto;
+  flex: none;
+  padding: 7px 10px;
+  gap: 6px;
+}
+.compact .settingsTab > .grow {
+  flex: none;
 }
 .settingsTab {
   width: 100%;
@@ -2446,6 +2498,9 @@ blockquote {
   background: color-mix(in srgb, var(--danger) 5%, transparent);
   padding: 12px 10px;
   margin: 4px -8px;
+}
+body.night .consumedCard.flagged {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 .consumedMeta b {
   font-size: 13.5px;
@@ -2646,6 +2701,7 @@ blockquote {
     .toast .text,
     .nav,
     .menuItem,
+    .settingsTab,
     .grouplabel,
     .sidefoot .health,
     .expand,
@@ -2653,6 +2709,11 @@ blockquote {
     blockquote
   ) {
   font-size: 15.5px;
+}
+.large .device .menuTitle,
+.large .device .menuPill,
+.large .device .tabBadge {
+  font-size: 13px;
 }
 .large .device .sheetbody .helptext,
 .large .device .sheetbody .kv,
@@ -2665,7 +2726,9 @@ blockquote {
 .large .device .cardtitle small,
 .large .device .walletrow .desc,
 .large .device .menurow small,
-.large .device .menurow .blueText {
+.large .device .menurow .blueText,
+.large .device .trashRow small,
+.large .device .aiImgPreview small {
   font-size: 15px;
 }
 .large
@@ -2690,8 +2753,21 @@ blockquote {
 }
 .large
   .device
-  :is(.benefit, .heading, .menurow b, .orgname, .cardtitle b, .walletrow .between, .trackrow .between) {
-  font-size: 18px;
+  :is(
+    .benefit,
+    .heading,
+    .menurow b,
+    .trashRow b,
+    .consumedMeta b,
+    .consumedSummaryBar b,
+    .aiImgPreview b,
+    .airPlanCard b,
+    .orgname,
+    .cardtitle b,
+    .walletrow .between,
+    .trackrow .between
+  ) {
+  font-size: 17.5px;
 }
 .large .device .listing > .heading {
   font-size: 15px;
