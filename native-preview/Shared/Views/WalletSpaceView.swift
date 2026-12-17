@@ -11,7 +11,7 @@ public struct WalletSummaryHeaderView: View {
 
     public var body: some View {
         HStack(spacing: 12) {
-            metricTile(title: "共享池余额（按实计一次）", value: metrics.deduplicatedPoolPoints.formattedString)
+            metricTile(title: "共享池余额", value: metrics.deduplicatedPoolPoints.formattedString)
             Divider().frame(height: 28)
             metricTile(title: "可用单张券", value: "\(metrics.availableVoucherCount) 张")
             Divider().frame(height: 28)
@@ -389,10 +389,6 @@ public struct WalletDetailView: View {
                     .controlSize(.small)
                 }
 
-                Text("在任一关联卡片下扣减，都会同步更新所有关联卡片余额，总计只计算一次；余额扣至 0 点后仍保持活跃以便校准与核对明细。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
                 HStack(spacing: 8) {
                     deductionPresetButton(label: "0.5 点", minorUnits: 50)
                     deductionPresetButton(label: "1 点", minorUnits: 100)
@@ -473,7 +469,7 @@ public struct WalletDetailView: View {
 
     private func voucherSection(_ detail: EntitlementDetailProjection) -> some View {
         QuietCard {
-            Text("单张券凭证（独立生效与撤销）")
+            Text("单张券凭证")
                 .font(.subheadline.weight(.semibold))
 
             if let pairing = detail.entitlement.rewardMetadata.pairing {
@@ -633,9 +629,6 @@ public struct WalletDetailView: View {
         QuietCard {
             Text("资格与发放流转")
                 .font(.subheadline.weight(.semibold))
-            Text("待领取与待发放阶段在确认到账前不展示可用券码；记录到账后原阶段转为「已兑现」，新生成独立可用券。")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
             claimOrDeliveryActions(detail.entitlement)
         }
     }
@@ -846,8 +839,8 @@ private struct BalanceCalibrationSheet: View {
                 .font(.headline)
             Text(
                 detail.entitlement.family == .pointsMilesAccount
-                    ? "校准可兑换里程后，旧到期批次会标记为待下次官方核验；定级指标不受影响。"
-                    : "支持校准至任意非负数值（包括 0 点），校准后会作为新的余额基线保留在明细中。"
+                    ? "校准后将更新当前里程余额，兑换批次待下次官方刷新。"
+                    : "输入当前实际剩余点数。"
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -958,7 +951,7 @@ private struct ManualDeliverySheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("记录权益到账 · \(entitlement.title)")
                 .font(.headline)
-            Text("确认到账后，原阶段会自动转为「已兑现」，并在卡包中生成一张新的可用凭证。")
+            Text("确认到账后将在卡包生成可用凭证。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

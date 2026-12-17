@@ -44,10 +44,6 @@ public struct AIRecognizeSheetView: View {
                     if let result = draft.result {
                         pipelineBar(result.steps)
                         reviewCard(result)
-                    } else {
-                        Text("支持粘贴文本、粘贴剪贴板图片或选取海报/银行卡截图；所有识别均在 Mac 本地运行，入库前可修改字段。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                 }
             }

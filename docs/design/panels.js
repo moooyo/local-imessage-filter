@@ -106,23 +106,21 @@ function searchResults(d, q, global = true) {
 function pendingSheet() {
   const all = pending();
   if (!all.length) return blank("现在没有待办", "临近的权益和已跟踪场次会在这里出现。");
-  return (
-    ["待确认", "临期权益", "报名与开抢", "进行中进度 · 不计入角标"]
-      .map((title, j) => {
-        const rows = all.filter((x) => x[0] === j);
-        return rows.length
-          ? heading(title, j === 1 || j === 2 ? "<small>未来 7 天</small>" : "") +
-              stack(
-                rows
-                  .map(([, bank, t, s, a, end]) =>
-                    menu(a, logo(bank), t, s, `<span class="blueText">${end}</span>`),
-                  )
-                  .join(""),
-              )
-          : "";
-      })
-      .join("") + helpText("角标只计算前三组行动项。关闭提醒或静音，不会移除待办。")
-  );
+  return ["待确认", "临期权益", "报名与开抢", "进行中"]
+    .map((title, j) => {
+      const rows = all.filter((x) => x[0] === j);
+      return rows.length
+        ? heading(title, j === 1 || j === 2 ? "<small>未来 7 天</small>" : "") +
+            stack(
+              rows
+                .map(([, bank, t, s, a, end]) =>
+                  menu(a, logo(bank), t, s, `<span class="blueText">${end}</span>`),
+                )
+                .join(""),
+            )
+        : "";
+    })
+    .join("");
 }
 
 function healthPane(inSettings = false) {
@@ -164,12 +162,11 @@ function sourcesPane() {
   return (
     "<h3>数据源与本机模型</h3>" +
     stack(
-      menu("setup", icon("note"), "短信与 iMessage", "授权后覆盖所有可读取的来信", tag(scenario === "permission" ? "未授权" : "已授权", scenario === "permission" ? "warm" : "positive")) +
-        menu("setup", icon("globe"), "wx-db（微信）", "通过 wx-db API 拉取已选群聊，不直接访问微信", tag("已接入", "blue")) +
-        menu("reprocess", icon("layers"), "oMLX · d3-flash-oQ4e + Qwen3.5-4B-8bit", "实时分析仅在 Mac 本地运行", tag(scenario === "model" ? "离线" : "就绪", scenario === "model" ? "warm" : "positive")),
+      menu("setup", icon("note"), "短信与 iMessage", "授权后读取本地来信", tag(scenario === "permission" ? "未授权" : "已授权", scenario === "permission" ? "warm" : "positive")) +
+        menu("setup", icon("globe"), "wx-db（微信）", "拉取已选群聊与公众号", tag("已接入", "blue")) +
+        menu("reprocess", icon("layers"), "oMLX · d3-flash-oQ4e + Qwen3.5-4B-8bit", "本机常驻识别", tag(scenario === "model" ? "离线" : "就绪", scenario === "model" ? "warm" : "positive")),
     ) +
-    stack(line("setup", "layers", "首次使用引导", "初始化数据源与扫描流程")) +
-    helpText("外部快速 API 只可用于初次全量全扫。没有授权不会发送资料。")
+    stack(line("setup", "layers", "首次使用引导", "初始化数据源与扫描流程"))
   );
 }
 
@@ -178,9 +175,10 @@ function notificationPane() {
     "<h3>提醒与免打扰</h3>" +
     stack(line("quiet", "moon", "免打扰", db.quiet ? "23:00–08:00 · 已开启" : "已关闭")) +
     kv("通知方式", "Mac 本地通知") +
-    helpText(
-      "卡包到期提前 7 天和 1 天。定级里程与航段按同账户同日合并，提前 7 天、1 天提醒；兑换到期单独安排。跟踪默认不通知；开启后，截止提前 1 天、1 小时，开抢提前 10 分钟；仅定时抢购可选「必抢」（免打扰期间按时提醒）。个人提醒与官方规则叠加，互不覆盖。纯日期不安排小时提醒。",
-    )
+    kv("卡包与航司到期", "提前 7 天、1 天") +
+    kv("跟踪截止", "提前 1 天、1 小时") +
+    kv("定时开抢", "提前 10 分钟") +
+    kv("未发复查", "逾期次日及第 8 天")
   );
 }
 
@@ -196,9 +194,8 @@ function managePane() {
       ) +
         line("add", "plus", "新增卡片、账户或权益") +
         line("import", "upload", "从银行截图导入", "核对后再录入") +
-        line("exportData", "download", "导出数据（JSON / Markdown）", "仅本机可读导出，非整库备份"),
-    ) +
-    helpText("持卡信息在卡包中维护。无权益的卡也参与资格判断。")
+        line("exportData", "download", "导出数据（JSON / Markdown）", "导出为 JSON 或 Markdown"),
+    )
   );
 }
 
@@ -271,7 +268,7 @@ function consumedView(d) {
     [`短信 · ${smsAll.length}`, `微信 · ${wxAll.length}`],
     chan === "wechat" ? 1 : 0,
   );
-  const channelNote = `<p class="consumedChannelHint">${chan === "sms" ? "来源：macOS 信息（SMS / iMessage）· 本地读取" : "来源：wx-db API（已选微信群 / 聊天）· 与短信严格分栏"}</p>`;
+  const channelNote = `<p class="consumedChannelHint">${chan === "sms" ? "来源：macOS 信息（SMS / iMessage）· 本地读取" : "来源：wx-db API（已选微信群 / 聊天）"}</p>`;
   const filters = [
     ["all", "全部"],
     ["ingested", "已入库"],
@@ -430,7 +427,7 @@ function trashSheet(d) {
       stack(benefitItems.map((b) => row("benefit", b.id, b.bank, b.name, `${b.type} · ${b.value}`)).join(""));
   }
   const batchBar = `<div class="between trashBar"><button data-action="restoreBatch" class="primary"${picked.length ? "" : " disabled"}>批量恢复所选${picked.length ? ` (${picked.length})` : ""}</button>${button("emptyTrashConfirm", "清空回收站", "text dangerText")}</div>`;
-  return html + batchBar + helpText("支持单条恢复、勾选批量恢复或提前彻底删除。超过 30 天自动清理。");
+  return html + batchBar;
 }
 
 function aiRecognizeSheet(d) {
@@ -460,7 +457,7 @@ function aiRecognizeSheet(d) {
     `</div></div></div>`;
 
   if (!res) {
-    return inputSection + helpText("支持粘贴文本、⌘V 粘贴剪贴板图片或拖入图片文件；识别后可核对修改再入库。");
+    return inputSection;
   }
 
   const pipelineBar = `<div class="aiPipeline">${res.steps
@@ -538,7 +535,7 @@ function sheetData(d) {
     case "unavailable":
       return [
         "无法打开原记录",
-        helpText("原记录已删除或不在当前跟踪中。不会改选其他活动。") +
+        helpText("原记录已删除或已移出当前列表。") +
           (db.trash.includes(id) || db.trashBenefits.includes(id)
             ? action("trash", "查看回收站")
             : action("close", "返回")),
@@ -547,7 +544,6 @@ function sheetData(d) {
       return [
         "原活动 · 已隐藏",
         `<h3>${esc(x.name)}</h3><p>${esc(db.edits[id] || x.value)}</p><p>${x.rule}</p><blockquote>${x.quote}</blockquote>` +
-          helpText("只读查看不会重新加入发现。") +
           action("hidden", "管理已隐藏活动"),
       ];
     case "pending":
@@ -599,7 +595,6 @@ function sheetData(d) {
               tag(d.scope ? "已开启" : "关", d.scope ? "blue" : "muted"),
             ),
           ) +
-          helpText("同组满足任一项，不同组需同时满足。仅应用于本次浏览。") +
           `<div class="savebar">${button("resetFacets", "重置条件", "neutral")}${primary("close", "查看 " + discoverList(d, d.expanded).length + " 项")}</div>`,
       ];
     case "institutions":
@@ -677,7 +672,7 @@ function sheetData(d) {
       return form(
         "永久忽略此系列？",
         `<h3>${esc(x.series || x.name)}</h3>` +
-          helpText("永久忽略此系列后，该系列当前及后续同类活动不再进入发现；与单条「不感兴趣」及「停止跟踪」区分，可在「设置 → 隐藏与回收站」随时恢复。"),
+          helpText("此后不再在发现页展示该系列活动，可在设置中恢复。"),
         "ignoreSeriesYes",
         "永久忽略系列",
       );
@@ -700,7 +695,7 @@ function sheetData(d) {
       return form(
         "将权益移入回收站？",
         `<h3>${esc(ent.name)} · ${esc(ent.value)}</h3>` +
-          helpText("移入回收站后保留 30 天，可在回收站单条或批量恢复，不影响原活动和卡片资料。"),
+          helpText("保留 30 天，可在回收站恢复。"),
         "deleteBenefitYes",
         "移入回收站",
       );
@@ -708,7 +703,7 @@ function sheetData(d) {
       return [
         "按需总结",
         `<h3>${esc(x.name)}</h3><p>${x.rule}${x.limit}</p>` +
-          helpText("AI 辅助摘要，以官方原文为准。") +
+          helpText("AI 辅助摘要，以原文为准。") +
           button("evidence:" + id, "核对原文", "text"),
       ];
     case "merge":
@@ -716,8 +711,8 @@ function sheetData(d) {
         "来源管理",
         stack(
           line("diff", "link", "合并到另一活动", "先检查日期、规则和个人字段冲突") +
-            line("diff", "layers", "按来源拆分", "已拆分内容不应被自动合回"),
-        ) + helpText("写入前展示字段差异，未确定归属的个人事实需单独核对。"),
+            line("diff", "layers", "按来源拆分", "将选定来源拆分为独立活动"),
+        ),
       ];
     case "poster":
       if (scenario === "scan") return ["活动海报", helpText("海报正在加载…")];
@@ -725,7 +720,7 @@ function sheetData(d) {
         "海报 · 报名入口",
         `<div class="posterFrame"><div class="posterImage"><img src="${poster}" alt="加油礼活动海报，报名二维码在下方"><span></span></div></div>` +
           action("zoom", "放大 / 还原") +
-          helpText("标注区域为活动报名入口，并非个人核销码。"),
+          helpText("标注区域为报名入口。"),
       ];
     case "evidence":
       return [
@@ -736,7 +731,7 @@ function sheetData(d) {
       return [
         "打开官方入口",
         `<h3>${esc(x.name)}</h3>` +
-          helpText("打开后返回不会自动标记为已报名、已领取或已使用。") +
+          helpText("将在浏览器打开官方活动页面。") +
           primary("close", "返回活动"),
       ];
     case "fit":
@@ -747,22 +742,20 @@ function sheetData(d) {
             "override",
             ["自动判断 · " + fitNames[x.fit], "手动标为适用", "手动标为不适用"],
             db.fit[id] === undefined ? 0 : db.fit[id] === 0 ? 1 : 2,
-          ) +
-          helpText("改判只影响个人判断，不修改官方规则。"),
+          ),
       ];
     case "note":
       return form(
         "我的笔记",
-        `<textarea id="memo" aria-label="个人笔记" placeholder="补充自己的记录…">${esc(db.notes[id])}</textarea>` +
-          helpText("独立保留，不随活动重新分析改写。"),
+        `<textarea id="memo" aria-label="个人笔记" placeholder="补充自己的记录…">${esc(db.notes[id])}</textarea>`,
         "saveNote",
       );
     case "edit":
       return form(
         "修改收益",
         input("field", "收益与门槛", db.edits[id] || x.value) +
-          (db.locked[id] ? button("unlock", "解除锁定（允许后续重新分析更新）", "text") : "") +
-          helpText("保存后将锁定此字段；解除锁定不会回退已改文字，仅允许后续重新分析更新。"),
+          (db.locked[id] ? button("unlock", "解除锁定", "text") : "") +
+          helpText("修改后将锁定该字段。"),
         "saveEdit",
         "保存并锁定",
       );
@@ -795,7 +788,7 @@ function sheetData(d) {
     case "delete":
       return form(
         "移入回收站？",
-        helpText(esc(x.name) + " · 独立权益不随活动删除。可在 30 天内恢复。"),
+        helpText(esc(x.name) + " · 保留 30 天，可在回收站恢复。"),
         "deleteYes",
         "移入回收站",
       );
@@ -813,7 +806,7 @@ function sheetData(d) {
     case "stop":
       return form(
         "停止跟踪？",
-        helpText("不撤销已完成的报名，不删除历史或已到账的权益。未执行的个人提醒将被清理。"),
+        helpText("停止后续场次安排，保留已有记录。"),
         "stopYes",
         "停止跟踪",
       );
@@ -823,11 +816,7 @@ function sheetData(d) {
       return form(
         "已在官方渠道报名成功？",
         `<h3>${esc(x.name)} · ${x.period}</h3>` +
-          helpText(
-            id === "market"
-              ? "只记录这一场，不代你报名。下周仍需单独报名。"
-              : "只记录这一期，不代你报名，也不确认已达标。",
-          ),
+          helpText(id === "market" ? "仅确认 12/18 场，下周需单独报名。" : "确认记录本期报名状态。"),
         "joined",
         "确认已报名",
       );
@@ -835,7 +824,7 @@ function sheetData(d) {
       return form(
         "12 月期 · 记录进度",
         "<h3>月度出行达标礼</h3>" +
-          helpText("累计目标 5 笔，每笔满 ¥500。记录个人统计，不自动确认达标。") +
+          helpText("目标 5 笔，每笔满 ¥500。") +
           `<div class="stepper">${tool("minus", "less", "减少")}<b id="qty">${d.qty} 笔</b>${tool("plus", "moreQty", "增加")}</div><label class="input">截至日期<select id="cut"><option value="18">12 月 18 日</option><option value="17">12 月 17 日</option></select></label>`,
         "saveProgress",
         "记录进度",
@@ -843,35 +832,35 @@ function sheetData(d) {
     case "paid":
       return form(
         "11 月期 · 确认到账？",
-        helpText("仅确认上期 2 次接送机资格已到账，不改变本月进度。"),
+        helpText("确认 11 月 2 次接送机资格已到账。"),
         "paidYes",
         "确认到账",
       );
     case "transferClaim":
       return form(
         "已领取接送机资格？",
-        helpText("仅记录领取，不代表服务已到账。"),
+        helpText("记录已领取接送机资格。"),
         "transferClaimYes",
         "确认领取",
       );
     case "transferGrant":
       return form(
         "接送机服务已到账？",
-        helpText("确认 11 月奖励的两次共享服务已实际发放。"),
+        helpText("确认 2 次共享接送机服务已到账。"),
         "transferGrantYes",
         "确认到账",
       );
     case "claim":
       return form(
         "已领取冬日咖啡礼？",
-        helpText("这里只记录领取。实际到账前不会生成可用券。"),
+        helpText("记录已领取冬日咖啡礼。"),
         "claimYes",
         "我已领取",
       );
     case "grant":
       return form(
         "确认咖啡券已到账？",
-        helpText("券面额 ¥25，尾号 6201，可使用至 2027/01/15。原领取期限单独保留。"),
+        helpText("确认 ¥25 咖啡券（尾号 6201，有效至 2027/01/15）已到账。"),
         "grantYes",
         "确认到账",
       );
@@ -879,7 +868,7 @@ function sheetData(d) {
       return form(
         "确认标记已用？",
         `<h3>${esc(ent.name)} · ${esc(ent.value)}</h3>` +
-          helpText(`仅标记尾号 ${esc(ent.code.slice(-4))} 的这张券，不影响同批其他券。`),
+          helpText("尾号 " + esc(ent.code.slice(-4))),
         "used:" + id,
         "确认已用",
       );
@@ -910,9 +899,7 @@ function sheetData(d) {
       const sub = airKey && airAllAccounts()[airKey] ? `<h3>${esc(airAllAccounts()[airKey].name)}</h3>` : "";
       return form(
         "手动校准",
-        sub +
-          input("balance", label, currentVal, "请输入当前余额", "number") +
-          helpText("修正当前余额，不再扣减一次。手动记录不代表官方刷新。"),
+        sub + input("balance", label, currentVal, "请输入当前余额", "number"),
         "calibrated",
         "保存余额",
       );
@@ -920,21 +907,19 @@ function sheetData(d) {
     case "air":
       return [
         "航司账户",
-        helpText("通过本机连接刷新账户余额与批次；无新数据时保留上次记录。"),
+        helpText("刷新当前账户的官方余额与有效期。"),
       ];
     case "ledger":
       return [
         "共享额度流水",
         `<h3>剩余 ${number(db.pool)} 点</h3>` +
-          db.ledger.map((x) => `<p class="logline">${x}</p>`).join("") +
-          helpText("两张卡共用一份流水，不自动重置或结转。"),
+          db.ledger.map((x) => `<p class="logline">${x}</p>`).join(""),
       ];
     case "card":
       if (!card) return ["资料不可用", helpText("这项资料尚未录入。") + action("add", "手动新建")];
       return form(
         "资料 · " + issuers[card[0]],
         `<h3>${esc(card[1])}</h3>${kv("类型", card[3])}${input("tail", card[3].includes("账户") ? "会员号 / 账号尾号（选填，支持字母数字）" : "尾号（可选，4 位数字）", card[2])}${input("region", "地区", card[4] === "未填写" ? "" : card[4], "留空则记为「未填写」")}${id === "air" ? button("card:cx", "关联会籍 · 亚洲万里通 ›", "text") : ""}${id === "cx" ? button("card:air", "关联卡片 · 航空联名卡 ›", "text") : ""}` +
-          helpText("编辑资料只重算资格，不复制或清空权益。") +
           button("impact:" + id, "查看换卡或停用影响", "text"),
         "cardSave",
       );
@@ -942,7 +927,7 @@ function sheetData(d) {
       return [
         "变更前核对",
         `<h3>${esc(cardName(id))}</h3>` +
-          helpText("换卡保留关联和流水。停用时，随卡特权需重新核实，不删除独立凭证、会籍、待发奖励和历史。") +
+          helpText("换卡保留关联与流水；停用仅影响随卡特权，保留已有凭证与历史。") +
           kv(
             "关联记录",
             benefits()
@@ -1001,8 +986,7 @@ function sheetData(d) {
           (payload
             ? `<pre class="exportPreview">${esc(payload)}</pre>` +
               primary("copyExport:errors", icon("copy", 15) + " 复制 JSONL")
-            : blank("暂无已标记错例", "在「已消费信息」中为短信或微信消息标记错例后即可导出。")) +
-          helpText("本地离线 JSONL 导出预览，不上传任何云端服务，可用于 Prompt 与门控回归调优。"),
+            : blank("暂无已标记错例", "在「已消费信息」中为短信或微信消息标记错例后即可导出。")),
       ];
     }
     case "exportData": {
@@ -1016,8 +1000,7 @@ function sheetData(d) {
             `活动 ${db.order.filter((k) => !hidden(k) && !offers[k]?.expired && !seriesIgnored(k)).length} · 跟踪 ${trackList({ org: "", filter: [], query: "" }).length} · 权益 ${benefits().length} · 卡片 ${Object.keys(db.cards).length}`,
           ) +
           `<pre class="exportPreview">${esc(payload)}</pre>` +
-          primary("copyExport:data", icon("copy", 15) + (fmt ? " 复制 JSON" : " 复制 Markdown")) +
-          helpText("F5 本地可读导出 · 非整库备份或迁移工具，不连接云端。"),
+          primary("copyExport:data", icon("copy", 15) + (fmt ? " 复制 JSON" : " 复制 Markdown")),
       ];
     }
     case "importOffer": {
@@ -1037,8 +1020,7 @@ function sheetData(d) {
         "核对导入",
         `<h3>周末观影礼</h3><p>${offers.cinema.value}</p>` +
           kv("来源", "活动海报") +
-          kv("结果", resultText) +
-          helpText("原始海报将保留。未确认前不写入。"),
+          kv("结果", resultText),
         actionKey,
         actionLabel,
       );
@@ -1048,15 +1030,14 @@ function sheetData(d) {
         "核对卡片",
         (db.cards.classic
           ? stack(line("card:classic", "cards", esc(cardName("classic")), "已有记录 · 不重复新增"))
-          : kv("新增卡片", "经典白金卡 · 6031")) + helpText("确认机构、卡种与主副卡信息；不能仅凭尾号合并。"),
+          : kv("新增卡片", "经典白金卡 · 6031")) + helpText("请核对机构、卡种与主副卡信息。"),
         db.cards.classic ? "close" : "importClassic",
         db.cards.classic ? "完成核对" : "确认录入",
       );
     case "reprocess":
       return form(
         "重新分析",
-        helpText("按活动或日期范围重算。先核对变化，保留手动锁定内容。") +
-          input("startDate", "开始日期", "2026-12-12", "", "date") +
+        input("startDate", "开始日期", "2026-12-12", "", "date") +
           input("endDate", "结束日期", "2026-12-18", "", "date") +
           (x ? button("diffOne", "仅分析当前活动", "text") : ""),
         "diff",
@@ -1069,7 +1050,6 @@ function sheetData(d) {
         kv("截止日期", "12/18 → 12/31") +
           kv("个人笔记", "已锁定 · 不覆盖") +
           kv("重复证据", "合并来源，不新增活动") +
-          helpText("写入前确认字段变化，已锁定字段不会被覆盖。") +
           action("close", "结束预览"),
       ];
     case "setup":
@@ -1078,16 +1058,16 @@ function sheetData(d) {
         stack(
           line("setupNext", "plus", "配置本机数据源并扫描", "信息、wx-db 与本机 oMLX 模型") +
             line("finishSetup", "layers", "先进入工作区", "稍后再配置来源和通知"),
-        ) + helpText("所有资料与识别均保存在本机 Mac，不依赖云同步。"),
+        ),
       ];
     case "setupNext":
       return [
         "选择来源",
         stack(
           line("sources", "note", "信息 · 需要完全磁盘访问权限") +
-            line("sources", "layers", "本机 oMLX", "实时分析只在本机运行"),
+            line("sources", "layers", "本机 oMLX", "本机常驻识别"),
         ) +
-          helpText("初次全扫可选快速远端 API，启用前需明确授权并仅发送选定材料。") +
+          helpText("可选配置外部快速 API 加速首次全量扫描。") +
           primary("startScan", "开始扫描"),
       ];
     default:

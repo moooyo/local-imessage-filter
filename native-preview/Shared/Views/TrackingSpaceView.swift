@@ -701,7 +701,7 @@ public struct TrackingReminderSheet: View {
 
             // Official reminder rule selector
             QuietCard {
-                Text("官方规则提醒（与个人定时独立叠加）")
+                Text("官方规则提醒")
                     .font(.subheadline.weight(.semibold))
                 HStack(spacing: 8) {
                     levelButton("关", level: .off, current: currentLevel)
@@ -712,8 +712,8 @@ public struct TrackingReminderSheet: View {
                 }
                 Text(
                     isTimedDrop
-                        ? "截止前 1 天 / 1 小时提醒，开抢前 10 分钟提醒；「必抢」在免打扰时段按时提醒。"
-                        : "截止前 1 天 / 1 小时提醒（纯日期按白天固定时间提醒）。关闭官方提醒不会清除个人定时。"
+                        ? "截止前 1 天、1 小时提醒，开抢前 10 分钟提醒；「必抢」在免打扰时段按时提醒。"
+                        : "截止前 1 天、1 小时提醒（纯日期按白天提醒）。"
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -722,7 +722,7 @@ public struct TrackingReminderSheet: View {
             // Independent additive personal reminders
             QuietCard {
                 HStack {
-                    Label("个人定时提醒（独立叠加）", systemImage: "alarm")
+                    Label("个人定时提醒", systemImage: "alarm")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Button(showAddPersonalForm ? "收起" : "添加个人提醒") {

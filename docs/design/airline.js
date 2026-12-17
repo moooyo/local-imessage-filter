@@ -202,25 +202,17 @@ function airGroupRows(rows, filter = 0) {
 const airEventKind = (ev) => (ev.kind === "redeemable" ? "redeem" : "qualification");
 
 function airEventNote(datesMap) {
-  const kinds = new Set();
-  for (const list of datesMap.values()) for (const ev of list) kinds.add(ev.kind);
-  if (!kinds.size) return "";
-  const r = kinds.has("redeemable"),
-    qb = kinds.has("qualifying-batch"),
-    qc = kinds.has("qualifying-cycle");
-  if (r && !qb && !qc) return "仅列已知兑换批次，不代表全部余额到期。";
-  if (!r && !qb && qc) return "考核截止不代表全部清零，也不是会员等级失效日。";
-  if (!r && qb && !qc) return "仅列已知定级批次。定级变化不扣兑换里程。";
-  if (qc) return `${r ? "仅列已知批次。" : ""}考核截止不代表清零，定级变化不扣兑换里程。`;
-  return "仅列已知批次。定级变化不扣兑换里程。";
+  for (const list of datesMap.values()) {
+    if (list.some((ev) => ev.kind === "qualifying-cycle")) return "考核截止不等同于会员等级失效";
+  }
+  return "";
 }
 
 function airMissingMessage(acc, filter = 0) {
-  if (acc.uninitialized) return "尚未刷新该账户的官方余额与有效期，不猜测到期或考核日期。";
+  if (acc.uninitialized) return "尚未刷新官方余额与有效期。";
   const parts = [];
   if (acc.manual && filter <= 1) parts.push("余额已手动校准，兑换里程批次待核实。");
-  if (acc.mode === "partial" && filter !== 1)
-    parts.push("仅有定级累计值，航司未提供有效期，不猜测考核归零日。");
+  if (acc.mode === "partial" && filter !== 1) parts.push("航司未提供定级有效期。");
   return parts.join(" ");
 }
 

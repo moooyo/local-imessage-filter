@@ -270,7 +270,7 @@ public struct SettingsSplitView: View {
             Text(
                 store.consumedChannel == .sms
                     ? "来源：macOS 信息（SMS / iMessage）· 本地只读采集"
-                    : "来源：wx-db API（已选微信群聊 / 公众号）· 与短信严格分栏"
+                    : "来源：wx-db API（已选微信群聊 / 公众号）"
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -515,7 +515,7 @@ public struct SettingsSplitView: View {
                 LabeledContent("信息（SMS / iMessage）") {
                     SemanticTag("全量覆盖 · 已授权", tone: .positive)
                 }
-                Text("通过 macOS 本地只读访问信息数据库，支持彩信海报附件 .icloud 延迟重试（最多 2 次）。")
+                Text("读取本地信息记录，支持海报附件延迟重试")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -524,7 +524,7 @@ public struct SettingsSplitView: View {
                 LabeledContent("wx-db（微信数据源）") {
                     SemanticTag("API 拉取 · 已接入", tone: .accent)
                 }
-                Text("通过 wx-db 本地 API 按群聊 / 公众号白名单拉取，不直接接触微信进程或数据库。")
+                Text("通过 wx-db 拉取已选群聊与公众号")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -533,11 +533,8 @@ public struct SettingsSplitView: View {
                 LabeledContent("oMLX 本机混合推理") {
                     SemanticTag("常驻本地 · 就绪", tone: .positive)
                 }
-                Text("常驻模型：d3-flash-oQ4e（Decision API，5.31 GB，Apache-2.0）+ Qwen3.5-4B-8bit（Vision / Discover，4.93 GB）。")
+                Text("d3-flash-oQ4e + Qwen3.5-4B-8bit · 本机常驻")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("外部 OpenAI 兼容快速 API 仅可选用于一次性初次全量历史回扫，日常实时识别完全在本机运行。")
-                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
@@ -576,11 +573,14 @@ public struct SettingsSplitView: View {
             }
 
             QuietCard {
-                Text("规则摘要")
+                Text("默认提醒")
                     .font(.subheadline.weight(.semibold))
-                Text("• 卡包权益到期与已核验航司事件：提前 7 天与 1 天自动提醒（航司同日定级里程与航段合并提醒，可兑换里程到期独立安排）。\n• 跟踪活动默认关闭提醒；开启后截止前 1 天 / 1 小时提醒，定时抢购开抢前 10 分钟提醒，仅定时抢购支持「必抢」穿透免打扰。\n• 个人定时提醒与官方规则独立叠加，纯日期不安排小时提醒。")
+                LabeledContent("卡包与航司到期", value: "提前 7 天、1 天")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                LabeledContent("跟踪截止", value: "提前 1 天、1 小时")
+                    .font(.caption)
+                LabeledContent("定时开抢", value: "提前 10 分钟")
+                    .font(.caption)
             }
         }
     }
@@ -603,14 +603,14 @@ public struct SettingsSplitView: View {
                 )
                 .font(.subheadline)
 
-                Text("已录入 \(store.holdings.count) 张卡片与账户；无权益卡片同样参与资格判断。")
+                Text("已录入 \(store.holdings.count) 张卡片与账户")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             QuietCard {
                 HStack {
-                    Text("导出个人资料库（只读可读导出，非整库备份）")
+                    Text("导出个人资料库")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Picker("格式", selection: $exportFormat) {
