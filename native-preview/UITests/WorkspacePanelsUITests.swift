@@ -61,15 +61,18 @@ final class WorkspacePanelsUITests: XCTestCase {
         XCTAssertFalse(review.exists)
     }
 
-    func testEnrollmentQRPopoverShowsOnlyCodeAndDismisses() {
+    func testEnrollmentQRStaysClosedOnHoverAndShowsOnlyCodeOnClick() {
         let app = launchPreview()
         defer { app.terminate() }
         let trigger = app.buttons["entry.qr"]
+        let code = app.images["entry.qr.image"]
         XCTAssertTrue(trigger.waitForExistence(timeout: timeout))
         let anchor = trigger.frame
+
+        trigger.hover()
+        XCTAssertFalse(code.waitForExistence(timeout: 1), "Hover must not open the QR popover")
         trigger.click()
 
-        let code = app.images["entry.qr.image"]
         XCTAssertTrue(code.waitForExistence(timeout: timeout))
         let popover = app.popovers.containing(.image, identifier: "entry.qr.image").firstMatch
         XCTAssertTrue(popover.exists)

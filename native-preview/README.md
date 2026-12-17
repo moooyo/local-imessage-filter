@@ -44,7 +44,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 
 ## Native interaction tests
 
-The `DealRadarMacPreviewUITests` scheme drives the real preview window through XCUITest. It launches only the synthetic preview app, and each test starts with fresh in-memory data. The suite checks workspace shortcuts, in-place search and focus, the creation popover and AI sheet, Settings, Pending receipt navigation, and the QR-only enrollment popover. These are behavior tests, not screenshot comparisons.
+The `DealRadarMacPreviewUITests` scheme drives the real preview window through XCUITest. It launches only the synthetic preview app, and each test starts with fresh in-memory data. The suite checks workspace shortcuts, in-place search and focus, the creation popover and AI sheet, Settings, Pending receipt navigation, and pointer hover. It verifies that a Discovery row highlights on pointer entry and returns to its resting color on exit by sampling a small region of the row in memory. It also checks that the enrollment QR popover stays closed on hover, opens only on click, and contains only the code.
 
 Run from the repository root in an unlocked, active macOS desktop session. Quit any manually opened copy of the preview first. Xcode may ask to enable Developer Mode UI Automation; do not run the suite against the production app. Parallel execution is disabled to keep tests from competing for keyboard focus.
 
