@@ -34,7 +34,9 @@ final class WorkspacePanelsUITests: XCTestCase {
 
         app.typeKey(",", modifierFlags: .command)
         XCTAssertTrue(app.staticTexts["Mac 运行与状态"].waitForExistence(timeout: timeout))
-        app.buttons["settings.tab.notifications"].click()
+        let notifications = app.descendants(matching: .any)["settings.tab.notifications"]
+        XCTAssertTrue(notifications.waitForExistence(timeout: timeout))
+        notifications.click()
         XCTAssertTrue(app.staticTexts["默认提醒"].waitForExistence(timeout: timeout))
         closeSettings.click()
         XCTAssertTrue(closeSettings.waitForNonExistence(timeout: timeout))

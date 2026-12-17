@@ -54,7 +54,6 @@ public struct MacRootView: View {
     @State private var editOfferId: IdentifiableID?
     @State private var selectedWalletExpiryRowId: String?
     @State private var warningBannerDismissed = false
-    @FocusState private var isSearchFocused: Bool
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -83,17 +82,9 @@ public struct MacRootView: View {
         }
         .navigationTitle("")
         .toolbar { workspaceToolbar }
-        .onChange(of: ui.focusSearchTrigger) { _, _ in
-            isSearchFocused = true
-        }
         .onKeyPress(.escape) {
             if store.isGlobalSearch {
                 store.isGlobalSearch = false
-                isSearchFocused = false
-                return .handled
-            }
-            if isSearchFocused && !store.searchQuery.isEmpty {
-                store.searchQuery = ""
                 return .handled
             }
             if store.canNavigateBack {
@@ -215,15 +206,15 @@ public struct MacRootView: View {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .automatic) {
-            workspaceToolbarControls(focus: $isSearchFocused, pendingIsPresented: $showPendingPopover)
+            workspaceToolbarControls(pendingIsPresented: $showPendingPopover)
                 .padding(.trailing, 14)
         }
         .sharedBackgroundVisibility(.hidden)
     }
 
-    func workspaceToolbarControls(focus: FocusState<Bool>.Binding, pendingIsPresented: Binding<Bool>) -> some View {
+    func workspaceToolbarControls(pendingIsPresented: Binding<Bool>) -> some View {
         HStack(spacing: 12) {
-            inlineSearchToolbarControl(focus: focus)
+            inlineSearchToolbarControl
             toolbarActions(pendingIsPresented: pendingIsPresented)
         }
     }
@@ -510,69 +501,33 @@ public struct MacRootView: View {
         showAirlinePopover = true
     }
 
-    // MARK: - Inline Search Capsule + In-Place Global Pill
+    // MARK: - Native Search Field with In-Place Global Scope
 
-    func inlineSearchToolbarControl(focus: FocusState<Bool>.Binding) -> some View {
+    var inlineSearchToolbarControl: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(store.isGlobalSearch ? DRColor.accent : DRColor.dim)
-
-            TextField(
-                store.isGlobalSearch ? "全局搜索 发现 / 跟踪 / 卡包…" : "筛选\(store.currentNavigationTitle())…",
-                text: $store.searchQuery
+            WorkspaceSearchField(
+                text: $store.searchQuery,
+                prompt: store.isGlobalSearch ? "搜索全部空间…" : "筛选\(store.currentNavigationTitle())…",
+                focusRequest: ui.focusSearchTrigger,
+                isGlobalSearch: store.isGlobalSearch,
+                onExitGlobalSearch: { store.isGlobalSearch = false }
             )
-            .textFieldStyle(.plain)
-            .font(.system(size: 13))
-            .focused(focus)
-            .accessibilityIdentifier("workspace.search.field")
-            .frame(maxWidth: .infinity)
-
-            if !store.searchQuery.isEmpty {
-                Button {
-                    store.searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DRColor.dim)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("清空搜索")
-            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: 184)
 
             Button {
                 store.toggleGlobalSearch()
-                if store.isGlobalSearch {
-                    focus.wrappedValue = true
-                }
+                if store.isGlobalSearch { ui.focusSearchTrigger += 1 }
             } label: {
                 Text("全局")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(store.isGlobalSearch ? .white : DRColor.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(store.isGlobalSearch ? DRColor.solid : DRColor.tint, in: Capsule())
+                    .foregroundStyle(store.isGlobalSearch ? DRColor.accent : DRColor.ink)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
+            .controlSize(.small)
+            .accessibilityAddTraits(store.isGlobalSearch ? .isSelected : [])
             .help("原位切换全局搜索 (⌘K / Esc 退出)")
         }
-        .padding(.leading, 11)
-        .padding(.trailing, 5)
-        .frame(width: 236, height: 36)
-        .background {
-            Capsule().fill(store.isGlobalSearch || focus.wrappedValue ? DRColor.paper : DRColor.hover)
-                .overlay {
-                    if store.isGlobalSearch { Capsule().fill(DRColor.tint.opacity(0.58)) }
-                }
-        }
-        .overlay(
-            Capsule()
-                .strokeBorder(
-                    store.isGlobalSearch || focus.wrappedValue ? DRColor.accent : DRColor.line,
-                    lineWidth: 1
-                )
-        )
-        .shadow(color: store.isGlobalSearch ? DRColor.accent.opacity(0.16) : .clear, radius: 4)
+        .frame(height: 36)
     }
 
     // MARK: - Unified `+` New Popover
