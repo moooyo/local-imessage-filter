@@ -2273,15 +2273,26 @@ blockquote {
 }
 .sheet.qrPopSheet,
 .mac .popover .sheet.qrPopSheet {
-  width: 264px;
+  width: auto;
   max-width: calc(100% - 24px);
   border-radius: 18px;
   padding: 0;
   background: var(--glass);
   backdrop-filter: blur(26px);
 }
+.sheet.qrPopSheet:has(> .qrPopOnly),
+.mac .popover .sheet.qrPopSheet:has(> .qrPopOnly) {
+  background: #ffffff;
+  backdrop-filter: none;
+}
+.qrPopOnly {
+  padding: 14px;
+  display: grid;
+  place-items: center;
+}
 .qrPopBody {
-  padding: 15px;
+  width: 214px;
+  padding: 14px;
   text-align: center;
 }
 .qrPopWhite {

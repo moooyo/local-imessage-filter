@@ -345,46 +345,16 @@ public struct EntrySplitActionControl: View {
     }
 
     private var webQRPopoverContent: some View {
-        VStack(spacing: 10) {
+        Group {
             if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 156) {
                 Image(decorative: cgImage, scale: 1.0)
                     .interpolation(.none)
                     .resizable()
                     .frame(width: 144, height: 144)
-                    .padding(10)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            Text(entry.value)
-                .font(.system(.caption2, design: .monospaced))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-            HStack(spacing: 8) {
-                Button("复制链接") {
-                    copyPrimary()
-                    showQRPopover = false
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                if let url = URL(string: entry.value) {
-                    Button("浏览器打开") {
-                        #if canImport(AppKit)
-                        NSWorkspace.shared.open(url)
-                        #endif
-                        showQRPopover = false
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
             }
         }
         .padding(14)
-        .frame(width: 248)
+        .background(Color.white)
     }
 
     private var posterSunPopoverContent: some View {
