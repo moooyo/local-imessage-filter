@@ -27,12 +27,33 @@ public struct PendingPanelView: View {
         onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
+        self.init(
+            store: store,
+            initialReceiptID: nil,
+            onSelectOffer: onSelectOffer,
+            onSelectTrackedOffer: onSelectTrackedOffer,
+            onSelectEntitlement: onSelectEntitlement,
+            onSelectAirlineValidity: onSelectAirlineValidity,
+            onClose: onClose
+        )
+    }
+
+    init(
+        store: WorkspaceStore,
+        initialReceiptID: String?,
+        onSelectOffer: @escaping (String) -> Void,
+        onSelectTrackedOffer: ((String, String?) -> Void)? = nil,
+        onSelectEntitlement: @escaping (String) -> Void,
+        onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
+    ) {
         self.store = store
         self.onSelectOffer = onSelectOffer
         self.onSelectTrackedOffer = onSelectTrackedOffer
         self.onSelectEntitlement = onSelectEntitlement
         self.onSelectAirlineValidity = onSelectAirlineValidity
         self.onClose = onClose
+        _activeReceiptId = State(initialValue: initialReceiptID)
     }
 
     public var body: some View {
