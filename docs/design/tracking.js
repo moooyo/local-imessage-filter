@@ -423,7 +423,7 @@ function trackDetail(d, id) {
           body = `<p>资格待核对 · 请先确认条件再报名 12/18 场。</p><div class="inlineactions">${action("evidence:market", "核对条件")}${action("fit:market", "调整资格")}${button("skip:now", "跳过 12/18 场", "text")}</div>`;
         } else {
           state = tag(j ? "尚未开放" : "报名中", "warm");
-          body = `<p>10:00 开抢 · 12:00 报名截止</p><div class="inlineactions">${j ? "" : actButton("open:" + id, "打开报名页", true) + action("confirm:" + id, "我已报名 12/18 场")}${button("skip:" + k, `跳过 ${dayText} 场`, "text")}</div>`;
+          body = `<p>10:00 开抢 · 12:00 报名截止</p><div class="inlineactions">${j ? "" : entryActionControl(id, "打开报名页", true) + action("confirm:" + id, "我已报名 12/18 场")}${button("skip:" + k, `跳过 ${dayText} 场`, "text")}</div>`;
         }
         return periodBlock(d, k, `${dayText} 周五场`, state, body);
       })
@@ -463,7 +463,7 @@ function trackDetail(d, id) {
     const stateTag = [tag("待领取", "warm"), tag("待发放", "blue"), tag("已到账", "positive")][db.claim];
     const body =
       db.claim === 0
-        ? `<p>仅有资格，尚未领取 · 领取期限 12/19 18:00。</p><div class="inlineactions">${actButton("open:coffee", "打开领取页", true)}${action("claim", "我已领取")}${action("direct:2:claim", "查看卡包记录")}</div>`
+        ? `<p>仅有资格，尚未领取 · 领取期限 12/19 18:00。</p><div class="inlineactions">${entryActionControl("coffee", "打开领取页", true)}${action("claim", "我已领取")}${action("direct:2:claim", "查看卡包记录")}</div>`
         : db.claim === 1
           ? `<p>已领取，尚未确认到账 · 发放日期未公布（原领取期限 12/19 18:00）。</p><div class="inlineactions">${actButton("grant", "确认已到账")}${action("direct:2:claim", "查看卡包记录")}</div>`
           : `<p>已确认到账 · 冬日咖啡券 ¥25，尾号 6201，01/15 使用截止（原领取期限 12/19 18:00）。</p><div class="inlineactions">${actButton("direct:2:claim", "查看权益")}</div>`;
@@ -486,13 +486,13 @@ function trackDetail(d, id) {
       body = `<div class="callout">资格待核对 · ${db.fit[id] === undefined ? x.match : "待确认"}<br>${x.why}</div><p>${x.rule}</p><p>${x.when}</p><div class="inlineactions">${action("evidence:" + id, "核对条件")}${action("fit:" + id, "调整资格")}${x.manual ? button("skip:" + id, `跳过${x.period}`, "text") : ""}</div>`;
     } else if (joined) {
       state = tag("已报名", "positive");
-      body = `<p>${x.rule}</p><p>已完成本期报名，尚未确认达标 · ${x.term}</p><div class="inlineactions">${action("open:" + id, "查看活动页")}</div>`;
+      body = `<p>${x.rule}</p><p>已完成本期报名，尚未确认达标 · ${x.term}</p><div class="inlineactions">${entryActionControl(id, "查看活动页", false)}</div>`;
     } else if (x.manual) {
       state = tag("待报名", "warm");
-      body = `<p>${x.rule}</p><p>${x.when}</p><div class="inlineactions">${actButton("open:" + id, x.entry, true)}${action("confirm:" + id, "我已报名")}${button("skip:" + id, `跳过${x.period}`, "text")}</div>`;
+      body = `<p>${x.rule}</p><p>${x.when}</p><div class="inlineactions">${entryActionControl(id, x.entry, true)}${action("confirm:" + id, "我已报名")}${button("skip:" + id, `跳过${x.period}`, "text")}</div>`;
     } else {
       state = tag("进行中", "blue");
-      body = `<p>${x.rule}</p><p>${x.when}</p><div class="inlineactions">${action("open:" + id, x.entry)}</div>`;
+      body = `<p>${x.rule}</p><p>${x.when}</p><div class="inlineactions">${entryActionControl(id, x.entry, false)}</div>`;
     }
     content = periodBlock(d, "current", x.period, state, body);
   }

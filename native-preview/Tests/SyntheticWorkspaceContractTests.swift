@@ -975,6 +975,24 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertFalse(cmbHits.tracking.isEmpty)
         XCTAssertFalse(cmbHits.entitlements.isEmpty)
         XCTAssertFalse(cmbHits.holdings.isEmpty)
+
+        // Entry presentation classification (A+2B): 4 real entry modes without fabricating invalid QR codes.
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "打开报名页", kind: .url, value: "https://example.invalid/enroll", purpose: .enrollment)),
+            .webURL
+        )
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "复制小程序码", kind: .url, value: "#小程序://掌上生活/周三美食/8xK9", purpose: .enrollment)),
+            .miniProgramJumpCode
+        )
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "扫码报名", kind: .url, value: "poster-crop", purpose: .enrollment, fromPoster: true)),
+            .posterSunCode
+        )
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "复制口令", kind: .passphrase, value: "周五餐饮", purpose: .enrollment)),
+            .appPassphrase
+        )
     }
 
     func testPendingFourthSectionActiveProgressDoesNotInflateBadgeCount() {

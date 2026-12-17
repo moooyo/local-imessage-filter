@@ -377,7 +377,7 @@ function offerDetail(d, id) {
     ) +
     disclosure(
       "参与入口和材料",
-      `<p>官方入口 · ${x.entry}</p>${button("open:" + id, "打开原链接 " + icon("external", 14), "text")}<p>${id !== "fuel" ? (x.customPoster ? "已附本机识别图片。" : "本条为文字来源。") : scenario === "scan" ? "海报正在加载…" : "活动海报已缓存。"}</p>`,
+      entryMaterialsHtml(id, x),
       "materials",
     );
   const handledClaim = id === "coffee" && db.claim > 0;
@@ -400,7 +400,7 @@ function offerDetail(d, id) {
         ? actButton("fit:" + id, "查看判断")
         : fit === 1
           ? actButton("evidence:" + id, "核对条件")
-          : actButton("open:" + id, joined ? "查看活动页" : x.entry, true);
+          : entryActionControl(id, joined ? "查看活动页" : x.entry, true);
   const other = canConfirm
     ? action("confirm:" + id, "我已报名")
     : st
@@ -425,6 +425,36 @@ function offerDetail(d, id) {
 }
 function actButton(a, t, ext = false) {
   return action(a, t + (ext ? " " + icon("external", 15) : ""), "primary");
+}
+function entryActionControl(id, labelOverride = "", primary = true) {
+  const info = entryInfo(id);
+  const cls = primary ? "primary" : "secondary";
+  if (info.kind === "url") {
+    const label = labelOverride || info.label || "打开报名页";
+    return `<div class="splitEntry ${cls}">${button("copyEntry:" + id, esc(label), "splitMain")}${button("entryQr:" + id, icon("qr", 15), "splitQr", `aria-label="显示二维码"`)}</div>`;
+  }
+  if (info.kind === "posterSun") {
+    return action("entryQr:" + id, icon("qr", 15) + " 扫码报名", cls);
+  }
+  if (info.kind === "wxaLink") {
+    return action("copyEntry:" + id, icon("copy", 14) + " 复制小程序码", cls);
+  }
+  const copyCaption = info.path ? "复制搜索词" : "复制口令";
+  return action("copyEntry:" + id, icon("copy", 14) + " " + copyCaption, cls);
+}
+function entryMaterialsHtml(id, x) {
+  const info = entryInfo(id);
+  const sourceLine = `<p>${id !== "fuel" ? (x.customPoster ? "已附本机识别图片。" : "本条为文字来源。") : scenario === "scan" ? "海报正在加载…" : "活动海报已缓存。"}</p>`;
+  if (info.kind === "url") {
+    return `<p>官方网页链接 · ${esc(x.entry)}</p><div class="entryLinkBox"><code>${esc(info.value)}</code></div><div class="inlineactions">${button("copyEntry:" + id, icon("copy", 14) + " 复制链接", "text")}${button("entryQr:" + id, icon("qr", 14) + " 显示二维码", "text")}${button("openBrowser:" + id, "浏览器打开 " + icon("external", 14), "text")}</div>${sourceLine}`;
+  }
+  if (info.kind === "wxaLink") {
+    return `<p>微信小程序跳转码 · 粘贴到微信即可打开</p><div class="entryLinkBox"><code>${esc(info.value)}</code></div><div class="inlineactions">${button("copyEntry:" + id, icon("copy", 14) + " 复制小程序码", "text")}</div>${sourceLine}`;
+  }
+  if (info.kind === "posterSun") {
+    return `<p>海报原图小程序码 · 微信扫码直达</p><div class="inlineactions">${button("entryQr:" + id, icon("qr", 14) + " 查看原图小程序码", "text")}${button("poster:" + id, "查看完整海报", "text")}</div>${sourceLine}`;
+  }
+  return `<p>App 参与路径 · ${esc(info.path || info.value)}</p><div class="entryLinkBox"><code>${esc(info.value)}</code></div><div class="inlineactions">${button("copyEntry:" + id, icon("copy", 14) + " " + (info.path ? "复制搜索词" : "复制口令"), "text")}</div>${sourceLine}`;
 }
 function benefitDetail(d, id) {
   const x = benefit(id);
@@ -461,7 +491,7 @@ function benefitDetail(d, id) {
       action("direct:1:coffee", "查看跟踪");
     actions = db.claim
       ? actButton("grant", "确认已到账")
-      : action("open:coffee", "打开领取页") + actButton("claim", "我已领取");
+      : entryActionControl("coffee", "打开领取页", false) + actButton("claim", "我已领取");
   } else if (x.code) {
     info =
       kv("有效期", x.when) +

@@ -727,12 +727,25 @@ function sheetData(d) {
         "原文与依据",
         `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}`,
       ];
+    case "entryQr": {
+      const info = entryInfo(id);
+      if (info.kind === "posterSun") {
+        return [
+          "扫码报名",
+          `<div class="qrPopBody"><div class="qrPopWhite">${sunCodeSvg}</div><div class="qrPopActions">${button("poster:" + id, "查看完整海报", "secondary")}</div></div>`,
+        ];
+      }
+      return [
+        x.entry || "扫码打开",
+        `<div class="qrPopBody"><div class="qrPopWhite"><img class="qrHoverImg" alt="${esc(x.entry)}二维码" src="${qr}"></div><div class="entryLinkBox"><code>${esc(info.value)}</code></div><div class="qrPopActions">${button("copyEntry:" + id, "复制链接", "primary")}${button("openBrowser:" + id, "浏览器打开", "secondary")}</div></div>`,
+      ];
+    }
     case "open": {
-      const url = entryUrl(id);
+      const info = entryInfo(id);
       return [
         x.entry || "打开官方入口",
-        `<div class="coupon"><h3>${esc(x.name)}</h3><img class="qr" alt="${esc(x.entry)}二维码" src="${qr}"><div class="entryLinkBox"><code>${esc(url)}</code></div></div>` +
-          `<div class="savebar">${button("close", "关闭", "neutral")}${primary("copyEntry:" + id, "复制链接")}</div>`,
+        `<div class="coupon"><h3>${esc(x.name)}</h3>${info.kind === "url" ? `<img class="qr" alt="${esc(x.entry)}二维码" src="${qr}">` : info.kind === "posterSun" ? `<div class="qrPopWhite" style="margin:14px auto 8px">${sunCodeSvg}</div>` : ""}<div class="entryLinkBox"><code>${esc(info.value)}</code></div></div>` +
+          `<div class="savebar">${button("close", "关闭", "neutral")}${info.kind === "posterSun" ? primary("poster:" + id, "查看完整海报") : primary("copyEntry:" + id, info.kind === "wxaLink" ? "复制小程序码" : "复制链接")}</div>`,
       ];
     }
     case "fit":
@@ -1159,11 +1172,14 @@ function showSheet(d) {
   prior?.remove();
   const [title, body] = sheetData(d);
   const isMenu = ["more", "add", "offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
+  const isQrPop = d.sheet === "entryQr";
   const namedMenu = ["offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
-  const pop = isMenu || ["pending", "menubar"].includes(d.sheet);
+  const pop = isMenu || isQrPop || ["pending", "menubar"].includes(d.sheet);
   const markup = isMenu
     ? `<div class="overlay popover"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet menuSheet ${d.sheet}"><div class="scroll menuBody">${namedMenu ? `<div class="menuTitle">${esc(title)}</div>` : ""}${body}</div></section></div>`
-    : `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${esc(title)}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`;
+    : isQrPop
+      ? `<div class="overlay popover"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet qrPopSheet ${d.sheet}">${body}</section></div>`
+      : `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${esc(title)}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`;
   root.insertAdjacentHTML("beforeend", markup);
   const overlay = $(".overlay", root);
   overlay.dataset.target = d.target;

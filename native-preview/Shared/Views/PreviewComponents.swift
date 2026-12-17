@@ -211,94 +211,230 @@ public struct QuietCard<Content: View>: View {
     }
 }
 
-/// Displays an official external entry button (e.g. "打开报名页") that previews a scannable QR code on Mac hover.
-public struct EntryQRHoverButton: View {
+/// Classifies an `OfferEntry` into one of 4 real-world Mac presentation modes so invalid QR codes are never fabricated.
+public enum EntryPresentationMode: Equatable, Sendable {
+    case webURL
+    case miniProgramJumpCode
+    case posterSunCode
+    case appPassphrase
+
+    public static func classify(_ entry: OfferEntry) -> EntryPresentationMode {
+        if entry.fromPoster {
+            return .posterSunCode
+        }
+        let trimmed = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("#小程序://") {
+            return .miniProgramJumpCode
+        }
+        switch entry.kind {
+        case .url:
+            return .webURL
+        case .passphrase:
+            return .appPassphrase
+        }
+    }
+}
+
+/// Type-aware entry control (Decision A + 2B):
+/// - Web URL: split `[ label | QR ]` pill; left copies immediately (with optional browser action), right opens click-anchored QR + full URL popover.
+/// - Poster sun-code: `[ 扫码报名 ]` opening click-anchored original poster sun-code popover + View Full Poster.
+/// - `#小程序://` jump code or App passphrase: single 1-click copy pill (never fabricates an invalid QR code).
+public struct EntrySplitActionControl: View {
     let entry: OfferEntry
     let titleOverride: String?
     let prominent: Bool
     let compact: Bool
-    let onTap: () -> Void
+    let onCopied: (String, URL?) -> Void
+    let onOpenPoster: (() -> Void)?
 
     @State private var showQRPopover = false
-    @State private var hoverLeaveTask: Task<Void, Never>?
 
     public init(
         entry: OfferEntry,
         titleOverride: String? = nil,
         prominent: Bool = false,
         compact: Bool = false,
-        onTap: @escaping () -> Void
+        onCopied: @escaping (String, URL?) -> Void,
+        onOpenPoster: (() -> Void)? = nil
     ) {
         self.entry = entry
         self.titleOverride = titleOverride
         self.prominent = prominent
         self.compact = compact
-        self.onTap = onTap
+        self.onCopied = onCopied
+        self.onOpenPoster = onOpenPoster
+    }
+
+    private var mode: EntryPresentationMode {
+        EntryPresentationMode.classify(entry)
     }
 
     public var body: some View {
-        Group {
-            if prominent {
-                Button(action: handleTap) {
-                    buttonLabel
+        switch mode {
+        case .webURL:
+            HStack(spacing: 0) {
+                Button(action: copyPrimary) {
+                    Text(titleOverride ?? entry.label)
+                        .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                        .padding(.leading, compact ? 10 : 14)
+                        .padding(.trailing, compact ? 8 : 11)
+                        .padding(.vertical, compact ? 5 : 7)
                 }
-                .buttonStyle(.borderedProminent)
-            } else {
-                Button(action: handleTap) {
-                    buttonLabel
+                .buttonStyle(.plain)
+
+                Rectangle()
+                    .fill(prominent ? Color.white.opacity(0.28) : Color.accentColor.opacity(0.22))
+                    .frame(width: 1)
+                    .padding(.vertical, 5)
+
+                Button {
+                    showQRPopover.toggle()
+                } label: {
+                    Image(systemName: "qrcode")
+                        .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                        .padding(.horizontal, compact ? 8 : 11)
+                        .padding(.vertical, compact ? 5 : 7)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .accessibilityLabel("显示二维码")
+                .popover(isPresented: $showQRPopover, arrowEdge: .top) {
+                    webQRPopoverContent
+                }
             }
+            .foregroundStyle(prominent ? Color.white : Color.accentColor)
+            .background(
+                prominent ? Color.accentColor : Color.accentColor.opacity(0.12),
+                in: Capsule()
+            )
+
+        case .posterSunCode:
+            Button {
+                showQRPopover.toggle()
+            } label: {
+                Label("扫码报名", systemImage: "qrcode")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(compact ? .small : .regular)
+            .popover(isPresented: $showQRPopover, arrowEdge: .top) {
+                posterSunPopoverContent
+            }
+
+        case .miniProgramJumpCode:
+            actionPill(title: "复制小程序码", systemImage: "doc.on.doc", action: copyPrimary)
+
+        case .appPassphrase:
+            actionPill(title: "复制口令", systemImage: "doc.on.doc", action: copyPrimary)
         }
-        .controlSize(compact ? .small : .regular)
-        .onHover { hovering in
-            hoverLeaveTask?.cancel()
-            if hovering {
-                showQRPopover = true
-            } else {
-                hoverLeaveTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(160))
-                    guard !Task.isCancelled else { return }
+    }
+
+    @ViewBuilder
+    private func actionPill(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        if prominent {
+            Button(action: action) {
+                Label(title, systemImage: systemImage)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(compact ? .small : .regular)
+        } else {
+            Button(action: action) {
+                Label(title, systemImage: systemImage)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(compact ? .small : .regular)
+        }
+    }
+
+    private var webQRPopoverContent: some View {
+        VStack(spacing: 10) {
+            if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 156) {
+                Image(decorative: cgImage, scale: 1.0)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 144, height: 144)
+                    .padding(10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Text(entry.value)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            HStack(spacing: 8) {
+                Button("复制链接") {
+                    copyPrimary()
                     showQRPopover = false
                 }
-            }
-        }
-        .popover(isPresented: $showQRPopover, arrowEdge: .top) {
-            Group {
-                if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 148) {
-                    Image(decorative: cgImage, scale: 1.0)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 140, height: 140)
-                }
-            }
-            .padding(14)
-            .background(Color.white)
-            .onHover { hovering in
-                hoverLeaveTask?.cancel()
-                if !hovering {
-                    hoverLeaveTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(160))
-                        guard !Task.isCancelled else { return }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                if let url = URL(string: entry.value) {
+                    Button("浏览器打开") {
+                        #if canImport(AppKit)
+                        NSWorkspace.shared.open(url)
+                        #endif
                         showQRPopover = false
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
         }
+        .padding(14)
+        .frame(width: 248)
     }
 
-    private var buttonLabel: some View {
-        Label(titleOverride ?? entry.label, systemImage: "arrow.up.right.square")
+    private var posterSunPopoverContent: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 144, height: 144)
+                Circle()
+                    .strokeBorder(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 4, dash: [6, 4]))
+                    .frame(width: 132, height: 132)
+                Circle()
+                    .strokeBorder(Color.primary.opacity(0.8), style: StrokeStyle(lineWidth: 4, dash: [10, 5, 3, 5]))
+                    .frame(width: 96, height: 96)
+                Image(systemName: "qrcode")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(.green)
+            }
+            .padding(10)
+            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if let onOpenPoster {
+                Button("查看完整海报") {
+                    showQRPopover = false
+                    onOpenPoster()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 210)
     }
 
-    private func handleTap() {
-        hoverLeaveTask?.cancel()
-        showQRPopover = false
-        onTap()
+    private func copyPrimary() {
+        copyTextToPasteboard(entry.value)
+        switch mode {
+        case .webURL:
+            onCopied("已复制链接", URL(string: entry.value))
+        case .miniProgramJumpCode:
+            onCopied("已复制小程序码 · 粘贴到微信即可打开", nil)
+        case .appPassphrase:
+            onCopied("已复制「\(entry.value)」· 打开对应 App 粘贴或搜索", nil)
+        case .posterSunCode:
+            showQRPopover = true
+        }
     }
 }
 
-/// Sheet shown when clicking an official entry button: scannable QR, full selectable link, and one-click Copy Link.
+/// Sheet shown when inspecting an entry directly: adapts cleanly to the 4 real entry modes without fabricating invalid QR codes.
 public struct EntryLinkSheet: View {
     let entry: OfferEntry
     let campaignTitle: String?
@@ -308,6 +444,10 @@ public struct EntryLinkSheet: View {
     public init(entry: OfferEntry, campaignTitle: String? = nil) {
         self.entry = entry
         self.campaignTitle = campaignTitle
+    }
+
+    private var mode: EntryPresentationMode {
+        EntryPresentationMode.classify(entry)
     }
 
     public var body: some View {
@@ -332,7 +472,8 @@ public struct EntryLinkSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 180) {
+            if mode == .webURL,
+               let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 180) {
                 Image(decorative: cgImage, scale: 1.0)
                     .interpolation(.none)
                     .resizable()

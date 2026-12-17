@@ -59,25 +59,43 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
   assert(find(".listing > .blank") && find(".detailEmpty") && !find(".detailEmpty svg"), "empty list leaves detail canvas quiet without duplicate icon");
   assert(matchesOrgKey("applepay", "otherpay") && matchesOrgKey("ecny", "otherpay") && !matchesOrgKey("alipay", "otherpay"), "otherpay aggregates secondary payment platforms");
   m("back");
-  // Hovering "打开报名页" previews the enrollment page QR code inside window bounds
+  // Entry A+2B: split button for web URL (click copies + browser toast; QR button opens anchored popover; zero hover misfires) + 4 entry types
   {
-    const openBtn = find('.actiondock [data-action="open:market"]');
-    assert(openBtn && openBtn.textContent.includes("打开报名页"), "market detail exposes 打开报名页");
-    openBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
-    const pop = find(".qrHover");
-    assert(pop && find(".qrHoverImg") && pop.textContent.trim() === "", "hovering 打开报名页 renders clean QR-only popover");
-    const pr = pop.getBoundingClientRect();
-    const rr = rootFor().getBoundingClientRect();
-    assert(pr.left >= rr.left && pr.right <= rr.right && pr.top >= rr.top && pr.bottom <= rr.bottom, "QR hover popover stays within Mac window bounds");
-    openBtn.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
-    hideQrHover();
-    assert(!find(".qrHover"), "QR hover popover dismisses cleanly");
-    // Clicking "打开报名页" shows full URL and working Copy Link button
-    m("open:market");
-    assert(text(".entryLinkBox").includes("https://") && target("copyEntry:market"), "open sheet shows full link and copy button");
+    const mainBtn = find('.actiondock [data-action="copyEntry:market"]');
+    const qrBtn = find('.actiondock [data-action="entryQr:market"]');
+    assert(mainBtn && mainBtn.textContent.includes("打开报名页") && qrBtn, "web URL entry renders split [打开报名页 | QR] button");
+    mainBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    assert(!find(".qrPopSheet") && !find(".qrHover"), "hovering main button never triggers accidental QR popup");
     m("copyEntry:market");
-    assert(text(".toast").includes("已复制链接"), "copyEntry copies link with toast confirmation");
-    m("close");
+    assert(text(".toast").includes("已复制链接") && target("openBrowser:market"), "2B click copies full URL with Browser action in toast");
+    m("entryQr:market");
+    const qrPop = find(".sheet.qrPopSheet");
+    assert(qrPop && find(".qrHoverImg") && text(".qrPopSheet .entryLinkBox").includes("https://"), "clicking QR half opens anchored popover with QR + full URL");
+    const pr = qrPop.getBoundingClientRect();
+    const rr = rootFor().getBoundingClientRect();
+    assert(pr.left >= rr.left && pr.right <= rr.right && pr.top >= rr.top && pr.bottom <= rr.bottom, "anchored QR popover stays within Mac window bounds");
+    key("Escape");
+    assert(!find(".sheet.qrPopSheet"), "Esc dismisses anchored QR popover");
+
+    // Mini Program jump code (#小程序://): no fake QR button, direct 1-click copy
+    m("select:dining");
+    assert(find('.actiondock [data-action="copyEntry:dining"]') && !find('.actiondock [data-action="entryQr:dining"]'), "wxaLink entry hides QR button and shows direct copy");
+    m("copyEntry:dining");
+    assert(text(".toast").includes("已复制小程序码"), "wxaLink copy explains pasting into WeChat");
+
+    // App search keyword / passphrase (metro): no fake QR button, direct 1-click copy
+    m("select:metro");
+    assert(find('.actiondock [data-action="copyEntry:metro"]') && !find('.actiondock [data-action="entryQr:metro"]'), "appCode entry hides QR button and shows copy keyword");
+    m("copyEntry:metro");
+    assert(text(".toast").includes("地铁出行礼"), "appCode copy shows copied keyword and target App");
+
+    // Poster sun-code (fuel): shows cropped sun-code + View Full Poster, never fabricates a plain QR
+    perform(mac, "entryQr:fuel");
+    assert(find(".sheet.qrPopSheet .sunCodeImg") && target("poster:fuel"), "poster sun-code popover shows original sun-code and full poster link");
+    key("Escape");
+    assert(!find(".sheet.qrPopSheet"), "Esc dismisses poster sun-code popover");
+
+    m("select:market");
   }
   // Health sheet does not inherit sidebar footer styles
   m("health");

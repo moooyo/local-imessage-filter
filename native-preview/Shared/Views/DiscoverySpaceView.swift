@@ -663,14 +663,29 @@ public struct OfferDetailView: View {
             if !detail.offer.entries.isEmpty {
                 Divider()
                 ForEach(detail.offer.entries, id: \.self) { entry in
-                    HStack {
-                        EntryQRHoverButton(entry: entry, prominent: false, compact: false) {
-                            entryPreviewAlert = entry
-                        }
-                        Spacer()
-                        Text("受控预览")
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            EntrySplitActionControl(
+                                entry: entry,
+                                prominent: false,
+                                compact: false,
+                                onCopied: { message, url in
+                                    store.showToast(message, openURL: url)
+                                },
+                                onOpenPoster: { showPosterSheet = true }
+                            )
+                            Spacer()
+                            Button("详情") {
+                                entryPreviewAlert = entry
+                            }
+                            .buttonStyle(.borderless)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        }
+                        Text(entry.value)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
             }
@@ -795,9 +810,15 @@ public struct OfferDetailView: View {
     private func bottomActionFooter(_ detail: OfferDetailProjection) -> some View {
         HStack(spacing: 10) {
             if let primaryEntry = detail.offer.entries.first {
-                EntryQRHoverButton(entry: primaryEntry, prominent: true, compact: false) {
-                    entryPreviewAlert = primaryEntry
-                }
+                EntrySplitActionControl(
+                    entry: primaryEntry,
+                    prominent: true,
+                    compact: false,
+                    onCopied: { message, url in
+                        store.showToast(message, openURL: url)
+                    },
+                    onOpenPoster: { showPosterSheet = true }
+                )
             }
 
             Button {

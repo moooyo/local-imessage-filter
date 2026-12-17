@@ -433,11 +433,21 @@ public struct WorkspaceToast: Identifiable, Hashable, Sendable {
     public let id: String
     public let message: String
     public let undoToken: TargetedUndoToken?
+    public let openURL: URL?
+    public let openURLLabel: String
 
-    public init(id: String = UUID().uuidString, message: String, undoToken: TargetedUndoToken? = nil) {
+    public init(
+        id: String = UUID().uuidString,
+        message: String,
+        undoToken: TargetedUndoToken? = nil,
+        openURL: URL? = nil,
+        openURLLabel: String = "浏览器打开"
+    ) {
         self.id = id
         self.message = message
         self.undoToken = undoToken
+        self.openURL = openURL
+        self.openURLLabel = openURLLabel
     }
 }
 

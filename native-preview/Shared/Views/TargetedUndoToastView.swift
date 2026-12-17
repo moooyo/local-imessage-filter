@@ -1,6 +1,9 @@
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
-/// Compact transient toast bar supporting targeted field/entry-scoped undo.
+/// Compact transient toast bar supporting targeted field/entry-scoped undo and optional link actions.
 public struct TargetedUndoToastView: View {
     let toast: WorkspaceToast
     let onUndo: (TargetedUndoToken) -> Void
@@ -27,6 +30,19 @@ public struct TargetedUndoToastView: View {
                 .lineLimit(2)
 
             Spacer(minLength: 4)
+
+            if let url = toast.openURL {
+                Button(toast.openURLLabel) {
+                    #if canImport(AppKit)
+                    NSWorkspace.shared.open(url)
+                    #endif
+                    onDismiss()
+                }
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .frame(minHeight: 34)
+            }
 
             if let token = toast.undoToken {
                 Button("撤销") {

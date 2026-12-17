@@ -468,9 +468,14 @@ public struct TrackingDetailView: View {
                                     Spacer()
                                     if occurrence.canConfirmNow {
                                         if let primaryEntry = row.offer.entries.first {
-                                            EntryQRHoverButton(entry: primaryEntry, prominent: false, compact: true) {
-                                                entryPreviewSheet = primaryEntry
-                                            }
+                                            EntrySplitActionControl(
+                                                entry: primaryEntry,
+                                                prominent: false,
+                                                compact: true,
+                                                onCopied: { message, url in
+                                                    store.showToast(message, openURL: url)
+                                                }
+                                            )
                                         }
 
                                         Button("跳过本场") {

@@ -917,6 +917,10 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         return token
     }
 
+    public func showToast(_ message: String, openURL: URL? = nil) {
+        activeToast = WorkspaceToast(message: message, openURL: openURL)
+    }
+
     @discardableResult
     public func clearSourceError(id: String) throws -> TargetedUndoToken {
         let existing = try sourceRepo.fetchSource(id: id)
