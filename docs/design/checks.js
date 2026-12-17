@@ -195,7 +195,7 @@ assert(db.purgedBenefits.includes("unpaired") && !db.trashBenefits.includes("unp
 
 // Honest AI poster recognition when cinema is in trash
 reset("arrival");
-m("arrive", "offerMenu:cinema", "delete:cinema", "deleteYes", "import", "aiSample:poster");
+m("arrive", "offerMenu:cinema", "delete:cinema", "deleteYes", "add", "aiRecognize", "aiSample:poster");
 assert(mac.sheet === "aiRecognize" && text().includes("已在回收站中") && target("trash"), "AI poster recognition honestly reports trashed cinema");
 m("close");
 
@@ -329,7 +329,7 @@ m("add", "aiRecognize", "aiSample:poster");
 assert(find(".aiImgPreview img") && text(".aiPipeline").includes("Vision / Discover"), "poster sample shows image preview and Vision step");
 m("commitAI");
 assert(mac.space === 0 && mac.selected === "cinema" && db.order.includes("cinema"), "poster sample commits cinema offer");
-m("import", "aiSample:card");
+m("add", "aiRecognize", "aiSample:card");
 assert(find(".aiImgPreview img") && find("#aiOutTail").value === "7419", "card screenshot sample parses card preview and last4");
 m("commitAI");
 assert(mac.space === 2 && Object.values(db.cards).some((c) => c[2] === "7419"), "card screenshot commits new card to Wallet");
@@ -547,7 +547,7 @@ assert(db.quant === 3 && db.cutoff === 18, "older progress snapshot does not ove
       h2.scrollWidth <= h2.clientWidth + 1,
     "compact airline macbar keeps h2 uncrushed",
   );
-  assert(getComputedStyle(find(".macbar .importBtn")).display === "none", "compact macbar hides redundant Import button");
+  assert(!find(".macbar .importBtn"), "toolbar has no redundant Import button");
   m("more", "consumed");
   const nav = find(".settingsNav");
   const pane = find(".settingsPane");

@@ -223,17 +223,29 @@
   margin-top: 2px;
 }
 .vSummaryRow {
-  width: 100%;
+  position: relative;
+  width: calc(100% + 20px);
+  margin-inline: -10px;
   text-align: left;
   justify-content: space-between;
-  padding: 13px 0;
-  border-radius: 0;
-  border-top: 1px solid var(--line);
+  padding: 12px 10px;
+  border-radius: 10px;
   line-height: 1.45;
   white-space: normal;
 }
-.vSummaryRow:first-child {
-  border-top-color: var(--line);
+.vSummaryRow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+.vSummaryRow:hover::before,
+.vSummaryRow:hover + .vSummaryRow::before {
+  display: none;
 }
 .vSummaryRow > div {
   flex: 1;
