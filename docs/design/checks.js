@@ -59,6 +59,20 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
   assert(find(".listing > .blank") && find(".detailEmpty") && !find(".detailEmpty svg"), "empty list leaves detail canvas quiet without duplicate icon");
   assert(matchesOrgKey("applepay", "otherpay") && matchesOrgKey("ecny", "otherpay") && !matchesOrgKey("alipay", "otherpay"), "otherpay aggregates secondary payment platforms");
   m("back");
+  // Hovering "打开报名页" previews the enrollment page QR code inside window bounds
+  {
+    const openBtn = find('.actiondock [data-action="open:market"]');
+    assert(openBtn && openBtn.textContent.includes("打开报名页"), "market detail exposes 打开报名页");
+    openBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    const pop = find(".qrHover");
+    assert(pop && find(".qrHoverImg") && pop.textContent.includes("手机扫码打开"), "hovering 打开报名页 renders QR popover");
+    const pr = pop.getBoundingClientRect();
+    const rr = rootFor().getBoundingClientRect();
+    assert(pr.left >= rr.left && pr.right <= rr.right && pr.top >= rr.top && pr.bottom <= rr.bottom, "QR hover popover stays within Mac window bounds");
+    openBtn.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    hideQrHover();
+    assert(!find(".qrHover"), "QR hover popover dismisses cleanly");
+  }
   // Health sheet does not inherit sidebar footer styles
   m("health");
   const healthSheet = find("section.sheet.health");
