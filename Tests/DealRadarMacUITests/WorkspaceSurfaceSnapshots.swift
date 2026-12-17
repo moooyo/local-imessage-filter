@@ -204,16 +204,15 @@ extension OffscreenSnapshotTests {
 private struct ToolbarContentSnapshot: View {
     let root: MacRootView
     let showsActions: Bool
-    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         HStack {
             root.workspaceToolbarTitle
             Spacer()
             if showsActions {
-                root.workspaceToolbarControls(focus: $isSearchFocused, pendingIsPresented: .constant(false))
+                root.workspaceToolbarControls(pendingIsPresented: .constant(false))
             } else {
-                root.inlineSearchToolbarControl(focus: $isSearchFocused)
+                root.inlineSearchToolbarControl
             }
         }
         .padding(12)

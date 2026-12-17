@@ -290,7 +290,7 @@ final class OffscreenSnapshotTests: XCTestCase {
             .environment(\.locale, Locale(identifier: "zh_Hans_CN"))
             .environment(\.calendar, Calendar(identifier: .gregorian))
             .environment(\.timeZone, .gmt)
-        // Host without a window so AppKit-backed content (including ScrollView) renders too.
+        // Render AppKit-backed content without ordering any windows on the desktop.
         let appearance = try XCTUnwrap(NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua))
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: snapshot.width, pixelsHigh: snapshot.height,
@@ -302,8 +302,16 @@ final class OffscreenSnapshotTests: XCTestCase {
             let host = NSHostingView(rootView: content)
             host.appearance = appearance
             host.frame = CGRect(origin: .zero, size: size)
-            host.layoutSubtreeIfNeeded()
-            host.cacheDisplay(in: host.bounds, to: bitmap)
+            // AppKit realizes the native Settings list rows only inside a window.
+            let window = snapshot.name.hasPrefix("settings-") ? NSWindow(
+                contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false
+            ) : nil
+            window?.appearance = appearance
+            window?.contentView = host
+            withExtendedLifetime(window) {
+                host.layoutSubtreeIfNeeded()
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+            }
         }
         let rendered = try XCTUnwrap(bitmap.cgImage, "Could not render \(snapshot.name) offscreen")
         XCTAssertEqual(rendered.width, snapshot.width, snapshot.name)

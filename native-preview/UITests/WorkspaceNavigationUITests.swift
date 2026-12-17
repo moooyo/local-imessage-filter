@@ -40,7 +40,7 @@ final class WorkspaceNavigationUITests: XCTestCase {
         assertWorkspaceTitle("全局搜索", in: window)
         XCTAssertEqual(app.windows.count, initialWindowCount, "Global search should open in the current window")
 
-        let search = window.textFields["workspace.search.field"]
+        let search = window.descendants(matching: .any)["workspace.search.field"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         // Typing without a click verifies that the shortcut focused the field.
         app.typeText("5392")
@@ -52,6 +52,25 @@ final class WorkspaceNavigationUITests: XCTestCase {
         app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
         XCTAssertTrue(resultsHeader.waitForNonExistence(timeout: 5))
         assertWorkspaceTitle("跟踪", in: window)
+    }
+
+    func testNativeSearchClickAndClearKeepCurrentSpace() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        let search = window.descendants(matching: .any)["workspace.search.field"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.click()
+        app.typeText("5392")
+        XCTAssertEqual(search.value as? String, "5392")
+
+        app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
+        XCTAssertEqual(search.value as? String, "")
+        assertWorkspaceTitle("发现", in: window)
     }
 
     private func assertWorkspaceTitle(_ title: String, in window: XCUIElement,

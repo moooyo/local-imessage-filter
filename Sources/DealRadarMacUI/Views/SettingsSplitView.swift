@@ -4,7 +4,7 @@ import DealRadarMacEngine
 import SwiftUI
 import UserNotifications
 
-/// macOS split-pane Settings sheet (~780×560) with 6 left-nav tabs backed by real `DealRadarCore` APIs.
+/// Native macOS settings navigation and forms for the shared workspace.
 public struct SettingsSplitView: View {
     @Bindable var store: WorkspaceStore
     @Binding var activeTab: SettingsTab
@@ -14,7 +14,6 @@ public struct SettingsSplitView: View {
     let onOpenAI: (() -> Void)?
     let onOpenManualCreate: ((ManualCreateKind) -> Void)?
     @Environment(\.dismiss) private var dismiss
-    @State private var hoveredTab: SettingsTab?
 
     // Consumed messages inline error flagging state
     @State private var editingErrorSourceId: String?
@@ -116,98 +115,61 @@ public struct SettingsSplitView: View {
     }
 
     public var body: some View {
-        let flagCounts = store.flaggedErrorCounts()
+        let flaggedCount = store.flaggedErrorCounts().total
 
-        VStack(spacing: 0) {
-            HStack {
-                Text("设置")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-                    .accessibilityIdentifier("settings.close")
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(DRColor.paper)
-
-            Rectangle().fill(DRColor.line).frame(height: 1)
-
-            HStack(spacing: 0) {
-                // Left navigation pane (184pt rounded .settingsTab buttons, red badge only on Consumed)
-                VStack(alignment: .leading, spacing: 3) {
+        HSplitView {
+            List(selection: sidebarSelection) {
+                Section("设置") {
                     ForEach(SettingsTab.allCases) { tab in
-                        let isSelected = activeTab == tab
-                        Button {
-                            activeTab = tab
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: tab.systemImage)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .frame(width: 18)
-                                    .foregroundStyle(isSelected ? DRColor.accent : DRColor.dim)
-                                Text(tab.title)
-                                    .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? DRColor.accent : DRColor.ink)
-                                    .lineLimit(1)
-                                Spacer()
-                                if tab == .consumed && flagCounts.total > 0 {
-                                    Text("\(flagCounts.total)")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(DRColor.dangerTint, in: Capsule())
-                                        .foregroundStyle(DRColor.danger)
-                                        .monospacedDigit()
-                                }
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 9)
-                            .background(
-                                isSelected ? DRColor.tint : hoveredTab == tab ? DRColor.hover : .clear,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { isHovered in
-                            if isHovered { hoveredTab = tab }
-                            else if hoveredTab == tab { hoveredTab = nil }
-                        }
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                        Label(tab.title, systemImage: tab.systemImage)
+                            .badge(tab == .consumed ? flaggedCount : 0)
+                            .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                            .tag(tab)
                     }
-                    Spacer()
                 }
-                .padding(10)
-                .frame(width: 188)
-                .background(DRColor.listBackground)
-
-                Rectangle().fill(DRColor.line).frame(width: 1)
-
-                // Right detail pane
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch activeTab {
-                        case .operations:
-                            operationsPane
-                        case .consumed:
-                            consumedMessagesPane
-                        case .sources:
-                            sourcesPane
-                        case .notifications:
-                            notificationsPane
-                        case .walletExport:
-                            walletExportPane
-                        case .hiddenTrash:
-                            hiddenAndTrashPane
-                        }
-                    }
-                    .padding(20)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(DRColor.paper)
             }
+            .listStyle(.inset)
+            .frame(minWidth: 168, idealWidth: 188, maxWidth: 200)
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text(paneTitle)
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Text("完成")
+                            .foregroundStyle(DRColor.ink)
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+                    .help("关闭")
+                    .accessibilityIdentifier("settings.close")
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+
+                Form {
+                    switch activeTab {
+                    case .operations:
+                        operationsPane
+                    case .consumed:
+                        consumedMessagesPane
+                    case .sources:
+                        sourcesPane
+                    case .notifications:
+                        notificationsPane
+                    case .walletExport:
+                        walletExportPane
+                    case .hiddenTrash:
+                        hiddenAndTrashPane
+                    }
+                }
+                .formStyle(.grouped)
+                .id(activeTab)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: 760, height: 630)
         .onAppear {
@@ -268,16 +230,31 @@ public struct SettingsSplitView: View {
         }
     }
 
+    private var sidebarSelection: Binding<SettingsTab?> {
+        Binding(
+            get: { activeTab },
+            set: { if let tab = $0 { activeTab = tab } }
+        )
+    }
+
+    private var paneTitle: String {
+        switch activeTab {
+        case .operations: "Mac 运行与状态"
+        case .consumed: "已消费信息 · 错例标记"
+        case .sources: "数据源与本机模型"
+        case .notifications: "提醒与免打扰"
+        case .walletExport: "卡包与本地导出"
+        case .hiddenTrash: "隐藏、忽略系列与 30 天回收站"
+        }
+    }
+
     // MARK: - Tab 1: Operations & Health
 
     private var operationsPane: some View {
         let stats = store.sourceHealthStats
         let flags = store.flaggedErrorCounts()
-        return VStack(alignment: .leading, spacing: 14) {
-            Text("Mac 运行与状态")
-                .font(.title3.weight(.semibold))
-
-            QuietCard {
+        return Group {
+            Section("运行状态") {
                 LabeledContent("短信权限") {
                     if let runtime = store.runtime {
                         switch runtime.messagesPermission {
@@ -331,32 +308,19 @@ public struct SettingsSplitView: View {
                 LabeledContent("资料库位置", value: store.libraryRootURL?.path ?? "内存预览数据库")
             }
 
-            QuietCard {
-                Text("快捷操作")
-                    .font(.subheadline.weight(.semibold))
-                HStack(spacing: 8) {
-                    Button(store.isRecognitionPaused ? "继续本机识别" : "暂停本机识别") {
-                        store.toggleRecognitionPaused()
+            Section("快捷操作") {
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        recognitionButton
+                        if let runtime = store.runtime {
+                            runtimeScanButtons(runtime)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-
-                    if let runtime = store.runtime {
-                        Button(runtime.isScanningMessages ? "扫描中…" : "立即扫描短信") {
-                            Task { await store.triggerLiveMessageScan() }
+                    VStack(alignment: .leading) {
+                        recognitionButton
+                        if let runtime = store.runtime {
+                            runtimeScanButtons(runtime)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(runtime.isScanningMessages)
-
-                        Button(runtime.isRunningBackfill ? "回扫中…" : "回扫历史短信") {
-                            Task { await store.triggerHistoricalBackfillStep() }
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(runtime.isRunningBackfill)
-
-                        Button("重新检测") {
-                            Task { await runtime.refreshDiagnostics() }
-                        }
-                        .buttonStyle(.bordered)
                     }
                 }
 
@@ -378,14 +342,39 @@ public struct SettingsSplitView: View {
                     .buttonStyle(.bordered)
 
                     if let onOpenReprocess {
-                        Button("按日期重新分析…") {
-                            onOpenReprocess()
-                        }
-                        .buttonStyle(.bordered)
+                        Button("按日期重新分析…", action: onOpenReprocess)
+                            .buttonStyle(.bordered)
                     }
                 }
             }
         }
+    }
+
+    private var recognitionButton: some View {
+        Button(store.isRecognitionPaused ? "继续本机识别" : "暂停本机识别") {
+            store.toggleRecognitionPaused()
+        }
+        .buttonStyle(.borderedProminent)
+    }
+
+    @ViewBuilder
+    private func runtimeScanButtons(_ runtime: MacEngineRuntime) -> some View {
+        Button(runtime.isScanningMessages ? "扫描中…" : "立即扫描短信") {
+            Task { await store.triggerLiveMessageScan() }
+        }
+        .buttonStyle(.bordered)
+        .disabled(runtime.isScanningMessages)
+
+        Button(runtime.isRunningBackfill ? "回扫中…" : "回扫历史短信") {
+            Task { await store.triggerHistoricalBackfillStep() }
+        }
+        .buttonStyle(.bordered)
+        .disabled(runtime.isRunningBackfill)
+
+        Button("重新检测") {
+            Task { await runtime.refreshDiagnostics() }
+        }
+        .buttonStyle(.bordered)
     }
 
     // MARK: - Tab 2: Consumed Messages (Strictly Separated SMS vs WeChat)
@@ -396,133 +385,125 @@ public struct SettingsSplitView: View {
         let channelFlagCount = store.consumedChannel == .sms ? flagCounts.sms : flagCounts.wechat
         let items = store.consumedSources()
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("已消费信息 · 错例标记")
-                        .font(.title3.weight(.semibold))
-                    Text("已标错例 \(flagCounts.total) 条（短信 \(flagCounts.sms) · 微信 \(flagCounts.wechat)）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+        return Group {
+            Section("消息筛选") {
+                LabeledContent {
+                    Picker("消息渠道", selection: $store.consumedChannel) {
+                        Text("短信 · \(counts.sms)").tag(ConsumedSourceChannel.sms)
+                        Text("微信 · \(counts.wechat)").tag(ConsumedSourceChannel.wechat)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                } label: {
+                    Text("消息渠道")
+                    Text(
+                        store.consumedChannel == .sms
+                            ? "macOS 信息（SMS / iMessage）· 本地只读"
+                            : "wx-db API（已选微信群聊 / 公众号）"
+                    )
                 }
-                Spacer()
-                HStack(spacing: 6) {
-                    if store.runtime != nil {
-                        Button {
-                            store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
-                        } label: {
-                            Label("保存 .jsonl…", systemImage: "square.and.arrow.down")
+
+                Picker("识别结果", selection: consumedOutcomeSelection) {
+                    Text("全部").tag(SourceConsumptionOutcome?.none)
+                    Text("已入库").tag(SourceConsumptionOutcome.ingested)
+                    Text("已过滤忽略").tag(SourceConsumptionOutcome.filteredOut)
+                    Text("识别失败").tag(SourceConsumptionOutcome.failed)
+                }
+                .pickerStyle(.menu)
+
+                Toggle("仅显示已标错例（\(channelFlagCount)）", isOn: consumedFlaggedSelection)
+                    .toggleStyle(.switch)
+            }
+
+            Section("错例导出") {
+                LabeledContent {
+                    HStack {
+                        if store.runtime != nil {
+                            Button {
+                                store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
+                            } label: {
+                                Label("保存 .jsonl…", systemImage: "square.and.arrow.down")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(flagCounts.total == 0)
                         }
-                        .buttonStyle(.borderedProminent)
+                        Button {
+                            jsonlExportScope = nil
+                            showJSONLPreview.toggle()
+                        } label: {
+                            Label(showJSONLPreview ? "收起 JSONL" : "预览 JSONL", systemImage: "doc.text")
+                        }
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(flagCounts.total == 0)
                     }
-                    Button {
-                        jsonlExportScope = nil
-                        showJSONLPreview.toggle()
-                    } label: {
-                        Label(showJSONLPreview ? "收起 JSONL" : "预览 JSONL", systemImage: "doc.text")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(flagCounts.total == 0)
+                } label: {
+                    Text("已标错例 \(flagCounts.total) 条")
+                    Text("短信 \(flagCounts.sms) · 微信 \(flagCounts.wechat)")
                 }
+                .monospacedDigit()
             }
 
-            // Strictly separated SMS vs WeChat tabs
-            DRSegmentedControl(selection: $store.consumedChannel, options: [.sms, .wechat]) { channel in
-                channel == .sms ? "短信 · \(counts.sms)" : "微信 · \(counts.wechat)"
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("消息渠道")
-
-            Text(
-                store.consumedChannel == .sms
-                    ? "来源：macOS 信息（SMS / iMessage）· 本地只读采集"
-                    : "来源：wx-db API（已选微信群聊 / 公众号）"
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-
-            // Outcome & flagged filters
-            HStack(spacing: 6) {
-                consumedFilterChip("全部", isSelected: store.consumedOutcomeFilter == nil && !store.consumedFlaggedOnly) {
-                    store.consumedOutcomeFilter = nil
-                    store.consumedFlaggedOnly = false
-                }
-                consumedFilterChip("已入库", isSelected: store.consumedOutcomeFilter == .ingested && !store.consumedFlaggedOnly) {
-                    store.consumedOutcomeFilter = .ingested
-                    store.consumedFlaggedOnly = false
-                }
-                consumedFilterChip("已过滤忽略", isSelected: store.consumedOutcomeFilter == .filteredOut && !store.consumedFlaggedOnly) {
-                    store.consumedOutcomeFilter = .filteredOut
-                    store.consumedFlaggedOnly = false
-                }
-                consumedFilterChip("识别失败", isSelected: store.consumedOutcomeFilter == .failed && !store.consumedFlaggedOnly) {
-                    store.consumedOutcomeFilter = .failed
-                    store.consumedFlaggedOnly = false
-                }
-                consumedFilterChip("已标错例 (\(channelFlagCount))", isSelected: store.consumedFlaggedOnly) {
-                    store.consumedOutcomeFilter = nil
-                    store.consumedFlaggedOnly.toggle()
-                }
-            }
-
-            // Export JSONL preview panel
             if showJSONLPreview {
-                jsonlPreviewCard
+                jsonlPreviewSection
             }
 
-            if items.isEmpty {
-                ContentUnavailableView(
-                    "当前筛选下没有消息",
-                    systemImage: "tray",
-                    description: Text("请切换「短信 / 微信」渠道标签或调整结果筛选。")
-                )
-                .frame(minHeight: 160)
-            } else {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.source.id) { index, summary in
+            Section("消息") {
+                if items.isEmpty {
+                    ContentUnavailableView(
+                        "当前筛选下没有消息",
+                        systemImage: "tray",
+                        description: Text("请切换「短信 / 微信」渠道或调整结果筛选。")
+                    )
+                    .frame(minHeight: 140)
+                } else {
+                    ForEach(items, id: \.source.id) { summary in
                         consumedMessageCard(summary)
-                        if index < items.count - 1 && !summary.source.errorFlag {
-                            Divider()
-                        }
                     }
                 }
             }
         }
     }
 
-    private func consumedFilterChip(_ label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? DRColor.accent : DRColor.dim)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(isSelected ? DRColor.tint : .clear, in: Capsule())
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    private var consumedOutcomeSelection: Binding<SourceConsumptionOutcome?> {
+        Binding(
+            get: { store.consumedOutcomeFilter },
+            set: { outcome in
+                store.consumedOutcomeFilter = outcome
+                store.consumedFlaggedOnly = false
+            }
+        )
     }
 
-    private var jsonlPreviewCard: some View {
-        let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
-        return QuietCard {
-            HStack {
-                Text("错例 JSONL 预览（离线 Prompt / 管线调优）")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Picker("范围", selection: $jsonlExportScope) {
-                    Text("全部渠道").tag(ConsumedSourceChannel?.none)
-                    Text("仅短信").tag(ConsumedSourceChannel?.some(.sms))
-                    Text("仅微信").tag(ConsumedSourceChannel?.some(.wechat))
-                }
-                .labelsHidden()
-                .frame(width: 110)
+    private var consumedFlaggedSelection: Binding<Bool> {
+        Binding(
+            get: { store.consumedFlaggedOnly },
+            set: { isOn in
+                store.consumedOutcomeFilter = nil
+                store.consumedFlaggedOnly = isOn
+            }
+        )
+    }
 
+    private var jsonlPreviewSection: some View {
+        let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
+        return Section("错例 JSONL 预览（离线 Prompt / 管线调优）") {
+            Picker("范围", selection: $jsonlExportScope) {
+                Text("全部渠道").tag(ConsumedSourceChannel?.none)
+                Text("仅短信").tag(ConsumedSourceChannel.sms)
+                Text("仅微信").tag(ConsumedSourceChannel.wechat)
+            }
+            .pickerStyle(.menu)
+
+            ScrollView(.horizontal) {
+                Text(payload.isEmpty ? "当前范围内暂无已标记错例。" : payload)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            .frame(maxHeight: 130)
+
+            HStack {
                 Button {
                     copyTextToPasteboard(payload)
                 } label: {
@@ -536,15 +517,6 @@ public struct SettingsSplitView: View {
                     .buttonStyle(.borderless)
                     .font(.caption)
             }
-
-            ScrollView(.horizontal) {
-                Text(payload.isEmpty ? "当前范围内暂无已标记错例。" : payload)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(8)
-            }
-            .frame(maxHeight: 130)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
         }
     }
 
@@ -556,46 +528,38 @@ public struct SettingsSplitView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 6) {
                 Text(src.senderId ?? src.streamKey)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
+                    .font(.headline)
                 SemanticTag(outcome.label, tone: outcome.tone)
                 if src.errorFlag, let cat = src.errorCategory {
                     SemanticTag("错例 · \(sourceErrorCategoryDisplay(cat))", systemImage: "flag.fill", tone: .destructive)
                 }
                 Spacer()
                 Text(String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DRColor.dim)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
 
-            // Clear 1-line Chinese verdict summary (`.consumedNote`)
             Text(verdictSummaryLine(summary))
-                .font(.system(size: 13))
-                .foregroundStyle(DRColor.ink)
 
             if let fail = src.failureReason, !fail.isEmpty {
                 Text("失败原因：\(fail)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DRColor.gold)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
             if let note = src.errorNote, !note.isEmpty {
                 Text("错例备注：\(note)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(DRColor.danger)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
             DisclosureGroup("查看原始消息") {
                 Text(src.rawText)
                     .font(.footnote)
-                    .foregroundStyle(.primary)
                     .textSelection(.enabled)
-                    .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .font(.caption.weight(.medium))
 
             HStack {
                 if let firstOfferId = summary.linkedOfferIds.first {
@@ -624,10 +588,10 @@ public struct SettingsSplitView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .tint(src.errorFlag ? DRColor.accent : DRColor.dim)
             }
 
             if isEditing {
+                Divider()
                 VStack(alignment: .leading, spacing: 8) {
                     Picker("错误类型", selection: $draftErrorCategory) {
                         ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
@@ -667,29 +631,17 @@ public struct SettingsSplitView: View {
                             .font(.caption)
                     }
                 }
-                .padding(10)
-                .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
-        .padding(.vertical, 12)
-        .padding(.horizontal, src.errorFlag ? 10 : 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            src.errorFlag ? Color.red.opacity(0.05) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .padding(.vertical, src.errorFlag ? 3 : 0)
     }
 
     // MARK: - Tab 3: Data Sources & Local Models
 
     private var sourcesPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("数据源与本机模型")
-                .font(.title3.weight(.semibold))
-
-            QuietCard {
-                LabeledContent("信息（SMS / iMessage）") {
+        Group {
+            Section("数据源") {
+                LabeledContent {
                     if let runtime = store.runtime {
                         switch runtime.messagesPermission {
                         case .authorized:
@@ -706,30 +658,25 @@ public struct SettingsSplitView: View {
                     } else {
                         SemanticTag("合成预览", tone: .neutral)
                     }
+                } label: {
+                    Text("信息（SMS / iMessage）")
+                    Text("只读 ~/Library/Messages/chat.db，支持附件延迟重试")
                 }
-                Text("本地只读读取 ~/Library/Messages/chat.db，支持海报附件延迟重试")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
 
-            QuietCard {
-                LabeledContent("wx-db（微信数据源）") {
+                LabeledContent {
                     if store.runtime != nil {
                         SemanticTag("待接入外部 API", tone: .neutral)
                     } else {
                         SemanticTag("API 拉取 · 预览", tone: .accent)
                     }
+                } label: {
+                    Text("wx-db（微信数据源）")
+                    Text("仅通过 API 拉取所选群聊与公众号，不读取微信数据库")
                 }
-                Text("仅通过 wx-db 外部接口拉取已选群聊与公众号，不直接读取微信数据库")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
-            QuietCard {
-                HStack {
-                    Text("oMLX 本机混合推理")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
+            Section("oMLX 本机混合推理") {
+                LabeledContent("连接状态") {
                     if let runtime = store.runtime {
                         switch runtime.aiHealth {
                         case .ready:
@@ -745,89 +692,63 @@ public struct SettingsSplitView: View {
                 }
 
                 TextField("本机端点 URL", text: $aiPrefs.localBaseURLString)
-                    .textFieldStyle(.roundedBorder)
-                HStack(spacing: 8) {
-                    TextField("决策模型 (Decision API)", text: $aiPrefs.localDecisionModel)
-                        .textFieldStyle(.roundedBorder)
-                    TextField("提取/视觉模型", text: $aiPrefs.localChatModel)
-                        .textFieldStyle(.roundedBorder)
-                }
+                TextField("决策模型 (Decision API)", text: $aiPrefs.localDecisionModel)
+                TextField("提取 / 视觉模型", text: $aiPrefs.localChatModel)
+            }
 
-                Divider()
-
-                Toggle("临时启用高速远程 API（仅用于一次性全量历史回扫）", isOn: $aiPrefs.remoteBackfillEnabled)
-                    .font(.subheadline)
+            Section("一次性全量历史回扫") {
+                Toggle("临时启用高速远程 API", isOn: $aiPrefs.remoteBackfillEnabled)
+                    .toggleStyle(.switch)
 
                 if aiPrefs.remoteBackfillEnabled {
                     TextField("远程 OpenAI 兼容 Base URL", text: $aiPrefs.remoteBaseURLString)
-                        .textFieldStyle(.roundedBorder)
-                    HStack(spacing: 8) {
-                        TextField("远程模型 ID", text: $aiPrefs.remoteModel)
-                            .textFieldStyle(.roundedBorder)
-                        Stepper("并发 \(aiPrefs.remoteConcurrency)", value: $aiPrefs.remoteConcurrency, in: 1...16)
-                            .monospacedDigit()
-                            .frame(width: 130)
-                    }
-                    HStack(spacing: 8) {
-                        SecureField(
-                            store.runtime?.hasStoredRemoteAPIKey == true ? "已保存至本机钥匙串（留空保持不变）" : "输入 API Key（存入本机钥匙串）",
-                            text: $remoteAPIKeyInput
-                        )
-                        .textFieldStyle(.roundedBorder)
+                    TextField("远程模型 ID", text: $aiPrefs.remoteModel)
+                    Stepper("并发 \(aiPrefs.remoteConcurrency)", value: $aiPrefs.remoteConcurrency, in: 1...16)
+                        .monospacedDigit()
 
-                        if store.runtime?.hasStoredRemoteAPIKey == true {
-                            Button("清除 Key", role: .destructive) {
-                                Task { await store.runtime?.clearRemoteAPIKey() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
+                    SecureField(
+                        "API Key",
+                        text: $remoteAPIKeyInput,
+                        prompt: Text(store.runtime?.hasStoredRemoteAPIKey == true ? "已存入钥匙串（留空保持不变）" : "存入本机钥匙串")
+                    )
 
-                if let runtime = store.runtime {
-                    HStack {
-                        Spacer()
-                        Button("保存并检测连接") {
-                            let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            Task {
-                                await runtime.saveAIPreferences(
-                                    aiPrefs,
-                                    newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
-                                )
-                                remoteAPIKeyInput = ""
-                                store.showToast(runtime.lastRuntimeNote)
-                            }
+                    if let runtime = store.runtime, runtime.hasStoredRemoteAPIKey {
+                        Button("清除 Key", role: .destructive) {
+                            Task { await runtime.clearRemoteAPIKey() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                 }
             }
 
-            if let onOpenOnboarding {
-                Button(action: onOpenOnboarding) {
-                    HStack(spacing: 10) {
-                        Image(systemName: "square.stack.3d.up")
-                            .foregroundStyle(DRColor.accent)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("首次使用引导")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(DRColor.ink)
-                            Text("初始化数据源与扫描流程")
-                                .font(.system(size: 12))
-                                .foregroundStyle(DRColor.dim)
+            if let runtime = store.runtime {
+                Section {
+                    Button("保存并检测连接") {
+                        let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            await runtime.saveAIPreferences(
+                                aiPrefs,
+                                newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
+                            )
+                            remoteAPIKeyInput = ""
+                            store.showToast(runtime.lastRuntimeNote)
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DRColor.dim)
                     }
-                    .padding(12)
-                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .contentShape(Rectangle())
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.plain)
+            }
+
+            if let onOpenOnboarding {
+                Section {
+                    LabeledContent {
+                        Button("打开引导…", action: onOpenOnboarding)
+                            .buttonStyle(.bordered)
+                    } label: {
+                        Text("首次使用引导")
+                        Text("初始化数据源与扫描流程")
+                    }
+                }
             }
         }
     }
@@ -835,11 +756,8 @@ public struct SettingsSplitView: View {
     // MARK: - Tab 4: Notifications & Quiet Hours
 
     private var notificationsPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("提醒与免打扰")
-                .font(.title3.weight(.semibold))
-
-            QuietCard {
+        Group {
+            Section("通知") {
                 LabeledContent("通知渠道") {
                     if let runtime = store.runtime {
                         switch runtime.notificationAuthStatus {
@@ -862,16 +780,17 @@ public struct SettingsSplitView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+            }
+
+            Section("提醒时间") {
                 Toggle("开启免打扰时段", isOn: $quietHoursEnabled)
-                    .font(.system(size: 13))
+                    .toggleStyle(.switch)
 
                 if quietHoursEnabled {
-                    HStack {
-                        Stepper("免打扰开始：\(quietStartHour):00", value: $quietStartHour, in: 0...23)
-                        Spacer()
-                        Stepper("免打扰结束：\(quietEndHour):00", value: $quietEndHour, in: 0...23)
-                    }
-                    .monospacedDigit()
+                    Stepper("免打扰开始：\(quietStartHour):00", value: $quietStartHour, in: 0...23)
+                        .monospacedDigit()
+                    Stepper("免打扰结束：\(quietEndHour):00", value: $quietEndHour, in: 0...23)
+                        .monospacedDigit()
                 }
                 Stepper("纯日期白天提醒时刻：\(daytimeReminderHour):00", value: $daytimeReminderHour, in: 6...21)
                     .monospacedDigit()
@@ -902,17 +821,11 @@ public struct SettingsSplitView: View {
                 }
             }
 
-            QuietCard {
-                Text("默认提醒")
-                    .font(.subheadline.weight(.semibold))
+            Section("默认提醒") {
                 LabeledContent("卡包与航司到期", value: "提前 7 天、1 天")
-                    .font(.caption)
                 LabeledContent("跟踪截止", value: "提前 1 天、1 小时")
-                    .font(.caption)
                 LabeledContent("定时开抢", value: "提前 10 分钟")
-                    .font(.caption)
                 LabeledContent("未发复查", value: "逾期次日及第 8 天")
-                    .font(.caption)
             }
         }
     }
@@ -920,11 +833,8 @@ public struct SettingsSplitView: View {
     // MARK: - Tab 5: Wallet & F5 Local Export
 
     private var walletExportPane: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("卡包与本地导出")
-                .font(.title3.weight(.semibold))
-
-            QuietCard {
+        Group {
+            Section("个人卡包") {
                 Toggle(
                     "初始持卡录入已完成（用于判断「不适用」与「待定」）",
                     isOn: Binding(
@@ -932,7 +842,7 @@ public struct SettingsSplitView: View {
                         set: { store.setCatalogInitialized($0) }
                     )
                 )
-                .font(.subheadline)
+                .toggleStyle(.switch)
 
                 Text("活动 \(store.activeOffers.count) · 跟踪 \(store.trackedCampaigns(filter: .all).count) · 卡片与账户 \(store.holdings.count)")
                     .font(.caption)
@@ -943,27 +853,23 @@ public struct SettingsSplitView: View {
                     HStack(spacing: 8) {
                         if let onOpenManualCreate {
                             Button("新增卡片 / 账户") { onOpenManualCreate(.card) }
-                                .buttonStyle(.drCompactSecondary)
+                                .buttonStyle(.bordered)
                         }
                         if let onOpenAI {
-                            Button("AI 识别银行卡截图") { onOpenAI() }
-                                .buttonStyle(.drCompactSecondary)
+                            Button("AI 识别银行卡截图", action: onOpenAI)
+                                .buttonStyle(.bordered)
                         }
                     }
                 }
             }
 
-            QuietCard {
-                HStack {
-                    Text("导出个人资料库")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    DRSegmentedControl(selection: $exportFormat, options: ExportFormat.allCases) { format in
-                        format.rawValue
+            Section("导出个人资料库") {
+                Picker("导出格式", selection: $exportFormat) {
+                    ForEach(ExportFormat.allCases) { format in
+                        Text(format.rawValue).tag(format)
                     }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("导出格式")
                 }
+                .pickerStyle(.segmented)
 
                 HStack(spacing: 8) {
                     if store.runtime != nil {
@@ -992,16 +898,17 @@ public struct SettingsSplitView: View {
                     .controlSize(.small)
                 }
 
-                if showExportPreview {
+            }
+
+            if showExportPreview {
+                Section("\(exportFormat.rawValue) 预览") {
                     ScrollView {
                         Text(exportedLibraryText())
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
                     }
                     .frame(height: 180)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
             }
         }
@@ -1017,20 +924,8 @@ public struct SettingsSplitView: View {
         let totalPicked = selectedTrashOfferIds.count + selectedTrashEntitlementIds.count
         let trashEmpty = store.trashedOffers.isEmpty && store.trashedEntitlements.isEmpty
 
-        return VStack(alignment: .leading, spacing: 14) {
-            Text("隐藏、忽略系列与 30 天回收站")
-                .font(.title3.weight(.semibold))
-
-            // 1. Dismissed offers
-            QuietCard {
-                HStack {
-                    Text("不感兴趣（单条隐藏）")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text("\(store.dismissedOffers.count) 条")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        return Group {
+            Section("不感兴趣（单条隐藏） · \(store.dismissedOffers.count) 条") {
                 if store.dismissedOffers.isEmpty {
                     Text("暂无单条隐藏的活动。")
                         .font(.caption)
@@ -1054,16 +949,7 @@ public struct SettingsSplitView: View {
                 }
             }
 
-            // 2. Permanently ignored series
-            QuietCard {
-                HStack {
-                    Text("永久忽略系列")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text("\(store.ignoredSeriesKeys.count) 个")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            Section("永久忽略系列 · \(store.ignoredSeriesKeys.count) 个") {
                 if store.ignoredSeriesKeys.isEmpty {
                     Text("暂无永久忽略的系列。可在活动右键菜单选择「永久忽略此系列」。")
                         .font(.caption)
@@ -1086,18 +972,7 @@ public struct SettingsSplitView: View {
                 }
             }
 
-            // 3. Full 30-day Trash (Offers + Entitlements)
-            QuietCard {
-                HStack {
-                    Text("回收站 · 保留 30 天")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text("活动 \(store.trashedOffers.count) · 权益 \(store.trashedEntitlements.count)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-
+            Section("回收站 · 保留 30 天") {
                 if trashEmpty {
                     Text("回收站为空。已删除的活动与独立权益会在这里保留 30 天。")
                         .font(.caption)
@@ -1109,13 +984,14 @@ public struct SettingsSplitView: View {
                             .foregroundStyle(.secondary)
                         ForEach(store.trashedOffers, id: \.id) { offer in
                             HStack(spacing: 8) {
-                                Toggle("", isOn: Binding(
+                                Toggle("选择\(offer.title)", isOn: Binding(
                                     get: { selectedTrashOfferIds.contains(offer.id) },
                                     set: { on in
                                         if on { selectedTrashOfferIds.insert(offer.id) } else { selectedTrashOfferIds.remove(offer.id) }
                                     }
                                 ))
                                 .labelsHidden()
+                                .toggleStyle(.checkbox)
                                 IssuerMarkView(issuer: offer.issuer, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(offer.title).font(.footnote.weight(.medium))
@@ -1146,13 +1022,14 @@ public struct SettingsSplitView: View {
                             .foregroundStyle(.secondary)
                         ForEach(store.trashedEntitlements, id: \.id) { ent in
                             HStack(spacing: 8) {
-                                Toggle("", isOn: Binding(
+                                Toggle("选择\(ent.title)", isOn: Binding(
                                     get: { selectedTrashEntitlementIds.contains(ent.id) },
                                     set: { on in
                                         if on { selectedTrashEntitlementIds.insert(ent.id) } else { selectedTrashEntitlementIds.remove(ent.id) }
                                     }
                                 ))
                                 .labelsHidden()
+                                .toggleStyle(.checkbox)
                                 IssuerMarkView(issuer: ent.issuer, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(ent.title).font(.footnote.weight(.medium))
