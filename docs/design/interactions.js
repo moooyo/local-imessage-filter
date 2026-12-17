@@ -1544,6 +1544,13 @@ function perform(d, command) {
     case "open":
       if (v === "fuel" && scenario !== "scan") return sheet(d, "poster", v);
       return sheet(d, "open", v);
+    case "copyEntry": {
+      const url = entryUrl(v);
+      try {
+        navigator.clipboard?.writeText(url).catch(() => {});
+      } catch {}
+      return notify(d, "已复制链接");
+    }
     case "close":
       close(d, !d.panels.some((p) => isAccountPanel(p.sheet)));
       return;
@@ -1609,7 +1616,7 @@ function showQrHover(btn) {
   pop.className = "qrHover";
   pop.setAttribute("role", "tooltip");
   pop.dataset.qrOffer = offerId;
-  pop.innerHTML = `<div class="qrHoverFrame"><img class="qrHoverImg" alt="${esc(x.entry)}二维码" src="${qr}"></div><div class="qrHoverTitle">手机扫码打开</div><div class="qrHoverMeta">${esc(orgName(x))} · ${esc(x.entry)}</div>`;
+  pop.innerHTML = `<img class="qrHoverImg" alt="${esc(x.entry)}二维码" src="${qr}">`;
   root.appendChild(pop);
   const rootRect = root.getBoundingClientRect();
   const scale = rootRect.width / root.offsetWidth || 1;
@@ -1618,8 +1625,8 @@ function showQrHover(btn) {
   const btnTop = (r.top - rootRect.top) / scale;
   const btnBottom = (r.bottom - rootRect.top) / scale;
   const btnCenterX = btnLeft + r.width / scale / 2;
-  const popW = pop.offsetWidth || 192;
-  const popH = pop.offsetHeight || 214;
+  const popW = pop.offsetWidth || 156;
+  const popH = pop.offsetHeight || 156;
   const margin = 12;
   const gap = 10;
   const left = Math.max(margin, Math.min(root.offsetWidth - popW - margin, btnCenterX - popW / 2));

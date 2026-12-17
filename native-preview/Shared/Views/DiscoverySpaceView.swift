@@ -494,20 +494,12 @@ public struct OfferDetailView: View {
                 )
             }
         }
-        .alert("受控入口预览", isPresented: Binding(
+        .sheet(isPresented: Binding(
             get: { entryPreviewAlert != nil },
             set: { if !$0 { entryPreviewAlert = nil } }
         )) {
-            Button("复制链接") {
-                if let entry = entryPreviewAlert {
-                    copyTextToPasteboard(entry.value)
-                }
-                entryPreviewAlert = nil
-            }
-            Button("知道了", role: .cancel) { entryPreviewAlert = nil }
-        } message: {
             if let entry = entryPreviewAlert {
-                Text("目标地址：\(entry.value)")
+                EntryLinkSheet(entry: entry, campaignTitle: store.offerDetail(offerId: offerId)?.offer.title)
             }
         }
         .alert("操作提示", isPresented: Binding(
@@ -676,7 +668,7 @@ public struct OfferDetailView: View {
                             entryPreviewAlert = entry
                         }
                         Spacer()
-                        Text("悬停扫码 · 受控预览")
+                        Text("受控预览")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

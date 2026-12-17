@@ -727,12 +727,14 @@ function sheetData(d) {
         "原文与依据",
         `<h3>${x.source}</h3><small>${orgName(x)} · ${x.change ? "12/16" : x.date}</small><blockquote>${x.quote}</blockquote>${id !== "fuel" ? "" : scenario === "scan" ? helpText("海报正在加载…") : button("poster:fuel", "查看原图与报名码", "text")}${x.community ? heading("社区反馈 · 非官方") + `<p>${x.community}</p>` : ""}`,
       ];
-    case "open":
+    case "open": {
+      const url = entryUrl(id);
       return [
-        "打开官方入口",
-        `<div class="coupon"><h3>${esc(x.name)}</h3><img class="qr" alt="${esc(x.entry)}二维码" src="${qr}"><p>手机扫码直达，或在浏览器打开官方活动页面。</p></div>` +
-          primary("close", "返回活动"),
+        x.entry || "打开官方入口",
+        `<div class="coupon"><h3>${esc(x.name)}</h3><img class="qr" alt="${esc(x.entry)}二维码" src="${qr}"><div class="entryLinkBox"><code>${esc(url)}</code></div></div>` +
+          `<div class="savebar">${button("close", "关闭", "neutral")}${primary("copyEntry:" + id, "复制链接")}</div>`,
       ];
+    }
     case "fit":
       return [
         "我的资格",
