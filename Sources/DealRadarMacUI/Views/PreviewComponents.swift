@@ -4,13 +4,14 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Compact semantic pill tag pairing text with optional symbol (never color alone).
+/// Compact 6pt-corner semantic tag matching `.tag` in `docs/design/design.css`.
 public struct SemanticTag: View {
     public enum Tone {
         case positive
         case warning
         case neutral
         case accent
+        case plum
         case destructive
     }
 
@@ -28,34 +29,36 @@ public struct SemanticTag: View {
         HStack(spacing: 3) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .imageScale(.small)
+                    .font(.system(size: 10, weight: .semibold))
             }
             Text(text)
         }
-        .font(.caption.weight(.medium))
-        .padding(.horizontal, 7)
+        .font(.system(size: 11.5, weight: .medium))
+        .padding(.horizontal, 6)
         .padding(.vertical, 3)
         .foregroundStyle(foregroundColor)
-        .background(backgroundColor, in: Capsule())
+        .background(backgroundColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
     private var foregroundColor: Color {
         switch tone {
-        case .positive: return .green
-        case .warning: return .orange
-        case .neutral: return .secondary
-        case .accent: return .accentColor
-        case .destructive: return .red
+        case .positive: return DRColor.good
+        case .warning: return DRColor.gold
+        case .neutral: return DRColor.dim
+        case .accent: return DRColor.accent
+        case .plum: return DRColor.plum
+        case .destructive: return DRColor.danger
         }
     }
 
     private var backgroundColor: Color {
         switch tone {
-        case .positive: return Color.green.opacity(0.14)
-        case .warning: return Color.orange.opacity(0.15)
-        case .neutral: return Color.secondary.opacity(0.12)
-        case .accent: return Color.accentColor.opacity(0.14)
-        case .destructive: return Color.red.opacity(0.14)
+        case .positive: return DRColor.mint
+        case .warning: return DRColor.sand
+        case .neutral: return DRColor.page
+        case .accent: return DRColor.tint
+        case .plum: return DRColor.lav
+        case .destructive: return DRColor.dangerTint
         }
     }
 }
@@ -71,11 +74,11 @@ public struct FitStatusBadge: View {
     public var body: some View {
         switch status {
         case .eligible:
-            SemanticTag(status.rawValue, systemImage: "checkmark.circle.fill", tone: .positive)
+            SemanticTag(status.rawValue, systemImage: "checkmark", tone: .positive)
         case .pending:
-            SemanticTag(status.rawValue, systemImage: "questionmark.circle", tone: .warning)
+            SemanticTag(status.rawValue, tone: .warning)
         case .ineligible:
-            SemanticTag(status.rawValue, systemImage: "minus.circle", tone: .neutral)
+            SemanticTag(status.rawValue, tone: .neutral)
         }
     }
 }
@@ -91,27 +94,29 @@ public struct EntitlementStateBadge: View {
     public var body: some View {
         switch state {
         case .available:
-            SemanticTag("可用", systemImage: "checkmark.circle", tone: .positive)
+            SemanticTag("可用", tone: .positive)
         case .claimable:
-            SemanticTag("待领取", systemImage: "gift", tone: .warning)
+            SemanticTag("待领取", tone: .warning)
         case .promised:
-            SemanticTag("待发放", systemImage: "clock", tone: .neutral)
+            SemanticTag("待发放", tone: .accent)
         case .used:
-            SemanticTag("已使用", systemImage: "checkmark", tone: .neutral)
+            SemanticTag("已使用", tone: .neutral)
         case .expired:
-            SemanticTag("已过期", systemImage: "exclamationmark.triangle", tone: .neutral)
+            SemanticTag("已过期", tone: .neutral)
         case .fulfilled:
-            SemanticTag("已兑现", systemImage: "checkmark.seal", tone: .neutral)
+            SemanticTag("已兑现", tone: .neutral)
         case .credited:
-            SemanticTag("已入账", systemImage: "checkmark.circle", tone: .positive)
+            SemanticTag("已入账", tone: .positive)
         }
     }
 }
 
-/// Loads real bundled PNG logos from `IssuerLogoResources` with a crisp tinted SF Symbol fallback.
+/// Loads real bundled PNG logos from `IssuerLogoResources`.
+/// Light mode renders crisp unboxed artwork; Dark mode adds a clean circular white backing (matching `.logo` / `.night .logo`).
 public struct IssuerMarkView: View {
     let issuer: String
     let size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(issuer: String, size: CGFloat = 24) {
         self.issuer = issuer
@@ -123,17 +128,21 @@ public struct IssuerMarkView: View {
             #if canImport(AppKit)
             if let url = IssuerLogoResources.imageURL(for: issuer),
                let nsImage = Self.cachedImage(for: url) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
-                    .padding(2)
-                    .frame(width: size, height: size)
-                    .background(Color.white.opacity(0.92), in: RoundedRectangle(cornerRadius: size * 0.26, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                    )
+                if colorScheme == .dark {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .padding(max(1.5, size * 0.08))
+                        .frame(width: size, height: size)
+                        .background(Color.white.opacity(0.94), in: Circle())
+                } else {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(width: size, height: size)
+                }
             } else {
                 fallbackBadge
             }
@@ -145,32 +154,25 @@ public struct IssuerMarkView: View {
     }
 
     private var fallbackBadge: some View {
-        let domain: IssuerDomain? = issuer == WorkspacePaymentGrouping.otherPaymentPlatformKey
+        let isOtherPay = issuer == WorkspacePaymentGrouping.otherPaymentPlatformKey
+        let domain: IssuerDomain? = isOtherPay
             ? .payment
             : IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain
         let symbol: String = {
+            if isOtherPay { return "wallet.bifold" }
+            if issuer == "alipayhk" { return "globe" }
             switch domain {
             case .bank: return "building.columns"
             case .airline: return "airplane"
             case .payment: return "qrcode"
             case .cardNetwork: return "creditcard"
-            case .merchant, .none: return "tag"
-            }
-        }()
-        let tint: Color = {
-            switch domain {
-            case .bank: return .blue
-            case .airline: return .indigo
-            case .payment: return .teal
-            case .cardNetwork: return .orange
-            case .merchant, .none: return .secondary
+            case .merchant, .none: return "note.text"
             }
         }()
         return Image(systemName: symbol)
-            .font(.system(size: size * 0.48, weight: .semibold))
-            .foregroundStyle(tint)
+            .font(.system(size: size * 0.56, weight: .medium))
+            .foregroundStyle(DRColor.dim)
             .frame(width: size, height: size)
-            .background(tint.opacity(0.14), in: Circle())
     }
 
     #if canImport(AppKit)
@@ -236,7 +238,7 @@ public enum EntryPresentationMode: Equatable, Sendable {
 }
 
 /// Type-aware entry control (Decision A + 2B):
-/// - Web URL: split `[ label | QR ]` pill; left copies immediately (with optional browser action), right opens click-anchored QR + full URL popover.
+/// - Web URL: split `[ label | QR ]` pill; left copies immediately (with optional browser action), right opens click-anchored QR-only popover.
 /// - Poster sun-code: `[ 扫码报名 ]` opening click-anchored original poster sun-code popover + View Full Poster.
 /// - `#小程序://` jump code or App passphrase: single 1-click copy pill (never fabricates an invalid QR code).
 public struct EntrySplitActionControl: View {
@@ -245,6 +247,7 @@ public struct EntrySplitActionControl: View {
     let prominent: Bool
     let compact: Bool
     let onCopied: (String, URL?) -> Void
+    let posterImageURL: URL?
     let onOpenPoster: (() -> Void)?
 
     @State private var showQRPopover = false
@@ -255,6 +258,7 @@ public struct EntrySplitActionControl: View {
         prominent: Bool = false,
         compact: Bool = false,
         onCopied: @escaping (String, URL?) -> Void,
+        posterImageURL: URL? = nil,
         onOpenPoster: (() -> Void)? = nil
     ) {
         self.entry = entry
@@ -262,6 +266,7 @@ public struct EntrySplitActionControl: View {
         self.prominent = prominent
         self.compact = compact
         self.onCopied = onCopied
+        self.posterImageURL = posterImageURL
         self.onOpenPoster = onOpenPoster
     }
 
@@ -275,25 +280,26 @@ public struct EntrySplitActionControl: View {
             HStack(spacing: 0) {
                 Button(action: copyPrimary) {
                     Text(titleOverride ?? entry.label)
-                        .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                        .padding(.leading, compact ? 10 : 14)
-                        .padding(.trailing, compact ? 8 : 11)
-                        .padding(.vertical, compact ? 5 : 7)
+                        .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
+                        .padding(.leading, compact ? 12 : 17)
+                        .padding(.trailing, compact ? 9 : 12)
+                        .frame(minHeight: compact ? 32 : 36)
                 }
                 .buttonStyle(.plain)
 
                 Rectangle()
-                    .fill(prominent ? Color.white.opacity(0.28) : Color.accentColor.opacity(0.22))
+                    .fill(prominent ? Color.white.opacity(0.28) : DRColor.accent.opacity(0.24))
                     .frame(width: 1)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 6)
 
                 Button {
                     showQRPopover.toggle()
                 } label: {
                     Image(systemName: "qrcode")
-                        .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                        .padding(.horizontal, compact ? 8 : 11)
-                        .padding(.vertical, compact ? 5 : 7)
+                        .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
+                        .padding(.leading, compact ? 8 : 10)
+                        .padding(.trailing, compact ? 10 : 13)
+                        .frame(minHeight: compact ? 32 : 36)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("显示二维码")
@@ -301,47 +307,40 @@ public struct EntrySplitActionControl: View {
                     webQRPopoverContent
                 }
             }
-            .foregroundStyle(prominent ? Color.white : Color.accentColor)
+            .foregroundStyle(prominent ? Color.white : DRColor.accent)
             .background(
-                prominent ? Color.accentColor : Color.accentColor.opacity(0.12),
+                prominent ? DRColor.solid : DRColor.tint,
                 in: Capsule()
             )
 
         case .posterSunCode:
-            Button {
-                showQRPopover.toggle()
-            } label: {
-                Label("扫码报名", systemImage: "qrcode")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(compact ? .small : .regular)
-            .popover(isPresented: $showQRPopover, arrowEdge: .top) {
-                posterSunPopoverContent
+            if let posterImageURL, let poster = NSImage(contentsOf: posterImageURL) {
+                Button {
+                    showQRPopover.toggle()
+                } label: {
+                    Label("扫码报名", systemImage: "qrcode")
+                }
+                .buttonStyle(DRPillButtonStyle(prominent ? .primary : .secondary, compact: compact))
+                .popover(isPresented: $showQRPopover, arrowEdge: .top) {
+                    posterSunPopoverContent(poster)
+                }
             }
 
         case .miniProgramJumpCode:
             actionPill(title: "复制小程序码", systemImage: "doc.on.doc", action: copyPrimary)
 
         case .appPassphrase:
-            actionPill(title: "复制口令", systemImage: "doc.on.doc", action: copyPrimary)
+            let caption = entry.label.contains("搜") || entry.value.count <= 10 ? "复制搜索词" : "复制口令"
+            actionPill(title: caption, systemImage: "doc.on.doc", action: copyPrimary)
         }
     }
 
     @ViewBuilder
     private func actionPill(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        if prominent {
-            Button(action: action) {
-                Label(title, systemImage: systemImage)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(compact ? .small : .regular)
-        } else {
-            Button(action: action) {
-                Label(title, systemImage: systemImage)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(compact ? .small : .regular)
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
         }
+        .buttonStyle(DRPillButtonStyle(prominent ? .primary : .secondary, compact: compact))
     }
 
     private var webQRPopoverContent: some View {
@@ -357,24 +356,13 @@ public struct EntrySplitActionControl: View {
         .background(Color.white)
     }
 
-    private var posterSunPopoverContent: some View {
+    private func posterSunPopoverContent(_ poster: NSImage) -> some View {
         VStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 144, height: 144)
-                Circle()
-                    .strokeBorder(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 4, dash: [6, 4]))
-                    .frame(width: 132, height: 132)
-                Circle()
-                    .strokeBorder(Color.primary.opacity(0.8), style: StrokeStyle(lineWidth: 4, dash: [10, 5, 3, 5]))
-                    .frame(width: 96, height: 96)
-                Image(systemName: "qrcode")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(.green)
-            }
-            .padding(10)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Image(nsImage: poster)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 244, maxHeight: 420)
+                .accessibilityLabel("原始报名海报")
 
             if let onOpenPoster {
                 Button("查看完整海报") {
@@ -386,7 +374,6 @@ public struct EntrySplitActionControl: View {
             }
         }
         .padding(14)
-        .frame(width: 210)
     }
 
     private func copyPrimary() {

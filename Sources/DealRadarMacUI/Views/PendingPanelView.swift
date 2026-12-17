@@ -1,15 +1,18 @@
 import DealRadarCore
 import SwiftUI
 
-/// Pending actions projection (Mac toolbar popover).
-/// Includes ambiguous personal receipt confirmation alongside upcoming deadlines and expiries.
+/// Pending Actions popover (`待办汇总`) matching `pendingSheet()` + `bind`/`bindDebit` drill-down in `docs/design/panels.js`.
+/// Level 1 shows 4 compact sections (3 counted + 4th non-counted `进行中`) with issuer logos and right accent links.
+/// Clicking a receipt row pushes Level 2 (focused receipt resolution with `<` back button) so forms never blow up the list.
 public struct PendingPanelView: View {
     let store: WorkspaceStore
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
-    let onSelectTrackedOffer: ((String) -> Void)?
+    let onSelectTrackedOffer: ((String, String?) -> Void)?
+    let onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)?
     let onClose: (() -> Void)?
 
+    @State private var activeReceiptId: String?
     @State private var errorMessage: String?
     @State private var periods: [String: String] = [:]
     @State private var holdings: [String: String] = [:]
@@ -19,67 +22,168 @@ public struct PendingPanelView: View {
     public init(
         store: WorkspaceStore,
         onSelectOffer: @escaping (String) -> Void,
+        onSelectTrackedOffer: ((String, String?) -> Void)? = nil,
         onSelectEntitlement: @escaping (String) -> Void,
-        onSelectTrackedOffer: ((String) -> Void)? = nil,
+        onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.onSelectOffer = onSelectOffer
-        self.onSelectEntitlement = onSelectEntitlement
         self.onSelectTrackedOffer = onSelectTrackedOffer
+        self.onSelectEntitlement = onSelectEntitlement
+        self.onSelectAirlineValidity = onSelectAirlineValidity
         self.onClose = onClose
     }
 
     public var body: some View {
         let projection = store.pendingProjection()
+        let focusedReceipt = activeReceiptId.flatMap { id in projection.receipts.first(where: { $0.id == id }) }
 
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("7 日内待办")
-                    .font(.headline)
-                if projection.badgeCount > 0 {
-                    SemanticTag("\(projection.badgeCount) 项", tone: .accent)
-                }
-                Spacer()
-                if let onClose {
-                    Button("关闭") {
-                        onClose()
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 8) {
+                if focusedReceipt != nil {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) { activeReceiptId = nil }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(DRColor.ink)
+                            .frame(width: 28, height: 28)
+                            .background(DRColor.hover, in: Circle())
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
+                    .help("返回待办汇总")
+                }
+
+                Text(focusedReceipt != nil ? "核对回执归属" : "待办汇总")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
+
+                Spacer()
+
+                if let onClose {
+                    CircularIconButton(systemImage: "xmark", help: "关闭", action: onClose)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 11)
 
-            Divider()
+            Rectangle().fill(DRColor.line).frame(height: 1)
 
-            if projection.isEmpty {
-                ContentUnavailableView(
-                    "暂无待办",
-                    systemImage: "checkmark.circle",
-                    description: Text("7 日内没有需要处理的回执、截止或到期项。")
+            if let receipt = focusedReceipt {
+                ScrollView {
+                    receiptReviewPage(receipt)
+                        .padding(16)
+                }
+            } else if projection.isEmpty {
+                WorkspaceEmptyStateView(
+                    title: "现在没有待办",
+                    message: "临近的权益和已跟踪场次会在这里出现。",
+                    systemImage: "checkmark.circle"
                 )
-                .frame(maxWidth: .infinity, minHeight: 220)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         if !projection.receipts.isEmpty {
-                            receiptsSection(projection.receipts)
+                            sectionHeader("待确认")
+                            VStack(spacing: 2) {
+                                ForEach(projection.receipts) { receipt in
+                                    PendingMenuRow(
+                                        issuer: receipt.pendingFact.fact.issuer,
+                                        title: receipt.headline,
+                                        subtitle: receipt.receivedDisplay,
+                                        actionWord: "核对"
+                                    ) {
+                                        withAnimation(.easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
+                                    }
+                                }
+                            }
                         }
+
                         if !projection.expiryItems.isEmpty {
-                            pendingItemsSection(title: "临期权益（未来 7 天）", items: projection.expiryItems)
+                            sectionHeader("临期权益", trailing: "未来 7 天")
+                            VStack(spacing: 2) {
+                                ForEach(projection.expiryItems) { item in
+                                    PendingMenuRow(
+                                        issuer: item.issuer,
+                                        title: item.title,
+                                        subtitle: "\(item.subtitle) · \(item.dueDisplay)",
+                                        actionWord: "查看"
+                                    ) {
+                                        switch item.kind {
+                                        case .airlineValidity(let event):
+                                            if let onSelectAirlineValidity {
+                                                onSelectAirlineValidity(event)
+                                            } else {
+                                                onSelectEntitlement(event.entitlementID)
+                                            }
+                                        case .expiringEntitlement(let entId):
+                                            onSelectEntitlement(entId)
+                                        case .trackedDeadline(let offerId):
+                                            selectTrackedOffer(offerId, event: item.eventIdentity)
+                                        case .macReceipt:
+                                            break
+                                        }
+                                    }
+                                }
+                            }
                         }
+
                         if !projection.deadlineItems.isEmpty {
-                            pendingItemsSection(title: "报名与开抢（未来 7 天）", items: projection.deadlineItems)
+                            sectionHeader("报名与开抢", trailing: "未来 7 天")
+                            VStack(spacing: 2) {
+                                ForEach(projection.deadlineItems) { item in
+                                    PendingMenuRow(
+                                        issuer: item.issuer,
+                                        title: item.title,
+                                        subtitle: "\(item.subtitle) · \(item.dueDisplay)",
+                                        actionWord: "查看"
+                                    ) {
+                                        switch item.kind {
+                                        case .trackedDeadline(let offerId):
+                                            selectTrackedOffer(offerId, event: item.eventIdentity)
+                                        case .expiringEntitlement(let entId):
+                                            onSelectEntitlement(entId)
+                                        case .airlineValidity(let event):
+                                            if let onSelectAirlineValidity {
+                                                onSelectAirlineValidity(event)
+                                            } else {
+                                                onSelectEntitlement(event.entitlementID)
+                                            }
+                                        case .macReceipt:
+                                            break
+                                        }
+                                    }
+                                }
+                            }
                         }
+
                         if !projection.progressItems.isEmpty {
-                            activeProgressSection(projection.progressItems)
+                            sectionHeader("进行中")
+                            VStack(spacing: 2) {
+                                ForEach(projection.progressItems, id: \.identity.stableID) { item in
+                                    if let part = store.pendingProgressRoute(for: item.identity),
+                                       let offer = store.offerDetail(offerId: part.offerId)?.offer {
+                                        PendingMenuRow(
+                                            issuer: offer.issuer,
+                                            title: item.title,
+                                            subtitle: item.detail,
+                                            actionWord: "进度"
+                                        ) {
+                                            if let onSelectTrackedOffer { onSelectTrackedOffer(offer.id, part.periodKey) }
+                                            else { onSelectOffer(offer.id) }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     .padding(14)
                 }
             }
         }
+        .background(DRColor.paper)
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -90,33 +194,46 @@ public struct PendingPanelView: View {
         }
     }
 
-    private func receiptsSection(_ receipts: [SyntheticPendingReceipt]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("待核对回执（Mac）")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                SemanticTag("\(receipts.count) 条", tone: .warning)
+    private func sectionHeader(_ title: String, trailing: String? = nil) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(DRColor.dim)
+            Spacer()
+            if let trailing {
+                Text(trailing)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DRColor.dim)
             }
+        }
+        .padding(.horizontal, 6)
+    }
 
-            ForEach(receipts) { receipt in
-                QuietCard {
-                    HStack {
-                        Text(receipt.headline)
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text(receipt.receivedDisplay)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+    // MARK: - Level 2: Focused Receipt Confirmation Subpage
 
-                    Text(receipt.rawExcerpt)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                    receiptActionButtons(for: receipt)
+    private func receiptReviewPage(_ receipt: SyntheticPendingReceipt) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                IssuerMarkView(issuer: receipt.pendingFact.fact.issuer, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(receipt.headline)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                    Text(receipt.receivedDisplay)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
                 }
             }
+
+            Text(receipt.rawExcerpt)
+                .font(.system(size: 12.5))
+                .foregroundStyle(DRColor.ink)
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .textSelection(.enabled)
+
+            receiptActionButtons(for: receipt)
         }
     }
 
@@ -124,34 +241,34 @@ public struct PendingPanelView: View {
         let detail: OfferDetailProjection
         let cycleKey: String
         let state: CalendarPlanner.ReceiptPeriodResolution
-
         var id: String { detail.id }
     }
 
-    static func cycleLabel(_ cycle: EnrollmentCycle) -> String {
+    private func selection(_ storage: Binding<[String: String]>, for key: String) -> Binding<String> {
+        Binding(get: { storage.wrappedValue[key] ?? "" }, set: { storage.wrappedValue[key] = $0 })
+    }
+
+    private static func cycleLabel(_ cycle: EnrollmentCycle) -> String {
         switch cycle {
-        case .daily: return "按日（YYYY-MM-DD）"
-        case .weekly: return "每周（YYYY-W51）"
-        case .monthly: return "每月（YYYY-MM）"
-        case .quarterly: return "每季度（YYYY-Q4）"
-        case .yearly: return "每年（YYYY）"
-        case .oneTime: return "一次性（整个活动）"
+        case .daily: return "按日报名"
+        case .monthly: return "按月报名"
+        case .weekly: return "按周报名"
+        case .quarterly: return "按季报名"
+        case .yearly: return "按年报名"
+        case .oneTime: return "仅报名一次"
         }
     }
 
-    static func periodPlaceholder(for cycle: EnrollmentCycle?) -> String {
+    private static func periodPlaceholder(for cycle: EnrollmentCycle?) -> String {
         switch cycle {
-        case .daily: return "回执期次，例如 2026-12-15"
-        case .weekly: return "回执期次，例如 2026-W51"
-        case .monthly, .none: return "回执期次，例如 2026-12"
-        case .quarterly: return "回执期次，例如 2026-Q4"
-        case .yearly: return "回执期次，例如 2026"
-        case .oneTime: return "one_time"
+        case .daily: return "填写日期，如 2026-12-18"
+        case .monthly: return "填写期次，如 2026-12"
+        case .weekly: return "填写周次，如 2026-W51"
+        case .quarterly: return "填写季度，如 2026-Q4"
+        case .yearly: return "填写年份，如 2026"
+        case .oneTime: return "填写期次，如 2026-12 或 one_time"
+        case .none: return "填写期次，如 2026-12"
         }
-    }
-
-    private func selection(_ entries: Binding<[String: String]>, for id: String) -> Binding<String> {
-        Binding(get: { entries.wrappedValue[id] ?? "" }, set: { entries.wrappedValue[id] = $0 })
     }
 
     private func cycleSelection(for key: String) -> Binding<EnrollmentCycle?> {
@@ -176,25 +293,23 @@ public struct PendingPanelView: View {
             VStack(alignment: .leading, spacing: 8) {
                 if receipt.pendingFact.candidateEntitlementIds.isEmpty {
                     Text("当前暂无符合条件的共享权益池，绑定有效卡片后可刷新候选，或忽略该回执。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
                 } else {
                     ForEach(receipt.pendingFact.candidateEntitlementIds, id: \.self) { id in
                         if let pool = store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement {
                             Button(Self.poolReceiptButtonTitle(poolTitle: pool.title, target: receipt.targetKind)) {
                                 confirm(receiptId: receipt.id, choice: .applySharedPoolUsage(entitlementId: id))
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .buttonStyle(.drPrimary)
                         }
                     }
                 }
 
-                Button("忽略") {
+                Button("忽略这条回执") {
                     confirm(receiptId: receipt.id, choice: .ignore)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.drNeutral)
             }
 
         case .campaignCandidates(let offerIds):
@@ -224,25 +339,24 @@ public struct PendingPanelView: View {
                 return nil
             }.first
             let activePlaceholder = Self.periodPlaceholder(for: candidateStates.first { $0.state.needsManualInput }?.state.activeCycle)
-            VStack(alignment: .leading, spacing: 6) {
+
+            VStack(alignment: .leading, spacing: 8) {
                 if needsManualPeriod {
                     if let invalidPeriod = invalidModelPeriod {
                         Text("原提取期次「\(invalidPeriod)」对候选活动无效，请手动填写有效期次。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DRColor.gold)
                     }
                     TextField(activePlaceholder, text: selection($periods, for: receipt.id))
+                        .textFieldStyle(.roundedBorder)
                     if !item.candidatePeriodKeys.isEmpty {
                         HStack(spacing: 6) {
                             Text("已有期次：")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(DRColor.dim)
                             ForEach(item.candidatePeriodKeys, id: \.self) { periodKey in
-                                Button(periodKey) {
-                                    periods[receipt.id] = periodKey
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                Button(periodKey) { periods[receipt.id] = periodKey }
+                                    .buttonStyle(.drCompactSecondary)
                             }
                         }
                     }
@@ -252,7 +366,8 @@ public struct PendingPanelView: View {
                         store.entitlementDetail(entitlementId: id, contextHoldingId: nil).map { $0.entitlement.credentialCode == nil } == true
                     }
                     Text(hasPlaceholder ? "补出的券码与已有券相同。若不是同一张，请保留两张。" : "请核对这条回执对应哪张同码券，不会新增券。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
                     ForEach(item.candidateEntitlementIds, id: \.self) { id in
                         if let detail = store.entitlementDetail(entitlementId: id, contextHoldingId: nil) {
                             let unit = detail.entitlement
@@ -263,11 +378,13 @@ public struct PendingPanelView: View {
                                          unit.state == .used ? "已使用" : "未使用"].compactMap { $0 }.joined(separator: " · ")
                             let action = unit.credentialCode == nil ? "独立券，保留两张" : (hasPlaceholder ? "同一张，合并到" : "关联到")
                             Button(action + " · " + label) { confirm(receiptId: receipt.id, choice: .matchVoucher(entitlementId: id)) }
+                                .buttonStyle(.drSecondary)
                         }
                     }
                 } else if item.conflictsWithSelection {
                     Text("新证据与先前确认的归属不同。已保留原选择，请在活动中核对；忽略本次冲突不会撤销原记录。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
                 } else if !cards.isEmpty {
                     Picker("关联卡片", selection: selection($holdings, for: receipt.id)) {
                         Text("未指定").tag("")
@@ -289,8 +406,8 @@ public struct PendingPanelView: View {
                     let needsCard = store.receiptScope(offerId: offerId, periodKey: period, holdingID: selectedHolding, for: item).needsCard
                     if state.needsCycleVerification {
                         Text("活动频率不一定是报名周期，请先核实报名规则。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DRColor.gold)
                         Picker("\(detail.offer.title) · 核实报名周期", selection: cycleSelection(for: cycleKey)) {
                             Text("请选择真实周期").tag(EnrollmentCycle?.none)
                             ForEach(EnrollmentCycle.allCases, id: \.self) { cycle in
@@ -299,8 +416,8 @@ public struct PendingPanelView: View {
                         }
                     } else if let verified = state.activeCycle, state.needsManualInput {
                         Text("已核实周期：\(Self.cycleLabel(verified))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DRColor.dim)
                     }
                     if choices.count > 1 {
                         Picker("\(detail.offer.title) · 报名场次", selection: selection($slots, for: slotKey)) {
@@ -314,134 +431,82 @@ public struct PendingPanelView: View {
                             period: state.effectivePeriod, holdingID: selectedHolding, slot: slot, verifiedCycle: selectedCycle))
                     } label: {
                         HStack {
-                            Image(systemName: "checkmark.circle")
                             Text("归属：\(detail.offer.title)")
                             Spacer()
                             Text(needsCard ? "先选卡片" : state.needsCycleVerification && selectedCycle == nil
                                 ? "先核实周期"
                                 : (state.effectivePeriod ?? "核对期次"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11.5))
+                                .opacity(0.85)
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.drSecondary)
                     .disabled(!state.isValid || needsCard)
                 }
+
                 Button(item.conflictsWithSelection ? "保留原选择，忽略冲突" : "忽略这条回执") {
                     confirm(receiptId: receipt.id, choice: .ignore)
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(DRColor.dim)
+                .buttonStyle(.plain)
+                .padding(.top, 4)
             }
         }
     }
 
-    private func pendingItemsSection(title: String, items: [PreviewPendingItem]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 2)
-
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                Button {
-                    switch item.kind {
-                    case .trackedDeadline(let offerId):
-                        onSelectOffer(offerId)
-                    case .expiringEntitlement(let entitlementId):
-                        onSelectEntitlement(entitlementId)
-                    case .macReceipt:
-                        break
-                    }
-                } label: {
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Text(item.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        Text(item.dueDisplay)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                            .monospacedDigit()
-                    }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if index < items.count - 1 {
-                    Divider()
-                }
-            }
-        }
-    }
-
-    private func activeProgressSection(_ items: [PendingActionItem]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("进行中")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                SemanticTag("\(items.count) 项", tone: .neutral)
-            }
-            .padding(.bottom, 2)
-
-            ForEach(Array(items.enumerated()), id: \.element.identity.stableID) { index, item in
-                Button {
-                    if let matchedRow = store.trackedCampaigns(filter: .all).first(where: {
-                        $0.currentParticipation.id == item.targetRecordID
-                    }) {
-                        if let onSelectTrackedOffer {
-                            onSelectTrackedOffer(matchedRow.offer.id)
-                        } else {
-                            onSelectOffer(matchedRow.offer.id)
-                        }
-                    }
-                } label: {
-                    HStack(alignment: .firstTextBaseline) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Text(item.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        Spacer(minLength: 8)
-                        Text("查看")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if index < items.count - 1 {
-                    Divider()
-                }
-            }
+    private func selectTrackedOffer(_ offerId: String, event: ActionEventIdentity) {
+        if let onSelectTrackedOffer, case .trackedOccurrence(let occurrence) = event {
+            onSelectTrackedOffer(offerId, occurrence.periodKey)
+        } else {
+            onSelectOffer(offerId)
         }
     }
 
     private func confirm(receiptId: String, choice: ReceiptConfirmationChoice) {
         do {
-            try store.confirmReceipt(receiptId: receiptId, choice: choice)
+            _ = try store.confirmReceipt(receiptId: receiptId, choice: choice)
+            activeReceiptId = nil
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+private struct PendingMenuRow: View {
+    let issuer: String
+    let title: String
+    let subtitle: String
+    let actionWord: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                IssuerMarkView(issuer: issuer.isEmpty ? "other" : issuer, size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
+                        .lineLimit(1)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 6)
+                Text(actionWord)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(DRColor.accent)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

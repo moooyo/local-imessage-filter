@@ -1,189 +1,169 @@
 import DealRadarCore
 import SwiftUI
 
-/// In-place Global Search results rendered directly inside the master list pane when
-/// `store.isGlobalSearch == true`, backed by `LocalSearchEngine.searchWorkspace`.
+/// In-place Global Search results column matching `searchResults()` in `docs/design/panels.js`.
 public struct GlobalSearchResultsView: View {
     let store: WorkspaceStore
+    let onEditHolding: (HoldingRecord) -> Void
 
-    public init(store: WorkspaceStore) {
+    public init(store: WorkspaceStore, onEditHolding: @escaping (HoldingRecord) -> Void) {
         self.store = store
+        self.onEditHolding = onEditHolding
     }
 
     public var body: some View {
         let results = store.globalSearchResults
 
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("全局搜索 · 跨发现、跟踪与卡包")
-                        .font(.subheadline.weight(.semibold))
-                    Text("共命中 \(results.totalCount) 条记录")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
+                    .font(.system(size: 13, weight: .semibold))
+                Text("全局搜索 · 跨发现、跟踪与卡包")
+                    .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Button("退出全局") {
                     store.isGlobalSearch = false
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DRColor.accent)
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .foregroundStyle(DRColor.accent)
+            .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(Color.accentColor.opacity(0.06))
+            .background(DRColor.tint.opacity(0.55))
 
-            Divider()
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
 
             if results.isEmpty {
-                ContentUnavailableView(
-                    "没有匹配结果",
+                WorkspaceEmptyStateView(
+                    title: "没有匹配结果",
+                    message: "试试其他关键词，或退出全局搜索。",
                     systemImage: "magnifyingglass",
-                    description: Text("试试银行别称（如「交行」「招行」）、同义词（如「龙腾」「贵宾厅」），或退出全局搜索。")
+                    actionTitle: "退出全局",
+                    action: { store.isGlobalSearch = false }
                 )
             } else {
-                List {
-                    if !results.offers.isEmpty {
-                        Section("发现 · 优惠活动（\(results.offers.count)）") {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if !results.offers.isEmpty {
+                            sectionHeader("发现", count: results.offers.count)
                             ForEach(results.offers, id: \.offer.id) { hit in
-                                Button {
+                                let fit = FitEvaluator.evaluate(
+                                    offer: hit.offer,
+                                    holdings: store.holdings,
+                                    catalogInitialized: store.userProfile.catalogInitialized
+                                )
+                                GlobalResultRow(
+                                    issuer: hit.offer.issuer,
+                                    title: hit.offer.benefit,
+                                    subtitle: "\(hit.offer.issuer) · \(fit.rawValue)"
+                                ) {
                                     store.openOffer(id: hit.offer.id, fromTitle: "全局搜索")
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        IssuerMarkView(issuer: hit.offer.issuer, size: 22)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(hit.offer.benefit)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text("\(hit.offer.issuer) · \(hit.offer.title)")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        if hit.offer.isFavorite {
-                                            Image(systemName: "star.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(.orange)
-                                        }
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
-                    }
 
-                    if !results.tracking.isEmpty {
-                        Section("跟踪（\(results.tracking.count)）") {
+                        if !results.tracking.isEmpty {
+                            sectionHeader("跟踪", count: results.tracking.count)
                             ForEach(results.tracking, id: \.participation.id) { hit in
-                                Button {
+                                let prefix = hit.participation.trackingEnabled ? "" : "已停止 · "
+                                GlobalResultRow(
+                                    issuer: hit.offer.issuer,
+                                    title: hit.offer.title,
+                                    subtitle: "\(prefix)\(hit.participation.periodKey)"
+                                ) {
                                     store.openTrackedOffer(id: hit.offer.id, fromTitle: "全局搜索")
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        IssuerMarkView(issuer: hit.offer.issuer, size: 22)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(hit.offer.title)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text("\(hit.offer.issuer) · 期次 \(hit.participation.periodKey) · \(reminderLevelDisplay(hit.participation.reminderLevel))")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
-                    }
 
-                    if !results.entitlements.isEmpty {
-                        Section("卡包 · 权益（\(results.entitlements.count)）") {
+                        if !results.entitlements.isEmpty {
+                            sectionHeader("卡包 · 权益", count: results.entitlements.count)
                             ForEach(results.entitlements, id: \.entitlement.id) { hit in
-                                Button {
-                                    store.openEntitlement(
-                                        id: hit.entitlement.id,
-                                        holdingId: hit.entitlement.linkedHoldingIds.first,
-                                        fromTitle: "全局搜索"
-                                    )
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        IssuerMarkView(issuer: hit.entitlement.issuer, size: 22)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(hit.entitlement.title)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            let balance = hit.entitlement.family == .voucherInstance
-                                                ? nil
-                                                : BalanceCalculator.remainingBalance(from: hit.entitlement.logs)
-                                            Text("\(hit.entitlement.issuer) · \(balance?.formattedString ?? hit.entitlement.valueDisplay)")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .monospacedDigit()
-                                                .lineLimit(1)
-                                        }
-                                        Spacer()
-                                        EntitlementStateBadge(state: hit.entitlement.state)
-                                    }
-                                    .contentShape(Rectangle())
+                                GlobalResultRow(
+                                    issuer: hit.entitlement.issuer,
+                                    title: hit.entitlement.title,
+                                    subtitle: hit.entitlement.valueDisplay
+                                ) {
+                                    store.openEntitlement(id: hit.entitlement.id, fromTitle: "全局搜索")
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
-                    }
 
-                    if !results.holdings.isEmpty {
-                        Section("卡包 · 卡片与账户（\(results.holdings.count)）") {
+                        if !results.holdings.isEmpty {
+                            sectionHeader("卡包 · 资料", count: results.holdings.count)
                             ForEach(results.holdings, id: \.holding.id) { hit in
-                                Button {
-                                    store.pushNavigationSnapshot(title: "全局搜索")
-                                    store.isGlobalSearch = false
-                                    store.selectedInstitutionKey = nil
-                                    store.selectedSpace = .wallet
-                                    if let firstRow = store.walletCardGroups(statusFilter: nil, institutionKey: nil)
-                                        .first(where: { $0.id == hit.holding.id })?.rows.first {
-                                        store.selectedWalletRowId = firstRow.id
-                                    }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        IssuerMarkView(issuer: hit.holding.institution, size: 22)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("\(hit.holding.name)\(hit.holding.last4.map { " · \($0)" } ?? "")")
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(.primary)
-                                            Text([hit.holding.canonicalInstitution, hit.holding.region].compactMap { $0 }.joined(separator: " · "))
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption2)
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                    .contentShape(Rectangle())
+                                let tail = hit.holding.last4.map { " · \($0)" } ?? ""
+                                GlobalResultRow(
+                                    issuer: hit.holding.institution,
+                                    title: "\(hit.holding.name)\(tail)",
+                                    subtitle: hit.holding.institution
+                                ) {
+                                    onEditHolding(hit.holding)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                 }
-                .listStyle(.inset)
             }
         }
+        .background(DRColor.listBackground)
+    }
+
+    private func sectionHeader(_ title: String, count: Int) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DRColor.dim)
+            Spacer()
+            Text("\(count)")
+                .font(.system(size: 12))
+                .foregroundStyle(DRColor.dim)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+}
+
+private struct GlobalResultRow: View {
+    let issuer: String
+    let title: String
+    let subtitle: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                IssuerMarkView(issuer: issuer, size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DRColor.dim.opacity(0.7))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

@@ -29,9 +29,9 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
 
     public var systemImage: String {
         switch self {
-        case .discovery: return "sparkles"
+        case .discovery: return "safari"
         case .tracking: return "calendar.badge.checkmark"
-        case .wallet: return "creditcard"
+        case .wallet: return "wallet.bifold"
         }
     }
 }
@@ -429,25 +429,38 @@ public struct TargetedUndoToken: Identifiable, Hashable, Sendable {
     }
 }
 
+public enum WorkspaceToastSecondaryAction: Hashable, Sendable {
+    case openReminder(offerId: String)
+
+    public var label: String {
+        switch self {
+        case .openReminder: return "设置提醒"
+        }
+    }
+}
+
 public struct WorkspaceToast: Identifiable, Hashable, Sendable {
     public let id: String
     public let message: String
     public let undoToken: TargetedUndoToken?
     public let openURL: URL?
     public let openURLLabel: String
+    public let secondaryAction: WorkspaceToastSecondaryAction?
 
     public init(
         id: String = UUID().uuidString,
         message: String,
         undoToken: TargetedUndoToken? = nil,
         openURL: URL? = nil,
-        openURLLabel: String = "浏览器打开"
+        openURLLabel: String = "浏览器打开",
+        secondaryAction: WorkspaceToastSecondaryAction? = nil
     ) {
         self.id = id
         self.message = message
         self.undoToken = undoToken
         self.openURL = openURL
         self.openURLLabel = openURLLabel
+        self.secondaryAction = secondaryAction
     }
 }
 
@@ -553,9 +566,69 @@ public struct OfferSummary: Identifiable, Hashable, Sendable {
     public var id: String { offer.id }
 }
 
+public struct OfferRuleFact: Identifiable, Hashable, Sendable {
+    public let index: Int
+    public let label: String
+    public let value: String
+
+    public var id: Int { index }
+
+    public init(index: Int, label: String, value: String) {
+        self.index = index
+        self.label = label
+        self.value = value
+    }
+}
+
+public struct DiscoveryOfferGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let items: [OfferSummary]
+
+    public init(id: String, title: String, items: [OfferSummary]) {
+        self.id = id
+        self.title = title
+        self.items = items
+    }
+}
+
+public struct WalletExpiryBucket: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let rows: [WalletExpiryRow]
+
+    public init(id: String, title: String, rows: [WalletExpiryRow]) {
+        self.id = id
+        self.title = title
+        self.rows = rows
+    }
+}
+
+public enum DiscoveryFitMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case defaultRelevant
+    case eligibleOnly
+    case pendingOnly
+    case ineligibleOnly
+    case all
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .defaultRelevant: return "默认 · 适用与待定"
+        case .eligibleOnly: return "适用"
+        case .pendingOnly: return "待定"
+        case .ineligibleOnly: return "查看不适用"
+        case .all: return "所有资格"
+        }
+    }
+}
+
 public struct OfferDetailProjection: Identifiable, Hashable, Sendable {
     public let offer: OfferRecord
     public let fitStatus: FitStatus
+    public let automaticFitStatus: FitStatus
+    public let isManualFitOverride: Bool
     public let matchedHoldingsSummary: String
     public let eligibilityExplanation: String
     public let conditionSummary: String
@@ -567,6 +640,7 @@ public struct OfferDetailProjection: Identifiable, Hashable, Sendable {
     public let officialEvidence: [OfferEvidence]
     public let communityEvidence: [OfferEvidence]
     public let personalReminders: [PersonalReminderTime]
+    public let ruleFacts: [OfferRuleFact]
 
     public var id: String { offer.id }
     public var changeHistory: [OfferFieldChange] { offer.changeHistory }
@@ -577,6 +651,8 @@ public struct OfferDetailProjection: Identifiable, Hashable, Sendable {
     public init(
         offer: OfferRecord,
         fitStatus: FitStatus,
+        automaticFitStatus: FitStatus? = nil,
+        isManualFitOverride: Bool = false,
         matchedHoldingsSummary: String,
         eligibilityExplanation: String,
         conditionSummary: String,
@@ -587,10 +663,13 @@ public struct OfferDetailProjection: Identifiable, Hashable, Sendable {
         openOccurrence: OpenOccurrenceSummary?,
         officialEvidence: [OfferEvidence],
         communityEvidence: [OfferEvidence],
-        personalReminders: [PersonalReminderTime] = []
+        personalReminders: [PersonalReminderTime] = [],
+        ruleFacts: [OfferRuleFact] = []
     ) {
         self.offer = offer
         self.fitStatus = fitStatus
+        self.automaticFitStatus = automaticFitStatus ?? fitStatus
+        self.isManualFitOverride = isManualFitOverride
         self.matchedHoldingsSummary = matchedHoldingsSummary
         self.eligibilityExplanation = eligibilityExplanation
         self.conditionSummary = conditionSummary
@@ -602,6 +681,7 @@ public struct OfferDetailProjection: Identifiable, Hashable, Sendable {
         self.officialEvidence = officialEvidence
         self.communityEvidence = communityEvidence
         self.personalReminders = personalReminders
+        self.ruleFacts = ruleFacts
     }
 }
 
@@ -627,6 +707,7 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let headlineProgress: ProgressSnapshot?
     public let priorPeriodNote: PriorPeriodInlineNote?
     public let openOccurrence: OpenOccurrenceSummary?
+    public let isStopped: Bool
 
     public var id: String { offer.id }
 
@@ -639,7 +720,8 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
         phases: Set<TrackingPhaseFilter>? = nil,
         headlineProgress: ProgressSnapshot?,
         priorPeriodNote: PriorPeriodInlineNote?,
-        openOccurrence: OpenOccurrenceSummary?
+        openOccurrence: OpenOccurrenceSummary?,
+        isStopped: Bool = false
     ) {
         self.offer = offer
         self.currentParticipation = currentParticipation
@@ -658,6 +740,7 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
         self.headlineProgress = headlineProgress
         self.priorPeriodNote = priorPeriodNote
         self.openOccurrence = openOccurrence
+        self.isStopped = isStopped
     }
 }
 
@@ -755,16 +838,34 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
     public enum Kind: Hashable, Sendable {
         case trackedDeadline(offerId: String)
         case expiringEntitlement(entitlementId: String)
+        case airlineValidity(AirlineEventIdentity)
         case macReceipt(receiptId: String)
     }
 
     public let eventIdentity: ActionEventIdentity
     public let kind: Kind
+    public let issuer: String
     public let title: String
     public let subtitle: String
     public let dueDisplay: String
 
     public var id: String { eventIdentity.stableID }
+
+    public init(
+        eventIdentity: ActionEventIdentity,
+        kind: Kind,
+        issuer: String = "",
+        title: String,
+        subtitle: String,
+        dueDisplay: String
+    ) {
+        self.eventIdentity = eventIdentity
+        self.kind = kind
+        self.issuer = issuer
+        self.title = title
+        self.subtitle = subtitle
+        self.dueDisplay = dueDisplay
+    }
 }
 
 public struct PendingProjection: Hashable, Sendable {
