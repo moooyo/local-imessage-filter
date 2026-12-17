@@ -87,10 +87,10 @@ public struct WalletEntitlementRowView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(row.entitlement.title)
-                    .font(.headline)
+                    .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 if row.entitlement.muted {
                     Image(systemName: "bell.slash")

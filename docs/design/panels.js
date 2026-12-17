@@ -288,7 +288,7 @@ function consumedView(d) {
                 .map((cat) => `<option value="${esc(cat)}"${flag?.category === cat ? " selected" : ""}>${esc(cat)}</option>`)
                 .join("")}</select></label><label class="input">备注 / 预期结果（用于后续优化 Prompt）<textarea id="flagNote" rows="2" placeholder="说明应如何提取、过滤或归属…">${esc(flag?.note || "")}</textarea></label><div class="inlineactions">${primary("flagSave:" + m.id, "保存错例")}${flag ? button("flagRemove:" + m.id, "取消标记", "text dangerText") : ""}${button("flagCancel", "收起", "neutral")}</div></div>`
             : "";
-          return `<article class="consumedCard${flag ? " flagged" : ""}" data-msg="${m.id}"><div class="between consumedMeta"><b>${esc(m.sender)}</b><small>${m.at}</small></div><div class="consumedTags">${tag(m.outcomeLabel, m.tone)}${flag ? tag("已标错例 · " + flag.category, "danger") : ""}</div><p class="consumedNote">${esc(m.summary)}</p>${flag?.note ? `<p class="consumedFlagNote">错例备注：${esc(flag.note)}</p>` : ""}<details class="consumedRaw"><summary>查看原始消息 ${icon("right", 13)}</summary><blockquote>${esc(m.text)}</blockquote></details><div class="between consumedActions">${m.link ? button(m.link, "打开关联记录 " + icon("right", 12), "text") : "<span></span>"}${button("flagEdit:" + m.id, icon("flag", 14) + (flag ? "已标错例 · 编辑" : "标记消费错误"), flag ? "secondary" : "neutral")}</div>${editForm}</article>`;
+          return `<article class="consumedCard${flag ? " flagged" : ""}" data-msg="${m.id}"><div class="between consumedMeta"><div class="consumedWho"><b>${esc(m.sender)}</b>${tag(m.outcomeLabel, m.tone)}${flag ? tag("错例 · " + flag.category, "danger") : ""}</div><small>${m.at}</small></div><p class="consumedNote">${esc(m.summary)}</p>${flag?.note ? `<p class="consumedFlagNote">错例备注：${esc(flag.note)}</p>` : ""}<details class="consumedRaw"><summary>查看原始消息 ${icon("right", 13)}</summary><blockquote>${esc(m.text)}</blockquote></details><div class="between consumedActions">${m.link ? button(m.link, "打开关联记录 " + icon("right", 12), "text") : "<span></span>"}${button("flagEdit:" + m.id, icon("flag", 14) + (flag ? "已标错例 · 编辑" : "标记消费错误"), flag ? "secondary" : "neutral")}</div>${editForm}</article>`;
         })
         .join("")
     : blank("当前筛选下没有消息", "切换渠道标签或筛选条件查看其他已消费信息。");
@@ -1097,27 +1097,35 @@ function positionPopover(d, root, overlay, panel) {
   const rootH = root.offsetHeight;
   const margin = 12;
 
+  function findVisibleTrigger(actionName) {
+    if (!actionName) return null;
+    const matches = $$(`[data-action="${CSS.escape(actionName)}"]`, root).filter((el) => {
+      const r = el.getBoundingClientRect();
+      return (
+        r.width > 0 &&
+        r.height > 0 &&
+        r.bottom > rootRect.top &&
+        r.top < rootRect.bottom &&
+        r.right > rootRect.left &&
+        r.left < rootRect.right
+      );
+    });
+    return (
+      matches.find((el) => el.closest(".actiondock, .inlineactions, .macbar")) ||
+      matches.find((el) => !el.closest("details")) ||
+      matches[0] ||
+      $(`[data-action="${CSS.escape(actionName)}"]`, root)
+    );
+  }
+
   let anchor = d.popoverAnchor;
-  if (anchor?.action) {
-    const liveEl = $(`[data-action="${CSS.escape(anchor.action)}"]`, root);
-    if (liveEl) {
-      const r = liveEl.getBoundingClientRect();
-      anchor = {
-        kind: "rect",
-        action: anchor.action,
-        left: (r.left - rootRect.left) / scale,
-        right: (r.right - rootRect.left) / scale,
-        top: (r.top - rootRect.top) / scale,
-        bottom: (r.bottom - rootRect.top) / scale,
-      };
-    }
-  } else if (!anchor) {
+  if (!anchor) {
     const fallbackAction = ["add", "more", "pending"].includes(d.sheet)
       ? d.sheet
       : d.target
         ? `${d.sheet}:${d.target}`
         : "";
-    const liveEl = fallbackAction ? $(`[data-action="${CSS.escape(fallbackAction)}"]`, root) : null;
+    const liveEl = findVisibleTrigger(fallbackAction);
     if (liveEl) {
       const r = liveEl.getBoundingClientRect();
       anchor = {
@@ -1133,24 +1141,33 @@ function positionPopover(d, root, overlay, panel) {
   if (!anchor) return;
 
   overlay.classList.add("anchored");
-  panel.style.maxHeight = `${Math.max(160, rootH - margin * 2)}px`;
-  const panelW = panel.offsetWidth;
-  const panelH = Math.min(panel.offsetHeight, rootH - margin * 2);
+  const gap = 6;
+  const naturalH = panel.scrollHeight || panel.offsetHeight;
+  let left, top, maxH;
 
-  let left, top;
   if (anchor.kind === "point") {
+    maxH = Math.max(160, rootH - margin * 2);
+    panel.style.maxHeight = `${maxH}px`;
+    const panelW = panel.offsetWidth;
+    const panelH = Math.min(panel.offsetHeight, maxH);
     left = anchor.x + panelW <= rootW - margin ? anchor.x : anchor.x - panelW;
     top = anchor.y + panelH <= rootH - margin ? anchor.y : anchor.y - panelH;
   } else {
+    const spaceBelow = Math.max(0, rootH - (anchor.bottom + gap) - margin);
+    const spaceAbove = Math.max(0, anchor.top - gap - margin);
+    const placeBelow = spaceBelow >= naturalH || (spaceBelow >= 260 && spaceBelow >= spaceAbove);
+    maxH = Math.max(160, Math.floor(placeBelow ? spaceBelow : spaceAbove));
+    panel.style.maxHeight = `${maxH}px`;
+    const panelW = panel.offsetWidth;
+    const panelH = Math.min(panel.offsetHeight, maxH);
     left = anchor.right - panelW;
-    top = anchor.bottom + 6;
-    if (top + panelH > rootH - margin && anchor.top - panelH - 6 >= margin) {
-      top = anchor.top - panelH - 6;
-    }
+    top = placeBelow ? anchor.bottom + gap : anchor.top - panelH - gap;
   }
 
-  left = Math.min(Math.max(left, margin), Math.max(margin, rootW - panelW - margin));
-  top = Math.min(Math.max(top, margin), Math.max(margin, rootH - panelH - margin));
+  const finalW = panel.offsetWidth;
+  const finalH = Math.min(panel.offsetHeight, maxH);
+  left = Math.min(Math.max(left, margin), Math.max(margin, rootW - finalW - margin));
+  top = Math.min(Math.max(top, margin), Math.max(margin, rootH - finalH - margin));
   panel.style.left = `${Math.round(left)}px`;
   panel.style.top = `${Math.round(top)}px`;
 }

@@ -571,7 +571,7 @@ function showAirPanel(d) {
       : tool("left", "backToAccount", "账户速览", 17)
     : logo(acc.bank);
   const headHtml =
-    `<div class="vHead">${backBtn}<div class="grow"><b>${detail ? "到期明细" : esc(acc.name)}</b><small>${detail ? esc(acc.name) : `${acc.tier} · 有效期 ${acc.tierExpiresAt}`} · ${airTimeCaption(acc)}</small></div>${tool("close", "close", "关闭", 15)}</div>` +
+    `<div class="vHead">${backBtn}<div class="grow"><b>${detail ? "到期明细" : esc(acc.name)}</b><small>${detail ? esc(acc.name) : `${acc.tier} · 有效至 ${acc.tierExpiresAt}`} · <span style="white-space:nowrap">${airTimeCaption(acc)}</span></small></div>${tool("close", "close", "关闭", 15)}</div>` +
     (bankAccounts.length > 1
       ? `<div class="airAccounts" role="tablist" aria-label="切换账户">${bankAccounts
           .map(
