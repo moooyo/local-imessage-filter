@@ -19,7 +19,8 @@ final class OffscreenSnapshotTests: XCTestCase {
             let area = snapshot.width * snapshot.height
             XCTAssertGreaterThan(light.nonBackgroundPixelCount, area / 100, "Blank light snapshot: \(snapshot.name)")
             XCTAssertGreaterThan(dark.nonBackgroundPixelCount, area / 100, "Blank dark snapshot: \(snapshot.name)")
-            XCTAssertGreaterThan(light.changedPixelCount(from: dark), area / 2, "Appearance did not change: \(snapshot.name)")
+            // Posters and QR panels intentionally retain the original artwork in both appearances.
+            XCTAssertGreaterThan(light.changedPixelCount(from: dark), area / 10, "Appearance did not change: \(snapshot.name)")
         }
     }
 
@@ -31,7 +32,7 @@ final class OffscreenSnapshotTests: XCTestCase {
         try verifySnapshots(colorScheme: .dark, appearance: "dark")
     }
 
-    private struct Snapshot {
+    struct Snapshot {
         let name: String
         let width: Int
         let height: Int
@@ -133,7 +134,7 @@ final class OffscreenSnapshotTests: XCTestCase {
                                         systemImage: "calendar", actionTitle: "新建", action: {})
                     .background(DRColor.paper)
             },
-        ] + (try makePanelSnapshots())
+        ] + (try makePanelSnapshots()) + (try makeWorkspaceSnapshots())
     }
 
     private func makePanelSnapshots() throws -> [Snapshot] {

@@ -731,13 +731,18 @@ private func logDeltaDisplay(_ entry: EntitlementLogEntry) -> String {
 
 // MARK: - Wallet Detail Sheets (Pool Deduction, Calibration, Full Ledger, Copy-First Voucher QR, Holding Profile)
 
-private struct PoolDeductionSheet: View {
+struct PoolDeductionSheet: View {
     let store: WorkspaceStore
     let detail: EntitlementDetailProjection
     @Environment(\.dismiss) private var dismiss
 
     @State private var amountText = "1"
     @State private var errorMessage: String?
+
+    init(store: WorkspaceStore, detail: EntitlementDetailProjection) {
+        self.store = store
+        self.detail = detail
+    }
 
     var body: some View {
         let amount = Double(amountText.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -811,13 +816,21 @@ private struct PoolDeductionSheet: View {
     }
 }
 
-private struct BalanceCalibrationSheet: View {
+struct BalanceCalibrationSheet: View {
     let store: WorkspaceStore
     let detail: EntitlementDetailProjection
     @Environment(\.dismiss) private var dismiss
 
-    @State private var balanceText = ""
+    @State private var balanceText: String
     @State private var errorMessage: String?
+
+    init(store: WorkspaceStore, detail: EntitlementDetailProjection) {
+        self.store = store
+        self.detail = detail
+        _balanceText = State(initialValue: detail.remainingBalance.map {
+            NSDecimalNumber(decimal: $0.decimalValue).stringValue
+        } ?? "")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -860,17 +873,16 @@ private struct BalanceCalibrationSheet: View {
         .padding(20)
         .frame(width: 380)
         .background(DRColor.paper)
-        .onAppear {
-            if let balance = detail.remainingBalance {
-                balanceText = NSDecimalNumber(decimal: balance.decimalValue).stringValue
-            }
-        }
     }
 }
 
-private struct PoolLedgerSheet: View {
+struct PoolLedgerSheet: View {
     let detail: EntitlementDetailProjection
     @Environment(\.dismiss) private var dismiss
+
+    init(detail: EntitlementDetailProjection) {
+        self.detail = detail
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -913,7 +925,7 @@ private struct PoolLedgerSheet: View {
 }
 
 /// Copy-first Credential Sheet matching `credential` in `docs/design/panels.js` + `design.css`.
-private struct VoucherCredentialSheet: View {
+struct VoucherCredentialSheet: View {
     let store: WorkspaceStore
     let entitlement: EntitlementRecord
     let code: String
@@ -921,6 +933,12 @@ private struct VoucherCredentialSheet: View {
     @State private var copied = false
     @State private var confirmMarkUsed = false
     @State private var errorMessage: String?
+
+    init(store: WorkspaceStore, entitlement: EntitlementRecord, code: String) {
+        self.store = store
+        self.entitlement = entitlement
+        self.code = code
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -995,13 +1013,18 @@ private struct VoucherCredentialSheet: View {
     }
 }
 
-private struct ManualDeliverySheet: View {
+struct ManualDeliverySheet: View {
     let store: WorkspaceStore
     let entitlement: EntitlementRecord
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
     @State private var expiry = ""
     @State private var errorMessage: String?
+
+    init(store: WorkspaceStore, entitlement: EntitlementRecord) {
+        self.store = store
+        self.entitlement = entitlement
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {

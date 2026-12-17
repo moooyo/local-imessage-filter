@@ -304,7 +304,7 @@ public struct EntrySplitActionControl: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("显示二维码")
                 .popover(isPresented: $showQRPopover, arrowEdge: .top) {
-                    webQRPopoverContent
+                    EntryWebQRContent(value: entry.value)
                 }
             }
             .foregroundStyle(prominent ? Color.white : DRColor.accent)
@@ -322,7 +322,9 @@ public struct EntrySplitActionControl: View {
                 }
                 .buttonStyle(DRPillButtonStyle(prominent ? .primary : .secondary, compact: compact))
                 .popover(isPresented: $showQRPopover, arrowEdge: .top) {
-                    posterSunPopoverContent(poster)
+                    EntryPosterCodeContent(poster: poster, onOpenPoster: onOpenPoster.map { action in
+                        { showQRPopover = false; action() }
+                    })
                 }
             }
 
@@ -343,39 +345,6 @@ public struct EntrySplitActionControl: View {
         .buttonStyle(DRPillButtonStyle(prominent ? .primary : .secondary, compact: compact))
     }
 
-    private var webQRPopoverContent: some View {
-        Group {
-            if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 156) {
-                Image(decorative: cgImage, scale: 1.0)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 144, height: 144)
-            }
-        }
-        .padding(14)
-        .background(Color.white)
-    }
-
-    private func posterSunPopoverContent(_ poster: NSImage) -> some View {
-        VStack(spacing: 10) {
-            Image(nsImage: poster)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 244, maxHeight: 420)
-                .accessibilityLabel("原始报名海报")
-
-            if let onOpenPoster {
-                Button("查看完整海报") {
-                    showQRPopover = false
-                    onOpenPoster()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .padding(14)
-    }
-
     private func copyPrimary() {
         copyTextToPasteboard(entry.value)
         switch mode {
@@ -388,6 +357,45 @@ public struct EntrySplitActionControl: View {
         case .posterSunCode:
             showQRPopover = true
         }
+    }
+}
+
+struct EntryWebQRContent: View {
+    let value: String
+
+    var body: some View {
+        Group {
+            if let cgImage = QRCodeRenderer.generateCGImage(from: value, dimension: 156) {
+                Image(decorative: cgImage, scale: 1.0)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 144, height: 144)
+            }
+        }
+        .padding(14)
+        .background(Color.white)
+    }
+}
+
+struct EntryPosterCodeContent: View {
+    let poster: NSImage
+    let onOpenPoster: (() -> Void)?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(nsImage: poster)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 244, maxHeight: 420)
+                .accessibilityLabel("原始报名海报")
+
+            if let onOpenPoster {
+                Button("查看完整海报", action: onOpenPoster)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(14)
     }
 }
 

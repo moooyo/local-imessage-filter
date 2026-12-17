@@ -33,9 +33,16 @@ swift build
 swift test
 ```
 
-Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with `swift test --filter OffscreenSnapshotTests`. They cover the Discovery, Tracking, and Wallet rows, the activity detail, an empty state, the Pending overview and shared-pool receipt review, all six Settings tabs, and AI Recognize in its input, running, failed, post-import, and offline-queued states in both appearances. Tests use synthetic data and a windowless AppKit host; no screen recording or production library access is needed. The macOS 27.3 references are compared pixel-for-pixel; other macOS versions still run a rendering smoke test because system fonts and SwiftUI rendering can change between releases. A mismatch prints the actual PNG path in the temporary directory.
+Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with `swift test --filter OffscreenSnapshotTests`. The suite covers 97 representative states (194 light and dark images):
 
-For an intentional UI change, regenerate on macOS 27.3 with `DEALRADAR_RECORD_SNAPSHOTS=1 swift test --filter OffscreenSnapshotTests`, review the PNG changes, then rerun without the flag. Native window placement, hover, keyboard routing, and popover interactions are outside the snapshot tests.
+- Workspace: Discovery, Favorites, institution scope, Tracking, Calendar, Wallet by card and expiry, Global Search and empty states, toolbar controls, warning banner, the creation popover, onboarding, the menu bar companion, and undo.
+- Activity and tracking: detail, filters, qualification, editing, notes, AI summary, merge and split, poster zoom, entry actions and QR content, progress, and reminders.
+- Wallet and airline: vouchers and credentials, shared balances and ledger, calibration, delivery confirmation, holding profiles, member summary and validity, and stale account status.
+- Intake and administration: manual creation, AI recognition and its outcome states, Pending and both receipt review flows, all Settings tabs, error editing, export previews, and date-range reanalysis.
+
+Tests use synthetic data and a windowless AppKit host; no screen recording or production library access is needed. The macOS 27.3 references are compared pixel-for-pixel. Other versions still run rendering smoke tests, since system fonts and SwiftUI rendering can change between releases. A mismatch prints the actual PNG path in the temporary directory.
+
+For intentional UI changes, regenerate on macOS 27.3 with `DEALRADAR_RECORD_SNAPSHOTS=1 swift test --filter OffscreenSnapshotTests`, review the PNG changes, and rerun without the flag. Native window chrome, menu and system dialog presentation, popover placement, hover, and keyboard routing still require an interactive macOS session. Offscreen snapshots check the app-owned content, not every combination of data and UI state.
 
 Generate and build the production macOS app ([macOS/project.yml](macOS/project.yml), bundle ID `dev.moooyo.rewardsfilter`, including `MenuBarExtra`):
 

@@ -57,9 +57,32 @@ public struct SettingsSplitView: View {
         let title: String
     }
 
+    enum InitialState {
+        case overview
+        case flaggedJSONL
+        case editingSourceError(SourceRecord)
+        case exportPreview(ExportFormat)
+        case remoteBackfill(AIRuntimePreferences)
+    }
+
     public init(
         store: WorkspaceStore,
         activeTab: Binding<SettingsTab>,
+        onOpenOffer: @escaping (String) -> Void,
+        onOpenReprocess: (() -> Void)? = nil,
+        onOpenOnboarding: (() -> Void)? = nil,
+        onOpenAI: (() -> Void)? = nil,
+        onOpenManualCreate: ((ManualCreateKind) -> Void)? = nil
+    ) {
+        self.init(store: store, activeTab: activeTab, initialState: .overview, onOpenOffer: onOpenOffer,
+                  onOpenReprocess: onOpenReprocess, onOpenOnboarding: onOpenOnboarding,
+                  onOpenAI: onOpenAI, onOpenManualCreate: onOpenManualCreate)
+    }
+
+    init(
+        store: WorkspaceStore,
+        activeTab: Binding<SettingsTab>,
+        initialState: InitialState,
         onOpenOffer: @escaping (String) -> Void,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
@@ -73,6 +96,22 @@ public struct SettingsSplitView: View {
         self.onOpenOnboarding = onOpenOnboarding
         self.onOpenAI = onOpenAI
         self.onOpenManualCreate = onOpenManualCreate
+
+        switch initialState {
+        case .overview:
+            break
+        case .flaggedJSONL:
+            _showJSONLPreview = State(initialValue: true)
+        case .editingSourceError(let source):
+            _editingErrorSourceId = State(initialValue: source.id)
+            _draftErrorCategory = State(initialValue: source.errorCategory ?? .falseNegative)
+            _draftErrorNote = State(initialValue: source.errorNote ?? "")
+        case .exportPreview(let format):
+            _exportFormat = State(initialValue: format)
+            _showExportPreview = State(initialValue: true)
+        case .remoteBackfill(let preferences):
+            _aiPrefs = State(initialValue: preferences)
+        }
     }
 
     public var body: some View {

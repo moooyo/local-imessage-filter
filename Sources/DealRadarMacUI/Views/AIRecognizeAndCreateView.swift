@@ -558,9 +558,9 @@ public struct ManualCreateSheetView: View {
     @State private var region = "中国内地"
     @State private var valueDisplay = ""
     @State private var credentialCode = ""
-    @State private var family: WalletFamily = .voucherInstance
+    @State private var family: WalletFamily
     @State private var selectedOfferIdForTracking = ""
-    @State private var trackingMode: TrackingMode = .manual
+    @State private var trackingMode: TrackingMode
     @State private var holdingId = ""
     @State private var initialBalance = ""
     @State private var cardNetwork: CardNetwork = .unionpay
@@ -586,8 +586,15 @@ public struct ManualCreateSheetView: View {
     }
 
     public init(store: WorkspaceStore, kind: ManualCreateKind) {
+        self.init(store: store, kind: kind, tracksExistingOffer: false, entitlementFamily: .voucherInstance)
+    }
+
+    init(store: WorkspaceStore, kind: ManualCreateKind, tracksExistingOffer: Bool,
+         entitlementFamily: WalletFamily = .voucherInstance) {
         self.store = store
         self.kind = kind
+        _trackingMode = State(initialValue: tracksExistingOffer ? .existing : .manual)
+        _family = State(initialValue: entitlementFamily)
     }
 
     public var body: some View {
