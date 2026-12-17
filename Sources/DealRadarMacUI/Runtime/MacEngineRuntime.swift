@@ -524,11 +524,11 @@ public final class MacEngineRuntime {
     }
 
     @discardableResult
-    public func saveTextFileWithPanel(
+    static func saveTextFileWithPanel(
         content: String,
         suggestedFilename: String,
         fileExtension: String
-    ) -> URL? {
+    ) throws -> URL? {
         #if canImport(AppKit)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedFilename
@@ -537,14 +537,8 @@ public final class MacEngineRuntime {
         }
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
-            lastRuntimeNote = "已导出至 \(url.lastPathComponent)"
-            return url
-        } catch {
-            lastRuntimeNote = "导出失败：\(error.localizedDescription)"
-            return nil
-        }
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        return url
         #else
         return nil
         #endif

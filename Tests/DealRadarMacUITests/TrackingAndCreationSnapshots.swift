@@ -25,7 +25,16 @@ extension OffscreenSnapshotTests {
         let trackedIDs = Set(store.trackedCampaigns(filter: .all).map(\.id))
         XCTAssertTrue(store.activeOffers.contains { !trackedIDs.contains($0.id) })
 
+        let multiSlotStore = try makeMultiSlotTrackingStore()
+        let multiSlotRow = try XCTUnwrap(multiSlotStore.trackedCampaign(offerId: "weekly-signup"))
+        let laterSlot = try XCTUnwrap(multiSlotStore.trackingSlots(for: multiSlotRow, periodKey: nil, focus: nil).last)
+        try multiSlotStore.skipOccurrence(identity: laterSlot.id)
+
         return [
+            Snapshot("tracking-detail-multiple-slots", width: 610, height: 500) {
+                TrackingDetailView(store: multiSlotStore, offerId: multiSlotRow.id,
+                                   focusedPeriodKey: laterSlot.id.periodKey, focusedOccurrence: laterSlot.id)
+            },
             Snapshot("tracking-detail", width: 610, height: 560) {
                 TrackingDetailView(store: store, offerId: offer.id, focusedPeriodKey: tracked.currentParticipation.periodKey)
             },

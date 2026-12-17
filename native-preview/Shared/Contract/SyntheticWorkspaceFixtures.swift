@@ -237,6 +237,7 @@ public enum SyntheticWorkspaceFixtures {
                 planningRules: OfferPlanningRules(
                     enrollmentMode: .manual,
                     enrollmentDeadline: "2026-12-18T12:00:00+08:00",
+                    additionalEnrollmentDeadlines: ["2026-12-25T12:00:00+08:00"],
                     paymentChannel: "指定线下超市",
                     validWeekdays: [5],
                     periodQuota: PeriodQuota(count: 1, period: .weekly),
@@ -714,7 +715,7 @@ public enum SyntheticWorkspaceFixtures {
         // Open manual tracked occurrence ready for in-place confirmation ("记录本期报名").
         try walletRepo.enableTrackingAndReminders(
             offerId: OfferID.market,
-            periodKey: "2026-12-18",
+            periodKey: "2026-12",
             subjectHoldingId: HoldingID.bocomPlatinum,
             reminderLevel: .mustGrab,
             now: "2026-12-18T01:30:00Z"
@@ -1207,8 +1208,8 @@ public enum SyntheticWorkspaceFixtures {
             OfferID.market: OfferDisplayMeta(
                 conditionSummary: "指定超市 · 白金主卡 · 需每周五单独报名",
                 deadlineDisplay: "今天 12:00 报名截止",
-                periodKey: "2026-12-18",
-                periodDisplay: "12/18 周五场",
+                periodKey: "2026-12",
+                periodDisplay: "12 月跟踪",
                 matchedHoldingsSummary: "标准白金卡 · 5208",
                 eligibilityExplanation: "你的交通银行标准白金卡符合主卡与等级条件。打开外链不等于报名成功，请在实际报名后手动确认。"
             ),

@@ -220,15 +220,20 @@ public struct SettingsSplitView: View {
                 Task { await runtime.refreshDiagnostics() }
             }
         }
+        .onChange(of: store.consumedChannel) { editingErrorSourceId = nil }
+        .onChange(of: store.consumedOutcomeFilter) { editingErrorSourceId = nil }
+        .onChange(of: store.consumedFlaggedOnly) { editingErrorSourceId = nil }
         .confirmationDialog(
             "确定要清空回收站吗？",
             isPresented: $confirmEmptyTrash,
             titleVisibility: .visible
         ) {
             Button("清空全部（不可恢复）", role: .destructive) {
-                try? store.emptyTrash()
-                selectedTrashOfferIds.removeAll()
-                selectedTrashEntitlementIds.removeAll()
+                performSettingsChange {
+                    try store.emptyTrash()
+                    selectedTrashOfferIds.removeAll()
+                    selectedTrashEntitlementIds.removeAll()
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -239,13 +244,15 @@ public struct SettingsSplitView: View {
                 title: Text("提前彻底删除「\(item.title)」？"),
                 message: Text("彻底删除后将无法再从回收站恢复。"),
                 primaryButton: .destructive(Text("彻底删除")) {
-                    switch item.kind {
-                    case .offer:
-                        try? store.purgeOffer(id: item.id)
-                        selectedTrashOfferIds.remove(item.id)
-                    case .entitlement:
-                        try? store.purgeEntitlement(id: item.id)
-                        selectedTrashEntitlementIds.remove(item.id)
+                    performSettingsChange {
+                        switch item.kind {
+                        case .offer:
+                            try store.purgeOffer(id: item.id)
+                            selectedTrashOfferIds.remove(item.id)
+                        case .entitlement:
+                            try store.purgeEntitlement(id: item.id)
+                            selectedTrashEntitlementIds.remove(item.id)
+                        }
                     }
                 },
                 secondaryButton: .cancel(Text("取消"))
@@ -913,8 +920,7 @@ public struct SettingsSplitView: View {
     // MARK: - Tab 5: Wallet & F5 Local Export
 
     private var walletExportPane: some View {
-        let exportedText = exportFormat == .markdown ? store.exportLibraryMarkdown() : store.exportLibraryJSON()
-        return VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("卡包与本地导出")
                 .font(.title3.weight(.semibold))
 
@@ -971,7 +977,7 @@ public struct SettingsSplitView: View {
                     }
 
                     Button {
-                        copyTextToPasteboard(exportedText)
+                        copyTextToPasteboard(exportedLibraryText())
                         store.showToast("已复制 \(exportFormat.rawValue) 到剪贴板")
                     } label: {
                         Label("复制 \(exportFormat.rawValue)", systemImage: "doc.on.doc")
@@ -988,7 +994,7 @@ public struct SettingsSplitView: View {
 
                 if showExportPreview {
                     ScrollView {
-                        Text(exportedText)
+                        Text(exportedLibraryText())
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -999,6 +1005,10 @@ public struct SettingsSplitView: View {
                 }
             }
         }
+    }
+
+    private func exportedLibraryText() -> String {
+        exportFormat == .markdown ? store.exportLibraryMarkdown() : store.exportLibraryJSON()
     }
 
     // MARK: - Tab 6: Hidden, Ignored Series & Full 30-Day Trash
@@ -1035,7 +1045,7 @@ public struct SettingsSplitView: View {
                             }
                             Spacer()
                             Button("恢复") {
-                                _ = try? store.setOfferDismissed(offerId: offer.id, dismissed: false)
+                                performSettingsChange { _ = try store.setOfferDismissed(offerId: offer.id, dismissed: false) }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -1067,7 +1077,7 @@ public struct SettingsSplitView: View {
                                 .font(.footnote.monospaced())
                             Spacer()
                             Button("恢复系列") {
-                                try? store.unignoreSeries(key: key)
+                                performSettingsChange { try store.unignoreSeries(key: key) }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -1113,8 +1123,10 @@ public struct SettingsSplitView: View {
                                 }
                                 Spacer()
                                 Button("恢复") {
-                                    try? store.restoreOffers(ids: [offer.id])
-                                    selectedTrashOfferIds.remove(offer.id)
+                                    performSettingsChange {
+                                        try store.restoreOffers(ids: [offer.id])
+                                        selectedTrashOfferIds.remove(offer.id)
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1148,8 +1160,10 @@ public struct SettingsSplitView: View {
                                 }
                                 Spacer()
                                 Button("恢复") {
-                                    try? store.restoreEntitlements(ids: [ent.id])
-                                    selectedTrashEntitlementIds.remove(ent.id)
+                                    performSettingsChange {
+                                        try store.restoreEntitlements(ids: [ent.id])
+                                        selectedTrashEntitlementIds.remove(ent.id)
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1167,13 +1181,15 @@ public struct SettingsSplitView: View {
 
                     HStack {
                         Button("批量恢复所选（\(totalPicked)）") {
-                            if !selectedTrashOfferIds.isEmpty {
-                                try? store.restoreOffers(ids: Array(selectedTrashOfferIds))
-                                selectedTrashOfferIds.removeAll()
-                            }
-                            if !selectedTrashEntitlementIds.isEmpty {
-                                try? store.restoreEntitlements(ids: Array(selectedTrashEntitlementIds))
-                                selectedTrashEntitlementIds.removeAll()
+                            performSettingsChange {
+                                if !selectedTrashOfferIds.isEmpty {
+                                    try store.restoreOffers(ids: selectedTrashOfferIds.sorted())
+                                    selectedTrashOfferIds.removeAll()
+                                }
+                                if !selectedTrashEntitlementIds.isEmpty {
+                                    try store.restoreEntitlements(ids: selectedTrashEntitlementIds.sorted())
+                                    selectedTrashEntitlementIds.removeAll()
+                                }
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -1190,6 +1206,14 @@ public struct SettingsSplitView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func performSettingsChange(_ action: () throws -> Void) {
+        do {
+            try action()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

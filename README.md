@@ -33,10 +33,10 @@ swift build
 swift test
 ```
 
-Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with `swift test --filter OffscreenSnapshotTests`. The suite covers 99 representative states (198 light and dark images):
+Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with `swift test --filter OffscreenSnapshotTests`. The suite covers 100 representative states (200 light and dark images):
 
 - Workspace: Discovery, Favorites, institution scope, Tracking, Calendar, Wallet by card and expiry, Global Search and empty states, toolbar controls, warning banner, the creation popover, onboarding, the menu bar companion, and undo.
-- Activity and tracking: detail, filters, qualification, editing, notes, AI summary, merge and split, poster zoom, entry actions and QR content, progress, and reminders.
+- Activity and tracking: detail, filters, qualification, editing, notes, AI summary, merge and split, poster zoom, entry actions and QR content, multiple tracking slots, progress, and reminders.
 - Wallet and airline: vouchers and credentials, shared balances and ledger, calibration, delivery confirmation, holding profiles, member summary and validity, and stale account status.
 - Intake and administration: manual creation, AI recognition and its outcome states, Pending and both receipt review flows, all Settings tabs, error editing, export previews, and date-range reanalysis.
 

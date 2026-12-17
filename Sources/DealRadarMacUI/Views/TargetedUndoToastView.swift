@@ -23,7 +23,34 @@ public struct TargetedUndoToastView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                message.lineLimit(1)
+                actions
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(DRColor.line, lineWidth: 1) }
+
+            VStack(alignment: .leading, spacing: 6) {
+                message
+                if toast.openURL != nil || toast.secondaryAction != nil || toast.undoToken != nil {
+                    HStack(spacing: 10) { actions }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
+            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(DRColor.line, lineWidth: 1) }
+        }
+        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
+        .padding(.horizontal, 10)
+    }
+
+    private var message: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 15))
                 .foregroundStyle(DRColor.good)
@@ -32,47 +59,36 @@ public struct TargetedUndoToastView: View {
             Text(toast.message)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(DRColor.ink)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
-            if let url = toast.openURL {
-                Button(toast.openURLLabel) {
-                    #if canImport(AppKit)
-                    NSWorkspace.shared.open(url)
-                    #endif
-                    onDismiss()
-                }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(DRColor.accent)
-                .buttonStyle(.plain)
-            }
-
-            if let secondary = toast.secondaryAction {
-                Button(secondary.label) {
-                    onSecondaryAction?(secondary)
-                    onDismiss()
-                }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(DRColor.accent)
-                .buttonStyle(.plain)
-            }
-
-            if let token = toast.undoToken {
-                Button("撤销") {
-                    onUndo(token)
-                }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(DRColor.accent)
-                .buttonStyle(.plain)
+    @ViewBuilder
+    private var actions: some View {
+        if let url = toast.openURL {
+            actionButton(toast.openURLLabel) {
+                #if canImport(AppKit)
+                NSWorkspace.shared.open(url)
+                #endif
+                onDismiss()
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(DRColor.line, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
-        .fixedSize(horizontal: true, vertical: true)
+        if let secondary = toast.secondaryAction, let onSecondaryAction {
+            actionButton(secondary.label) {
+                onSecondaryAction(secondary)
+                onDismiss()
+            }
+        }
+        if let token = toast.undoToken {
+            actionButton("撤销") { onUndo(token) }
+        }
+    }
+
+    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(DRColor.accent)
+            .buttonStyle(.plain)
+            .fixedSize()
     }
 }

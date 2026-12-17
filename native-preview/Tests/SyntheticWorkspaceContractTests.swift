@@ -143,7 +143,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     func testMacSharedPoolReceiptConfirmationAndReviewFlow() throws {
         let macStore = SyntheticWorkspaceStore()
         XCTAssertEqual(macStore.pendingReceipts().count, 2)
-        XCTAssertEqual(macStore.pendingProjection().badgeCount, 7)
+        XCTAssertEqual(macStore.pendingProjection().badgeCount, 8)
 
         let poolReceiptId = SyntheticWorkspaceFixtures.ReceiptID.sharedPoolUsage
         let poolReceipt = try XCTUnwrap(macStore.pendingReceipts().first(where: { $0.id == poolReceiptId }))
@@ -368,10 +368,10 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         try SyntheticWorkspaceFixtures.seed(offerRepo: offerRepo, walletRepo: walletRepo, sourceRepo: sourceRepo)
 
         let store = SyntheticWorkspaceStore(container:container)
-        XCTAssertEqual(store.pendingProjection().badgeCount, 7)
+        XCTAssertEqual(store.pendingProjection().badgeCount, 8)
         XCTAssertEqual(store.pendingProjection().receipts.count, 2)
 
-        // Commit a pending progress review: visible receipts grow to 3, but badgeCount stays at kernel count 7.
+        // Commit a pending progress review: visible receipts grow to 3, but badgeCount stays at kernel count 8.
         let dining = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterDining))
         let travel = try XCTUnwrap(try offerRepo.fetchOffer(id: SyntheticWorkspaceFixtures.OfferID.winterTravel))
         let progressSource = try sourceRepo.captureSource(
@@ -408,7 +408,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         store.reload()
 
         let projection = store.pendingProjection()
-        XCTAssertEqual(projection.badgeCount, 7)
+        XCTAssertEqual(projection.badgeCount, 8)
         XCTAssertEqual(projection.receipts.count, 3)
         XCTAssertFalse(projection.isEmpty)
 
@@ -472,7 +472,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(commit.queued, 1)
 
         let store = SyntheticWorkspaceStore(container:container)
-        XCTAssertEqual(store.pendingProjection().badgeCount, 8)
+        XCTAssertEqual(store.pendingProjection().badgeCount, 9)
         XCTAssertEqual(store.pendingReceipts().count, 3)
 
         _ = try offerRepo.softDeleteOffer(offerId: tempOffer.id, now: "2026-11-01T00:00:00Z")
@@ -480,7 +480,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertEqual(try offerRepo.purgeExpiredTrash(olderThan: cutoff, now: "2026-12-18T02:10:00Z"), 1)
 
         store.reload()
-        XCTAssertEqual(store.pendingProjection().badgeCount, 7)
+        XCTAssertEqual(store.pendingProjection().badgeCount, 8)
         XCTAssertEqual(store.pendingReceipts().count, 2)
         XCTAssertTrue(try walletRepo.fetchActiveEntitlements().contains { $0.credentialCode == "TEMP-9988" })
         XCTAssertEqual(try sourceRepo.receiptFacts(for: .source(awardSrc.id)).first?.decision, .applied)
@@ -1000,9 +1000,26 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let store = SyntheticWorkspaceStore()
         let projection = store.pendingProjection()
 
-        XCTAssertEqual(projection.badgeCount, 7, "Badge count must strictly reflect only the 3 counted sections.")
+        XCTAssertEqual(projection.badgeCount, 8, "Badge count must strictly reflect only the 3 counted sections.")
         XCTAssertFalse(projection.progressItems.isEmpty, "Section 4 (activeProgress) should project tracked progress snapshots.")
         XCTAssertTrue(projection.progressItems.allSatisfy { $0.section == .activeProgress && !$0.section.countsTowardBadge })
+    }
+
+    func testMarketCalendarShowsBothVerifiedSignupsAndUpcomingDrop() {
+        let store = SyntheticWorkspaceStore()
+        let market = SyntheticWorkspaceFixtures.OfferID.market
+        let occurrences = store.calendarEvents(year: 2026, month: 12).compactMap { event -> OccurrenceIdentity? in
+            guard case .trackedOccurrence(let occurrence) = event.identity, occurrence.offerID == market else { return nil }
+            return occurrence
+        }
+        XCTAssertEqual(occurrences.filter { $0.kind == .enrollmentWindow }.map(\.slotKey),
+                       ["2026-12-18@12:00", "2026-12-25@12:00"])
+        XCTAssertTrue(occurrences.contains { $0.kind == .timedDrop && $0.slotKey == "2026-12-25@10:00" })
+        let upcomingDrop = store.pendingProjection().deadlineItems.contains { item in
+            guard case .trackedOccurrence(let id) = item.eventIdentity else { return false }
+            return id.offerID == market && id.kind == .timedDrop && id.slotKey == "2026-12-25@10:00"
+        }
+        XCTAssertTrue(upcomingDrop, "The second week's opening is an additional counted pending item.")
     }
 
     func testTrackingCalendarLinkedClaimsEstimatedPayoutsAndAdditivePersonalReminders() throws {

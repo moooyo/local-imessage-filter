@@ -145,14 +145,11 @@ public struct AIRecognizeSheetView: View {
     private var inputArea: some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .topLeading) {
-                TextEditor(text: $draft.text)
-                    .font(.system(size: 13.5))
-                    .scrollContentBackground(.hidden)
+                AIRecognitionPasteEditor(text: $draft.text, onPasteImage: attachPastedImage)
                     .frame(minHeight: 78, maxHeight: 104)
-                    .accessibilityLabel("待识别材料")
 
                 if draft.text.isEmpty {
-                    Text("粘贴或输入活动文案、短信、链接，或拖入海报 / 银行卡截图…")
+                    Text("粘贴或输入活动文案、短信、链接，或用 ⌘V 粘贴截图 / 拖入图片…")
                         .font(.system(size: 13))
                         .foregroundStyle(DRColor.dim)
                         .padding(.horizontal, 5)
@@ -292,6 +289,10 @@ public struct AIRecognizeSheetView: View {
                     .allowsHitTesting(false)
             }
         }
+        .onPasteCommand(of: [.image]) { providers in
+            guard !isRunningRealAI else { return }
+            _ = handleImageDrop(providers, imageName: "已粘贴图片.png")
+        }
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             guard !isRunningRealAI else { return false }
             return handleImageDrop(providers)
@@ -427,7 +428,7 @@ public struct AIRecognizeSheetView: View {
         }
     }
 
-    private func handleImageDrop(_ providers: [NSItemProvider]) -> Bool {
+    private func handleImageDrop(_ providers: [NSItemProvider], imageName: String = "拖入图片.png") -> Bool {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
@@ -440,13 +441,12 @@ public struct AIRecognizeSheetView: View {
                 }
                 return true
             }
-            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data,
-                          let bitmap = NSBitmapImageRep(data: data),
-                          let png = bitmap.representation(using: .png, properties: [:]) else { return }
+            if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) {
+                provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                    guard let data else { return }
                     Task { @MainActor in
-                        attachImage(png, name: "拖入图片.png")
+                        guard let image = AIRecognitionTextView.pngImage(data, type: type) else { return }
+                        attachImage(image, name: imageName)
                     }
                 }
                 return true
@@ -457,20 +457,21 @@ public struct AIRecognizeSheetView: View {
 
     private func pasteImageFromPasteboard() {
         #if canImport(AppKit)
-        let pb = NSPasteboard.general
-        if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            attachImage(png, name: "剪贴板截图.png")
-        } else if let png = pb.data(forType: .png) {
-            attachImage(png, name: "剪贴板图片.png")
+        if let image = AIRecognitionTextView.clipboardImage(from: .general) {
+            attachPastedImage(image)
         } else {
             errorMessage = "剪贴板中没有可用图片，请先截图或复制图片。"
         }
         #endif
     }
 
+    private func attachPastedImage(_ image: Data) {
+        attachImage(image, name: "已粘贴图片.png")
+    }
+
     private func attachImage(_ data: Data, name: String) {
+        // Item providers can finish after recognition has started.
+        guard !isRunningRealAI else { return }
         guard NSImage(data: data) != nil else {
             errorMessage = "请选择有效图片。"
             return

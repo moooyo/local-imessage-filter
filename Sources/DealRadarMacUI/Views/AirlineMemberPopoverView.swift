@@ -59,7 +59,6 @@ public struct AirlineMemberPopoverView: View {
         self.institutionKey = institutionKey
         _selectedAccountId = State(initialValue: accountId)
         _page = State(initialValue: initialFocus == nil ? .summary : .validity)
-        _unitFilter = State(initialValue: initialFocus?.kind == .redeemableExpiry ? .redeemable : .all)
         _focusedEvent = State(initialValue: initialFocus)
         self.onOpenInWallet = onOpenInWallet
         self.onEditHolding = onEditHolding
@@ -220,15 +219,17 @@ public struct AirlineMemberPopoverView: View {
                 .foregroundStyle(DRColor.dim)
         }
 
-        let upcoming = acc.validityEvents.filter { $0.localDate >= store.referenceDate }
+        let today = accountToday(acc)
+        let upcoming = acc.validityEvents.filter { $0.localDate >= today }
         let mileageBalance = acc.entitlement.logs.contains { $0.deletedAt == nil && $0.unit == .miles }
             ? acc.redeemableBalance.formattedString : "未刷新"
         VStack(spacing: 0) {
-            metricSummaryRow(.redeemable, value: mileageBalance, nextEvent: upcoming.first(where: UnitFilter.redeemable.includes))
+            metricSummaryRow(.redeemable, value: mileageBalance,
+                             nextEvent: upcoming.first(where: UnitFilter.redeemable.includes), today: today)
             metricSummaryRow(.qualifyingMiles, value: meta.qualifyingMiles?.formattedString ?? "未刷新",
-                             nextEvent: upcoming.first(where: UnitFilter.qualifyingMiles.includes))
+                             nextEvent: upcoming.first(where: UnitFilter.qualifyingMiles.includes), today: today)
             metricSummaryRow(.qualifyingSegments, value: meta.qualifyingSegments.map { "\($0.decimalValue.formatted()) 航段" } ?? "未刷新",
-                             nextEvent: upcoming.first(where: UnitFilter.qualifyingSegments.includes))
+                             nextEvent: upcoming.first(where: UnitFilter.qualifyingSegments.includes), today: today)
         }
 
         if showCalibration {
@@ -281,7 +282,7 @@ public struct AirlineMemberPopoverView: View {
         .buttonStyle(.plain)
     }
 
-    private func metricSummaryRow(_ filter: UnitFilter, value: String, nextEvent: AirlineValidityEvent?) -> some View {
+    private func metricSummaryRow(_ filter: UnitFilter, value: String, nextEvent: AirlineValidityEvent?, today: CivilDate) -> some View {
         Button { openValidity(filter) } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -290,12 +291,13 @@ public struct AirlineMemberPopoverView: View {
                         .foregroundStyle(DRColor.ink)
                     if let event = nextEvent {
                         HStack(spacing: 4) {
-                            if let near = nearLabel(event.localDate) {
+                            if let near = nearLabel(event.localDate, today: today) {
                                 Text(near)
                                     .fontWeight(.semibold)
                                     .foregroundStyle(DRColor.gold)
                             }
-                            Text("\(shortDate(event.localDate)) · \(eventDescription(event, filter: filter))")
+                            let description = eventDescription(event, filter: filter) ?? eventTitle(event)
+                            Text("\(shortDate(event.localDate, today: today)) · \(description)")
                                 .foregroundStyle(DRColor.dim)
                                 .monospacedDigit()
                         }
@@ -395,6 +397,7 @@ public struct AirlineMemberPopoverView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 11))
         } else {
+            let today = accountToday(acc)
             let filtered = acc.validityEvents.filter(unitFilter.includes)
             if filtered.isEmpty {
                 let batchUnverified = meta.redeemableBatchesPendingVerification && unitFilter == .redeemable
@@ -415,15 +418,16 @@ public struct AirlineMemberPopoverView: View {
                                 .monospacedDigit()
                                 .padding(.bottom, 7)
                             ForEach(byDate.keys.sorted(), id: \.self) { date in
-                                validityDateRow(date, events: byDate[date] ?? [])
+                                validityDateRow(date, events: byDate[date] ?? [], today: today)
                                     .id(date)
                             }
                         }
                     }
                 }
-                if let event = filtered.first(where: { $0.identity == focusedEvent })
-                    ?? filtered.first(where: { $0.localDate >= store.referenceDate }) {
-                    reminderPlan(for: event)
+                if unitFilter == .all,
+                   let event = filtered.first(where: { $0.identity == focusedEvent })
+                    ?? filtered.first(where: { $0.localDate >= today }) {
+                    reminderPlan(for: event, today: today)
                 }
                 if filtered.contains(where: \.hasEvaluationCutoff) {
                     Text("定级考核截止不等同于会员等级失效。")
@@ -434,14 +438,14 @@ public struct AirlineMemberPopoverView: View {
         }
     }
 
-    private func validityDateRow(_ date: CivilDate, events: [AirlineValidityEvent]) -> some View {
+    private func validityDateRow(_ date: CivilDate, events: [AirlineValidityEvent], today: CivilDate) -> some View {
         HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(date.month) 月 \(date.day) 日")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
-                if let near = nearLabel(date) {
+                if let near = nearLabel(date, today: today) {
                     Text(near)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(DRColor.gold)
@@ -484,18 +488,18 @@ public struct AirlineMemberPopoverView: View {
         .overlay(alignment: .top) { Rectangle().fill(DRColor.line).frame(height: 1) }
     }
 
-    private func reminderPlan(for event: AirlineValidityEvent) -> some View {
+    private func reminderPlan(for event: AirlineValidityEvent, today: CivilDate) -> some View {
         let date = event.localDate
         let leads = [7, 1].map { days in
             let lead = date.addingDays(-days)
-            return shortDate(lead) + (lead < store.referenceDate ? "（已过）" : "")
+            return shortDate(lead, today: today) + (lead < today ? "（已过）" : "")
         }.joined(separator: "、")
         return HStack(spacing: 8) {
             Image(systemName: "bell")
                 .font(.system(size: 13))
                 .foregroundStyle(DRColor.accent)
             VStack(alignment: .leading, spacing: 3) {
-                Text(event.isMuted ? "提醒已静音" : "\(shortDate(date)) · \(event.kind == .redeemableExpiry ? "兑换批次独立提醒" : "同日定级合并提醒")")
+                Text(event.isMuted ? "提醒已静音" : "\(shortDate(date, today: today)) · \(event.kind == .redeemableExpiry ? "兑换批次独立提醒" : "同日定级合并提醒")")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
                 Text(event.isMuted ? "提前 7 天、1 天（\(leads)）的提醒计划已静音，待办仍保留。"
@@ -536,22 +540,24 @@ public struct AirlineMemberPopoverView: View {
         return meta.lastRefreshedAt.map { "官方刷新 · \($0.prefix(10))" }
     }
 
-    private func shortDate(_ date: CivilDate) -> String {
-        let yearPrefix = date.year == store.referenceDate.year ? "" : "\(date.year)/"
+    private func accountToday(_ account: AirlineAccountProjection) -> CivilDate {
+        account.validityEvents.first.map { store.referenceDate(in: $0.timeZoneIdentifier) } ?? store.referenceDate
+    }
+
+    private func shortDate(_ date: CivilDate, today: CivilDate) -> String {
+        let yearPrefix = date.year == today.year ? "" : "\(date.year)/"
         return "\(yearPrefix)\(date.month)/\(date.day)"
     }
 
-    private func nearLabel(_ date: CivilDate) -> String? {
-        guard let days = daysUntil(date), (0...7).contains(days) else { return nil }
-        return days == 0 ? "今天" : days == 1 ? "明天" : "\(days) 天后"
-    }
-
-    private func daysUntil(_ date: CivilDate) -> Int? {
-        let today = store.referenceDate
-        return Calendar(identifier: .gregorian).dateComponents(
+    private func nearLabel(_ date: CivilDate, today: CivilDate) -> String? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let distance = calendar.dateComponents(
             [.day],
             from: DateComponents(year: today.year, month: today.month, day: today.day),
             to: DateComponents(year: date.year, month: date.month, day: date.day)
         ).day
+        guard let days = distance, (0...7).contains(days) else { return nil }
+        return days == 0 ? "今天" : days == 1 ? "明天" : "\(days) 天后"
     }
 }
