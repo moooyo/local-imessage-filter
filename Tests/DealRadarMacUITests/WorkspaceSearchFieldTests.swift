@@ -5,16 +5,20 @@ import XCTest
 
 @MainActor
 final class WorkspaceSearchFieldTests: XCTestCase {
-    func testNativeSearchUpdatesAndClearsQuery() {
-        var query = ""
-        let configuration = WorkspaceSearchField(
-            text: Binding(get: { query }, set: { query = $0 }), prompt: "筛选发现…",
-            focusRequest: 0, isGlobalSearch: false, onExitGlobalSearch: {}
-        )
-        let coordinator = configuration.makeCoordinator()
+    func testNativeSearchStartsUpdatesAndClearsWithoutExiting() {
+        var query: String?
+        let coordinator = WorkspaceSearchField(
+            query: Binding(get: { query }, set: { query = $0 }), focusRequest: 0
+        ).makeCoordinator()
+        XCTAssertNil(query)
+        coordinator.beginSearch()
+        XCTAssertEqual(query, "")
+
         let field = NSSearchField()
         field.stringValue = "5392"
         coordinator.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        XCTAssertEqual(query, "5392")
+        coordinator.beginSearch()
         XCTAssertEqual(query, "5392")
 
         field.stringValue = ""
@@ -22,26 +26,19 @@ final class WorkspaceSearchFieldTests: XCTestCase {
         XCTAssertEqual(query, "")
     }
 
-    func testEscapeClearsLocalQueryButExitsGlobalScopeWithQueryIntact() {
-        var query = "5392"
-        var didExit = false
-        let text = Binding(get: { query }, set: { query = $0 })
-        let editor = NSTextView()
-        editor.string = query
+    func testEscapeExitsSearchAndLateFieldUpdatesStayClosed() {
+        var query: String? = "5392"
+        let coordinator = WorkspaceSearchField(
+            query: Binding(get: { query }, set: { query = $0 }), focusRequest: 0
+        ).makeCoordinator()
         let field = NSSearchField()
+        field.stringValue = "5392"
+        let editor = NSTextView()
         let escape = #selector(NSResponder.cancelOperation(_:))
-        let local = WorkspaceSearchField(text: text, prompt: "筛选发现…", focusRequest: 0,
-                                         isGlobalSearch: false, onExitGlobalSearch: { didExit = true }).makeCoordinator()
-        XCTAssertTrue(local.control(field, textView: editor, doCommandBy: escape))
-        XCTAssertEqual(query, "")
-        XCTAssertEqual(editor.string, "")
-        XCTAssertFalse(didExit)
-
-        query = "5392"
-        let global = WorkspaceSearchField(text: text, prompt: "搜索全部空间…", focusRequest: 1,
-                                          isGlobalSearch: true, onExitGlobalSearch: { didExit = true }).makeCoordinator()
-        XCTAssertTrue(global.control(field, textView: editor, doCommandBy: escape))
-        XCTAssertTrue(didExit)
-        XCTAssertEqual(query, "5392")
+        XCTAssertTrue(coordinator.control(field, textView: editor, doCommandBy: escape))
+        XCTAssertNil(query)
+        coordinator.updateQuery(field)
+        XCTAssertNil(query)
+        XCTAssertFalse(coordinator.control(field, textView: editor, doCommandBy: escape))
     }
 }

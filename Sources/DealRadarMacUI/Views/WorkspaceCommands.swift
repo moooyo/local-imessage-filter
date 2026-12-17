@@ -5,6 +5,7 @@ import SwiftUI
 public struct WorkspaceCommands: Commands {
     private let store: WorkspaceStore
     private let ui: PreviewUIActions
+    @Environment(\.openSettings) private var openSettings
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -12,13 +13,6 @@ public struct WorkspaceCommands: Commands {
     }
 
     public var body: some Commands {
-        CommandGroup(replacing: .appSettings) {
-            Button("设置…") {
-                ui.openSettings(.operations)
-            }
-            .keyboardShortcut(",", modifiers: .command)
-        }
-
         CommandGroup(replacing: .newItem) {
             Button("AI 识别…") {
                 ui.closeAllModals()
@@ -75,13 +69,14 @@ public struct WorkspaceCommands: Commands {
 
             Button("全局搜索") {
                 ui.closeAllModals()
-                store.isGlobalSearch = true
+                store.beginGlobalSearch()
                 ui.focusSearchTrigger += 1
             }
             .keyboardShortcut("k", modifiers: .command)
 
             Button("已消费信息…") {
-                ui.openSettings(.consumed)
+                ui.settingsTab = .consumed
+                openSettings()
             }
 
             if !store.isSyntheticPreview {

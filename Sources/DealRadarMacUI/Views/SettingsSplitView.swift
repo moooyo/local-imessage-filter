@@ -13,7 +13,6 @@ public struct SettingsSplitView: View {
     let onOpenOnboarding: (() -> Void)?
     let onOpenAI: (() -> Void)?
     let onOpenManualCreate: ((ManualCreateKind) -> Void)?
-    @Environment(\.dismiss) private var dismiss
 
     // Consumed messages inline error flagging state
     @State private var editingErrorSourceId: String?
@@ -131,44 +130,24 @@ public struct SettingsSplitView: View {
             .listStyle(.inset)
             .frame(minWidth: 168, idealWidth: 188, maxWidth: 200)
 
-            VStack(spacing: 0) {
-                HStack {
-                    Text(paneTitle)
-                        .font(.title2.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button { dismiss() } label: {
-                        Text("完成")
-                            .foregroundStyle(DRColor.ink)
-                    }
-                    .buttonStyle(.glass)
-                    .controlSize(.small)
-                    .keyboardShortcut(.cancelAction)
-                    .help("关闭")
-                    .accessibilityIdentifier("settings.close")
+            Form {
+                switch activeTab {
+                case .operations:
+                    operationsPane
+                case .consumed:
+                    consumedMessagesPane
+                case .sources:
+                    sourcesPane
+                case .notifications:
+                    notificationsPane
+                case .walletExport:
+                    walletExportPane
+                case .hiddenTrash:
+                    hiddenAndTrashPane
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-
-                Form {
-                    switch activeTab {
-                    case .operations:
-                        operationsPane
-                    case .consumed:
-                        consumedMessagesPane
-                    case .sources:
-                        sourcesPane
-                    case .notifications:
-                        notificationsPane
-                    case .walletExport:
-                        walletExportPane
-                    case .hiddenTrash:
-                        hiddenAndTrashPane
-                    }
-                }
-                .formStyle(.grouped)
-                .id(activeTab)
             }
+            .formStyle(.grouped)
+            .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: 760, height: 630)
@@ -235,17 +214,6 @@ public struct SettingsSplitView: View {
             get: { activeTab },
             set: { if let tab = $0 { activeTab = tab } }
         )
-    }
-
-    private var paneTitle: String {
-        switch activeTab {
-        case .operations: "Mac 运行与状态"
-        case .consumed: "已消费信息 · 错例标记"
-        case .sources: "数据源与本机模型"
-        case .notifications: "提醒与免打扰"
-        case .walletExport: "卡包与本地导出"
-        case .hiddenTrash: "隐藏、忽略系列与 30 天回收站"
-        }
     }
 
     // MARK: - Tab 1: Operations & Health
@@ -564,7 +532,6 @@ public struct SettingsSplitView: View {
             HStack {
                 if let firstOfferId = summary.linkedOfferIds.first {
                     Button("打开关联活动 →") {
-                        dismiss()
                         onOpenOffer(firstOfferId)
                     }
                     .buttonStyle(.borderless)

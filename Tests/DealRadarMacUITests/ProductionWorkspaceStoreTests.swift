@@ -195,18 +195,23 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         store.selectedIssuerFilters = ["wechatpay", "alipay"]
         store.selectedCategoryFilters = [.directDiscount, .pointsBonus]
         store.discoveryFitMode = .all
-        store.searchQuery = "样例"
         XCTAssertEqual(Set(store.filteredDiscoveryOffers().map(\.id)), [offerA.id, offerB.id])
 
         _ = store.toggleFavorite(offerId: offerA.id)
         store.discoveryScope = .favorites
         XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [offerA.id])
-        XCTAssertEqual(store.additionalDiscoveryMatchesCount(), 1)
-        store.discoverySearchExpanded = true
-        XCTAssertEqual(Set(store.filteredDiscoveryOffers().map(\.id)), [offerA.id, offerB.id])
-
-        store.isGlobalSearch = true
+        store.globalSearchQuery = "样例"
         XCTAssertEqual(Set(store.globalSearchResults.offers.map(\.offer.id)), [offerA.id, offerB.id, offerC.id])
+        XCTAssertEqual(store.discoveryScope, .favorites)
+        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [offerA.id])
+
+        store.openOffer(id: offerC.id, fromTitle: "全局搜索")
+        XCTAssertNil(store.globalSearchQuery)
+        store.navigateBack()
+        XCTAssertEqual(store.globalSearchQuery, "样例")
+        store.endGlobalSearch()
+        XCTAssertNil(store.globalSearchQuery)
+        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [offerA.id])
     }
 
     func testSwitchingPrimarySpacesReturnsToTheRootWithoutAddingBackHistory() throws {
@@ -221,13 +226,12 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(store.activeSpace, .tracking)
 
         store.openInstitution("ccb")
-        store.isGlobalSearch = true
-        store.searchQuery = "previous search"
+        store.globalSearchQuery = "previous search"
         store.openSpace(.wallet)
         XCTAssertEqual(store.activeSpace, .wallet)
         XCTAssertFalse(store.canNavigateBack)
         XCTAssertFalse(store.isGlobalSearch)
-        XCTAssertTrue(store.searchQuery.isEmpty)
+        XCTAssertNil(store.globalSearchQuery)
     }
 
     func testReanalysisIncludesEndDateButExcludesFollowingMidnight() throws {

@@ -47,7 +47,7 @@ struct DealRadarApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Rewards Filter") {
+        WindowGroup("Rewards Filter", id: WorkspaceWindow.id, for: WorkspaceWindow.self) { _ in
             MacRootView(store: store, ui: ui)
                 .frame(minWidth: 760, minHeight: 580)
                 .task {
@@ -56,31 +56,18 @@ struct DealRadarApp: App {
                     }
                     await store.startProductionRuntime()
                 }
+        } defaultValue: {
+            .main
         }
         .defaultSize(width: 1172, height: 798)
         .commands { WorkspaceCommands(store: store, ui: ui) }
 
+        Settings {
+            WorkspaceSettingsView(store: store, ui: ui)
+        }
+
         MenuBarExtra {
-            MenuBarCompanionContentView(
-                store: store,
-                onOpenAI: {
-                    NSApp.activate(ignoringOtherApps: true)
-                    ui.showAIRecognize = true
-                },
-                onOpenSettings: { tab in
-                    NSApp.activate(ignoringOtherApps: true)
-                    ui.openSettings(tab)
-                },
-                onSelectOffer: { id in
-                    NSApp.activate(ignoringOtherApps: true)
-                    store.openOffer(id: id, fromTitle: "菜单栏")
-                },
-                onSelectEntitlement: { id in
-                    NSApp.activate(ignoringOtherApps: true)
-                    store.openEntitlement(id: id, fromTitle: "菜单栏")
-                }
-            )
-            .frame(width: 340)
+            WorkspaceMenuBarView(store: store, ui: ui)
         } label: {
             let count = store.pendingBadgeCount
             Label(count > 0 ? "\(count)" : "", systemImage: "sparkles")

@@ -161,7 +161,7 @@ function undo(d) {
 
 function remember() {
   const l = $(".listing", rootFor());
-  if (l) mac.scroll = l.scrollTop;
+  if (l) (mac.search || mac).scroll = l.scrollTop;
 }
 
 // Re-validate open panels before committing or restoring a stacked sheet.
@@ -340,7 +340,7 @@ function renderDevice(d) {
   }
   if (toast && !stale) root.insertBefore(toast, $(".overlay", root));
   if (stale) notify(d, "记录已更新，原操作已失效");
-  if (inlineFocused) {
+  if (inlineFocused && d.search) {
     const inp = $("#inlineSearch", root);
     if (inp) {
       inp.focus({ preventScroll: true });

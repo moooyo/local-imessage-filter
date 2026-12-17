@@ -83,10 +83,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public private(set) var navigationBackStack: [NavigationSnapshot] = []
 
-    // M4 In-Place Search & 4-Dimension Filters (multi-select aligned with design mockup)
-    public var searchQuery: String = ""
-    public var isGlobalSearch: Bool = false
-    public var discoverySearchExpanded: Bool = false
+    // In-place global search and independent workspace filters.
+    public var globalSearchQuery: String?
+    public var isGlobalSearch: Bool { globalSearchQuery != nil }
     public var sortOrder: DiscoverySortOrder = .byTime
     public var selectedIssuerFilters: Set<String> = []
     public var selectedCategoryFilters: Set<OfferCategory> = []
@@ -317,7 +316,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public var globalSearchResults: WorkspaceSearchResults {
         _ = revision
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = (globalSearchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return WorkspaceSearchResults() }
         return searchEngine.searchWorkspace(
             query: trimmed,
             scope: .global,
@@ -353,7 +353,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedWalletRowId: selectedWalletRowId,
             trackingPeriodKey: trackingPeriodKey,
             trackingOccurrence: trackingOccurrence,
-            isGlobalSearch: isGlobalSearch,
+            globalSearchQuery: globalSearchQuery,
             title: title ?? currentNavigationTitle()
         )
         if navigationBackStack.last != snap {
@@ -373,7 +373,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedOfferId = snap.selectedOfferId
             selectTrackingDetail(snap.selectedTrackedOfferId, periodKey: snap.trackingPeriodKey, occurrence: snap.trackingOccurrence)
             selectedWalletRowId = snap.selectedWalletRowId
-            isGlobalSearch = snap.isGlobalSearch
+            globalSearchQuery = snap.globalSearchQuery
         } else if selectedInstitutionKey != nil {
             selectedInstitutionKey = nil
         }
@@ -385,9 +385,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectTrackingDetail(selectedTrackedOfferId)
         selectedInstitutionKey = nil
         selectedSpace = space
-        isGlobalSearch = false
-        searchQuery = ""
-        discoverySearchExpanded = false
+        endGlobalSearch()
     }
 
     public func openInstitution(_ key: String) {
@@ -397,7 +395,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedInstitutionKey = key
         institutionSpace = .discovery
         discoveryScope = .discovery
-        isGlobalSearch = false
+        endGlobalSearch()
         if let first = filteredDiscoveryOffers().first {
             selectedOfferId = first.id
         }
@@ -405,7 +403,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func openOffer(id: String, fromTitle: String? = nil) {
         pushNavigationSnapshot(title: fromTitle)
-        isGlobalSearch = false
+        endGlobalSearch()
         selectedInstitutionKey = nil
         selectedSpace = .discovery
         selectedOfferId = id
@@ -414,7 +412,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func openTrackedOffer(id: String, fromTitle: String? = nil, periodKey: String? = nil,
                                  occurrence: OccurrenceIdentity? = nil) {
         pushNavigationSnapshot(title: fromTitle)
-        isGlobalSearch = false
+        endGlobalSearch()
         selectedInstitutionKey = nil
         selectedSpace = .tracking
         selectTrackingDetail(id, periodKey: periodKey, occurrence: occurrence)
@@ -428,7 +426,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func openEntitlement(id: String, holdingId: String? = nil, fromTitle: String? = nil) {
         pushNavigationSnapshot(title: fromTitle)
-        isGlobalSearch = false
+        endGlobalSearch()
         selectedInstitutionKey = nil
         selectedSpace = .wallet
         if let holdingId {
@@ -444,15 +442,18 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedWalletRowId = "independent::\(id)"
     }
 
-    public func toggleGlobalSearch() {
-        isGlobalSearch.toggle()
+    public func beginGlobalSearch() {
+        if globalSearchQuery == nil { globalSearchQuery = "" }
+    }
+
+    public func endGlobalSearch() {
+        globalSearchQuery = nil
     }
 
     public func resetDiscoveryFilters() {
         selectedIssuerFilters = []
         selectedCategoryFilters = []
         discoveryFitMode = .defaultRelevant
-        discoverySearchExpanded = false
     }
 
     // MARK: - Read Projections
@@ -551,14 +552,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     /// Full 4-dimension filtered and sorted Discovery query for the Mac workspace (supports multi-select issuers & categories).
     public func filteredDiscoveryOffers() -> [OfferSummary] {
-        let effectiveScope: DiscoveryScope = (discoveryScope == .favorites && !discoverySearchExpanded)
-            ? .favorites
-            : .discovery
         var list = discoveryOffers(
-            scope: effectiveScope,
+            scope: discoveryScope,
             institutionKey: selectedInstitutionKey,
             includeIneligible: discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all,
-            searchQuery: isGlobalSearch ? "" : searchQuery,
+            searchQuery: "",
             issuerFilter: nil,
             categoryFilter: nil,
             favoriteOnly: false,
@@ -603,35 +601,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
         return groups
-    }
-
-    /// Extra Discovery hits available when searching inside Favorites (`发现里另有 N 条匹配 · 展开`).
-    public func additionalDiscoveryMatchesCount() -> Int {
-        guard discoveryScope == .favorites,
-              !discoverySearchExpanded,
-              !isGlobalSearch,
-              !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return 0
-        }
-        let favIds = Set(filteredDiscoveryOffers().map(\.id))
-        var all = discoveryOffers(
-            scope: .discovery,
-            institutionKey: selectedInstitutionKey,
-            includeIneligible: discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all,
-            searchQuery: searchQuery,
-            issuerFilter: nil,
-            categoryFilter: nil,
-            favoriteOnly: false,
-            fitFilter: selectedFitFilter,
-            sortOrder: sortOrder
-        )
-        if !selectedIssuerFilters.isEmpty {
-            all = all.filter { s in selectedIssuerFilters.contains { matchesInstitution(s.offer.issuer, filterKey: $0) } }
-        }
-        if !selectedCategoryFilters.isEmpty {
-            all = all.filter { selectedCategoryFilters.contains($0.offer.category) }
-        }
-        return all.filter { !favIds.contains($0.id) }.count
     }
 
     private func formatPublishedDayHeading(_ isoDay: String) -> String {
@@ -790,13 +759,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     /// Protocol-required single-filter tracking query.
     public func trackedCampaigns(filter: TrackingStatusFilter) -> [TrackedCampaignRow] {
-        let all = allTrackedCampaignRows(institutionKey: nil, searchQuery: "")
+        let all = allTrackedCampaignRows(institutionKey: nil)
         guard filter != .all else { return all }
         return all.filter { $0.statusCategory == filter }
     }
 
     public func trackedCampaign(offerId: String) -> TrackedCampaignRow? {
-        allTrackedCampaignRows(institutionKey: nil, searchQuery: "", includeStopped: true)
+        allTrackedCampaignRows(institutionKey: nil, includeStopped: true)
             .first { $0.id == offerId }
     }
 
@@ -875,7 +844,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let includeHistory = selectedTrackingPhases.contains(.history)
         let all = allTrackedCampaignRows(
             institutionKey: selectedInstitutionKey,
-            searchQuery: isGlobalSearch ? "" : searchQuery,
             includeStopped: true
         )
         let visible = all.filter { row in
@@ -889,19 +857,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     private func allTrackedCampaignRows(
         institutionKey: String?,
-        searchQuery: String,
         includeStopped: Bool = false
     ) -> [TrackedCampaignRow] {
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
+        offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
             guard offer.deletedAt == nil, let part = activeParticipation(for: offer.id) else { return nil }
             if !part.trackingEnabled && !includeStopped { return nil }
             if let key = institutionKey, !key.isEmpty, !matchesInstitution(offer.issuer, filterKey: key) {
                 return nil
-            }
-            if !trimmedQuery.isEmpty {
-                let hay = "\(offer.issuer) \(offer.canonicalIssuer) \(offer.title) \(offer.benefit) \(offer.userNotes ?? "")".lowercased()
-                if !hay.contains(trimmedQuery) { return nil }
             }
             return (offer, part)
         }
@@ -944,7 +906,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     /// Tracking space calendar events powered by real `CalendarPlanner.planCalendarEvents(..., options: .trackingWorkspace)`,
-    /// honoring institution scope, inline search query, and active Tracking phase filter chips.
+    /// honoring institution scope and active Tracking phase filter chips.
     public func calendarEvents(year: Int? = nil, month: Int? = nil) -> [CalendarEvent] {
         let y = year ?? calendarYear
         let m = month ?? calendarMonth
@@ -960,18 +922,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             options: .trackingWorkspace
         )
         let instKey = selectedInstitutionKey
-        let query = isGlobalSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let phaseMap: [String: Set<TrackingPhaseFilter>] = selectedTrackingPhases.isEmpty
             ? [:]
-            : Dictionary(uniqueKeysWithValues: allTrackedCampaignRows(institutionKey: instKey, searchQuery: "", includeStopped: true).map { ($0.id, $0.phases) })
+            : Dictionary(uniqueKeysWithValues: allTrackedCampaignRows(institutionKey: instKey, includeStopped: true).map { ($0.id, $0.phases) })
 
         return raw.filter { event in
             if let instKey, !instKey.isEmpty {
                 guard let issuer = event.issuer, matchesInstitution(issuer, filterKey: instKey) else { return false }
-            }
-            if !query.isEmpty {
-                let hay = "\(event.issuer ?? "") \(event.title) \(event.subtitle)".lowercased()
-                if !hay.contains(query) { return false }
             }
             if !selectedTrackingPhases.isEmpty {
                 let offerID: String? = switch event.identity {
@@ -1061,26 +1018,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func filteredWalletCardGroups() -> [WalletHoldingGroup] {
         walletCardGroups(
             statusFilter: selectedWalletStatus,
-            institutionKey: selectedInstitutionKey,
-            searchQuery: isGlobalSearch ? "" : searchQuery
+            institutionKey: selectedInstitutionKey
         )
     }
 
     public func walletCardGroups(
         statusFilter: WalletStatusFilter?,
-        institutionKey: String?,
-        searchQuery: String = ""
+        institutionKey: String?
     ) -> [WalletHoldingGroup] {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filteredEntitlements = entitlements.filter { ent in
             if let statusFilter, !statusFilter.matches(ent.state) { return false }
             if let instKey = institutionKey, !instKey.isEmpty,
                !matchesInstitution(ent.issuer, filterKey: instKey) {
                 return false
-            }
-            if !trimmed.isEmpty {
-                let hay = "\(ent.issuer) \(ent.canonicalIssuer) \(ent.title) \(ent.valueDisplay) \(ent.credentialCode ?? "")".lowercased()
-                if !hay.contains(trimmed) { return false }
             }
             return true
         }
@@ -1090,11 +1040,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             if let instKey = institutionKey, !instKey.isEmpty,
                !matchesInstitution(holding.institution, filterKey: instKey) {
                 return false
-            }
-            if !trimmed.isEmpty {
-                let hay = "\(holding.institution) \(holding.canonicalInstitution) \(holding.name) \(holding.last4 ?? "")".lowercased()
-                let hasMatchingEnt = filteredEntitlements.contains { $0.linkedHoldingIds.contains(holding.id) }
-                if !hay.contains(trimmed) && !hasMatchingEnt { return false }
             }
             return true
         }
@@ -1126,7 +1071,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     /// Wallet `按到期` view combining strictly dated non-airline entitlements + verified split airline validity events.
     public func walletExpiryRows(institutionKey: String? = nil) -> [WalletExpiryRow] {
         let instFilter = institutionKey ?? selectedInstitutionKey
-        let trimmed = isGlobalSearch ? "" : searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         var rows: [WalletExpiryRow] = []
 
@@ -1135,10 +1079,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             guard selectedWalletStatus.matches(ent.state) else { continue }
             if let instFilter, !instFilter.isEmpty, !matchesInstitution(ent.issuer, filterKey: instFilter) {
                 continue
-            }
-            if !trimmed.isEmpty {
-                let hay = "\(ent.issuer) \(ent.title) \(ent.valueDisplay)".lowercased()
-                if !hay.contains(trimmed) { continue }
             }
             let rawDate = (ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt) ?? ent.expiresAt
             guard let rawDate, let parsed = CalendarPlanner.parseDeadline(rawDate) else { continue }
@@ -1173,10 +1113,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             for air in airlineEvents {
                 if let instFilter, !instFilter.isEmpty, !matchesInstitution(air.issuer, filterKey: instFilter) {
                     continue
-                }
-                if !trimmed.isEmpty {
-                    let hay = "\(air.issuer) \(air.title) \(air.detailSummary) \(air.programName ?? "")".lowercased()
-                    if !hay.contains(trimmed) { continue }
                 }
                 rows.append(
                     WalletExpiryRow(
@@ -2866,8 +2802,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedInstitutionKey = nil
         institutionSpace = .discovery
         discoveryScope = .discovery
-        isGlobalSearch = false
-        searchQuery = ""
+        endGlobalSearch()
         resetDiscoveryFilters()
         selectedTrackingPhases = []
         selectedWalletStatus = .current

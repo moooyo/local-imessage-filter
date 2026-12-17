@@ -651,13 +651,9 @@ aside.sidebar .issuer {
   border-color: var(--accent);
   background: var(--paper);
 }
-.searchField.global {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--tint) 58%, var(--paper));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
-}
-.searchField.global > svg {
-  color: var(--accent);
+.searchField label {
+  display: flex;
+  cursor: text;
 }
 .searchField input {
   flex: 1;
@@ -681,54 +677,38 @@ aside.sidebar .issuer {
   color: var(--dim);
   flex: none;
 }
-.globalPill {
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--accent);
-  background: var(--tint);
-  padding: 4px 9px;
-  border-radius: 16px;
-  flex: none;
-}
-.globalPill:hover {
-  background: var(--tint);
-  filter: brightness(1.04);
-}
-.globalPill.on,
-.globalPill.on:hover {
-  color: white;
-  background: var(--solid);
-}
-.globalSearchBar {
+.searchResultsBar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 16px;
+  padding: 6px 12px 6px 16px;
   border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--tint) 42%, var(--paper));
-  font-size: 12.5px;
-  font-weight: 560;
-  color: var(--accent);
   flex: none;
 }
-.globalSearchBar > span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.searchResultsBar h3 {
+  font-size: 13px;
 }
-.globalListing {
+.searchResultsBar small {
+  color: var(--dim);
+  margin-inline-start: 4px;
+}
+.searchResultsBar .icon {
+  width: 28px;
+  height: 28px;
+}
+.searchListing {
   padding: 12px 12px 28px;
 }
-.globalListing .heading {
+.searchListing .heading {
   font-size: 12.5px;
   color: var(--dim);
   margin: 14px 6px 6px;
 }
-.globalListing .heading:first-child {
+.searchListing .heading:first-child {
   margin-top: 2px;
 }
-.globalListing .stack {
+.searchListing .stack {
   margin-bottom: 10px;
 }
 .task {
@@ -981,14 +961,6 @@ aside.sidebar .issuer {
   min-height: 30px;
   padding: 5px 15px;
   box-shadow: 0 3px 13px var(--shadow);
-}
-.expand {
-  width: 100%;
-  padding: 10px 7px;
-  font-size: 13px;
-  background: var(--tint);
-  color: var(--accent);
-  white-space: normal;
 }
 .reader {
   display: flex;
@@ -2961,7 +2933,6 @@ body.night .consumedCard.flagged {
     .settingsTab,
     .grouplabel,
     .sidefoot .health,
-    .expand,
     .sheet .input,
     blockquote
   ) {

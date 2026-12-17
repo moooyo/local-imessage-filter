@@ -16,6 +16,17 @@ function reveal() {
     if (a.bottom > b.bottom || a.top < b.top) list.scrollTop += row.offsetTop - list.offsetTop - 35;
   }
 }
+function focusSearch() {
+  const input = $("#inlineSearch", rootFor());
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+function startSearch(d, query = "") {
+  if (d.search) return;
+  remember();
+  d.search = { query, scroll: 0 };
+  render();
+}
 function go(d, n, id = "", org = "", part = "") {
   dismissNotice();
   const last = {
@@ -41,7 +52,7 @@ function go(d, n, id = "", org = "", part = "") {
     consumedChannel: d.consumedChannel,
   });
   if (n === 2 && id && [4, 5, 7, 8].includes(benefit(id)?.status)) d.status = benefit(id).status;
-  if (n === 0 && id && (offers[id]?.unrelated || hidden(id) || fitOf(id) === 2)) d.detail = true;
+  if (n === 0 && id && (offers[id]?.unrelated || offers[id]?.expired || hidden(id) || fitOf(id) === 2)) d.detail = true;
   if (n === 1 && id && db.stopped.includes(id) && !hasUnsettled(id)) d.filter = [4];
 }
 function back(d) {
@@ -568,7 +579,7 @@ function jump(j) {
   mac.panels = [];
   mac.sheet = "";
   mac.target = "";
-  mac.globalSearch = false;
+  mac.search = null;
   if (j === 0) go(mac, 0);
   if (j === 1) go(mac, 1, "trip");
   if (j === 2) {
@@ -591,9 +602,8 @@ function jump(j) {
   if (j === 5) mac.sheet = "pending";
   if (j === 6) go(mac, 0, "", "cmb");
   if (j === 7) {
-    mac.globalSearch = true;
-    mac.query = "招行";
-    if (narrow()) mac.detail = false;
+    startSearch(mac, "招行");
+    return focusSearch();
   }
   if (j === 8) mac.sheet = "aiRecognize";
   if (j === 9) mac.sheet = "add";
@@ -684,6 +694,7 @@ function perform(d, command) {
       if (
         layout !== 1 &&
         !offers[mac.selected]?.unrelated &&
+        !offers[mac.selected]?.expired &&
         !(mac.space === 0 && offers[mac.selected] && fitOf(mac.selected) === 2)
       )
         mac.detail = false;
@@ -727,6 +738,10 @@ function perform(d, command) {
       break;
     case "back":
       back(d);
+      if (d.search) {
+        render();
+        return focusSearch();
+      }
       break;
     case "sidebar":
       if (layout === 1) return sheet(d, "sidebar");
@@ -758,7 +773,6 @@ function perform(d, command) {
       d.detail = false;
       d.scope = n;
       d.scroll = 0;
-      d.expanded = false;
       break;
     case "order":
       d.byOrg = 1 - d.byOrg;
@@ -788,8 +802,6 @@ function perform(d, command) {
       d.facets = {};
       d.fit = d.status = 0;
       d.filter = [];
-      d.query = "";
-      d.expanded = false;
       break;
     case "dismissWarning":
       d.warning = false;
@@ -1473,12 +1485,9 @@ function perform(d, command) {
         d.facets = {};
         d.fit = 0;
         d.scope = 0;
-        d.expanded = false;
       } else if (a === "fitFilter") d.fit = n;
-      else if (a === "toggleFavFilter") {
-        d.scope = 1 - d.scope;
-        d.expanded = false;
-      } else {
+      else if (a === "toggleFavFilter") d.scope = 1 - d.scope;
+      else {
         const picks = toggle(d.facets[v] || [], dimensions[v][1][+z]);
         if (picks.length) d.facets[v] = picks;
         else delete d.facets[v];
@@ -1491,33 +1500,12 @@ function perform(d, command) {
     case "clearFit":
       d.fit = 0;
       break;
-    case "clearQ":
-      d.query = "";
-      d.expanded = false;
-      break;
-    case "toggleGlobal":
-      d.globalSearch = !d.globalSearch;
-      d.scroll = 0;
-      d.expanded = false;
-      if (d.globalSearch && narrow()) d.detail = false;
+    case "clearSearch":
+      d.search = { query: "", scroll: 0 };
       render();
-      if (d.globalSearch) {
-        const inp = $("#inlineSearch", root);
-        if (inp) {
-          inp.focus({ preventScroll: true });
-          inp.setSelectionRange(inp.value.length, inp.value.length);
-        }
-      }
-      return;
-    case "exitGlobal":
-      d.globalSearch = false;
-      d.scroll = 0;
-      break;
-    case "expand":
-      d.expanded = true;
-      break;
-    case "collapseQ":
-      d.expanded = false;
+      return focusSearch();
+    case "exitSearch":
+      d.search = null;
       break;
     case "undo":
       return undo(d);
@@ -1642,10 +1630,17 @@ document.addEventListener("contextmenu", (e) => {
   }
 });
 
+document.addEventListener("focusin", (e) => {
+  if (e.target.id === "inlineSearch" && !mac.sheet) startSearch(mac);
+});
+
 document.addEventListener("click", (e) => {
   if (e.target.matches(".overlay")) return perform(mac, "close");
   const b = e.target.closest("[data-action]");
-  if (!b) return;
+  if (!b) {
+    if (!mac.sheet && e.target.closest(".searchField") && (!mac.search || e.target.id !== "inlineSearch")) focusSearch();
+    return;
+  }
   const cmd = b.dataset.action;
   const head = cmd.split(":")[0];
   if (["more", "add", "pending", "offerMenu", "trackMenu", "walletItemMenu", "entryQr"].includes(head)) {
@@ -1705,14 +1700,22 @@ document.addEventListener("change", (e) => {
   } else reset(e.target.value);
 });
 
-document.addEventListener("input", (e) => {
-  if (e.target.id === "inlineSearch") {
-    mac.query = e.target.value;
-    mac.expanded = false;
-    mac.scroll = 0;
+function updateSearchField(e) {
+  if (e.isComposing || mac.sheet) return;
+  const query = e.target.value;
+  if (!mac.search) return startSearch(mac, query);
+  if (mac.search.query !== query) {
+    mac.search = { query, scroll: 0 };
     render();
-    return;
   }
+}
+
+document.addEventListener("compositionend", (e) => {
+  if (e.target.id === "inlineSearch") updateSearchField(e);
+});
+
+document.addEventListener("input", (e) => {
+  if (e.target.id === "inlineSearch") return updateSearchField(e);
   if (e.target.id === "aiText") {
     mac.aiDraft = mac.aiDraft || emptyAiDraft();
     mac.aiDraft.text = e.target.value;
@@ -1783,8 +1786,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (d.sheet === "validity" && d.airFromPeek) perform(d, "backToAccount");
     else if (d.sheet) perform(d, "panelBack");
-    else if (d.globalSearch) perform(d, "exitGlobal");
-    else if (d.detail || d.org || d.last) perform(d, "back");
+    else if (d.search) {
+      if (e.isComposing) return;
+      e.preventDefault();
+      perform(d, "exitSearch");
+    } else if (d.detail || d.org || d.last) perform(d, "back");
     return;
   }
   if (d.sheet && e.key === "Tab") {
@@ -1800,16 +1806,8 @@ document.addEventListener("keydown", (e) => {
   if (mod && keyLower === "k") {
     e.preventDefault();
     if (d.sheet) close(d, true);
-    d.globalSearch = true;
-    d.scroll = 0;
-    if (narrow()) d.detail = false;
-    render();
-    const inp = $("#inlineSearch", rootFor());
-    if (inp) {
-      inp.focus({ preventScroll: true });
-      inp.setSelectionRange(inp.value.length, inp.value.length);
-    }
-    return;
+    startSearch(d);
+    return focusSearch();
   }
   if (mod && ["1", "2", "3"].includes(e.key)) {
     e.preventDefault();

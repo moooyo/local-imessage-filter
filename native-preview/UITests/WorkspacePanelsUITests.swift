@@ -21,25 +21,70 @@ final class WorkspacePanelsUITests: XCTestCase {
         XCTAssertTrue(closeAI.waitForNonExistence(timeout: timeout))
     }
 
-    func testAIAndSettingsShortcutsOpenTheirSheets() {
+    func testAIShortcutOpensIntakeSheet() {
         let app = launchPreview()
         defer { app.terminate() }
         let closeAI = app.buttons["ai-recognize.close"]
-        let closeSettings = app.buttons["settings.close"]
 
         app.typeKey("i", modifierFlags: .command)
         XCTAssertTrue(closeAI.waitForExistence(timeout: timeout))
         closeAI.click()
         XCTAssertTrue(closeAI.waitForNonExistence(timeout: timeout))
+    }
+
+    func testSettingsShortcutOpensSeparateWindowWithAllSixDestinations() {
+        let app = launchPreview()
+        defer { app.terminate() }
+        let workspace = app.windows.containing(.button, identifier: "workspace.pending").firstMatch
+        let settings = app.windows.containing(.any, identifier: "settings.tab.operations").firstMatch
 
         app.typeKey(",", modifierFlags: .command)
-        XCTAssertTrue(app.staticTexts["Mac 运行与状态"].waitForExistence(timeout: timeout))
-        let notifications = app.descendants(matching: .any)["settings.tab.notifications"]
-        XCTAssertTrue(notifications.waitForExistence(timeout: timeout))
-        notifications.click()
-        XCTAssertTrue(app.staticTexts["默认提醒"].waitForExistence(timeout: timeout))
-        closeSettings.click()
-        XCTAssertTrue(closeSettings.waitForNonExistence(timeout: timeout))
+        XCTAssertTrue(settings.waitForExistence(timeout: timeout))
+        XCTAssertTrue(workspace.exists)
+        XCTAssertTrue(settings.buttons["暂停本机识别"].exists)
+        for tab in ["operations", "consumed", "sources", "notifications", "walletExport", "hiddenTrash"] {
+            XCTAssertTrue(settings.descendants(matching: .any)["settings.tab.\(tab)"].exists)
+        }
+        settings.descendants(matching: .any)["settings.tab.notifications"].click()
+        XCTAssertTrue(settings.staticTexts["默认提醒"].waitForExistence(timeout: timeout))
+        settings.buttons[XCUIIdentifierCloseWindow].click()
+        XCTAssertTrue(settings.waitForNonExistence(timeout: timeout))
+        XCTAssertTrue(workspace.exists)
+    }
+
+    func testMoreOpensExportSettingsAndAIActionReturnsToExistingWorkspace() {
+        let app = launchPreview()
+        defer { app.terminate() }
+        let workspaces = app.windows.containing(.button, identifier: "workspace.pending")
+        let settings = app.windows.containing(.any, identifier: "settings.tab.operations").firstMatch
+
+        app.descendants(matching: .any)["workspace.more"].firstMatch.click()
+        app.menuItems["导出数据"].click()
+        XCTAssertTrue(settings.waitForExistence(timeout: timeout))
+        let recognize = settings.buttons["AI 识别银行卡截图"]
+        XCTAssertTrue(recognize.waitForExistence(timeout: timeout))
+        recognize.click()
+        XCTAssertTrue(settings.waitForNonExistence(timeout: timeout))
+        XCTAssertTrue(workspaces.firstMatch.buttons["ai-recognize.close"].waitForExistence(timeout: timeout))
+        XCTAssertEqual(workspaces.count, 1)
+    }
+
+    func testSettingsActionReopensClosedWorkspace() {
+        let app = launchPreview()
+        defer { app.terminate() }
+        let workspace = app.windows.containing(.button, identifier: "workspace.pending").firstMatch
+        let settings = app.windows.containing(.any, identifier: "settings.tab.operations").firstMatch
+
+        app.typeKey(",", modifierFlags: .command)
+        XCTAssertTrue(settings.waitForExistence(timeout: timeout))
+        workspace.buttons[XCUIIdentifierCloseWindow].click()
+        XCTAssertTrue(workspace.waitForNonExistence(timeout: timeout))
+        XCTAssertTrue(settings.exists)
+        settings.buttons["按日期重新分析…"].click()
+
+        XCTAssertTrue(settings.waitForNonExistence(timeout: timeout))
+        XCTAssertTrue(workspace.waitForExistence(timeout: timeout))
+        XCTAssertTrue(workspace.buttons["重新排队分析"].waitForExistence(timeout: timeout))
     }
 
     func testPendingReceiptReviewReturnsWithoutResolvingReceipt() {

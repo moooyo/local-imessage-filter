@@ -7,8 +7,7 @@ import SwiftUI
 @MainActor
 @Observable
 public final class PreviewUIActions {
-    public var showSettings = false
-    public var settingsTab: SettingsTab = .operations
+    var settingsTab: SettingsTab = .operations
     public var showAIRecognize = false
     public var showAddPopover = false
     public var manualCreateKind: ManualCreateKind? = nil
@@ -20,13 +19,7 @@ public final class PreviewUIActions {
 
     public init() {}
 
-    public func openSettings(_ tab: SettingsTab) {
-        settingsTab = tab
-        showSettings = true
-    }
-
     public func closeAllModals() {
-        showSettings = false
         showAIRecognize = false
         showAddPopover = false
         manualCreateKind = nil
@@ -41,6 +34,7 @@ public final class PreviewUIActions {
 public struct MacRootView: View {
     @Bindable var store: WorkspaceStore
     @Bindable var ui: PreviewUIActions
+    @Environment(\.openSettings) private var openSettings
 
     @State private var showPendingPopover = false
     @State private var showAirlinePopover = false
@@ -61,7 +55,7 @@ public struct MacRootView: View {
     }
 
     private var isCalendarWideMode: Bool {
-        !store.isGlobalSearch && store.activeSpace == .tracking && store.trackingDisplayMode == .calendar
+        store.activeSpace == .tracking && store.trackingDisplayMode == .calendar
     }
 
     public var body: some View {
@@ -84,7 +78,7 @@ public struct MacRootView: View {
         .toolbar { workspaceToolbar }
         .onKeyPress(.escape) {
             if store.isGlobalSearch {
-                store.isGlobalSearch = false
+                store.endGlobalSearch()
                 return .handled
             }
             if store.canNavigateBack {
@@ -93,37 +87,11 @@ public struct MacRootView: View {
             }
             return .ignored
         }
-        .sheet(isPresented: $ui.showSettings) {
-            SettingsSplitView(
-                store: store,
-                activeTab: $ui.settingsTab,
-                onOpenOffer: { offerId in
-                    ui.showSettings = false
-                    store.openOffer(id: offerId, fromTitle: "设置")
-                },
-                onOpenReprocess: {
-                    ui.showSettings = false
-                    ui.showReprocessSheet = true
-                },
-                onOpenOnboarding: {
-                    ui.showSettings = false
-                    ui.showOnboardingSheet = true
-                },
-                onOpenAI: {
-                    ui.showSettings = false
-                    ui.showAIRecognize = true
-                },
-                onOpenManualCreate: { kind in
-                    ui.showSettings = false
-                    ui.manualCreateKind = kind
-                }
-            )
-        }
         .sheet(isPresented: $ui.showAIRecognize) {
             AIRecognizeSheetView(
                 store: store,
                 onOpenSettingsTab: { tab in
-                    ui.openSettings(tab)
+                    showSettings(tab)
                 }
             )
         }
@@ -162,7 +130,7 @@ public struct MacRootView: View {
                 },
                 onOpenExport: {
                     ui.showWalletManageSheet = false
-                    ui.openSettings(.walletExport)
+                    showSettings(.walletExport)
                 }
             )
         }
@@ -193,6 +161,11 @@ public struct MacRootView: View {
         .animation(.easeInOut(duration: 0.18), value: store.activeToast?.id)
     }
 
+    private func showSettings(_ tab: SettingsTab) {
+        ui.settingsTab = tab
+        openSettings()
+    }
+
     private var workspaceHeaderSeparator: some View {
         Rectangle().fill(DRColor.line).frame(height: 1).allowsHitTesting(false)
     }
@@ -221,7 +194,7 @@ public struct MacRootView: View {
 
     var workspaceToolbarTitle: some View {
         HStack(spacing: 12) {
-            if store.canNavigateBack {
+            if store.canNavigateBack && !store.isGlobalSearch {
                 Button {
                     store.navigateBack()
                 } label: {
@@ -333,27 +306,27 @@ public struct MacRootView: View {
         // `···` More menu
         Menu {
             Button {
-                ui.openSettings(.consumed)
+                showSettings(.consumed)
             } label: {
                 let count = store.flaggedErrorCounts().total
                 Label(count > 0 ? "已消费信息 · \(count) 错例" : "已消费信息", systemImage: "flag")
             }
 
             Button {
-                ui.openSettings(.hiddenTrash)
+                showSettings(.hiddenTrash)
             } label: {
                 Label("不感兴趣与忽略系列", systemImage: "eye.slash")
             }
 
             Button {
-                ui.openSettings(.hiddenTrash)
+                showSettings(.hiddenTrash)
             } label: {
                 let count = store.trashedOffers.count + store.trashedEntitlements.count
                 Label(count > 0 ? "回收站（\(count)）" : "回收站", systemImage: "trash")
             }
 
             Button {
-                ui.openSettings(.walletExport)
+                showSettings(.walletExport)
             } label: {
                 Label("导出数据", systemImage: "square.and.arrow.up")
             }
@@ -394,6 +367,8 @@ public struct MacRootView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .help("更多")
+        .accessibilityLabel("更多")
+        .accessibilityIdentifier("workspace.more")
         .popover(isPresented: $ui.showMenuBarPopover, arrowEdge: .bottom) {
             MenuBarCompanionContentView(
                 store: store,
@@ -403,7 +378,7 @@ public struct MacRootView: View {
                 },
                 onOpenSettings: { tab in
                     ui.showMenuBarPopover = false
-                    ui.openSettings(tab)
+                    showSettings(tab)
                 },
                 onSelectOffer: { id in
                     ui.showMenuBarPopover = false
@@ -501,33 +476,12 @@ public struct MacRootView: View {
         showAirlinePopover = true
     }
 
-    // MARK: - Native Search Field with In-Place Global Scope
+    // MARK: - Global Search
 
     var inlineSearchToolbarControl: some View {
-        HStack(spacing: 6) {
-            WorkspaceSearchField(
-                text: $store.searchQuery,
-                prompt: store.isGlobalSearch ? "搜索全部空间…" : "筛选\(store.currentNavigationTitle())…",
-                focusRequest: ui.focusSearchTrigger,
-                isGlobalSearch: store.isGlobalSearch,
-                onExitGlobalSearch: { store.isGlobalSearch = false }
-            )
+        WorkspaceSearchField(query: $store.globalSearchQuery, focusRequest: ui.focusSearchTrigger)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(width: 184)
-
-            Button {
-                store.toggleGlobalSearch()
-                if store.isGlobalSearch { ui.focusSearchTrigger += 1 }
-            } label: {
-                Text("全局")
-                    .foregroundStyle(store.isGlobalSearch ? DRColor.accent : DRColor.ink)
-            }
-            .buttonStyle(.glass)
-            .controlSize(.small)
-            .accessibilityAddTraits(store.isGlobalSearch ? .isSelected : [])
-            .help("原位切换全局搜索 (⌘K / Esc 退出)")
-        }
-        .frame(height: 36)
+            .frame(width: 236, height: 36)
     }
 
     // MARK: - Unified `+` New Popover
@@ -661,7 +615,7 @@ public struct MacRootView: View {
             // Vertical .sidefoot: full-width Settings row + hairline + full-width Health status row
             VStack(spacing: 0) {
                 SidebarNavButton(isSelected: false, height: 35) {
-                    ui.openSettings(.operations)
+                    showSettings(.operations)
                 } label: {
                     HStack(spacing: 9) {
                         Image(systemName: "gearshape")
@@ -683,7 +637,7 @@ public struct MacRootView: View {
                     .padding(.vertical, 4)
 
                 SidebarNavButton(isSelected: false, height: 33) {
-                    ui.openSettings(.operations)
+                    showSettings(.operations)
                 } label: {
                     HStack(spacing: 7) {
                         Image(systemName: healthSymbolName)
@@ -766,7 +720,7 @@ public struct MacRootView: View {
                 .lineLimit(1)
             Spacer()
             Button("查看") {
-                ui.openSettings(.operations)
+                showSettings(.operations)
             }
             .font(.system(size: 12.5, weight: .semibold))
             .foregroundStyle(DRColor.gold)
@@ -788,40 +742,40 @@ public struct MacRootView: View {
 
     // MARK: - Content Column
 
-    @ViewBuilder
     private var contentColumnView: some View {
-        if store.isGlobalSearch {
-            GlobalSearchResultsView(
-                store: store,
-                onEditHolding: { holding in
+        VStack(spacing: 0) {
+            discoveryWarningBanner
+
+            if store.selectedInstitutionKey != nil {
+                InstitutionSpaceSwitcherView(store: store)
+            }
+
+            switch store.activeSpace {
+            case .discovery:
+                discoveryListColumn
+            case .tracking:
+                trackingListColumn
+            case .wallet:
+                walletListColumn
+            }
+        }
+        .background(DRColor.listBackground)
+        .allowsHitTesting(!store.isGlobalSearch)
+        .accessibilityHidden(store.isGlobalSearch)
+        .overlay {
+            if store.isGlobalSearch {
+                GlobalSearchResultsView(store: store) { holding in
                     editingHolding = IdentifiableHolding(holding: holding)
                 }
-            )
-        } else {
-            VStack(spacing: 0) {
-                discoveryWarningBanner
-
-                if store.selectedInstitutionKey != nil {
-                    InstitutionSpaceSwitcherView(store: store)
-                }
-
-                switch store.activeSpace {
-                case .discovery:
-                    discoveryListColumn
-                case .tracking:
-                    trackingListColumn
-                case .wallet:
-                    walletListColumn
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DRColor.listBackground)
             }
-            .background(DRColor.listBackground)
         }
     }
 
     private var discoveryListColumn: some View {
         let groups = store.groupedDiscoveryOffers()
-        let extraCount = store.additionalDiscoveryMatchesCount()
-        let hasFilters = store.hasActiveDiscoveryFilters || !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasFilters = store.hasActiveDiscoveryFilters
 
         return VStack(spacing: 0) {
             DiscoveryFilterHeaderView(store: store)
@@ -833,13 +787,10 @@ public struct MacRootView: View {
                     } else if hasFilters {
                         WorkspaceEmptyStateView(
                             title: "没有匹配结果",
-                            message: "试试调整搜索范围或筛选条件。",
-                            systemImage: "magnifyingglass",
+                            message: "试试调整筛选条件。",
+                            systemImage: "line.3.horizontal.decrease",
                             actionTitle: "清除筛选",
-                            action: {
-                                store.searchQuery = ""
-                                store.resetDiscoveryFilters()
-                            }
+                            action: store.resetDiscoveryFilters
                         )
                     } else if store.discoveryScope == .favorites {
                         WorkspaceEmptyStateView(
@@ -859,36 +810,6 @@ public struct MacRootView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            if extraCount > 0 {
-                                Button {
-                                    store.discoverySearchExpanded = true
-                                } label: {
-                                    Text("发现里另有 \(extraCount) 条匹配 · 展开")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(DRColor.accent)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 9)
-                                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 8)
-                            } else if store.discoverySearchExpanded {
-                                Button {
-                                    store.discoverySearchExpanded = false
-                                } label: {
-                                    Text("已扩展到发现 · 返回收藏")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(DRColor.accent)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 9)
-                                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 8)
-                            }
-
                             ForEach(groups) { group in
                                 Text(group.title)
                                     .font(.system(size: 12.5, weight: .semibold))
@@ -990,7 +911,7 @@ public struct MacRootView: View {
 
     private var trackingListColumn: some View {
         let rows = store.filteredTrackedCampaigns()
-        let hasFilter = !store.selectedTrackingPhases.isEmpty || !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasFilter = !store.selectedTrackingPhases.isEmpty
 
         return VStack(spacing: 0) {
             TrackingHeaderControlsView(store: store)
@@ -1004,7 +925,6 @@ public struct MacRootView: View {
                         systemImage: "magnifyingglass",
                         actionTitle: "清除筛选",
                         action: {
-                            store.searchQuery = ""
                             store.selectedTrackingPhases.removeAll()
                         }
                     )
@@ -1056,7 +976,7 @@ public struct MacRootView: View {
     }
 
     private var walletListColumn: some View {
-        let hasFilter = store.selectedWalletStatus != .current || !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasFilter = store.selectedWalletStatus != .current
 
         return VStack(spacing: 0) {
             WalletHeaderControlsView(
@@ -1185,7 +1105,6 @@ public struct MacRootView: View {
                 systemImage: "magnifyingglass",
                 actionTitle: "清除筛选",
                 action: {
-                    store.searchQuery = ""
                     store.selectedWalletStatus = .current
                 }
             )

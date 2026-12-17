@@ -239,7 +239,7 @@ public struct NavigationSnapshot: Hashable, Sendable {
     let trackingPeriodKey: String?
     let trackingOccurrence: OccurrenceIdentity?
     public let selectedWalletRowId: String?
-    public let isGlobalSearch: Bool
+    public let globalSearchQuery: String?
     public let title: String
 
     public init(
@@ -252,7 +252,7 @@ public struct NavigationSnapshot: Hashable, Sendable {
         selectedWalletRowId: String?,
         trackingPeriodKey: String? = nil,
         trackingOccurrence: OccurrenceIdentity? = nil,
-        isGlobalSearch: Bool,
+        globalSearchQuery: String?,
         title: String
     ) {
         self.space = space
@@ -264,7 +264,7 @@ public struct NavigationSnapshot: Hashable, Sendable {
         self.trackingPeriodKey = trackingPeriodKey
         self.trackingOccurrence = trackingOccurrence
         self.selectedWalletRowId = selectedWalletRowId
-        self.isGlobalSearch = isGlobalSearch
+        self.globalSearchQuery = globalSearchQuery
         self.title = title
     }
 }
