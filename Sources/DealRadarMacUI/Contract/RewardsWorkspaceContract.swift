@@ -236,6 +236,8 @@ public struct NavigationSnapshot: Hashable, Sendable {
     public let discoveryScope: DiscoveryScope
     public let selectedOfferId: String?
     public let selectedTrackedOfferId: String?
+    let trackingPeriodKey: String?
+    let trackingOccurrence: OccurrenceIdentity?
     public let selectedWalletRowId: String?
     public let isGlobalSearch: Bool
     public let title: String
@@ -248,6 +250,8 @@ public struct NavigationSnapshot: Hashable, Sendable {
         selectedOfferId: String?,
         selectedTrackedOfferId: String?,
         selectedWalletRowId: String?,
+        trackingPeriodKey: String? = nil,
+        trackingOccurrence: OccurrenceIdentity? = nil,
         isGlobalSearch: Bool,
         title: String
     ) {
@@ -257,6 +261,8 @@ public struct NavigationSnapshot: Hashable, Sendable {
         self.discoveryScope = discoveryScope
         self.selectedOfferId = selectedOfferId
         self.selectedTrackedOfferId = selectedTrackedOfferId
+        self.trackingPeriodKey = trackingPeriodKey
+        self.trackingOccurrence = trackingOccurrence
         self.selectedWalletRowId = selectedWalletRowId
         self.isGlobalSearch = isGlobalSearch
         self.title = title
@@ -552,6 +558,20 @@ public struct OpenOccurrenceSummary: Hashable, Sendable {
 
     public var canConfirmNow: Bool {
         isManualEnrollment && enrollmentState == .notEnrolled
+    }
+}
+
+/// A stored enrollment window or timed drop, with its current action availability.
+struct TrackingSlotDetail: Identifiable {
+    let occurrence: TrackedOccurrence
+    let state: State
+    let canSkip: Bool
+    let canRestore: Bool
+
+    var id: OccurrenceIdentity { occurrence.identity }
+
+    enum State {
+        case pending, upcoming, needsVerification, enrolled, skipped, expired, stopped, ineligible, quotaReached
     }
 }
 

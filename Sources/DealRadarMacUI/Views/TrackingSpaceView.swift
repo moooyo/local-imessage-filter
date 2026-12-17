@@ -323,13 +323,11 @@ public struct TrackingHeaderControlsView: View {
 /// Renders 62pt day cells with inline Chinese event labels and active filter bar.
 public struct TrackingCalendarView: View {
     @Bindable var store: WorkspaceStore
-    let onSelectEventOffer: ((String, String?) -> Void)?
 
     private let weekdayHeaders = ["一", "二", "三", "四", "五", "六", "日"]
 
-    public init(store: WorkspaceStore, onSelectEventOffer: ((String, String?) -> Void)? = nil) {
+    public init(store: WorkspaceStore) {
         self.store = store
-        self.onSelectEventOffer = onSelectEventOffer
     }
 
     public var body: some View {
@@ -575,12 +573,12 @@ public struct TrackingCalendarView: View {
     private func focusCalendarEvent(_ event: CalendarEvent) -> Bool {
         switch event.identity {
         case .trackedOccurrence(let occurrence):
-            selectOffer(occurrence.offerID, periodKey: occurrence.periodKey)
+            store.selectTrackingDetail(occurrence.offerID, occurrence: occurrence)
             return true
         case .walletExpiry(let id), .overduePayoutCheck(let id), .estimatedPayout(let id):
             if let entitlement = store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement,
                let offerID = entitlement.linkedOfferId, store.trackedCampaign(offerId: offerID) != nil {
-                selectOffer(offerID, periodKey: entitlement.periodKey)
+                store.selectTrackingDetail(offerID, periodKey: entitlement.periodKey)
                 return true
             }
         case .airlineValidity, .pendingFactConfirmation, .activeProgress:
@@ -601,11 +599,6 @@ public struct TrackingCalendarView: View {
                 break
             }
         }
-    }
-
-    private func selectOffer(_ id: String, periodKey: String?) {
-        store.selectedTrackedOfferId = id
-        onSelectEventOffer?(id, periodKey)
     }
 
     private func buildMonthCells(year: Int, month: Int) -> [CivilDate?] {
@@ -633,6 +626,7 @@ public struct TrackingDetailView: View {
     let store: WorkspaceStore
     let offerId: String
     let focusedPeriodKey: String?
+    let focusedOccurrence: OccurrenceIdentity?
     let onOpenOfferInDiscovery: ((String) -> Void)?
 
     @State private var errorMessage: String?
@@ -644,11 +638,13 @@ public struct TrackingDetailView: View {
         store: WorkspaceStore,
         offerId: String,
         focusedPeriodKey: String? = nil,
+        focusedOccurrence: OccurrenceIdentity? = nil,
         onOpenOfferInDiscovery: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.offerId = offerId
         self.focusedPeriodKey = focusedPeriodKey
+        self.focusedOccurrence = focusedOccurrence
         self.onOpenOfferInDiscovery = onOpenOfferInDiscovery
     }
 
@@ -662,239 +658,24 @@ public struct TrackingDetailView: View {
                 let award = row.claimableAward(in: store)
                 let fitStatus = store.offerDetail(offerId: row.id)?.fitStatus
                 let progressLogs = row.currentParticipation.logs.filter { $0.deletedAt == nil }
+                let currentPeriodKey = row.currentParticipation.periodKey
+                let slots = store.trackingSlots(for: row, periodKey: focusedPeriodKey, focus: focusedOccurrence)
+                let slotPeriodKey = slots.first?.id.periodKey
+                let focusID = focusedOccurrence.flatMap { focus in
+                    slots.contains { $0.id == focus } ? focus.stableID : nil
+                } ?? focusedPeriodKey
 
                 VStack(spacing: 0) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            RecordIdentityHeaderView(
-                                issuer: row.offer.issuer,
-                                subtitle: row.offer.title,
-                                onTapIssuer: {
-                                    store.openInstitution(IssuerRegistry.canonicalKey(for: row.offer.issuer))
-                                }
-                            ) {
-                                if row.isStopped {
-                                    SemanticTag("已停止", tone: .neutral)
-                                } else {
-                                    Menu {
-                                        if let award {
-                                            Button("查看卡包记录") { store.openEntitlement(id: award.id, fromTitle: "跟踪") }
-                                        } else {
-                                            Button("设置提醒…") { showReminderSheet = true }
-                                        }
-                                        if row.canRecordProgress {
-                                            Button("记录当期进度…") { showProgressSheet = true }
-                                        }
-                                        Divider()
-                                        Button("停止后续跟踪", role: .destructive) {
-                                            _ = store.toggleTracking(offerId: row.offer.id)
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(DRColor.ink)
-                                            .frame(width: 34, height: 34)
-                                            .background(DRColor.hover, in: Circle())
-                                    }
-                                    .menuStyle(.borderlessButton)
-                                    .menuIndicator(.hidden)
-                                    .help("跟踪操作")
-                                }
-                            }
-
-                            Text(row.offer.title)
-                                .font(.system(size: 25, weight: .bold))
-                                .tracking(-0.5)
-                                .foregroundStyle(DRColor.ink)
-                                .padding(.top, 18)
-
-                            Text("\(row.offer.benefit)\(row.offer.cadence.map { " · \($0)" } ?? "")")
-                                .font(.system(size: 13.5))
-                                .foregroundStyle(DRColor.dim)
-                                .monospacedDigit()
-                                .padding(.top, 4)
-
-                            if row.isStopped {
-                                Text("已停止后续跟踪，已保留历史与未结奖励。")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(DRColor.dim)
-                                    .padding(12)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .padding(.top, 14)
-                            }
-
-                            // Prior unsettled period card (if any)
-                            if let prior = row.priorPeriodNote {
-                                let isFocused = focusedPeriodKey == prior.periodKey
-                                periodCard(
-                                    title: prior.label,
-                                    tagText: "上期未结",
-                                    tagTone: .plum,
-                                    isFocused: isFocused
-                                ) {
-                                    Text(prior.statusText)
-                                        .font(.system(size: 13.5))
-                                        .foregroundStyle(DRColor.ink)
-                                    linkedAwards(for: row, periodKey: prior.periodKey)
-                                }
-                                .padding(.top, 16)
-                            }
-
-                            // Current period card
-                            let currentFocused = focusedPeriodKey == row.currentParticipation.periodKey
-                            let status = periodStatus(for: row, fitStatus: fitStatus)
-                            periodCard(
-                                title: row.periodLabel,
-                                tagText: status.title,
-                                tagTone: status.tone,
-                                isFocused: currentFocused
-                            ) {
-                                linkedAwards(for: row, periodKey: row.currentParticipation.periodKey)
-                                if let progress = row.headlineProgress {
-                                    Text(progress.label)
-                                        .font(.system(size: 22, weight: .bold))
-                                        .foregroundStyle(DRColor.ink)
-                                        .monospacedDigit()
-                                    if let cutoff = progress.cutoffDate {
-                                        Text("截至 \(cutoff.isoString)")
-                                            .font(.system(size: 12.5))
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
-                                    }
-                                    if row.canRecordProgress {
-                                        Button("记录进度") {
-                                            showProgressSheet = true
-                                        }
-                                        .buttonStyle(.drSecondary)
-                                    }
-                                } else if let occ = row.openOccurrence {
-                                    if !occ.deadlineLabel.isEmpty, occ.deadlineLabel != row.periodLabel {
-                                        Text(occ.deadlineLabel)
-                                            .font(.system(size: 13.5))
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
-                                    }
-
-                                    if occ.canConfirmNow, fitStatus == .eligible {
-                                        HStack(spacing: 8) {
-                                            if let primaryEntry = row.offer.entries.first {
-                                                EntrySplitActionControl(
-                                                    entry: primaryEntry,
-                                                    prominent: true,
-                                                    compact: true,
-                                                    onCopied: { msg, url in store.showToast(msg, openURL: url) },
-                                                    posterImageURL: store.posterImageURL(for: row.offer),
-                                                    onOpenPoster: { store.openOffer(id: row.id, fromTitle: "跟踪") }
-                                                )
-                                            }
-                                            Button("我已报名") {
-                                                do {
-                                                    _ = try store.confirmOpenOccurrence(identity: occ.identity)
-                                                    store.scheduleNotificationReconcile()
-                                                } catch {
-                                                    errorMessage = error.localizedDescription
-                                                }
-                                            }
-                                            .buttonStyle(.drCompactSecondary)
-
-                                            Button("跳过本场") {
-                                                do {
-                                                    try store.skipOccurrence(identity: occ.identity)
-                                                    store.scheduleNotificationReconcile()
-                                                } catch {
-                                                    errorMessage = error.localizedDescription
-                                                }
-                                            }
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(DRColor.dim)
-                                            .buttonStyle(.plain)
-                                        }
-                                    } else if occ.canConfirmNow, fitStatus == .pending {
-                                        Text("资格待核对 · 请先确认条件再报名。")
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(DRColor.gold)
-                                        Button("核对资格") { openOriginalOffer(row.id) }
-                                            .buttonStyle(.drCompactSecondary)
-                                    }
-                                } else {
-                                    Text(row.offer.path ?? row.statusText)
-                                        .font(.system(size: 13.5))
-                                        .foregroundStyle(DRColor.dim)
-                                    if !row.isStopped, award == nil, !row.phases.contains(.claimable) {
-                                        HStack(spacing: 8) {
-                                            if let entry = row.offer.entries.first {
-                                                EntrySplitActionControl(
-                                                    entry: entry,
-                                                    prominent: false,
-                                                    compact: true,
-                                                    onCopied: { msg, url in store.showToast(msg, openURL: url) },
-                                                    posterImageURL: store.posterImageURL(for: row.offer),
-                                                    onOpenPoster: { store.openOffer(id: row.id, fromTitle: "跟踪") }
-                                                )
-                                            }
-                                            if row.canRecordProgress {
-                                                Button("记录进度") { showProgressSheet = true }
-                                                    .buttonStyle(.drCompactSecondary)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.top, 16)
-
-                            // Progress logs disclosure
-                            if !progressLogs.isEmpty {
-                                EditorialDisclosure("进度记录（\(progressLogs.count)）", isExpanded: $showProgressLogs) {
-                                    ForEach(progressLogs.reversed(), id: \.id) { snap in
-                                        HStack {
-                                            Text(snap.label)
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(DRColor.ink)
-                                            Spacer()
-                                            if let cutoff = snap.cutoffDate {
-                                                Text(cutoff.isoString)
-                                                    .font(.system(size: 12))
-                                                    .foregroundStyle(DRColor.dim)
-                                                    .monospacedDigit()
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.top, 16)
-                            }
-                        }
-                        .padding(.horizontal, 30)
-                        .padding(.top, 24)
-                        .padding(.bottom, 32)
-                    }
-
-                    // Fixed bottom ActionDockBar
-                    ActionDockBar {
-                        Button("查看原活动") {
-                            openOriginalOffer(row.id)
-                        }
-                        .buttonStyle(.drSecondary)
-
-                        if row.isStopped {
-                            Button("恢复跟踪") {
-                                _ = store.toggleTracking(offerId: row.offer.id)
-                            }
-                            .buttonStyle(.drPrimary)
-                        } else if let award {
-                            Button("查看权益") {
-                                store.openEntitlement(id: award.id, fromTitle: "跟踪")
-                            }
-                            .buttonStyle(.drSecondary)
-                        } else {
-                            Button {
-                                showReminderSheet = true
-                            } label: {
-                                Label("提醒 · \(remLabel)", systemImage: "bell")
-                            }
-                            .buttonStyle(remLabel == "关" ? .drNeutral : .drPrimary)
+                    ScrollViewReader { proxy in
+                        detailScroll(row: row, slots: slots, slotPeriodKey: slotPeriodKey,
+                                     currentPeriodKey: currentPeriodKey, progressLogs: progressLogs,
+                                     fitStatus: fitStatus, award: award)
+                        .onChange(of: focusID, initial: true) { _, target in
+                            if let target { proxy.scrollTo(target) }
                         }
                     }
+
+                    actionDock(row: row, award: award, reminderLabel: remLabel)
                 }
                 .background(DRColor.paper)
                 .sheet(isPresented: $showProgressSheet) {
@@ -912,6 +693,272 @@ public struct TrackingDetailView: View {
             Button("确定", role: .cancel) { errorMessage = nil }
         } message: {
             Text(errorMessage ?? "")
+        }
+    }
+
+    private func detailScroll(
+        row: TrackedCampaignRow, slots: [TrackingSlotDetail], slotPeriodKey: String?,
+        currentPeriodKey: String, progressLogs: [ProgressSnapshot], fitStatus: FitStatus?, award: EntitlementRecord?
+    ) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                RecordIdentityHeaderView(
+                    issuer: row.offer.issuer,
+                    subtitle: row.offer.title,
+                    onTapIssuer: {
+                        store.openInstitution(IssuerRegistry.canonicalKey(for: row.offer.issuer))
+                    }
+                ) {
+                    if row.isStopped {
+                        SemanticTag("已停止", tone: .neutral)
+                    } else {
+                        Menu {
+                            if let award {
+                                Button("查看卡包记录") { store.openEntitlement(id: award.id, fromTitle: "跟踪") }
+                            } else {
+                                Button("设置提醒…") { showReminderSheet = true }
+                            }
+                            if row.canRecordProgress {
+                                Button("记录当期进度…") { showProgressSheet = true }
+                            }
+                            Divider()
+                            Button("停止后续跟踪", role: .destructive) {
+                                _ = store.toggleTracking(offerId: row.offer.id)
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(DRColor.ink)
+                                .frame(width: 34, height: 34)
+                                .background(DRColor.hover, in: Circle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .help("跟踪操作")
+                    }
+                }
+
+                Text(row.offer.title)
+                    .font(.system(size: 25, weight: .bold))
+                    .tracking(-0.5)
+                    .foregroundStyle(DRColor.ink)
+                    .padding(.top, 18)
+
+                Text("\(row.offer.benefit)\(row.offer.cadence.map { " · \($0)" } ?? "")")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+                    .padding(.top, 4)
+
+                if row.isStopped {
+                    Text("已停止后续跟踪，已保留历史与未结奖励。")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(DRColor.dim)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.top, 14)
+                }
+
+                // Prior unsettled period card (if any)
+                if let prior = row.priorPeriodNote {
+                    let isFocused = focusedPeriodKey == prior.periodKey && focusedOccurrence == nil
+                    periodCard(
+                        title: prior.label,
+                        tagText: "上期未结",
+                        tagTone: .plum,
+                        isFocused: isFocused
+                    ) {
+                        Text(prior.statusText)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(DRColor.ink)
+                        linkedAwards(for: row, periodKey: prior.periodKey)
+                    }
+                    .id(slotPeriodKey == prior.periodKey ? "prior-reward-\(prior.periodKey)" : prior.periodKey)
+                    .padding(.top, 16)
+                }
+
+                if slotPeriodKey != currentPeriodKey || row.headlineProgress != nil
+                    || !store.linkedEntitlements(offerId: row.id, periodKey: currentPeriodKey).isEmpty {
+                    currentPeriodCard(row: row, fitStatus: fitStatus, award: award,
+                                      hasSlots: slotPeriodKey == currentPeriodKey)
+                        .id(slotPeriodKey == currentPeriodKey ? "current-progress-\(currentPeriodKey)" : currentPeriodKey)
+                        .padding(.top, 16)
+                }
+
+                if let slotPeriodKey {
+                    Text(slotPeriodKey == currentPeriodKey ? row.periodLabel : slotPeriodKey)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                        .id(slotPeriodKey)
+                        .padding(.top, 16)
+                    ForEach(slots) { slot in
+                        slotCard(slot, row: row)
+                            .id(slot.id.stableID)
+                            .padding(.top, 10)
+                    }
+                }
+
+                // Progress logs disclosure
+                if !progressLogs.isEmpty {
+                    EditorialDisclosure("进度记录（\(progressLogs.count)）", isExpanded: $showProgressLogs) {
+                        ForEach(progressLogs.reversed(), id: \.id) { snap in
+                            HStack {
+                                Text(snap.label)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(DRColor.ink)
+                                Spacer()
+                                if let cutoff = snap.cutoffDate {
+                                    Text(cutoff.isoString)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 16)
+                }
+            }
+            .padding(.horizontal, 30)
+            .padding(.top, 24)
+            .padding(.bottom, 32)
+        }
+    }
+
+    private func actionDock(row: TrackedCampaignRow, award: EntitlementRecord?, reminderLabel: String) -> some View {
+        ActionDockBar {
+            Button("查看原活动") { openOriginalOffer(row.id) }
+                .buttonStyle(.drSecondary)
+
+            if row.isStopped {
+                Button("恢复跟踪") { _ = store.toggleTracking(offerId: row.offer.id) }
+                    .buttonStyle(.drPrimary)
+            } else if let award {
+                Button("查看权益") { store.openEntitlement(id: award.id, fromTitle: "跟踪") }
+                    .buttonStyle(.drSecondary)
+            } else {
+                Button {
+                    showReminderSheet = true
+                } label: {
+                    Label("提醒 · \(reminderLabel)", systemImage: "bell")
+                }
+                .buttonStyle(reminderLabel == "关" ? .drNeutral : .drPrimary)
+            }
+        }
+    }
+
+    private func currentPeriodCard(row: TrackedCampaignRow, fitStatus: FitStatus?, award: EntitlementRecord?,
+                                   hasSlots: Bool) -> some View {
+        let status = periodStatus(for: row, fitStatus: fitStatus)
+        return periodCard(title: row.periodLabel, tagText: status.title, tagTone: status.tone,
+                          isFocused: focusedPeriodKey == row.currentParticipation.periodKey && focusedOccurrence == nil) {
+            linkedAwards(for: row, periodKey: row.currentParticipation.periodKey)
+            if let progress = row.headlineProgress {
+                Text(progress.label)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                if let cutoff = progress.cutoffDate {
+                    Text("截至 \(cutoff.isoString)")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                }
+                if row.canRecordProgress {
+                    Button("记录进度") { showProgressSheet = true }
+                        .buttonStyle(.drSecondary)
+                }
+            } else if !hasSlots {
+                Text(row.offer.path ?? row.statusText)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(DRColor.dim)
+                if !row.isStopped, award == nil, !row.phases.contains(.claimable), row.openOccurrence == nil {
+                    HStack(spacing: 8) {
+                        entry(for: row, prominent: false)
+                        if row.canRecordProgress {
+                            Button("记录进度") { showProgressSheet = true }
+                                .buttonStyle(.drCompactSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func slotCard(_ slot: TrackingSlotDetail, row: TrackedCampaignRow) -> some View {
+        let slotDate = slot.occurrence.localDate
+        let isEnrollment = slot.id.kind == .enrollmentWindow
+        let status: (String, SemanticTag.Tone) = switch slot.state {
+        case .pending: (isEnrollment ? "待报名" : "待开抢", .warning)
+        case .upcoming: ("尚未开放", .warning)
+        case .needsVerification: ("待核对", .warning)
+        case .enrolled: (isEnrollment ? "已报名" : "已确认", .positive)
+        case .skipped: ("已跳过", .neutral)
+        case .expired: (isEnrollment ? "已截止" : "已开抢", .neutral)
+        case .stopped: ("已停止", .neutral)
+        case .ineligible: ("不适用", .neutral)
+        case .quotaReached: ("已达本期上限", .neutral)
+        }
+        return periodCard(title: "\(slotDate.month)/\(slotDate.day) · \(isEnrollment ? "报名" : "定时开抢")",
+                          tagText: status.0, tagTone: status.1, isFocused: focusedOccurrence == slot.id) {
+            Text(slotTiming(slot.occurrence, offer: row.offer))
+                .font(.system(size: 13.5))
+                .foregroundStyle(DRColor.dim)
+                .monospacedDigit()
+            HStack(spacing: 8) {
+                if slot.state == .pending && isEnrollment {
+                    entry(for: row, prominent: true)
+                    Button("我已报名") { writeSlot { _ = try store.confirmOpenOccurrence(identity: slot.id) } }
+                        .buttonStyle(.drCompactSecondary)
+                } else if slot.state == .needsVerification || slot.state == .ineligible {
+                    Button(slot.occurrence.requiresEnrollmentVerification ? "核对报名方式" : "核对资格") {
+                        openOriginalOffer(row.id)
+                    }
+                    .buttonStyle(.drCompactSecondary)
+                }
+                if slot.canSkip {
+                    Button("跳过本场") { writeSlot { try store.skipOccurrence(identity: slot.id) } }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(DRColor.dim)
+                } else if slot.canRestore {
+                    Button("恢复本场") { writeSlot { try store.restoreSkippedOccurrence(identity: slot.id) } }
+                        .buttonStyle(.drCompactSecondary)
+                }
+            }
+        }
+        .accessibilityIdentifier("tracking.slot.\(slot.id.stableID)")
+    }
+
+    private func slotTiming(_ occurrence: TrackedOccurrence, offer: OfferRecord) -> String {
+        let kind = occurrence.identity.kind == .enrollmentWindow ? "报名截止" : "开抢时间"
+        guard let time = occurrence.exactTime else { return "\(kind) · \(occurrence.localDate.isoString)" }
+        let zone = TimeZone(identifier: occurrence.governingTimeZoneID) ?? CalendarPlanner.governingTimeZone(for: offer)
+        let format = Date.VerbatimFormatStyle(format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
+                                             locale: Locale(identifier: "zh_CN"), timeZone: zone, calendar: Calendar(identifier: .gregorian))
+        return "\(kind) · \(time.formatted(format))"
+    }
+
+    @ViewBuilder private func entry(for row: TrackedCampaignRow, prominent: Bool) -> some View {
+        if let entry = row.offer.entries.first {
+            EntrySplitActionControl(
+                entry: entry,
+                prominent: prominent,
+                compact: true,
+                onCopied: { message, url in store.showToast(message, openURL: url) },
+                posterImageURL: store.posterImageURL(for: row.offer),
+                onOpenPoster: { openOriginalOffer(row.id) }
+            )
+        }
+    }
+
+    private func writeSlot(_ action: () throws -> Void) {
+        do {
+            try action()
+            store.scheduleNotificationReconcile()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

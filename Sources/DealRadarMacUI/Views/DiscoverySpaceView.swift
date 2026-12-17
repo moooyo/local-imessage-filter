@@ -1074,7 +1074,7 @@ public struct OfferDetailView: View {
             }
 
             // Secondary button: confirm enrollment / view tracking / add to tracking
-            if let occ = detail.openOccurrence, occ.canConfirmNow {
+            if detail.fitStatus == .eligible, let occ = detail.openOccurrence, occ.canConfirmNow {
                 Button("我已报名") {
                     do {
                         _ = try store.confirmOpenOccurrence(identity: occ.identity)

@@ -53,7 +53,6 @@ public struct MacRootView: View {
     @State private var progressOfferId: IdentifiableID?
     @State private var editOfferId: IdentifiableID?
     @State private var selectedWalletExpiryRowId: String?
-    @State private var focusedTrackingPeriodKey: String?
     @State private var warningBannerDismissed = false
     @FocusState private var isSearchFocused: Bool
 
@@ -320,10 +319,9 @@ public struct MacRootView: View {
                     isPresented.wrappedValue = false
                     store.openOffer(id: offerId, fromTitle: "待办汇总")
                 },
-                onSelectTrackedOffer: { offerId, periodKey in
+                onSelectTrackedOffer: { offerId, periodKey, occurrence in
                     isPresented.wrappedValue = false
-                    focusedTrackingPeriodKey = periodKey
-                    store.openTrackedOffer(id: offerId, fromTitle: "待办汇总")
+                    store.openTrackedOffer(id: offerId, fromTitle: "待办汇总", periodKey: periodKey, occurrence: occurrence)
                 },
                 onSelectEntitlement: { entId in
                     isPresented.wrappedValue = false
@@ -1042,13 +1040,7 @@ public struct MacRootView: View {
         return VStack(spacing: 0) {
             TrackingHeaderControlsView(store: store)
             if store.trackingDisplayMode == .calendar {
-                TrackingCalendarView(
-                    store: store,
-                    onSelectEventOffer: { offerId, periodKey in
-                        store.selectedTrackedOfferId = offerId
-                        focusedTrackingPeriodKey = periodKey
-                    }
-                )
+                TrackingCalendarView(store: store)
             } else if rows.isEmpty {
                 if hasFilter {
                     WorkspaceEmptyStateView(
@@ -1082,14 +1074,12 @@ public struct MacRootView: View {
                                 store: store,
                                 isSelected: isSelected,
                                 onSelect: {
-                                    store.selectedTrackedOfferId = row.id
-                                    focusedTrackingPeriodKey = nil
+                                    store.selectTrackingDetail(row.id)
                                 },
                                 onOpenReminder: { reminderOfferId = IdentifiableID(id: row.id) },
                                 onOpenProgress: { progressOfferId = IdentifiableID(id: row.id) },
                                 onOpenPriorPeriod: {
-                                    store.selectedTrackedOfferId = row.id
-                                    focusedTrackingPeriodKey = row.priorPeriodNote?.periodKey
+                                    store.selectTrackingDetail(row.id, periodKey: row.priorPeriodNote?.periodKey)
                                 }
                             )
                             .padding(.horizontal, 8)
@@ -1263,6 +1253,7 @@ public struct MacRootView: View {
         case .discovery:
             if let offerId = store.selectedOfferId {
                 OfferDetailView(store: store, offerId: offerId)
+                    .id(offerId)
             } else if store.filteredDiscoveryOffers().isEmpty {
                 DRColor.paper
             } else {
@@ -1277,11 +1268,13 @@ public struct MacRootView: View {
                 TrackingDetailView(
                     store: store,
                     offerId: offerId,
-                    focusedPeriodKey: focusedTrackingPeriodKey,
+                    focusedPeriodKey: store.trackingPeriodKey,
+                    focusedOccurrence: store.trackingOccurrence,
                     onOpenOfferInDiscovery: { targetOfferId in
                         store.openOffer(id: targetOfferId, fromTitle: "跟踪")
                     }
                 )
+                .id(offerId)
             } else if store.filteredTrackedCampaigns().isEmpty {
                 DRColor.paper
             } else {
@@ -1303,6 +1296,7 @@ public struct MacRootView: View {
                     },
                     onOpenAirlineMember: { openAirlineAccount($0) }
                 )
+                .id(rowId)
             } else if store.filteredWalletCardGroups().isEmpty && store.walletExpiryRows().isEmpty {
                 DRColor.paper
             } else {

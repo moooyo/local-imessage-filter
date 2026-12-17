@@ -370,6 +370,7 @@ public struct WalletDetailView: View {
     @State private var showLedgerSheet = false
     @State private var showCredentialSheet = false
     @State private var showDeliverySheet = false
+    @State private var confirmClaim = false
     @State private var confirmMarkUsed = false
     @State private var confirmDelete = false
     @State private var errorMessage: String?
@@ -816,12 +817,18 @@ public struct WalletDetailView: View {
                         EntrySplitActionControl(entry: OfferEntry(label: "打开领取页", kind: .url, value: rawURL, purpose: .claim),
                                                 onCopied: { message, link in store.showToast(message, openURL: link) })
                     }
-                    Button("我已领取") {
-                        performWalletWrite {
-                            try store.recordManualClaim(entitlementId: ent.id, expectedPayoutDeadline: nil)
+                    Button("我已领取") { confirmClaim = true }
+                        .buttonStyle(.drPrimary)
+                        .confirmationDialog("确认已领取？", isPresented: $confirmClaim, titleVisibility: .visible) {
+                            Button("确认领取") {
+                                performWalletWrite {
+                                    try store.recordManualClaim(entitlementId: ent.id, expectedPayoutDeadline: nil)
+                                }
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text(ent.title)
                         }
-                    }
-                    .buttonStyle(.drPrimary)
                 }
             } else if ent.state == .promised {
                 ActionDockBar {

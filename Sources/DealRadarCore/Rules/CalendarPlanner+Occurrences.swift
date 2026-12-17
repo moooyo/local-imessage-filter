@@ -170,6 +170,23 @@ extension CalendarPlanner {
         )
     }
 
+    /// Projects even closed or ineligible slots for detail display. Never use these rows to schedule or confirm an action.
+    public static func trackingDetailOccurrences(
+        offer: OfferRecord,
+        participation: ParticipationRecord,
+        participations: [ParticipationRecord],
+        holdings: [HoldingRecord],
+        profile: UserProfileRecord,
+        from startDate: Date,
+        to endDate: Date
+    ) -> [TrackedOccurrence] {
+        expandTrackedOccurrences(
+            offers: [offer], participations: [participation], holdings: holdings, profile: profile,
+            from: startDate, to: endDate, includeInactiveStates: true,
+            quotaIndex: makeQuotaIndex(offers: [offer], participations: participations), forDetailDisplay: true
+        )
+    }
+
     static func expandTrackedOccurrences(
         offers: [OfferRecord],
         participations: [ParticipationRecord],
@@ -179,7 +196,8 @@ extension CalendarPlanner {
         to endDate: Date,
         localTimeZone: TimeZone = .current,
         includeInactiveStates: Bool = false,
-        quotaIndex: QuotaIndex
+        quotaIndex: QuotaIndex,
+        forDetailDisplay: Bool = false
     ) -> [TrackedOccurrence] {
         let offerByID = Dictionary(
             uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
@@ -187,10 +205,11 @@ extension CalendarPlanner {
         var results: [TrackedOccurrence] = []
 
         for part in participations {
-            guard part.trackingEnabled else { continue }
-            guard part.enrollmentState != .skipped else { continue }
             guard let offer = offerByID[part.offerId] else { continue }
-            guard !isCampaignExplicitlyStopped(offer) else { continue }
+            if !forDetailDisplay {
+                guard part.trackingEnabled, part.enrollmentState != .skipped,
+                      !isCampaignExplicitlyStopped(offer) else { continue }
+            }
 
             let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
             let planning = offer.planningRules
@@ -229,7 +248,7 @@ extension CalendarPlanner {
                 )
                 let recordedState = occurrenceStates[identity.stateKey]?.status ?? enrollmentFallback
                 // Ineligible offers never project unconfirmed opportunities, while preserving confirmed personal records.
-                if fitStatus == .ineligible && recordedState != .enrolled {
+                if !forDetailDisplay && fitStatus == .ineligible && recordedState != .enrolled {
                     continue
                 }
                 let slotQuotaExhausted = quotaIndex.isExhausted(
@@ -297,7 +316,7 @@ extension CalendarPlanner {
                     )
                     let recordedState = occurrenceStates[identity.stateKey]?.status
                     // Ineligible offers never project unconfirmed drops, while preserving confirmed personal records.
-                    if fitStatus == .ineligible && recordedState != .enrolled {
+                    if !forDetailDisplay && fitStatus == .ineligible && recordedState != .enrolled {
                         continue
                     }
                     let openingQuotaExhausted = quotaIndex.isExhausted(

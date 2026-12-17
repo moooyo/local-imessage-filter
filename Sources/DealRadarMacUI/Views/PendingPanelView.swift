@@ -8,7 +8,7 @@ public struct PendingPanelView: View {
     let store: WorkspaceStore
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
-    let onSelectTrackedOffer: ((String, String?) -> Void)?
+    let onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)?
     let onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)?
     let onClose: (() -> Void)?
 
@@ -22,7 +22,7 @@ public struct PendingPanelView: View {
     public init(
         store: WorkspaceStore,
         onSelectOffer: @escaping (String) -> Void,
-        onSelectTrackedOffer: ((String, String?) -> Void)? = nil,
+        onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)? = nil,
         onSelectEntitlement: @escaping (String) -> Void,
         onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onClose: (() -> Void)? = nil
@@ -42,7 +42,7 @@ public struct PendingPanelView: View {
         store: WorkspaceStore,
         initialReceiptID: String?,
         onSelectOffer: @escaping (String) -> Void,
-        onSelectTrackedOffer: ((String, String?) -> Void)? = nil,
+        onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)? = nil,
         onSelectEntitlement: @escaping (String) -> Void,
         onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onClose: (() -> Void)? = nil
@@ -195,7 +195,7 @@ public struct PendingPanelView: View {
                                             subtitle: item.detail,
                                             actionWord: "进度"
                                         ) {
-                                            if let onSelectTrackedOffer { onSelectTrackedOffer(offer.id, part.periodKey) }
+                                            if let onSelectTrackedOffer { onSelectTrackedOffer(offer.id, part.periodKey, nil) }
                                             else { onSelectOffer(offer.id) }
                                         }
                                     }
@@ -381,13 +381,19 @@ public struct PendingPanelView: View {
         let candidateDetails = (canBind ? offerIds : []).compactMap { store.offerDetail(offerId: $0) }
         let candidateStates: [CandidatePeriodChoice] = candidateDetails.map { detail in
             let cycleKey = receipt.id + ":" + detail.id
-            let manualPeriod = periods[receipt.id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let scope = store.receiptScope(offerId: detail.id, periodKey: manualPeriod, holdingID: selectedHolding, for: item)
+            let period = CalendarPlanner.resolveReceiptPeriod(
+                modelPeriod: item.fact.period, manualInput: periods[receipt.id], for: detail.offer,
+                category: item.fact.category
+            ).effectivePeriod
+            let scope = period.map {
+                store.receiptScope(offerId: detail.id, periodKey: $0, holdingID: selectedHolding, for: item)
+            }
+            let hasExistingParticipation = scope?.existing != nil
             let state = CalendarPlanner.resolveReceiptPeriod(
                 modelPeriod: item.fact.period,
                 manualInput: periods[receipt.id],
-                for: detail.offer, selectedCycle: scope.existing == nil ? cycles[cycleKey] : nil,
-                hasExistingParticipation: scope.existing != nil,
+                for: detail.offer, selectedCycle: hasExistingParticipation ? nil : cycles[cycleKey],
+                hasExistingParticipation: hasExistingParticipation,
                 category: item.fact.category
             )
             return CandidatePeriodChoice(detail: detail, cycleKey: cycleKey, state: state)
@@ -464,7 +470,7 @@ public struct PendingPanelView: View {
                 let choices = item.fact.category == .enrollment && !period.isEmpty
                     ? CalendarPlanner.enrollmentSlots(for: detail.offer, period: period) : []
                 let needsCard = store.receiptScope(offerId: offerId, periodKey: period, holdingID: selectedHolding, for: item).needsCard
-                let slot = slots[slotKey].flatMap { $0.isEmpty ? nil : $0 }
+                let slot = slots[slotKey].flatMap { choices.contains($0) ? $0 : nil }
                 let needsSlot = choices.count > 1 && slot == nil
                 if state.needsCycleVerification {
                     Text("活动频率不一定是报名周期，请先核实报名规则。")
@@ -512,7 +518,7 @@ public struct PendingPanelView: View {
 
     private func selectTrackedOffer(_ offerId: String, event: ActionEventIdentity) {
         if let onSelectTrackedOffer, case .trackedOccurrence(let occurrence) = event {
-            onSelectTrackedOffer(offerId, occurrence.periodKey)
+            onSelectTrackedOffer(offerId, occurrence.periodKey, occurrence)
         } else {
             onSelectOffer(offerId)
         }

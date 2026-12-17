@@ -25,6 +25,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         fixedReferenceDate ?? CalendarPlanner.civilDate(of: Date(), in: activeZone)
     }
 
+    func referenceDate(in timeZoneIdentifier: String) -> CivilDate {
+        ISO8601Timestamp.civilDate(from: previewInstant, timeZoneIdentifier: timeZoneIdentifier)
+    }
+
     // MARK: - Persisted Snapshots
 
     public private(set) var holdings: [HoldingRecord] = []
@@ -65,7 +69,16 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var discoveryScope: DiscoveryScope = .discovery
 
     public var selectedOfferId: String? = nil
-    public var selectedTrackedOfferId: String? = nil
+    public var selectedTrackedOfferId: String? = nil {
+        didSet {
+            if selectedTrackedOfferId != oldValue {
+                trackingPeriodKey = nil
+                trackingOccurrence = nil
+            }
+        }
+    }
+    private(set) var trackingPeriodKey: String?
+    private(set) var trackingOccurrence: OccurrenceIdentity?
     public var selectedWalletRowId: String? = nil
 
     public private(set) var navigationBackStack: [NavigationSnapshot] = []
@@ -338,6 +351,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedOfferId: selectedOfferId,
             selectedTrackedOfferId: selectedTrackedOfferId,
             selectedWalletRowId: selectedWalletRowId,
+            trackingPeriodKey: trackingPeriodKey,
+            trackingOccurrence: trackingOccurrence,
             isGlobalSearch: isGlobalSearch,
             title: title ?? currentNavigationTitle()
         )
@@ -356,7 +371,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             institutionSpace = snap.institutionSpace
             discoveryScope = snap.discoveryScope
             selectedOfferId = snap.selectedOfferId
-            selectedTrackedOfferId = snap.selectedTrackedOfferId
+            selectTrackingDetail(snap.selectedTrackedOfferId, periodKey: snap.trackingPeriodKey, occurrence: snap.trackingOccurrence)
             selectedWalletRowId = snap.selectedWalletRowId
             isGlobalSearch = snap.isGlobalSearch
         } else if selectedInstitutionKey != nil {
@@ -367,6 +382,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func openSpace(_ space: PrimarySpace) {
         // Primary spaces are peers. Only drill-down routes create a Back destination.
         navigationBackStack.removeAll()
+        selectTrackingDetail(selectedTrackedOfferId)
         selectedInstitutionKey = nil
         selectedSpace = space
         isGlobalSearch = false
@@ -395,12 +411,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedOfferId = id
     }
 
-    public func openTrackedOffer(id: String, fromTitle: String? = nil) {
+    public func openTrackedOffer(id: String, fromTitle: String? = nil, periodKey: String? = nil,
+                                 occurrence: OccurrenceIdentity? = nil) {
         pushNavigationSnapshot(title: fromTitle)
         isGlobalSearch = false
         selectedInstitutionKey = nil
         selectedSpace = .tracking
-        selectedTrackedOfferId = id
+        selectTrackingDetail(id, periodKey: periodKey, occurrence: occurrence)
+    }
+
+    func selectTrackingDetail(_ offerId: String?, periodKey: String? = nil, occurrence: OccurrenceIdentity? = nil) {
+        selectedTrackedOfferId = offerId
+        trackingPeriodKey = occurrence?.periodKey ?? periodKey
+        trackingOccurrence = occurrence
     }
 
     public func openEntitlement(id: String, holdingId: String? = nil, fromTitle: String? = nil) {
@@ -775,6 +798,71 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func trackedCampaign(offerId: String) -> TrackedCampaignRow? {
         allTrackedCampaignRows(institutionKey: nil, searchQuery: "", includeStopped: true)
             .first { $0.id == offerId }
+    }
+
+    func trackingSlots(for row: TrackedCampaignRow, periodKey: String?, focus: OccurrenceIdentity?) -> [TrackingSlotDetail] {
+        let periods = participations.filter { $0.offerId == row.id }
+        let active = row.currentParticipation
+        let requested = focus.flatMap { occurrence in periods.first { $0.id == occurrence.participationID } }
+            ?? periodKey.flatMap { key in
+                periods.first { $0.periodKey == key && $0.subjectHoldingId == active.subjectHoldingId }
+                    ?? periods.first { $0.periodKey == key }
+            }
+        let selected = requested ?? active
+        let isTracking = selected.trackingEnabled && !CalendarPlanner.isCampaignExplicitlyStopped(row.offer)
+        let now = previewInstant
+        let zone = CalendarPlanner.governingTimeZone(for: row.offer)
+        let today = CalendarPlanner.civilDate(of: now, in: zone)
+        let bounds = CalendarPlanner.periodBounds(for: selected.periodKey)
+        let planning = row.offer.planningRules
+        let validity = row.offer.deadline.flatMap(CalendarPlanner.parseDeadline)
+        let deadlines = [planning?.enrollmentDeadline, row.offer.deadline].compactMap { $0 }
+            + (planning?.additionalEnrollmentDeadlines ?? [])
+        let explicitDates = deadlines.compactMap(CalendarPlanner.parseDeadline).map { deadline in
+            switch deadline {
+            case .timed(let time): CalendarPlanner.civilDate(of: time, in: zone)
+            case .dateOnly(let date): date
+            }
+        }
+        let start = bounds?.start ?? min(today, explicitDates.min() ?? today)
+        let end = bounds?.end ?? max(today, explicitDates.max() ?? today)
+        guard let from = start.date(in: zone.identifier, hour: 0),
+              let to = end.addingDays(1).date(in: zone.identifier, hour: 0) else { return [] }
+        let occurrences = CalendarPlanner.trackingDetailOccurrences(
+            offer: row.offer, participation: selected, participations: periods, holdings: holdings,
+            profile: userProfile, from: from, to: to
+        )
+        let fit = FitEvaluator.evaluate(offer: row.offer, holdings: holdings, catalogInitialized: userProfile.catalogInitialized)
+        let validityEnded: Bool
+        switch validity {
+        case .timed(let time): validityEnded = time < now
+        case .dateOnly(let date): validityEnded = date < today
+        case nil: validityEnded = false
+        }
+        return occurrences.compactMap { occurrence in
+            let slotToday = CalendarPlanner.civilDate(of: now, in: TimeZone(identifier: occurrence.governingTimeZoneID) ?? zone)
+            let recorded = selected.occurrenceState(for: occurrence.identity)?.status
+            let skipped = recorded == .skipped || selected.enrollmentState == .skipped
+            let enrolled = occurrence.effectiveState == .enrolled
+            guard occurrence.localDate >= slotToday || skipped || enrolled
+                    || selected.id != active.id || focus == occurrence.identity else { return nil }
+            let ended = validityEnded || (occurrence.exactTime.map { $0 < now } ?? (occurrence.localDate < slotToday))
+            let status: TrackingSlotDetail.State
+            if enrolled { status = .enrolled }
+            else if skipped { status = .skipped }
+            else if !isTracking { status = .stopped }
+            else if fit == .ineligible { status = .ineligible }
+            else if ended { status = .expired }
+            else if occurrence.effectiveState == .skipped { status = .quotaReached }
+            else if occurrence.requiresVerification || (occurrence.identity.kind == .enrollmentWindow && fit == .pending) {
+                status = .needsVerification
+            } else if occurrence.identity.kind == .timedDrop, let time = occurrence.exactTime, time > now {
+                status = .upcoming
+            } else { status = .pending }
+            return TrackingSlotDetail(occurrence: occurrence, state: status,
+                canSkip: status == .pending || status == .upcoming || status == .needsVerification,
+                canRestore: recorded == .skipped && selected.enrollmentState != .skipped && isTracking && !ended && fit != .ineligible)
+        }
     }
 
     public func linkedEntitlements(offerId: String, periodKey: String) -> [EntitlementRecord] {
@@ -1423,16 +1511,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func skipOccurrence(identity: OccurrenceIdentity) throws {
+        try setOccurrenceSkipped(true, identity: identity)
+    }
+
+    func restoreSkippedOccurrence(identity: OccurrenceIdentity) throws {
+        try setOccurrenceSkipped(false, identity: identity)
+    }
+
+    private func setOccurrenceSkipped(_ skip: Bool, identity: OccurrenceIdentity) throws {
         guard let base = participations.first(where: { $0.id == identity.participationID }) else {
             throw WorkspaceWriteError.staleState("当前活动未处于跟踪状态。")
         }
+        if !skip, base.occurrenceState(for: identity)?.status != .skipped {
+            throw WorkspaceWriteError.staleState("此场次已不处于跳过状态。")
+        }
         do {
-            try walletRepo.changeOccurrence(identity, to: .skipped, basedOn: base, now: nextTimestamp())
+            try walletRepo.changeOccurrence(identity, to: skip ? .skipped : .notEnrolled, basedOn: base, now: nextTimestamp())
         } catch {
-            throw mapCoreError(error, defaultMessage: "跳过本场失败，状态可能已变更。")
+            throw mapCoreError(error, defaultMessage: "场次状态可能已变更，请刷新后重试。")
         }
         reload()
-        activeToast = WorkspaceToast(message: "已跳过本次场次")
+        activeToast = WorkspaceToast(message: skip ? "已跳过本场" : "已恢复本场")
     }
 
     public func recordProgress(
@@ -2180,23 +2279,24 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         let suffix = channel?.rawValue ?? "all"
         let filename = "rewards-filter-errors-\(suffix)-\(referenceDate.isoString).jsonl"
-        if let url = runtime?.saveTextFileWithPanel(content: jsonl, suggestedFilename: filename, fileExtension: "jsonl") {
-            activeToast = WorkspaceToast(message: "已导出错例至 \(url.lastPathComponent)")
-        } else {
-            copyTextToPasteboard(jsonl)
-            activeToast = WorkspaceToast(message: "已复制错例 JSONL 到剪贴板")
-        }
+        saveExport(jsonl, filename: filename, fileExtension: "jsonl")
     }
 
     public func exportLibraryToFile(asJSON: Bool) {
         let payload = asJSON ? exportLibraryJSON() : exportLibraryMarkdown()
         let ext = asJSON ? "json" : "md"
         let filename = "rewards-filter-export-\(referenceDate.isoString).\(ext)"
-        if let url = runtime?.saveTextFileWithPanel(content: payload, suggestedFilename: filename, fileExtension: ext) {
-            activeToast = WorkspaceToast(message: "已导出至 \(url.lastPathComponent)")
-        } else {
-            copyTextToPasteboard(payload)
-            activeToast = WorkspaceToast(message: "已复制导出内容到剪贴板")
+        saveExport(payload, filename: filename, fileExtension: ext)
+    }
+
+    private func saveExport(_ content: String, filename: String, fileExtension: String) {
+        do {
+            if let url = try MacEngineRuntime.saveTextFileWithPanel(content: content, suggestedFilename: filename,
+                                                                   fileExtension: fileExtension) {
+                showToast("已导出至 \(url.lastPathComponent)")
+            }
+        } catch {
+            showToast("导出失败：\(error.localizedDescription)")
         }
     }
 
@@ -2772,7 +2872,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedTrackingPhases = []
         selectedWalletStatus = .current
         selectedOfferId = defaultSelection.offerId
-        selectedTrackedOfferId = defaultSelection.trackedOfferId
+        selectTrackingDetail(defaultSelection.trackedOfferId)
         selectedWalletRowId = defaultSelection.walletRowId
         reload()
         activeToast = WorkspaceToast(message: "已重置为初始合成示例数据")

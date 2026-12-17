@@ -87,7 +87,11 @@ public struct GlobalSearchResultsView: View {
                                         && hoveredResult != .tracking(results.tracking[index - 1].participation.id),
                                     onHover: { setHover($0, key: .tracking(hit.participation.id)) }
                                 ) {
-                                    store.openTrackedOffer(id: hit.offer.id, fromTitle: "全局搜索")
+                                    store.openTrackedOffer(
+                                        id: hit.offer.id,
+                                        fromTitle: "全局搜索",
+                                        periodKey: hit.participation.periodKey
+                                    )
                                 }
                             }
                         }
