@@ -287,11 +287,6 @@ public struct EntrySplitActionControl: View {
                 }
                 .buttonStyle(.plain)
 
-                Rectangle()
-                    .fill(prominent ? Color.white.opacity(0.28) : DRColor.accent.opacity(0.24))
-                    .frame(width: 1)
-                    .padding(.vertical, 6)
-
                 Button {
                     showQRPopover.toggle()
                 } label: {
@@ -302,6 +297,15 @@ public struct EntrySplitActionControl: View {
                         .frame(minHeight: compact ? 32 : 36)
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, 1)
+                // An overlay follows the button height without competing for the dock's height.
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(prominent ? Color.white.opacity(0.28) : DRColor.accent.opacity(0.24))
+                        .frame(width: 1)
+                        .padding(.vertical, 6)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityLabel("显示二维码")
                 .accessibilityIdentifier("entry.qr")
                 .popover(isPresented: $showQRPopover, arrowEdge: .top) {
