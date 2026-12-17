@@ -1188,7 +1188,7 @@ private struct OfferFactRowButton: View {
     }
 }
 
-private struct OfferFitSheet: View {
+struct OfferFitSheet: View {
     let detail: OfferDetailProjection
     let onSelect: (FitOverride?) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1331,7 +1331,7 @@ public struct OfferEditWithLockSheet: View {
     }
 }
 
-private struct OfferNotesSheet: View {
+struct OfferNotesSheet: View {
     let store: WorkspaceStore
     let detail: OfferDetailProjection
     @Environment(\.dismiss) private var dismiss
@@ -1384,7 +1384,7 @@ private struct OfferNotesSheet: View {
     }
 }
 
-private struct OfferAISummarySheet: View {
+struct OfferAISummarySheet: View {
     let markdown: String
     let hasOriginal: Bool
     let onInspectOriginal: () -> Void
@@ -1426,7 +1426,7 @@ private struct OfferAISummarySheet: View {
     }
 }
 
-private struct OfferMergeSplitSheet: View {
+struct OfferMergeSplitSheet: View {
     let store: WorkspaceStore
     let detail: OfferDetailProjection
     @Environment(\.dismiss) private var dismiss
@@ -1435,6 +1435,13 @@ private struct OfferMergeSplitSheet: View {
     @State private var selectedSplitSourceIds: Set<String> = []
     @State private var splitTitle: String = ""
     @State private var errorMessage: String?
+
+    init(store: WorkspaceStore, detail: OfferDetailProjection, mergeTargetId: String = "", selectedSplitSourceIds: Set<String> = []) {
+        self.store = store
+        self.detail = detail
+        _mergeTargetId = State(initialValue: mergeTargetId)
+        _selectedSplitSourceIds = State(initialValue: selectedSplitSourceIds)
+    }
 
     var body: some View {
         let mergeCandidates = store.activeOffers.filter { $0.id != detail.id }
@@ -1526,11 +1533,17 @@ private struct OfferMergeSplitSheet: View {
     }
 }
 
-private struct OfferPosterZoomSheet: View {
+struct OfferPosterZoomSheet: View {
     let detail: OfferDetailProjection
     let posterURL: URL?
     @Environment(\.dismiss) private var dismiss
-    @State private var isZoomed = false
+    @State private var isZoomed: Bool
+
+    init(detail: OfferDetailProjection, posterURL: URL?, isZoomed: Bool = false) {
+        self.detail = detail
+        self.posterURL = posterURL
+        _isZoomed = State(initialValue: isZoomed)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {

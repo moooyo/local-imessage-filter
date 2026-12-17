@@ -899,13 +899,18 @@ public struct ManualProgressEditorSheet: View {
 
     @State private var countValue: Int = 1
     @State private var label = ""
-    @State private var cutoffDate = Date()
+    @State private var cutoffDate: Date
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore, offerId: String, offerTitle: String) {
+        self.init(store: store, offerId: offerId, offerTitle: offerTitle, cutoffDate: Date())
+    }
+
+    init(store: WorkspaceStore, offerId: String, offerTitle: String, cutoffDate: Date) {
         self.store = store
         self.offerId = offerId
         self.offerTitle = offerTitle
+        _cutoffDate = State(initialValue: cutoffDate)
     }
 
     public var body: some View {
@@ -999,14 +1004,22 @@ public struct TrackingReminderSheet: View {
     let offerId: String
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showPersonalPicker = false
-    @State private var personalFireDate = Date().addingTimeInterval(7200)
+    @State private var showPersonalPicker: Bool
+    @State private var personalFireDate: Date
     @State private var personalLabel: String = ""
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore, offerId: String) {
+        let detail = store.offerDetail(offerId: offerId)
+        self.init(store: store, offerId: offerId, personalFireDate: Date().addingTimeInterval(7200),
+                  showsPersonalPicker: detail?.reminderLevel == .off || detail?.personalReminders.isEmpty == false)
+    }
+
+    init(store: WorkspaceStore, offerId: String, personalFireDate: Date, showsPersonalPicker: Bool) {
         self.store = store
         self.offerId = offerId
+        _showPersonalPicker = State(initialValue: showsPersonalPicker)
+        _personalFireDate = State(initialValue: personalFireDate)
     }
 
     public var body: some View {
@@ -1126,9 +1139,6 @@ public struct TrackingReminderSheet: View {
         .padding(20)
         .frame(width: 450)
         .background(DRColor.paper)
-        .onAppear {
-            showPersonalPicker = detail?.reminderLevel == .off || !activeReminders.isEmpty
-        }
     }
 
     private func updateReminder(_ update: () throws -> Void) {

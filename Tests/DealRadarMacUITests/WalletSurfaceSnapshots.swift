@@ -1,0 +1,160 @@
+import DealRadarCore
+@testable import DealRadarMacUI
+import SwiftUI
+import XCTest
+
+extension OffscreenSnapshotTests {
+    func makeWalletSurfaceSnapshots(_ fixtures: WorkspaceSnapshotFixtures) throws -> [Snapshot] {
+        let container = try DatabaseContainer(inMemory: true)
+        let repository = WalletRepository(container: container)
+        let day = fixtures.store.referenceDate
+        let timestamp = fixtures.timestamp
+        _ = try OfferRepository(container: container).insertOffer(fixtures.offer)
+        let card = try repository.saveHolding(HoldingRecord(
+            id: "snapshot-wallet-card", kind: .card, institution: "招商银行", name: "经典白金卡",
+            network: .visa, tier: .platinum, cardType: .credit, last4: "1234", region: "中国大陆",
+            createdAt: timestamp, updatedAt: timestamp
+        ), now: timestamp)
+        let secondCard = try repository.saveHolding(HoldingRecord(
+            id: "snapshot-wallet-card-two", kind: .card, institution: "招商银行", name: "航旅联名卡",
+            network: .unionpay, cardType: .credit, last4: "5678", createdAt: timestamp, updatedAt: timestamp
+        ), now: timestamp)
+        let account = try repository.saveHolding(HoldingRecord(
+            id: "snapshot-wallet-member", kind: .account, institution: "中国国航", name: "凤凰知音",
+            last4: "5678", createdAt: timestamp, updatedAt: timestamp
+        ), now: timestamp)
+        let code = "DEMO-CAFE-2026"
+        let voucher = EntitlementRecord(
+            id: "snapshot-wallet-code", family: .voucherInstance, issuer: "招商银行", title: "餐饮立减券",
+            valueDisplay: "¥20", credentialCode: code, linkedHoldingIds: [card.id],
+            linkedOfferId: fixtures.offer.id, expiresAt: day.addingDays(4).isoString, createdAt: timestamp
+        )
+        let pool = EntitlementRecord(
+            id: "snapshot-wallet-pool", family: .allowancePool, issuer: "招商银行", title: "机场贵宾厅共享权益",
+            valueDisplay: "6 点", linkedHoldingIds: [card.id, secondCard.id], expiresAt: day.addingDays(13).isoString,
+            logs: [
+                EntitlementLogEntry(id: "snapshot-pool-checkpoint", kind: .balanceCheckpoint, deltaMinorUnits: 600,
+                                    unit: .points, effectiveAt: "2026-12-01T02:00:00Z", origin: .official, createdAt: timestamp),
+                EntitlementLogEntry(id: "snapshot-pool-use", kind: .use, deltaMinorUnits: -50,
+                                    unit: .points, effectiveAt: timestamp, origin: .manualMac, createdAt: timestamp),
+            ], createdAt: timestamp
+        )
+        let promised = EntitlementRecord(
+            id: "snapshot-wallet-promised", family: .voucherInstance, issuer: "招商银行", title: "待发放餐饮券",
+            valueDisplay: "¥30", linkedOfferId: fixtures.offer.id, expectedPayoutDeadline: day.addingDays(8).isoString,
+            state: .promised, createdAt: timestamp
+        )
+        let miles = EntitlementRecord(
+            id: "snapshot-wallet-miles", family: .pointsMilesAccount, issuer: "中国国航", title: "凤凰知音会员账户",
+            valueDisplay: "32500 里程", linkedHoldingIds: [account.id],
+            buckets: [
+                EntitlementBucket(label: "本月到期批次", quantity: ScaledQuantity(minorUnits: 120_000, unit: .miles),
+                                  expiresAt: day.addingDays(6), batchID: "snapshot-miles-december"),
+                EntitlementBucket(label: "次月到期批次", quantity: ScaledQuantity(minorUnits: 250_000, unit: .miles),
+                                  expiresAt: day.addingDays(25), batchID: "snapshot-miles-january"),
+            ],
+            airlineMetadata: AirlineMetadata(
+                programName: "凤凰知音", memberNumber: "5678", eliteTier: "金卡",
+                qualifyingMiles: ScaledQuantity(minorUnits: 1_800_000, unit: .miles),
+                qualifyingSegments: ScaledQuantity(minorUnits: 1_250, unit: .count), lastRefreshedAt: timestamp,
+                qualifyingEvaluationCutoff: day.addingDays(13), tierExpiresAt: day.addingDays(105),
+                accountTimeZone: "Asia/Shanghai"
+            ),
+            logs: [EntitlementLogEntry(id: "snapshot-miles-balance", kind: .balanceCheckpoint, deltaMinorUnits: 3_250_000,
+                                       unit: .miles, effectiveAt: timestamp, origin: .airlineAPI, createdAt: timestamp)],
+            createdAt: timestamp
+        )
+        let staleMiles = EntitlementRecord(
+            id: "snapshot-wallet-stale-miles", family: .pointsMilesAccount, issuer: "中国南方航空", title: "明珠俱乐部会员账户",
+            valueDisplay: "8600 里程",
+            airlineMetadata: AirlineMetadata(programName: "明珠俱乐部", eliteTier: "银卡", lastRefreshedAt: timestamp,
+                                              sessionNeedsReauth: true, tierExpiresAt: day.addingDays(60)),
+            logs: [EntitlementLogEntry(id: "snapshot-stale-miles-balance", kind: .balanceCheckpoint, deltaMinorUnits: 860_000,
+                                       unit: .miles, effectiveAt: timestamp, origin: .airlineAPI, createdAt: timestamp)],
+            createdAt: timestamp
+        )
+        _ = try repository.grantEntitlements([voucher, pool, promised, miles, staleMiles], now: timestamp)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: day)
+        let poolDetail = try XCTUnwrap(store.entitlementDetail(entitlementId: pool.id, contextHoldingId: card.id))
+        let milesDetail = try XCTUnwrap(store.entitlementDetail(entitlementId: miles.id, contextHoldingId: account.id))
+        let voucherDetail = try XCTUnwrap(store.entitlementDetail(entitlementId: voucher.id, contextHoldingId: card.id))
+        let promisedDetail = try XCTUnwrap(store.entitlementDetail(entitlementId: promised.id, contextHoldingId: nil))
+        let expiryRows = store.walletExpiryRows()
+        let voucherExpiry = try XCTUnwrap(expiryRows.first { $0.entitlementID == voucher.id })
+        let airlineKey = IssuerRegistry.canonicalKey(for: miles.issuer)
+        let staleAirlineKey = IssuerRegistry.canonicalKey(for: staleMiles.issuer)
+        let airline = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: airlineKey).first)
+        let qualification = try XCTUnwrap(airline.validityEvents.first { $0.kind == .qualification })
+        let airlineExpiry = try XCTUnwrap(expiryRows.first { $0.entitlementID == miles.id })
+        let staleAirline = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: staleAirlineKey).first)
+        XCTAssertEqual(poolDetail.linkedHoldings.count, 2)
+        XCTAssertEqual(poolDetail.remainingBalance?.minorUnits, 550)
+        XCTAssertEqual(voucherDetail.entitlement.credentialCode, code)
+        XCTAssertEqual(promisedDetail.entitlement.state, .promised)
+        XCTAssertEqual(airline.validityEvents.count, 3)
+        XCTAssertTrue(staleAirline.entitlement.airlineMetadata.sessionNeedsReauth)
+        XCTAssertTrue(staleAirline.validityEvents.isEmpty)
+
+        return [
+            Snapshot("wallet-expiry-rows", width: 400, height: 140) {
+                VStack(spacing: 4) {
+                    WalletExpiryRowView(row: voucherExpiry, store: store, isSelected: true)
+                    WalletExpiryRowView(row: airlineExpiry, store: store, onOpenAirlineMember: { _ in })
+                }
+                .padding(8)
+                .background(DRColor.listBackground)
+            },
+            Snapshot("wallet-voucher-detail", width: 610, height: 560) {
+                WalletDetailView(store: store, entitlementId: voucher.id, contextHoldingId: card.id)
+            },
+            Snapshot("wallet-pool-detail", width: 610, height: 650) {
+                WalletDetailView(store: store, entitlementId: pool.id, contextHoldingId: card.id)
+            },
+            Snapshot("wallet-miles-detail", width: 610, height: 720) {
+                WalletDetailView(store: store, entitlementId: miles.id, contextHoldingId: account.id)
+            },
+            Snapshot("wallet-promised-detail", width: 610, height: 560) {
+                WalletDetailView(store: store, entitlementId: promised.id, contextHoldingId: nil)
+            },
+            Snapshot("wallet-stale-miles-detail", width: 610, height: 560) {
+                WalletDetailView(store: store, entitlementId: staleMiles.id, contextHoldingId: nil)
+            },
+            Snapshot("wallet-card-profile", width: 420, height: 310) {
+                HoldingProfileEditorSheet(store: store, holding: card)
+            },
+            Snapshot("wallet-account-profile", width: 420, height: 310) {
+                HoldingProfileEditorSheet(store: store, holding: account)
+            },
+            Snapshot("wallet-pool-deduction", width: 390, height: 240) {
+                PoolDeductionSheet(store: store, detail: poolDetail)
+            },
+            Snapshot("wallet-pool-calibration", width: 380, height: 180) {
+                BalanceCalibrationSheet(store: store, detail: poolDetail)
+            },
+            Snapshot("wallet-miles-calibration", width: 380, height: 180) {
+                BalanceCalibrationSheet(store: store, detail: milesDetail)
+            },
+            Snapshot("wallet-pool-ledger", width: 420, height: 240) {
+                PoolLedgerSheet(detail: poolDetail)
+            },
+            Snapshot("wallet-voucher-credential", width: 340, height: 500) {
+                VoucherCredentialSheet(store: store, entitlement: voucherDetail.entitlement, code: code)
+            },
+            Snapshot("wallet-manual-delivery", width: 380, height: 250) {
+                ManualDeliverySheet(store: store, entitlement: promisedDetail.entitlement)
+            },
+            Snapshot("airline-member-summary", width: 404, height: 500) {
+                AirlineMemberPopoverView(store: store, institutionKey: airlineKey, accountId: miles.id,
+                                         onOpenInWallet: { _ in }, onEditHolding: { _ in })
+            },
+            Snapshot("airline-member-validity", width: 404, height: 500) {
+                AirlineMemberPopoverView(store: store, institutionKey: airlineKey, accountId: miles.id,
+                                         initialFocus: qualification.identity, onOpenInWallet: { _ in })
+            },
+            Snapshot("airline-member-stale", width: 404, height: 500) {
+                AirlineMemberPopoverView(store: store, institutionKey: staleAirlineKey, accountId: staleMiles.id,
+                                         onOpenInWallet: { _ in })
+            },
+        ]
+    }
+}

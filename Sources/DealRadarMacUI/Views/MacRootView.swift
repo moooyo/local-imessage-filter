@@ -204,39 +204,44 @@ public struct MacRootView: View {
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
-            if store.canNavigateBack {
-                Button {
-                    store.navigateBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                .help(store.backButtonTitle)
-                .accessibilityLabel(store.backButtonTitle)
-            }
-
-            HStack(spacing: 10) {
-                Text(store.currentNavigationTitle())
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                    .lineLimit(1)
-
-                if store.isSelectedInstitutionAirline {
-                    airlineToolbarButton
-                }
-            }
+            workspaceToolbarTitle
         }
 
         ToolbarItemGroup(placement: .automatic) {
-            inlineSearchToolbarControl
+            inlineSearchToolbarControl(focus: $isSearchFocused)
 
-            toolbarActions
+            toolbarActions(pendingIsPresented: $showPendingPopover)
         }
     }
 
-    private var toolbarActions: some View {
+    @ViewBuilder
+    var workspaceToolbarTitle: some View {
+        if store.canNavigateBack {
+            Button {
+                store.navigateBack()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .help(store.backButtonTitle)
+            .accessibilityLabel(store.backButtonTitle)
+        }
+
+        HStack(spacing: 10) {
+            Text(store.currentNavigationTitle())
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(DRColor.ink)
+                .lineLimit(1)
+
+            if store.isSelectedInstitutionAirline {
+                airlineToolbarButton
+            }
+        }
+    }
+
+    func toolbarActions(pendingIsPresented: Binding<Bool>) -> some View {
         HStack(spacing: 2) {
-            pendingToolbarButton
+            pendingToolbarButton(isPresented: pendingIsPresented)
 
             // Unified `+` New Popover (`AI 识别` + 5 manual entry types)
             Button {
@@ -261,10 +266,10 @@ public struct MacRootView: View {
         .overlay(Capsule().strokeBorder(DRColor.line, lineWidth: 1))
     }
 
-    private var pendingToolbarButton: some View {
+    private func pendingToolbarButton(isPresented: Binding<Bool>) -> some View {
         // Pending Actions popover trigger (checklist + floating counter badge)
         Button {
-            showPendingPopover.toggle()
+            isPresented.wrappedValue.toggle()
         } label: {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "checklist")
@@ -286,27 +291,27 @@ public struct MacRootView: View {
         }
         .buttonStyle(.plain)
         .help("待办汇总（未来 7 天）")
-        .popover(isPresented: $showPendingPopover, arrowEdge: .bottom) {
+        .popover(isPresented: isPresented, arrowEdge: .bottom) {
             PendingPanelView(
                 store: store,
                 onSelectOffer: { offerId in
-                    showPendingPopover = false
+                    isPresented.wrappedValue = false
                     store.openOffer(id: offerId, fromTitle: "待办汇总")
                 },
                 onSelectTrackedOffer: { offerId, periodKey in
-                    showPendingPopover = false
+                    isPresented.wrappedValue = false
                     focusedTrackingPeriodKey = periodKey
                     store.openTrackedOffer(id: offerId, fromTitle: "待办汇总")
                 },
                 onSelectEntitlement: { entId in
-                    showPendingPopover = false
+                    isPresented.wrappedValue = false
                     store.openEntitlement(id: entId, fromTitle: "待办汇总")
                 },
                 onSelectAirlineValidity: { event in
-                    showPendingPopover = false
+                    isPresented.wrappedValue = false
                     openAirlineAccount(event.entitlementID, focus: event)
                 },
-                onClose: { showPendingPopover = false }
+                onClose: { isPresented.wrappedValue = false }
             )
             .frame(width: 400, height: 520)
         }
@@ -486,7 +491,7 @@ public struct MacRootView: View {
 
     // MARK: - Inline Search Capsule + In-Place Global Pill
 
-    private var inlineSearchToolbarControl: some View {
+    func inlineSearchToolbarControl(focus: FocusState<Bool>.Binding) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12.5, weight: .medium))
@@ -498,7 +503,7 @@ public struct MacRootView: View {
             )
             .textFieldStyle(.plain)
             .font(.system(size: 13))
-            .focused($isSearchFocused)
+            .focused(focus)
             .frame(width: 152)
 
             if !store.searchQuery.isEmpty {
@@ -516,7 +521,7 @@ public struct MacRootView: View {
             Button {
                 store.toggleGlobalSearch()
                 if store.isGlobalSearch {
-                    isSearchFocused = true
+                    focus.wrappedValue = true
                 }
             } label: {
                 Text("全局")
@@ -539,7 +544,7 @@ public struct MacRootView: View {
         .overlay(
             Capsule()
                 .strokeBorder(
-                    store.isGlobalSearch || isSearchFocused ? DRColor.accent : DRColor.line,
+                    store.isGlobalSearch || focus.wrappedValue ? DRColor.accent : DRColor.line,
                     lineWidth: 1
                 )
         )
@@ -548,7 +553,7 @@ public struct MacRootView: View {
 
     // MARK: - Unified `+` New Popover
 
-    private var addNewPopoverContent: some View {
+    var addNewPopoverContent: some View {
         VStack(alignment: .leading, spacing: 3) {
             Button {
                 ui.showAddPopover = false
@@ -766,35 +771,39 @@ public struct MacRootView: View {
                 return runtime.lastRuntimeNote
             }()
 
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 13))
-                    .foregroundStyle(DRColor.gold)
-                Text(message)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(DRColor.gold)
-                    .lineLimit(1)
-                Spacer()
-                Button("查看") {
-                    ui.openSettings(.operations)
-                }
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(DRColor.gold)
-                .buttonStyle(.plain)
-
-                Button {
-                    warningBannerDismissed = true
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(DRColor.gold)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(DRColor.sand)
+            discoveryWarningContent(message: message)
         }
+    }
+
+    func discoveryWarningContent(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 13))
+                .foregroundStyle(DRColor.gold)
+            Text(message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(DRColor.gold)
+                .lineLimit(1)
+            Spacer()
+            Button("查看") {
+                ui.openSettings(.operations)
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(DRColor.gold)
+            .buttonStyle(.plain)
+
+            Button {
+                warningBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DRColor.gold)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(DRColor.sand)
     }
 
     // MARK: - Content Column
@@ -1407,12 +1416,19 @@ public struct ReprocessDateRangeSheet: View {
     let store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var startDate: Date = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
-    @State private var endDate: Date = Date()
+    @State private var startDate: Date
+    @State private var endDate: Date
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore) {
+        let end = Date()
+        self.init(store: store, startDate: Calendar.current.date(byAdding: .day, value: -7, to: end) ?? end, endDate: end)
+    }
+
+    init(store: WorkspaceStore, startDate: Date, endDate: Date) {
         self.store = store
+        _startDate = State(initialValue: startDate)
+        _endDate = State(initialValue: endDate)
     }
 
     public var body: some View {
@@ -1510,7 +1526,12 @@ public struct WalletManageSheet: View {
 public struct OnboardingSetupSheet: View {
     let store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
-    @State private var step = 1
+    @State private var step: Int
+
+    init(store: WorkspaceStore, step: Int = 1) {
+        self.store = store
+        _step = State(initialValue: step)
+    }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
