@@ -161,9 +161,12 @@ final class OffscreenSnapshotTests: XCTestCase {
             createdAt: Self.timestamp, updatedAt: Self.timestamp
         ), now: Self.timestamp)
 
+        try seedSettingsRecords(offers: offers, wallet: wallet)
         let store = WorkspaceStore(container: container, fixedReferenceDate: day)
         let pending = store.pendingProjection()
         XCTAssertEqual(pending.receipts.count, 1)
+        let receiptToReview = try XCTUnwrap(pending.receipts.first)
+        XCTAssertEqual(receiptToReview.pendingFact.candidateEntitlementIds.count, 2)
         XCTAssertEqual(pending.expiryItems.count, 1)
         XCTAssertFalse(pending.deadlineItems.isEmpty)
         XCTAssertEqual(pending.progressItems.count, 1)
@@ -175,13 +178,52 @@ final class OffscreenSnapshotTests: XCTestCase {
             Snapshot("pending-panel", width: 400, height: 520) {
                 PendingPanelView(store: store, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
             },
-            Snapshot("settings-operations", width: 760, height: 630) {
-                SettingsSplitView(store: store, activeTab: .constant(.operations), onOpenOffer: { _ in }, onOpenReprocess: {})
+            Snapshot("pending-receipt", width: 400, height: 520) {
+                PendingPanelView(store: store, initialReceiptID: receiptToReview.id,
+                                 onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
             },
-            Snapshot("settings-consumed", width: 760, height: 630) {
-                SettingsSplitView(store: store, activeTab: .constant(.consumed), onOpenOffer: { _ in })
-            },
-        ]
+        ] + SettingsTab.allCases.map { tab in
+            let name: String = switch tab {
+            case .operations: "operations"
+            case .consumed: "consumed"
+            case .sources: "sources"
+            case .notifications: "notifications"
+            case .walletExport: "wallet-export"
+            case .hiddenTrash: "hidden-trash"
+            }
+            return Snapshot("settings-\(name)", width: 760, height: 630) {
+                SettingsSplitView(store: store, activeTab: .constant(tab), onOpenOffer: { _ in },
+                                  onOpenReprocess: {}, onOpenAI: {}, onOpenManualCreate: { _ in })
+            }
+        }
+    }
+
+    private func seedSettingsRecords(offers: OfferRepository, wallet: WalletRepository) throws {
+        let holding = try wallet.saveHolding(HoldingRecord(
+            id: "snapshot-settings-card", kind: .card, institution: "招商银行", name: "经典白金卡",
+            network: .unionpay, cardType: .credit, last4: "1234", createdAt: Self.timestamp, updatedAt: Self.timestamp
+        ), now: Self.timestamp)
+        try wallet.updateUserProfile(catalogInitialized: true, now: Self.timestamp)
+        try wallet.ignoreSeries(key: "cmb-weekday-promo", now: Self.timestamp)
+
+        let hidden = try offers.insertOffer(OfferRecord(
+            id: "snapshot-hidden-offer", issuer: "招商银行", title: "工作日商超加赠",
+            benefit: "满 ¥200 赠 100 积分", category: .pointsBonus,
+            publishedAt: Self.timestamp, createdAt: Self.timestamp
+        ))
+        try offers.setDismissed(offerId: hidden.id, dismissed: true, now: Self.timestamp)
+        let deleted = try offers.insertOffer(OfferRecord(
+            id: "snapshot-deleted-offer", issuer: "支付宝", title: "冬日出行优惠",
+            benefit: "打车立减 ¥10", category: .directDiscount,
+            publishedAt: Self.timestamp, createdAt: Self.timestamp
+        ))
+        try offers.softDeleteOffer(offerId: deleted.id, now: Self.timestamp)
+        _ = try wallet.grantEntitlements([
+            EntitlementRecord(id: "snapshot-deleted-voucher", family: .voucherInstance,
+                              issuer: "招商银行", title: "咖啡兑换券", valueDisplay: "1 杯",
+                              linkedHoldingIds: [holding.id], createdAt: Self.timestamp)
+        ], now: Self.timestamp)
+        try wallet.softDeleteEntitlement(id: "snapshot-deleted-voucher", now: Self.timestamp)
     }
 
     private func render(_ snapshot: Snapshot, colorScheme: ColorScheme) throws -> CGImage {
