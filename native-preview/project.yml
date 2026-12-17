@@ -52,6 +52,18 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.tests
         MACOSX_DEPLOYMENT_TARGET: "26.0"
 
+  DealRadarMacPreviewUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: DealRadarMacPreview
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.uitests
+        TEST_TARGET_NAME: DealRadarMacPreview
+
 schemes:
   DealRadarMacPreview:
     build:
@@ -64,3 +76,12 @@ schemes:
     test:
       targets:
         - DealRadarPreviewTests
+  DealRadarMacPreviewUITests:
+    build:
+      targets:
+        DealRadarMacPreview: [testing]
+        DealRadarMacPreviewUITests: [testing]
+    test:
+      targets:
+        - name: DealRadarMacPreviewUITests
+          parallelizable: false

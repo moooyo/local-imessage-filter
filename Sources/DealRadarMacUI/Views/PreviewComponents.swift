@@ -303,6 +303,7 @@ public struct EntrySplitActionControl: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("显示二维码")
+                .accessibilityIdentifier("entry.qr")
                 .popover(isPresented: $showQRPopover, arrowEdge: .top) {
                     EntryWebQRContent(value: entry.value)
                 }
@@ -366,10 +367,11 @@ struct EntryWebQRContent: View {
     var body: some View {
         Group {
             if let cgImage = QRCodeRenderer.generateCGImage(from: value, dimension: 156) {
-                Image(decorative: cgImage, scale: 1.0)
+                Image(cgImage, scale: 1.0, label: Text("报名链接二维码"))
                     .interpolation(.none)
                     .resizable()
                     .frame(width: 144, height: 144)
+                    .accessibilityIdentifier("entry.qr.image")
             }
         }
         .padding(14)

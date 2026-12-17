@@ -229,6 +229,7 @@ public struct MacRootView: View {
 
         HStack(spacing: 10) {
             Text(store.currentNavigationTitle())
+                .accessibilityIdentifier("workspace.toolbar.title")
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(DRColor.ink)
                 .lineLimit(1)
@@ -291,6 +292,8 @@ public struct MacRootView: View {
         }
         .buttonStyle(.plain)
         .help("待办汇总（未来 7 天）")
+        .accessibilityLabel("待办汇总")
+        .accessibilityIdentifier("workspace.pending")
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
             PendingPanelView(
                 store: store,
@@ -504,6 +507,7 @@ public struct MacRootView: View {
             .textFieldStyle(.plain)
             .font(.system(size: 13))
             .focused(focus)
+            .accessibilityIdentifier("workspace.search.field")
             .frame(width: 152)
 
             if !store.searchQuery.isEmpty {
@@ -582,6 +586,7 @@ public struct MacRootView: View {
                 .background(DRColor.tint.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("workspace.create.ai")
 
             Divider().padding(.vertical, 4)
 
