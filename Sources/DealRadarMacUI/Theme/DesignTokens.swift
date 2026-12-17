@@ -126,6 +126,55 @@ public enum DRColor {
     )
 }
 
+/// The neutral pill segments used by the workspace and settings prototype.
+struct DRSegmentedControl<Value: Hashable>: View {
+    @Binding var selection: Value
+    let options: [Value]
+    let title: (Value) -> String
+    let fillsWidth: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(selection: Binding<Value>, options: [Value], fillsWidth: Bool = false,
+         title: @escaping (Value) -> String) {
+        _selection = selection
+        self.options = options
+        self.title = title
+        self.fillsWidth = fillsWidth
+    }
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(options, id: \.self) { option in
+                let selected = selection == option
+                Button {
+                    selection = option
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(selected ? DRColor.ink : DRColor.dim)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: 28)
+                        .background(alignment: .center) {
+                            if selected {
+                                Capsule().fill(DRColor.paper)
+                                    .overlay { Capsule().fill(.white.opacity(colorScheme == .dark ? 0.095 : 0)) }
+                                    .overlay { Capsule().strokeBorder(DRColor.line, lineWidth: 0.5) }
+                                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.23 : 0.10), radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(DRColor.hover, in: Capsule())
+    }
+}
+
 // MARK: - Capsule Pill Button Styles (Matching `.primary` / `.secondary` / `.neutral` in design.css)
 
 public struct DRPillButtonStyle: ButtonStyle {
@@ -138,6 +187,8 @@ public struct DRPillButtonStyle: ButtonStyle {
 
     let variant: Variant
     let compact: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var isHovered = false
 
     public init(_ variant: Variant, compact: Bool = false) {
@@ -151,8 +202,8 @@ public struct DRPillButtonStyle: ButtonStyle {
             .foregroundStyle(foreground)
             .padding(.horizontal, compact ? 11 : 17)
             .frame(minHeight: compact ? 26 : 36)
-            .background(background(pressed: configuration.isPressed), in: Capsule())
-            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .background(background(isHighlighted: isEnabled && isHovered), in: Capsule())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1) : (contrast == .increased ? 0.72 : 0.46))
             .onHover { isHovered = $0 }
     }
 
@@ -165,16 +216,16 @@ public struct DRPillButtonStyle: ButtonStyle {
         }
     }
 
-    private func background(pressed: Bool) -> Color {
+    private func background(isHighlighted: Bool) -> Color {
         switch variant {
         case .primary:
-            return DRColor.solid.opacity(isHovered ? 0.92 : 1.0)
+            return DRColor.solid.opacity(isHighlighted ? 0.92 : 1)
         case .secondary:
-            return isHovered ? DRColor.accent.opacity(0.18) : DRColor.tint
+            return isHighlighted ? DRColor.accent.opacity(0.18) : DRColor.tint
         case .neutral:
-            return isHovered ? DRColor.hover : DRColor.page
+            return isHighlighted ? DRColor.hover : DRColor.page
         case .destructive:
-            return isHovered ? DRColor.danger.opacity(0.20) : DRColor.dangerTint
+            return isHighlighted ? DRColor.danger.opacity(0.20) : DRColor.dangerTint
         }
     }
 }

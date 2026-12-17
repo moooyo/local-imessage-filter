@@ -53,7 +53,7 @@ public enum SyntheticWorkspaceFixtures {
         public static let airChinaMiles = DeterministicUUID.entitlementID(originKey: "synthetic:airchina:miles")
         public static let independentCinema = DeterministicUUID.entitlementID(originKey: "synthetic:independent:cinema")
         public static let tripPromisedAward = DeterministicUUID.entitlementID(originKey: "synthetic:cmb:trip-promised:2026-11")
-        public static let coffeeClaimableRight = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-claimable:2026-W51")
+        public static let coffeeClaimableRight = DeterministicUUID.entitlementID(originKey: "synthetic:ccb:coffee-claimable:2026-12")
     }
 
     public enum SourceID {
@@ -822,7 +822,7 @@ public enum SyntheticWorkspaceFixtures {
                 credentialCode: "RF-DEMO-6802-9514",
                 linkedHoldingIds: [HoldingID.ccbDragon],
                 linkedOfferId: OfferID.coffee,
-                periodKey: "2026-12",
+                periodKey: "2026-11",
                 expiresAt: "2026-12-23",
                 state: .available
             ),
@@ -836,21 +836,21 @@ public enum SyntheticWorkspaceFixtures {
                 credentialCode: "RF-DEMO-6802-9528",
                 linkedHoldingIds: [HoldingID.ccbDragon],
                 linkedOfferId: OfferID.coffee,
-                periodKey: "2026-12",
+                periodKey: "2026-11",
                 expiresAt: "2026-12-24",
                 state: .available
             ),
             // Linked claimable right projecting onto Tracking Calendar (`linkedClaimDeadlines`).
             EntitlementRecord(
                 id: EntitlementID.coffeeClaimableRight,
-                originKey: "synthetic:ccb:coffee-claimable:2026-W51",
+                originKey: "synthetic:ccb:coffee-claimable:2026-12",
                 family: .recurringClaimRight,
                 issuer: "中国建设银行",
                 title: "冬日咖啡礼 · 待领取资格",
                 valueDisplay: "¥25 咖啡券",
                 linkedHoldingIds: [HoldingID.ccbDragon],
                 linkedOfferId: OfferID.coffee,
-                periodKey: "2026-W51",
+                periodKey: "2026-12",
                 expiresAt: "2026-12-28",
                 state: .claimable
             ),

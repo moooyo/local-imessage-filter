@@ -1008,6 +1008,9 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
     func testTrackingCalendarLinkedClaimsEstimatedPayoutsAndAdditivePersonalReminders() throws {
         let store = SyntheticWorkspaceStore()
         let decEvents = store.calendarEvents(year: 2026, month: 12)
+        let coffee = try XCTUnwrap(store.trackedCampaign(offerId: SyntheticWorkspaceFixtures.OfferID.coffee))
+        let claimables = store.linkedEntitlements(offerId: coffee.id, periodKey: coffee.currentParticipation.periodKey)
+        XCTAssertTrue(claimables.contains { $0.id == SyntheticWorkspaceFixtures.EntitlementID.coffeeClaimableRight && $0.state == .claimable })
 
         // Linked claimable reward deadline (coffeeClaimableRight -> Dec 28) & informational estimated payout (tripPromisedAward -> Dec 20).
         XCTAssertTrue(

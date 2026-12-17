@@ -93,6 +93,9 @@ extension OffscreenSnapshotTests {
         func emptyWorkspace() -> WorkspaceStore { WorkspaceStore(container: emptyDB, fixedReferenceDate: fixtures.day) }
         let emptyStore = emptyWorkspace()
         let root = MacRootView(store: fixtures.store, ui: PreviewUIActions())
+        let trackingStore = fixtures.makeStore()
+        trackingStore.openSpace(.tracking)
+        let trackingRoot = MacRootView(store: trackingStore, ui: PreviewUIActions())
         let airlineStore = fixtures.makeStore()
         airlineStore.openInstitution("airchina")
         let airlineRoot = MacRootView(store: airlineStore, ui: PreviewUIActions())
@@ -139,6 +142,9 @@ extension OffscreenSnapshotTests {
         let panels = [
             Snapshot("toolbar-controls", width: 580, height: 80) {
                 ToolbarContentSnapshot(root: root, showsActions: true)
+            },
+            Snapshot("toolbar-tracking", width: 580, height: 80) {
+                ToolbarContentSnapshot(root: trackingRoot, showsActions: true)
             },
             Snapshot("toolbar-airline", width: 580, height: 80) {
                 ToolbarContentSnapshot(root: airlineRoot, showsActions: false)
@@ -204,8 +210,11 @@ private struct ToolbarContentSnapshot: View {
         HStack {
             root.workspaceToolbarTitle
             Spacer()
-            root.inlineSearchToolbarControl(focus: $isSearchFocused)
-            if showsActions { root.toolbarActions(pendingIsPresented: .constant(false)) }
+            if showsActions {
+                root.workspaceToolbarControls(focus: $isSearchFocused, pendingIsPresented: .constant(false))
+            } else {
+                root.inlineSearchToolbarControl(focus: $isSearchFocused)
+            }
         }
         .padding(12)
     }

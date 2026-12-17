@@ -228,11 +228,24 @@ public enum EntryPresentationMode: Equatable, Sendable {
         if trimmed.hasPrefix("#小程序://") {
             return .miniProgramJumpCode
         }
-        switch entry.kind {
-        case .url:
-            return .webURL
-        case .passphrase:
-            return .appPassphrase
+        return entry.kind == .url && webDestination(trimmed) != nil ? .webURL : .appPassphrase
+    }
+
+    static func webDestination(_ value: String) -> URL? {
+        guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false else { return nil }
+        return url
+    }
+
+    func copyTitle(for entry: OfferEntry) -> String? {
+        switch self {
+        case .webURL: return "复制链接"
+        case .miniProgramJumpCode: return "复制小程序码"
+        case .appPassphrase:
+            if entry.kind == .url { return "复制入口" }
+            return entry.label.contains("搜") ? "复制搜索词" : "复制口令"
+        case .posterSunCode: return nil
         }
     }
 }
@@ -251,6 +264,8 @@ public struct EntrySplitActionControl: View {
     let onOpenPoster: (() -> Void)?
 
     @State private var showQRPopover = false
+    @State private var isMainHovered = false
+    @State private var isQRHovered = false
 
     public init(
         entry: OfferEntry,
@@ -284,8 +299,11 @@ public struct EntrySplitActionControl: View {
                         .padding(.leading, compact ? 12 : 17)
                         .padding(.trailing, compact ? 9 : 12)
                         .frame(minHeight: compact ? 32 : 36)
+                        .background(isMainHovered ? segmentHighlight : .clear)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .onHover { isMainHovered = $0 }
 
                 Button {
                     showQRPopover.toggle()
@@ -295,8 +313,11 @@ public struct EntrySplitActionControl: View {
                         .padding(.leading, compact ? 8 : 10)
                         .padding(.trailing, compact ? 10 : 13)
                         .frame(minHeight: compact ? 32 : 36)
+                        .background(isQRHovered || showQRPopover ? segmentHighlight : .clear)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .onHover { isQRHovered = $0 }
                 .padding(.leading, 1)
                 // An overlay follows the button height without competing for the dock's height.
                 .overlay(alignment: .leading) {
@@ -317,6 +338,7 @@ public struct EntrySplitActionControl: View {
                 prominent ? DRColor.solid : DRColor.tint,
                 in: Capsule()
             )
+            .clipShape(Capsule())
 
         case .posterSunCode:
             if let posterImageURL, let poster = NSImage(contentsOf: posterImageURL) {
@@ -333,16 +355,17 @@ public struct EntrySplitActionControl: View {
                 }
             }
 
-        case .miniProgramJumpCode:
-            actionPill(title: "复制小程序码", systemImage: "doc.on.doc", action: copyPrimary)
-
-        case .appPassphrase:
-            let caption = entry.label.contains("搜") || entry.value.count <= 10 ? "复制搜索词" : "复制口令"
-            actionPill(title: caption, systemImage: "doc.on.doc", action: copyPrimary)
+        case .miniProgramJumpCode, .appPassphrase:
+            if let caption = mode.copyTitle(for: entry) {
+                actionPill(title: caption, systemImage: "doc.on.doc", action: copyPrimary)
+            }
         }
     }
 
-    @ViewBuilder
+    private var segmentHighlight: Color {
+        prominent ? Color.white.opacity(0.13) : DRColor.accent.opacity(0.12)
+    }
+
     private func actionPill(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
@@ -354,11 +377,11 @@ public struct EntrySplitActionControl: View {
         copyTextToPasteboard(entry.value)
         switch mode {
         case .webURL:
-            onCopied("已复制链接", URL(string: entry.value))
+            onCopied("已复制链接", EntryPresentationMode.webDestination(entry.value))
         case .miniProgramJumpCode:
             onCopied("已复制小程序码 · 粘贴到微信即可打开", nil)
         case .appPassphrase:
-            onCopied("已复制「\(entry.value)」· 打开对应 App 粘贴或搜索", nil)
+            onCopied(entry.kind == .url ? "已复制入口" : "已复制「\(entry.value)」· 打开对应 App 粘贴或搜索", nil)
         case .posterSunCode:
             showQRPopover = true
         }
@@ -422,64 +445,57 @@ public struct EntryLinkSheet: View {
     }
 
     public var body: some View {
-        VStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(entry.label)
-                    .font(.headline)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
                 Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
 
             if let campaignTitle, !campaignTitle.isEmpty {
                 Text(campaignTitle)
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DRColor.dim)
+            }
+
+            if let copyTitle = mode.copyTitle(for: entry) {
+                if mode == .webURL {
+                    EntryWebQRContent(value: entry.value)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .frame(maxWidth: .infinity)
+                }
+
+                Text(entry.value)
+                    .font(.system(.footnote, design: .monospaced))
+                    .foregroundStyle(DRColor.ink)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }
+                    .padding(10)
+                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 9))
 
-            if mode == .webURL,
-               let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 180) {
-                Image(decorative: cgImage, scale: 1.0)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 168, height: 168)
-                    .padding(14)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            }
-
-            Text(entry.value)
-                .font(.system(.footnote, design: .monospaced))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            HStack(spacing: 10) {
-                Button("关闭") {
-                    dismiss()
+                HStack(spacing: 10) {
+                    Button("关闭") { dismiss() }
+                        .buttonStyle(.drNeutral)
+                    Spacer()
+                    Button {
+                        copyTextToPasteboard(entry.value)
+                        copied = true
+                    } label: {
+                        Label(copied ? "已复制" : copyTitle, systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.drPrimary)
                 }
-                .buttonStyle(.bordered)
-
-                Spacer()
-
-                Button {
-                    copyTextToPasteboard(entry.value)
-                    copied = true
-                } label: {
-                    Label(copied ? "已复制链接" : "复制链接", systemImage: copied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
+            } else {
+                Text("此报名码来自原始海报，请在活动详情中查看原图。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(DRColor.dim)
             }
         }
-        .padding(18)
+        .padding(20)
         .frame(width: 380)
+        .background(DRColor.paper)
     }
 }
 

@@ -32,13 +32,16 @@ public struct AirlineMemberPopoverView: View {
 
     let store: WorkspaceStore
     let institutionKey: String?
-    let initialFocus: AirlineEventIdentity?
     let onOpenInWallet: (String) -> Void
     let onEditHolding: ((HoldingRecord) -> Void)?
+    let onClose: (() -> Void)?
+    @Environment(\.dismiss) private var dismiss
 
     @State private var page: Page = .summary
     @State private var selectedAccountId: String?
     @State private var unitFilter: UnitFilter = .all
+    @State private var focusedEvent: AirlineEventIdentity?
+    @State private var hoveredMetric: UnitFilter?
     @State private var showCalibration = false
     @State private var calibrationInput = ""
     @State private var errorMessage: String?
@@ -49,16 +52,18 @@ public struct AirlineMemberPopoverView: View {
         accountId: String? = nil,
         initialFocus: AirlineEventIdentity? = nil,
         onOpenInWallet: @escaping (String) -> Void,
-        onEditHolding: ((HoldingRecord) -> Void)? = nil
+        onEditHolding: ((HoldingRecord) -> Void)? = nil,
+        onClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.institutionKey = institutionKey
-        self.initialFocus = initialFocus
         _selectedAccountId = State(initialValue: accountId)
         _page = State(initialValue: initialFocus == nil ? .summary : .validity)
         _unitFilter = State(initialValue: initialFocus?.kind == .redeemableExpiry ? .redeemable : .all)
+        _focusedEvent = State(initialValue: initialFocus)
         self.onOpenInWallet = onOpenInWallet
         self.onEditHolding = onEditHolding
+        self.onClose = onClose
     }
 
     public var body: some View {
@@ -71,15 +76,23 @@ public struct AirlineMemberPopoverView: View {
 
                 Rectangle().fill(DRColor.line).frame(height: 1)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if page == .summary {
-                            summaryBody(acc)
-                        } else {
-                            validityBody(acc)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if page == .summary {
+                                summaryBody(acc)
+                            } else {
+                                validityBody(acc)
+                            }
+                        }
+                        .padding(16)
+                    }
+                    .id(acc.id + (page == .summary ? ".summary" : ".validity"))
+                    .onAppear {
+                        if let focusedEvent, page == .validity {
+                            proxy.scrollTo(focusedEvent.localDate, anchor: .top)
                         }
                     }
-                    .padding(16)
                 }
 
                 if page == .summary {
@@ -102,6 +115,7 @@ public struct AirlineMemberPopoverView: View {
             HStack(spacing: 10) {
                 if page == .validity {
                     Button {
+                        focusedEvent = nil
                         withAnimation(.easeInOut(duration: 0.14)) { page = .summary }
                     } label: {
                         Image(systemName: "chevron.left")
@@ -122,16 +136,33 @@ public struct AirlineMemberPopoverView: View {
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
 
-                    let tier = acc.entitlement.airlineMetadata.eliteTier ?? "会员"
-                    let tierExp = acc.entitlement.airlineMetadata.tierExpiresAt?.isoString ?? "未记录"
-                    Text(page == .validity ? acc.entitlement.title : "\(tier) · 有效至 \(tierExp)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DRColor.dim)
-                        .monospacedDigit()
-                        .lineLimit(1)
+                    let meta = acc.entitlement.airlineMetadata
+                    if page == .validity {
+                        Text(acc.entitlement.title)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DRColor.dim)
+                            .lineLimit(1)
+                    } else {
+                        let tier = meta.eliteTier ?? "会员"
+                        Text(meta.tierExpiresAt.map { "\(tier) · 有效至 \($0.isoString)" } ?? tier)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    if let caption = timeCaption(meta) {
+                        Text(caption)
+                            .font(.system(size: 11))
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer()
+                CircularIconButton(systemImage: "xmark", help: "关闭") {
+                    if let onClose { onClose() } else { dismiss() }
+                }
             }
 
             if accounts.count > 1 {
@@ -141,7 +172,9 @@ public struct AirlineMemberPopoverView: View {
                             let on = item.id == acc.id
                             Button(item.holding?.name ?? item.entitlement.title) {
                                 selectedAccountId = item.id
+                                focusedEvent = nil
                                 showCalibration = false
+                                errorMessage = nil
                             }
                             .font(.system(size: 12, weight: on ? .semibold : .regular))
                             .foregroundStyle(on ? DRColor.accent : DRColor.dim)
@@ -187,37 +220,15 @@ public struct AirlineMemberPopoverView: View {
                 .foregroundStyle(DRColor.dim)
         }
 
-        let redeemableNext = acc.validityEvents.first { $0.kind == .redeemableExpiry }
-        let qualMilesNext = acc.validityEvents.first(where: UnitFilter.qualifyingMiles.includes)
-        let qualSegNext = acc.validityEvents.first(where: UnitFilter.qualifyingSegments.includes)
-
-        VStack(spacing: 6) {
-            metricSummaryRow(
-                title: "可兑换里程",
-                value: acc.redeemableBalance.formattedString,
-                nextEvent: isStale ? nil : redeemableNext
-            ) {
-                unitFilter = .redeemable
-                withAnimation(.easeInOut(duration: 0.14)) { page = .validity }
-            }
-
-            metricSummaryRow(
-                title: "定级里程",
-                value: meta.qualifyingMiles?.formattedString ?? "未记录",
-                nextEvent: isStale ? nil : qualMilesNext
-            ) {
-                unitFilter = .qualifyingMiles
-                withAnimation(.easeInOut(duration: 0.14)) { page = .validity }
-            }
-
-            metricSummaryRow(
-                title: "定级航段",
-                value: meta.qualifyingSegments.map { "\($0.decimalValue.formatted()) 段" } ?? "未记录",
-                nextEvent: isStale ? nil : qualSegNext
-            ) {
-                unitFilter = .qualifyingSegments
-                withAnimation(.easeInOut(duration: 0.14)) { page = .validity }
-            }
+        let upcoming = acc.validityEvents.filter { $0.localDate >= store.referenceDate }
+        let mileageBalance = acc.entitlement.logs.contains { $0.deletedAt == nil && $0.unit == .miles }
+            ? acc.redeemableBalance.formattedString : "未刷新"
+        VStack(spacing: 0) {
+            metricSummaryRow(.redeemable, value: mileageBalance, nextEvent: upcoming.first(where: UnitFilter.redeemable.includes))
+            metricSummaryRow(.qualifyingMiles, value: meta.qualifyingMiles?.formattedString ?? "未刷新",
+                             nextEvent: upcoming.first(where: UnitFilter.qualifyingMiles.includes))
+            metricSummaryRow(.qualifyingSegments, value: meta.qualifyingSegments.map { "\($0.decimalValue.formatted()) 航段" } ?? "未刷新",
+                             nextEvent: upcoming.first(where: UnitFilter.qualifyingSegments.includes))
         }
 
         if showCalibration {
@@ -253,8 +264,7 @@ public struct AirlineMemberPopoverView: View {
         }
 
         Button {
-            unitFilter = .all
-            withAnimation(.easeInOut(duration: 0.14)) { page = .validity }
+            openValidity(.all)
         } label: {
             HStack {
                 Text("查看全部到期明细")
@@ -271,49 +281,72 @@ public struct AirlineMemberPopoverView: View {
         .buttonStyle(.plain)
     }
 
-    private func metricSummaryRow(
-        title: String,
-        value: String,
-        nextEvent: AirlineValidityEvent?,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
+    private func metricSummaryRow(_ filter: UnitFilter, value: String, nextEvent: AirlineValidityEvent?) -> some View {
+        Button { openValidity(filter) } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
+                    Text(filter.rawValue)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(DRColor.ink)
-                    if let ev = nextEvent {
-                        HStack(spacing: 5) {
-                            Text("最近 \(ev.localDate.isoString)")
-                                .font(.system(size: 11.5))
+                    if let event = nextEvent {
+                        HStack(spacing: 4) {
+                            if let near = nearLabel(event.localDate) {
+                                Text(near)
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(DRColor.gold)
+                            }
+                            Text("\(shortDate(event.localDate)) · \(eventDescription(event, filter: filter))")
                                 .foregroundStyle(DRColor.dim)
                                 .monospacedDigit()
-                            if let days = daysUntil(ev.localDate), (0...30).contains(days) {
-                                SemanticTag("\(days) 天后", tone: .warning)
-                            }
                         }
+                        .font(.system(size: 11.5))
                     } else {
-                        Text("暂无已核实近期到期")
+                        Text(filter == .redeemable ? "暂无已核实批次" : "暂无已核实有效期")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DRColor.dim)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Text(value)
                     .font(.system(size: 15, weight: .bold))
                     .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
+                    .fixedSize(horizontal: true, vertical: false)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DRColor.dim)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 10)
             .padding(.vertical, 11)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(hoveredMetric == filter ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
+            .overlay(alignment: .top) {
+                Rectangle().fill(DRColor.line).frame(height: 1).padding(.horizontal, 10)
+                    .opacity(hidesDivider(before: filter) ? 0 : 1)
+                    .allowsHitTesting(false)
+            }
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                hoveredMetric = filter
+            } else if hoveredMetric == filter {
+                hoveredMetric = nil
+            }
+        }
+    }
+
+    private func hidesDivider(before filter: UnitFilter) -> Bool {
+        hoveredMetric == filter
+            || hoveredMetric == .redeemable && filter == .qualifyingMiles
+            || hoveredMetric == .qualifyingMiles && filter == .qualifyingSegments
+    }
+
+    private func openValidity(_ filter: UnitFilter) {
+        unitFilter = filter
+        focusedEvent = nil
+        hoveredMetric = nil
+        withAnimation(.easeInOut(duration: 0.14)) { page = .validity }
     }
 
     private func summaryFooterBar(_ acc: AirlineAccountProjection) -> some View {
@@ -349,109 +382,168 @@ public struct AirlineMemberPopoverView: View {
 
     @ViewBuilder
     private func validityBody(_ acc: AirlineAccountProjection) -> some View {
-        let isStale = acc.entitlement.airlineMetadata.sessionNeedsReauth
+        let meta = acc.entitlement.airlineMetadata
+        DRSegmentedControl(selection: $unitFilter, options: UnitFilter.allCases, fillsWidth: true, title: \.rawValue)
+            .accessibilityLabel("到期类别")
+            .onChange(of: unitFilter) { _, _ in focusedEvent = nil }
 
-        Picker("维度", selection: $unitFilter) {
-            ForEach(UnitFilter.allCases) { f in
-                Text(f.rawValue).tag(f)
-            }
-        }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-
-        if isStale {
-            Text("官方登录已失效，到期时间线已暂停展示，避免基于陈旧快照产生误判。")
+        if meta.sessionNeedsReauth {
+            Text("官方登录已失效。重新核实前不显示到期预测，也不新增提醒。")
                 .font(.system(size: 12.5))
                 .foregroundStyle(DRColor.gold)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 11))
         } else {
             let filtered = acc.validityEvents.filter(unitFilter.includes)
             if filtered.isEmpty {
-                Text("当前维度下暂无已核实的到期事件。")
+                let batchUnverified = meta.redeemableBatchesPendingVerification && unitFilter == .redeemable
+                Text(batchUnverified ? "可兑换里程已校准，批次仍待核实。" : "当前类别暂无已核实的到期事件。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(DRColor.dim)
                     .padding(.vertical, 16)
                     .frame(maxWidth: .infinity, alignment: .center)
             } else {
                 let byYear = Dictionary(grouping: filtered, by: { $0.localDate.year })
-                ForEach(byYear.keys.sorted(), id: \.self) { year in
-                    Text("\(String(year)) 年")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(DRColor.dim)
-                        .monospacedDigit()
-                        .padding(.top, 4)
-
-                    let yearEvents = byYear[year] ?? []
-                    let byDate = Dictionary(grouping: yearEvents, by: \.localDate)
-                    ForEach(byDate.keys.sorted(), id: \.self) { date in
-                        let dayList = byDate[date] ?? []
-
-                        HStack(alignment: .top, spacing: 12) {
-                            // Left 92pt Date + Countdown Column
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(String(format: "%02d/%02d", date.month, date.day))
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(DRColor.ink)
-                                    .monospacedDigit()
-                                if let days = daysUntil(date), (0...30).contains(days) {
-                                    Text("\(days) 天后")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(DRColor.gold)
-                                }
-                            }
-                            .frame(width: 82, alignment: .leading)
-
-                            // Right Event Column
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(dayList, id: \.identity.stableID) { ev in
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(ev.title)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(DRColor.ink)
-                                        Text(ev.detailSummary)
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
-                                    }
-                                    .padding(9)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(initialFocus == ev.identity ? DRColor.accent : .clear, lineWidth: 1.5)
-                                    )
-                                }
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(byYear.keys.sorted(), id: \.self) { year in
+                        let byDate = Dictionary(grouping: byYear[year] ?? [], by: \.localDate)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("\(String(year)) 年")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
+                                .padding(.bottom, 7)
+                            ForEach(byDate.keys.sorted(), id: \.self) { date in
+                                validityDateRow(date, events: byDate[date] ?? [])
+                                    .id(date)
                             }
                         }
                     }
                 }
-
-                // Reminder plan summary (`.vPlan`)
-                if let first = filtered.first {
-                    HStack(spacing: 8) {
-                        Image(systemName: "bell")
-                            .font(.system(size: 13))
-                            .foregroundStyle(DRColor.accent)
-                        Text(acc.entitlement.muted
-                             ? "提醒已静音（7 天内待办仍保留）"
-                             : "自动提醒：\(first.localDate.month)/\(first.localDate.day) 提前 7 天、1 天提醒")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DRColor.ink)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DRColor.tint.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .padding(.top, 6)
+                if let event = filtered.first(where: { $0.identity == focusedEvent })
+                    ?? filtered.first(where: { $0.localDate >= store.referenceDate }) {
+                    reminderPlan(for: event)
                 }
-
-                Text("定级考核截止不等同于会员等级失效；当前会员等级有效至 \(acc.entitlement.airlineMetadata.tierExpiresAt?.isoString ?? "未记录")。")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DRColor.dim)
-                    .padding(.top, 4)
+                if filtered.contains(where: \.hasEvaluationCutoff) {
+                    Text("定级考核截止不等同于会员等级失效。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DRColor.dim)
+                }
             }
         }
+    }
+
+    private func validityDateRow(_ date: CivilDate, events: [AirlineValidityEvent]) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(date.month) 月 \(date.day) 日")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                if let near = nearLabel(date) {
+                    Text(near)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DRColor.gold)
+                }
+            }
+            .frame(width: 92, alignment: .leading)
+            .padding(.vertical, 11)
+
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(events.enumerated()), id: \.element.identity.stableID) { index, event in
+                    let isFocused = focusedEvent == event.identity
+                    if index > 0, !isFocused, focusedEvent != events[index - 1].identity {
+                        Rectangle().fill(DRColor.line).frame(height: 1)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(eventTitle(event))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DRColor.ink)
+                        if let description = eventDescription(event, filter: unitFilter) {
+                            Text(description)
+                                .font(.system(size: 12))
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.horizontal, isFocused ? 10 : 0)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(isFocused ? DRColor.tint.opacity(0.7) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(alignment: .leading) {
+                        if isFocused {
+                            Capsule().fill(DRColor.accent).frame(width: 3).padding(.vertical, 7)
+                        }
+                    }
+                    .padding(.vertical, isFocused ? 3 : 0)
+                    .accessibilityAddTraits(isFocused ? .isSelected : [])
+                }
+            }
+        }
+        .overlay(alignment: .top) { Rectangle().fill(DRColor.line).frame(height: 1) }
+    }
+
+    private func reminderPlan(for event: AirlineValidityEvent) -> some View {
+        let date = event.localDate
+        let leads = [7, 1].map { days in
+            let lead = date.addingDays(-days)
+            return shortDate(lead) + (lead < store.referenceDate ? "（已过）" : "")
+        }.joined(separator: "、")
+        return HStack(spacing: 8) {
+            Image(systemName: "bell")
+                .font(.system(size: 13))
+                .foregroundStyle(DRColor.accent)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(event.isMuted ? "提醒已静音" : "\(shortDate(date)) · \(event.kind == .redeemableExpiry ? "兑换批次独立提醒" : "同日定级合并提醒")")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DRColor.ink)
+                Text(event.isMuted ? "提前 7 天、1 天（\(leads)）的提醒计划已静音，待办仍保留。"
+                                    : "提前 7 天、1 天提醒（\(leads)）")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.dim)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DRColor.tint.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func eventTitle(_ event: AirlineValidityEvent) -> String {
+        if event.kind == .redeemableExpiry { return "可兑换里程到期" }
+        return event.hasEvaluationCutoff ? "本期考核截止" : "定级变化"
+    }
+
+    private func eventDescription(_ event: AirlineValidityEvent, filter: UnitFilter) -> String? {
+        let rolls = [
+            filter == .qualifyingSegments ? nil : event.qualifyingMilesRolloff.map { "定级里程 \($0.formattedString)" },
+            filter == .qualifyingMiles ? nil : event.qualifyingSegmentsRolloff.map { "定级航段 \($0.decimalValue.formatted()) 段" },
+        ].compactMap { $0 }
+        if event.kind == .redeemableExpiry {
+            return event.redeemableMiles.map { "\($0.formattedString)到期" }
+        }
+        guard !rolls.isEmpty else { return nil }
+        return rolls.joined(separator: "、") + "不再计入"
+    }
+
+    private func timeCaption(_ meta: AirlineMetadata) -> String? {
+        if meta.sessionNeedsReauth, let stamp = meta.lastRefreshedAt {
+            return "上次确认 · \(stamp.prefix(10))"
+        }
+        if let stamp = meta.calibratedAt {
+            return "手动校准 · \(stamp.prefix(10))"
+        }
+        return meta.lastRefreshedAt.map { "官方刷新 · \($0.prefix(10))" }
+    }
+
+    private func shortDate(_ date: CivilDate) -> String {
+        let yearPrefix = date.year == store.referenceDate.year ? "" : "\(date.year)/"
+        return "\(yearPrefix)\(date.month)/\(date.day)"
+    }
+
+    private func nearLabel(_ date: CivilDate) -> String? {
+        guard let days = daysUntil(date), (0...7).contains(days) else { return nil }
+        return days == 0 ? "今天" : days == 1 ? "明天" : "\(days) 天后"
     }
 
     private func daysUntil(_ date: CivilDate) -> Int? {

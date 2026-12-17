@@ -365,12 +365,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func openSpace(_ space: PrimarySpace) {
-        if selectedSpace != space || selectedInstitutionKey != nil || isGlobalSearch {
-            pushNavigationSnapshot()
-        }
+        // Primary spaces are peers. Only drill-down routes create a Back destination.
+        navigationBackStack.removeAll()
         selectedInstitutionKey = nil
         selectedSpace = space
         isGlobalSearch = false
+        searchQuery = ""
+        discoverySearchExpanded = false
     }
 
     public func openInstitution(_ key: String) {

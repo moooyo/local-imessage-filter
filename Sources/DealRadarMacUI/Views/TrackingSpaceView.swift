@@ -47,11 +47,12 @@ public struct TrackedCampaignRowView: View {
                     Text(row.offer.issuer)
                         .font(.system(size: 12))
                         .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     Spacer(minLength: 4)
 
                     SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
+                        .fixedSize()
                 }
 
                 // Line 2: Merged period + status + compact inline quick action
@@ -59,10 +60,13 @@ public struct TrackedCampaignRowView: View {
                     HStack(spacing: 4) {
                         Text(row.statusText)
                             .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
-                        Text("·")
-                            .foregroundStyle(DRColor.dim.opacity(0.6))
-                        Text(row.periodLabel)
-                            .foregroundStyle(DRColor.dim)
+                        if !row.periodLabel.isEmpty, row.periodLabel != row.statusText {
+                            Text("·")
+                                .foregroundStyle(DRColor.dim.opacity(0.6))
+                            Text(row.periodLabel)
+                                .foregroundStyle(DRColor.dim)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
                     .font(.system(size: 12.5))
                     .monospacedDigit()
@@ -74,10 +78,8 @@ public struct TrackedCampaignRowView: View {
                 }
 
                 // Optional Line 3: Clickable plum prior-period unsettled award link
-                if let prior = row.priorPeriodNote {
-                    Button {
-                        onOpenPriorPeriod?()
-                    } label: {
+                if let prior = row.priorPeriodNote, let onOpenPriorPeriod {
+                    Button(action: onOpenPriorPeriod) {
                         HStack(spacing: 4) {
                             Text("\(prior.label) · \(prior.statusText)")
                                 .lineLimit(1)
@@ -95,8 +97,8 @@ public struct TrackedCampaignRowView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(
             isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -113,10 +115,18 @@ public struct TrackedCampaignRowView: View {
         .contextMenu {
             if let store {
                 if let occ = row.openOccurrence, occ.canConfirmNow {
-                    Button {
-                        writeOccurrence(store) { _ = try store.confirmOpenOccurrence(identity: occ.identity) }
-                    } label: {
-                        Label("记录本期报名", systemImage: "checkmark.circle")
+                    if fitStatus == .eligible {
+                        Button {
+                            writeOccurrence(store) { _ = try store.confirmOpenOccurrence(identity: occ.identity) }
+                        } label: {
+                            Label("记录本期报名", systemImage: "checkmark.circle")
+                        }
+                    } else if fitStatus == .pending {
+                        Button {
+                            store.openOffer(id: row.id, fromTitle: "跟踪")
+                        } label: {
+                            Label("核对资格", systemImage: "questionmark.circle")
+                        }
                     }
                     Button {
                         writeOccurrence(store) { try store.skipOccurrence(identity: occ.identity) }
@@ -124,7 +134,7 @@ public struct TrackedCampaignRowView: View {
                         Label("跳过本场", systemImage: "forward")
                     }
                 }
-                if let onOpenProgress, !row.isStopped {
+                if let onOpenProgress, row.canRecordProgress {
                     Button {
                         onOpenProgress()
                     } label: {
@@ -155,26 +165,31 @@ public struct TrackedCampaignRowView: View {
 
     @ViewBuilder
     private var quickActionButton: some View {
-        if !row.isStopped {
-            if let occ = row.openOccurrence, occ.canConfirmNow, let store {
-                Button("我已报名") {
-                    writeOccurrence(store) { _ = try store.confirmOpenOccurrence(identity: occ.identity) }
-                }
-                .buttonStyle(.drCompactSecondary)
-            } else if let store,
-                      let award = store.linkedEntitlements(offerId: row.id, periodKey: row.currentParticipation.periodKey)
-                        .first(where: { $0.state == .claimable }) {
-                Button("去领取") {
-                    store.openEntitlement(id: award.id, fromTitle: "跟踪")
-                }
-                .buttonStyle(.drCompactSecondary)
-            } else if let onOpenProgress, row.offer.category == .taskCampaign {
-                Button("记进度") {
-                    onOpenProgress()
-                }
-                .buttonStyle(.drCompactSecondary)
+        if let store, let occ = row.openOccurrence, occ.canConfirmNow, fitStatus == .eligible {
+            rowAction("我已报名") {
+                writeOccurrence(store) { _ = try store.confirmOpenOccurrence(identity: occ.identity) }
             }
+        } else if let store, let occ = row.openOccurrence, occ.canConfirmNow, fitStatus == .pending {
+            rowAction("核对资格") {
+                store.openOffer(id: row.id, fromTitle: "跟踪")
+            }
+        } else if let store, let award = row.claimableAward(in: store) {
+            rowAction("去领取") {
+                store.openEntitlement(id: award.id, fromTitle: "跟踪")
+            }
+        } else if let onOpenProgress, row.canRecordProgress {
+            rowAction("记进度", action: onOpenProgress)
         }
+    }
+
+    private func rowAction(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(TrackingRowActionStyle(isRowSelected: isSelected))
+            .fixedSize()
+    }
+
+    private var fitStatus: FitStatus? {
+        store?.offerDetail(offerId: row.id)?.fitStatus
     }
 
     private func writeOccurrence(_ store: WorkspaceStore, perform: () throws -> Void) {
@@ -188,7 +203,10 @@ public struct TrackedCampaignRowView: View {
 
     private var phaseBadgeTitle: String {
         if row.isStopped { return "已停止" }
-        if row.phases.contains(.needsEnrollment) { return "待报名" }
+        if row.phases.contains(.needsEnrollment) {
+            if fitStatus == .ineligible { return "不适用" }
+            return fitStatus == .pending ? "待核对" : "待报名"
+        }
         if row.phases.contains(.claimable) { return "待领取" }
         if row.phases.contains(.promised) { return "待发放" }
         if row.phases.contains(.inProgress) { return "进行中" }
@@ -196,11 +214,46 @@ public struct TrackedCampaignRowView: View {
     }
 
     private var phaseBadgeTone: SemanticTag.Tone {
-        if row.isStopped { return .neutral }
+        if row.isStopped || phaseBadgeTitle == "不适用" { return .neutral }
         if row.phases.contains(.needsEnrollment) || row.phases.contains(.claimable) { return .warning }
         if row.phases.contains(.promised) { return .accent }
         if row.phases.contains(.inProgress) { return .positive }
         return .neutral
+    }
+}
+
+private extension TrackedCampaignRow {
+    var canRecordProgress: Bool {
+        !isStopped && offer.category == .taskCampaign && !phases.contains(.claimable)
+    }
+
+    @MainActor
+    func claimableAward(in store: WorkspaceStore) -> EntitlementRecord? {
+        store.linkedEntitlements(offerId: id, periodKey: currentParticipation.periodKey)
+            .first { $0.state == .claimable }
+    }
+}
+
+/// The tracking list's secondary actions are sized independently of detail-pane buttons.
+private struct TrackingRowActionStyle: ButtonStyle {
+    let isRowSelected: Bool
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(DRColor.accent)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 25)
+            .background(isRowSelected ? DRColor.paper : DRColor.tint, in: Capsule())
+            .overlay {
+                Capsule()
+                    .fill(DRColor.accent.opacity(isHovered ? 0.1 : 0))
+                    .allowsHitTesting(false)
+            }
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .contentShape(Capsule())
+            .onHover { isHovered = $0 }
     }
 }
 
@@ -215,14 +268,10 @@ public struct TrackingHeaderControlsView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Picker("跟踪视图", selection: $store.trackingDisplayMode) {
-                    ForEach(TrackingDisplayMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 124)
+                DRSegmentedControl(selection: $store.trackingDisplayMode,
+                                   options: TrackingDisplayMode.allCases, title: \.title)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("跟踪视图")
 
                 Spacer()
 
@@ -251,9 +300,9 @@ public struct TrackingHeaderControlsView: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 18)
+        .padding(.top, 16)
+        .padding(.bottom, 9)
     }
 
     private func chipButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -266,6 +315,7 @@ public struct TrackingHeaderControlsView: View {
                 .background(isSelected ? DRColor.tint : .clear, in: Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -302,11 +352,13 @@ public struct TrackingCalendarView: View {
                         .background(DRColor.hover, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("上个月")
 
                 Text("\(String(store.calendarYear)) 年 \(store.calendarMonth) 月")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
+                    .frame(minWidth: 108)
 
                 Button {
                     store.shiftCalendarMonth(by: 1)
@@ -319,6 +371,7 @@ public struct TrackingCalendarView: View {
                         .background(DRColor.hover, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("下个月")
 
                 Spacer()
 
@@ -335,7 +388,8 @@ public struct TrackingCalendarView: View {
 
             // Active phase filter banner (`.calFilterBar`)
             if !store.selectedTrackingPhases.isEmpty {
-                let names = store.selectedTrackingPhases.map(\.title).sorted().joined(separator: " / ")
+                let names = TrackingPhaseFilter.allCases.filter { store.selectedTrackingPhases.contains($0) }
+                    .map(\.title).joined(separator: "、")
                 HStack {
                     Text("已按「\(names)」筛选 · 本月 \(events.count) 项")
                         .font(.system(size: 12, weight: .medium))
@@ -394,16 +448,16 @@ public struct TrackingCalendarView: View {
                                     }
 
                                     if let first = dayEvents.first {
-                                        Text(shortCalendarLabel(first))
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(first.isInformational ? DRColor.plum : DRColor.accent)
-                                            .lineLimit(1)
-                                    }
-
-                                    if dayEvents.count > 1 {
-                                        Text("+\(dayEvents.count - 1) 项")
-                                            .font(.system(size: 9.5))
-                                            .foregroundStyle(DRColor.dim)
+                                        HStack(spacing: 2) {
+                                            Text(shortCalendarLabel(first))
+                                                .lineLimit(1)
+                                            if dayEvents.count > 1 {
+                                                Text("+\(dayEvents.count - 1)")
+                                                    .fixedSize()
+                                            }
+                                        }
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(dayEvents.allSatisfy(\.isInformational) ? DRColor.plum : DRColor.accent)
                                     }
 
                                     Spacer(minLength: 0)
@@ -423,6 +477,9 @@ public struct TrackingCalendarView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("\(date.month) 月 \(date.day) 日\(isToday ? " · 今天" : "")")
+                            .accessibilityValue(dayEvents.map(shortCalendarLabel).joined(separator: "、"))
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         } else {
                             Color.clear.frame(height: 62)
                         }
@@ -433,7 +490,7 @@ public struct TrackingCalendarView: View {
                 // Selected day event agenda
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("\(store.selectedCalendarDay.month) 月 \(store.selectedCalendarDay.day) 日 · \(selectedEvents.count) 项日程")
+                        Text("\(store.selectedCalendarDay.month) 月 \(store.selectedCalendarDay.day) 日\(store.selectedCalendarDay == store.referenceDate ? " · 今天" : "")")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
@@ -442,7 +499,7 @@ public struct TrackingCalendarView: View {
                     .padding(.top, 12)
 
                     if selectedEvents.isEmpty {
-                        Text("当日无跟踪场次、截止日期或个人提醒。")
+                        Text(store.selectedTrackingPhases.isEmpty ? "这天没有安排。" : "当前状态筛选下，这天没有安排。")
                             .font(.system(size: 12.5))
                             .foregroundStyle(DRColor.dim)
                             .padding(.vertical, 6)
@@ -602,6 +659,9 @@ public struct TrackingDetailView: View {
             if let row {
                 let activePersonal = row.currentParticipation.personalReminders.filter(\.isActive)
                 let remLabel = reminderSummaryText(level: row.currentParticipation.reminderLevel, personalCount: activePersonal.count)
+                let award = row.claimableAward(in: store)
+                let fitStatus = store.offerDetail(offerId: row.id)?.fitStatus
+                let progressLogs = row.currentParticipation.logs.filter { $0.deletedAt == nil }
 
                 VStack(spacing: 0) {
                     ScrollView {
@@ -617,8 +677,14 @@ public struct TrackingDetailView: View {
                                     SemanticTag("已停止", tone: .neutral)
                                 } else {
                                     Menu {
-                                        Button("设置提醒…") { showReminderSheet = true }
-                                        Button("记录当期进度…") { showProgressSheet = true }
+                                        if let award {
+                                            Button("查看卡包记录") { store.openEntitlement(id: award.id, fromTitle: "跟踪") }
+                                        } else {
+                                            Button("设置提醒…") { showReminderSheet = true }
+                                        }
+                                        if row.canRecordProgress {
+                                            Button("记录当期进度…") { showProgressSheet = true }
+                                        }
                                         Divider()
                                         Button("停止后续跟踪", role: .destructive) {
                                             _ = store.toggleTracking(offerId: row.offer.id)
@@ -677,10 +743,11 @@ public struct TrackingDetailView: View {
 
                             // Current period card
                             let currentFocused = focusedPeriodKey == row.currentParticipation.periodKey
+                            let status = periodStatus(for: row, fitStatus: fitStatus)
                             periodCard(
                                 title: row.periodLabel,
-                                tagText: row.isStopped ? "已停止" : row.statusText,
-                                tagTone: row.isStopped ? .neutral : (row.statusCategory == .needsEnrollment ? .warning : .positive),
+                                tagText: status.title,
+                                tagTone: status.tone,
                                 isFocused: currentFocused
                             ) {
                                 linkedAwards(for: row, periodKey: row.currentParticipation.periodKey)
@@ -695,19 +762,21 @@ public struct TrackingDetailView: View {
                                             .foregroundStyle(DRColor.dim)
                                             .monospacedDigit()
                                     }
-                                    if !row.isStopped {
+                                    if row.canRecordProgress {
                                         Button("记录进度") {
                                             showProgressSheet = true
                                         }
                                         .buttonStyle(.drSecondary)
                                     }
                                 } else if let occ = row.openOccurrence {
-                                    Text("\(occ.periodLabel) · \(occ.deadlineLabel)")
-                                        .font(.system(size: 13.5))
-                                        .foregroundStyle(DRColor.dim)
-                                        .monospacedDigit()
+                                    if !occ.deadlineLabel.isEmpty, occ.deadlineLabel != row.periodLabel {
+                                        Text(occ.deadlineLabel)
+                                            .font(.system(size: 13.5))
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                    }
 
-                                    if occ.canConfirmNow {
+                                    if occ.canConfirmNow, fitStatus == .eligible {
                                         HStack(spacing: 8) {
                                             if let primaryEntry = row.offer.entries.first {
                                                 EntrySplitActionControl(
@@ -741,17 +810,18 @@ public struct TrackingDetailView: View {
                                             .foregroundStyle(DRColor.dim)
                                             .buttonStyle(.plain)
                                         }
-                                    } else {
-                                        SemanticTag(
-                                            occ.enrollmentState == .skipped ? "已跳过" : "已报名",
-                                            tone: occ.enrollmentState == .skipped ? .neutral : .positive
-                                        )
+                                    } else if occ.canConfirmNow, fitStatus == .pending {
+                                        Text("资格待核对 · 请先确认条件再报名。")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(DRColor.gold)
+                                        Button("核对资格") { openOriginalOffer(row.id) }
+                                            .buttonStyle(.drCompactSecondary)
                                     }
                                 } else {
                                     Text(row.offer.path ?? row.statusText)
                                         .font(.system(size: 13.5))
                                         .foregroundStyle(DRColor.dim)
-                                    if !row.isStopped {
+                                    if !row.isStopped, award == nil, !row.phases.contains(.claimable) {
                                         HStack(spacing: 8) {
                                             if let entry = row.offer.entries.first {
                                                 EntrySplitActionControl(
@@ -763,8 +833,10 @@ public struct TrackingDetailView: View {
                                                     onOpenPoster: { store.openOffer(id: row.id, fromTitle: "跟踪") }
                                                 )
                                             }
-                                            Button("记录进度") { showProgressSheet = true }
-                                                .buttonStyle(.drCompactSecondary)
+                                            if row.canRecordProgress {
+                                                Button("记录进度") { showProgressSheet = true }
+                                                    .buttonStyle(.drCompactSecondary)
+                                            }
                                         }
                                     }
                                 }
@@ -772,9 +844,9 @@ public struct TrackingDetailView: View {
                             .padding(.top, 16)
 
                             // Progress logs disclosure
-                            if !row.currentParticipation.logs.isEmpty {
-                                EditorialDisclosure("进度记录（\(row.currentParticipation.logs.count)）", isExpanded: $showProgressLogs) {
-                                    ForEach(row.currentParticipation.logs.reversed(), id: \.id) { snap in
+                            if !progressLogs.isEmpty {
+                                EditorialDisclosure("进度记录（\(progressLogs.count)）", isExpanded: $showProgressLogs) {
+                                    ForEach(progressLogs.reversed(), id: \.id) { snap in
                                         HStack {
                                             Text(snap.label)
                                                 .font(.system(size: 13))
@@ -800,7 +872,7 @@ public struct TrackingDetailView: View {
                     // Fixed bottom ActionDockBar
                     ActionDockBar {
                         Button("查看原活动") {
-                            onOpenOfferInDiscovery?(row.offer.id)
+                            openOriginalOffer(row.id)
                         }
                         .buttonStyle(.drSecondary)
 
@@ -809,13 +881,18 @@ public struct TrackingDetailView: View {
                                 _ = store.toggleTracking(offerId: row.offer.id)
                             }
                             .buttonStyle(.drPrimary)
+                        } else if let award {
+                            Button("查看权益") {
+                                store.openEntitlement(id: award.id, fromTitle: "跟踪")
+                            }
+                            .buttonStyle(.drSecondary)
                         } else {
                             Button {
                                 showReminderSheet = true
                             } label: {
                                 Label("提醒 · \(remLabel)", systemImage: "bell")
                             }
-                            .buttonStyle(remLabel == "关" ? .drSecondary : .drPrimary)
+                            .buttonStyle(remLabel == "关" ? .drNeutral : .drPrimary)
                         }
                     }
                 }
@@ -836,6 +913,31 @@ public struct TrackingDetailView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+    }
+
+    private func openOriginalOffer(_ id: String) {
+        if let onOpenOfferInDiscovery {
+            onOpenOfferInDiscovery(id)
+        } else {
+            store.openOffer(id: id, fromTitle: "跟踪")
+        }
+    }
+
+    private func periodStatus(for row: TrackedCampaignRow, fitStatus: FitStatus?) -> (title: String, tone: SemanticTag.Tone) {
+        if row.isStopped { return ("已停止", .neutral) }
+        if let occurrence = row.openOccurrence {
+            switch occurrence.enrollmentState {
+            case .enrolled: return ("已报名", .positive)
+            case .skipped: return ("已跳过", .neutral)
+            case .notEnrolled:
+                if fitStatus == .ineligible { return ("不适用", .neutral) }
+                return (fitStatus == .pending ? "待核对" : "待报名", .warning)
+            }
+        }
+        if row.phases.contains(.claimable) { return ("待领取", .warning) }
+        if row.phases.contains(.inProgress) { return ("进行中", .positive) }
+        if row.phases.contains(.promised) { return ("待发放", .accent) }
+        return (row.statusText, .neutral)
     }
 
     private func linkedAwards(for row: TrackedCampaignRow, periodKey: String) -> some View {
@@ -1059,18 +1161,19 @@ public struct TrackingReminderSheet: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(DRColor.ink)
 
-                        Picker("官方规则提醒", selection: Binding(
+                        let allowsMustGrab = detail.fitStatus == .eligible && detail.offer.planningRules?.dropSchedule != nil
+                        DRSegmentedControl(selection: Binding(
                             get: { detail.reminderLevel },
                             set: { level in updateReminder { try store.setReminderLevel(offerId: offerId, level: level) } }
-                        )) {
-                            Text("关").tag(ReminderLevel.off)
-                            Text("开").tag(ReminderLevel.normal)
-                            if detail.fitStatus == .eligible && detail.offer.planningRules?.dropSchedule != nil {
-                                Text("必抢").tag(ReminderLevel.mustGrab)
+                        ), options: allowsMustGrab ? [.off, .normal, .mustGrab] : [.off, .normal], fillsWidth: true) { level in
+                            switch level {
+                            case .off: "关"
+                            case .normal: "开"
+                            case .mustGrab: "必抢"
                             }
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("官方规则提醒")
 
                         if detail.reminderLevel != .off {
                             Text(detail.reminderLevel == .mustGrab

@@ -14,6 +14,7 @@ public struct SettingsSplitView: View {
     let onOpenAI: (() -> Void)?
     let onOpenManualCreate: ((ManualCreateKind) -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @State private var hoveredTab: SettingsTab?
 
     // Consumed messages inline error flagging state
     @State private var editingErrorSourceId: String?
@@ -160,15 +161,20 @@ public struct SettingsSplitView: View {
                                         .monospacedDigit()
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
                             .background(
-                                isSelected ? DRColor.tint : .clear,
+                                isSelected ? DRColor.tint : hoveredTab == tab ? DRColor.hover : .clear,
                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                             )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .onHover { isHovered in
+                            if isHovered { hoveredTab = tab }
+                            else if hoveredTab == tab { hoveredTab = nil }
+                        }
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
                     }
                     Spacer()
@@ -302,8 +308,8 @@ public struct SettingsSplitView: View {
                         }
                     } else {
                         SemanticTag(
-                            store.isRecognitionPaused ? "已暂停" : "就绪 · oMLX",
-                            tone: store.isRecognitionPaused ? .warning : .positive
+                            store.isRecognitionPaused ? "已暂停" : "合成预览",
+                            tone: store.isRecognitionPaused ? .warning : .neutral
                         )
                     }
                 }
@@ -348,12 +354,17 @@ public struct SettingsSplitView: View {
                 }
 
                 HStack(spacing: 8) {
+                    Button("检查数据源与本机模型") { activeTab = .sources }
+                        .buttonStyle(.bordered)
+
                     Button("重试失败项目（\(stats.failedCount)）") {
                         store.retryFailedSources()
                     }
                     .buttonStyle(.bordered)
                     .disabled(stats.failedCount == 0)
+                }
 
+                HStack(spacing: 8) {
                     Button("查看已消费信息（错例 \(flags.total)）") {
                         activeTab = .consumed
                     }
@@ -413,12 +424,11 @@ public struct SettingsSplitView: View {
             }
 
             // Strictly separated SMS vs WeChat tabs
-            Picker("消息渠道", selection: $store.consumedChannel) {
-                Text("短信 · \(counts.sms)").tag(ConsumedSourceChannel.sms)
-                Text("微信 · \(counts.wechat)").tag(ConsumedSourceChannel.wechat)
+            DRSegmentedControl(selection: $store.consumedChannel, options: [.sms, .wechat]) { channel in
+                channel == .sms ? "短信 · \(counts.sms)" : "微信 · \(counts.wechat)"
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("消息渠道")
 
             Text(
                 store.consumedChannel == .sms
@@ -478,10 +488,17 @@ public struct SettingsSplitView: View {
     }
 
     private func consumedFilterChip(_ label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(label, action: action)
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .tint(isSelected ? .accentColor : .secondary)
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? DRColor.accent : DRColor.dim)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(isSelected ? DRColor.tint : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var jsonlPreviewCard: some View {
@@ -600,7 +617,7 @@ public struct SettingsSplitView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .tint(src.errorFlag ? .red : .secondary)
+                .tint(src.errorFlag ? DRColor.accent : DRColor.dim)
             }
 
             if isEditing {
@@ -669,7 +686,7 @@ public struct SettingsSplitView: View {
                     if let runtime = store.runtime {
                         switch runtime.messagesPermission {
                         case .authorized:
-                            SemanticTag("全量覆盖 · 已授权", tone: .positive)
+                            SemanticTag("已授权", tone: .positive)
                         case .denied:
                             Button("前往开启完全磁盘访问") {
                                 runtime.openFullDiskAccessSettings()
@@ -680,7 +697,7 @@ public struct SettingsSplitView: View {
                             SemanticTag(reason, tone: .neutral)
                         }
                     } else {
-                        SemanticTag("全量覆盖 · 已授权", tone: .positive)
+                        SemanticTag("合成预览", tone: .neutral)
                     }
                 }
                 Text("本地只读读取 ~/Library/Messages/chat.db，支持海报附件延迟重试")
@@ -716,7 +733,7 @@ public struct SettingsSplitView: View {
                             SemanticTag("未连接", tone: .warning)
                         }
                     } else {
-                        SemanticTag("常驻本地 · 就绪", tone: .positive)
+                        SemanticTag("合成预览", tone: .neutral)
                     }
                 }
 
@@ -779,6 +796,31 @@ public struct SettingsSplitView: View {
                         .controlSize(.small)
                     }
                 }
+            }
+
+            if let onOpenOnboarding {
+                Button(action: onOpenOnboarding) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "square.stack.3d.up")
+                            .foregroundStyle(DRColor.accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("首次使用引导")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(DRColor.ink)
+                            Text("初始化数据源与扫描流程")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    .padding(12)
+                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -910,14 +952,11 @@ public struct SettingsSplitView: View {
                     Text("导出个人资料库")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Picker("格式", selection: $exportFormat) {
-                        ForEach(ExportFormat.allCases) { f in
-                            Text(f.rawValue).tag(f)
-                        }
+                    DRSegmentedControl(selection: $exportFormat, options: ExportFormat.allCases) { format in
+                        format.rawValue
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 170)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("导出格式")
                 }
 
                 HStack(spacing: 8) {
