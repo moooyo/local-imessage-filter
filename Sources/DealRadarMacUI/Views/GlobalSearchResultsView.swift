@@ -19,6 +19,7 @@ public struct GlobalSearchResultsView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 13, weight: .semibold))
                 Text("全局搜索 · 跨发现、跟踪与卡包")
+                    .accessibilityIdentifier("workspace.search.results")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Button("退出全局") {

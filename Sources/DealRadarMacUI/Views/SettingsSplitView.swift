@@ -124,6 +124,7 @@ public struct SettingsSplitView: View {
                     .foregroundStyle(DRColor.ink)
                 Spacer()
                 CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
+                    .accessibilityIdentifier("settings.close")
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -168,6 +169,7 @@ public struct SettingsSplitView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
                     }
                     Spacer()
                 }

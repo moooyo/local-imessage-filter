@@ -54,6 +54,7 @@ public struct AIRecognizeSheetView: View {
                     .foregroundStyle(DRColor.ink)
                 Spacer()
                 CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
+                    .accessibilityIdentifier("ai-recognize.close")
             }
 
             ScrollView {

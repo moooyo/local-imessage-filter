@@ -42,7 +42,7 @@ Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with
 
 Tests use synthetic data and a windowless AppKit host; no screen recording or production library access is needed. The macOS 27.3 references are compared pixel-for-pixel. Other versions still run rendering smoke tests, since system fonts and SwiftUI rendering can change between releases. A mismatch prints the actual PNG path in the temporary directory.
 
-For intentional UI changes, regenerate on macOS 27.3 with `DEALRADAR_RECORD_SNAPSHOTS=1 swift test --filter OffscreenSnapshotTests`, review the PNG changes, and rerun without the flag. Native window chrome, menu and system dialog presentation, popover placement, hover, and keyboard routing still require an interactive macOS session. Offscreen snapshots check the app-owned content, not every combination of data and UI state.
+For intentional UI changes, regenerate on macOS 27.3 with `DEALRADAR_RECORD_SNAPSHOTS=1 swift test --filter OffscreenSnapshotTests`, review the PNG changes, and rerun without the flag. Offscreen snapshots check the app-owned content, not window chrome or interactions. Run the separate [native XCTest suite](native-preview/README.md#native-interaction-tests) in an unlocked macOS session to exercise keyboard routing and selected sheet and popover flows.
 
 Generate and build the production macOS app ([macOS/project.yml](macOS/project.yml), bundle ID `dev.moooyo.rewardsfilter`, including `MenuBarExtra`):
 

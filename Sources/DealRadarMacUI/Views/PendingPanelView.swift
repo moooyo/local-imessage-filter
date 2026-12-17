@@ -75,6 +75,8 @@ public struct PendingPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .help("返回待办汇总")
+                    .accessibilityLabel("返回待办汇总")
+                    .accessibilityIdentifier("pending.back")
                 }
 
                 Text(focusedReceipt != nil ? "核对回执归属" : "待办汇总")
@@ -118,6 +120,7 @@ public struct PendingPanelView: View {
                                     ) {
                                         withAnimation(.easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
                                     }
+                                    .accessibilityIdentifier("pending.receipt.\(receipt.id)")
                                 }
                             }
                         }

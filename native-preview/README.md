@@ -14,7 +14,7 @@ Isolated macOS SwiftUI preview shell wired to a stable read/write contract (`Rew
 
 - Strictly synthetic, in-memory SQLite (`DatabaseContainer(inMemory: true)`) only; never touches the user's on-disk library, local AI inference, SMS/WeChat ingestion, Keychain, or network endpoints.
 - Code signing is intentionally disabled (`CODE_SIGNING_ALLOWED=NO`).
-- The XcodeGen project depends on the local `DealRadarCore` product only. `SyntheticWorkspaceStore` stays a thin UI adapter and read projection over real `DealRadarCore` repositories, `OfferVisibility`, `LocalSearchEngine`, `CalendarPlanner`, and `PendingActionPlanner`, never a second business-rules kernel.
+- The XcodeGen project uses the local `DealRadarCore` and `DealRadarMacUI` products. `SyntheticWorkspaceStore` stays a thin UI adapter and read projection over real repositories and planners, never a second business-rules kernel.
 
 ## Local Validation Commands
 
@@ -41,3 +41,23 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   -clonedSourcePackagesDirPath /tmp/dr-preview-spm \
   CODE_SIGNING_ALLOWED=NO
 ```
+
+## Native interaction tests
+
+The `DealRadarMacPreviewUITests` scheme drives the real preview window through XCUITest. It launches only the synthetic preview app, and each test starts with fresh in-memory data. The suite checks workspace shortcuts, in-place search and focus, the creation popover and AI sheet, Settings, Pending receipt navigation, and the QR-only enrollment popover. These are behavior tests, not screenshot comparisons.
+
+Run from the repository root in an unlocked, active macOS desktop session. Quit any manually opened copy of the preview first. Xcode may ask to enable Developer Mode UI Automation; do not run the suite against the production app. Parallel execution is disabled to keep tests from competing for keyboard focus.
+
+```bash
+xcodegen generate --spec native-preview/project.yml --project native-preview
+
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  xcodebuild test \
+  -project native-preview/DealRadarPreview.xcodeproj \
+  -scheme DealRadarMacPreviewUITests \
+  -destination 'platform=macOS' \
+  -parallel-testing-enabled NO \
+  -derivedDataPath /tmp/dr-preview-ui-derived
+```
+
+Use `build-for-testing` instead of `test` to compile the preview and UI-test runner without exercising the desktop. On an unlocked Mac, the corresponding `test-without-building` command can run the compiled tests with the same derived data directory.
