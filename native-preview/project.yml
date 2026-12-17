@@ -5,6 +5,12 @@ options:
     macOS: "26.0"
   developmentLanguage: zh-Hans
   createIntermediateGroups: true
+configs:
+  Debug: debug
+  Debug UI Tests: debug
+  Release: release
+configFiles:
+  Debug UI Tests: UITestSigning.xcconfig
 packages:
   DealRadarPackage:
     path: ..
@@ -13,11 +19,14 @@ settings:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    CODE_SIGNING_ALLOWED: "NO"
-    CODE_SIGNING_REQUIRED: "NO"
-    CODE_SIGN_IDENTITY: ""
-    DEVELOPMENT_TEAM: ""
     GENERATE_INFOPLIST_FILE: "YES"
+  configs:
+    Debug:
+      CODE_SIGNING_ALLOWED: "NO"
+      CODE_SIGNING_REQUIRED: "NO"
+    Release:
+      CODE_SIGNING_ALLOWED: "NO"
+      CODE_SIGNING_REQUIRED: "NO"
 targets:
   DealRadarMacPreview:
     type: application
@@ -82,6 +91,7 @@ schemes:
         DealRadarMacPreview: [testing]
         DealRadarMacPreviewUITests: [testing]
     test:
+      config: Debug UI Tests
       targets:
         - name: DealRadarMacPreviewUITests
           parallelizable: false

@@ -13,7 +13,7 @@ Isolated macOS SwiftUI preview shell wired to a stable read/write contract (`Rew
 ## Non-Goals & Limitations
 
 - Strictly synthetic, in-memory SQLite (`DatabaseContainer(inMemory: true)`) only; never touches the user's on-disk library, local AI inference, SMS/WeChat ingestion, Keychain, or network endpoints.
-- Code signing is intentionally disabled (`CODE_SIGNING_ALLOWED=NO`).
+- Normal preview builds and contract tests remain unsigned. Only the native UI-test scheme uses the signed `Debug UI Tests` configuration.
 - The XcodeGen project uses the local `DealRadarCore` and `DealRadarMacUI` products. `SyntheticWorkspaceStore` stays a thin UI adapter and read projection over real repositories and planners, never a second business-rules kernel.
 
 ## Local Validation Commands
@@ -46,7 +46,9 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 
 The `DealRadarMacPreviewUITests` scheme drives the real preview window through XCUITest. It launches only the synthetic preview app, and each test starts with fresh in-memory data. The suite checks workspace shortcuts, in-place search and focus, the creation popover and AI sheet, Settings, Pending receipt navigation, and pointer hover. It verifies that a Discovery row highlights on pointer entry and returns to its resting color on exit by sampling a small region of the row in memory. It also checks that the enrollment QR popover stays closed on hover, opens only on click, and contains only the code.
 
-Run from the repository root in an unlocked, active macOS desktop session. Quit any manually opened copy of the preview first. Xcode may ask to enable Developer Mode UI Automation; do not run the suite against the production app. Parallel execution is disabled to keep tests from competing for keyboard focus.
+For local signing, install an Apple Development identity in Xcode and create `UITestSigning.local.xcconfig` in this directory with `DEVELOPMENT_TEAM = YOUR_TEAM_ID`. Use the team for that identity. The file is ignored by Git; do not commit signing identities or machine-local settings. The native UI-test scheme builds the synthetic app and runner with this local development signature. Normal Debug and Release settings and the production project are unchanged.
+
+Run from the repository root in an unlocked, active macOS desktop session. Quit any manually opened copy of the preview first. Follow Xcode's normal authorization prompts if needed; do not change Gatekeeper or run the suite against the production app. Parallel execution is disabled to keep tests from competing for keyboard focus.
 
 ```bash
 xcodegen generate --spec native-preview/project.yml --project native-preview
