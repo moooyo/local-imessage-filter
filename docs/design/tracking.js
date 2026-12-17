@@ -303,7 +303,8 @@ function trackRow(d, id) {
     badges = tag(phases[p], phaseTone(p));
   }
 
-  return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">${logo(x.bank)}<div class="grow"><div class="meta">${issuers[x.bank]}<div class="grow"></div>${badges}</div><div class="benefit">${esc(x.name)}</div><div class="between"><span>${info}</span>${quick}</div><div class="desc">${detail}</div>${extra}</div></div>`;
+  const summary = detail && detail !== info ? `<span class="trackInfo">${info}</span><span class="trackSep">·</span><span class="trackSub">${detail}</span>` : `<span class="trackInfo">${info}</span>`;
+  return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">${logo(x.bank)}<div class="grow trackBody"><div class="trackTop"><span class="trackTitle">${esc(x.name)}</span><span class="trackBank">${issuers[x.bank]}</span><div class="grow"></div>${badges}</div><div class="trackMid"><div class="trackLine">${summary}</div>${quick}</div>${extra}</div></div>`;
 }
 
 function calendarEventSub(e) {
