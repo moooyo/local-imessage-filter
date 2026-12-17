@@ -600,8 +600,13 @@ struct MacRootView: View {
         case .discovery:
             if let offerId = store.selectedOfferId {
                 OfferDetailView(store: store, offerId: offerId)
+            } else if store.filteredDiscoveryOffers().isEmpty {
+                Color.clear
             } else {
-                ContentUnavailableView("请选择活动", systemImage: "sparkles")
+                Text("未选择项目")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
         case .tracking:
@@ -613,8 +618,13 @@ struct MacRootView: View {
                         store.openOffer(id: targetOfferId, fromTitle: "跟踪")
                     }
                 )
+            } else if store.filteredTrackedCampaigns().isEmpty {
+                Color.clear
             } else {
-                ContentUnavailableView("请选择跟踪活动", systemImage: "calendar.badge.checkmark")
+                Text("未选择项目")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
         case .wallet:
@@ -625,8 +635,13 @@ struct MacRootView: View {
                     entitlementId: parsed.entitlementId,
                     contextHoldingId: parsed.contextHoldingId
                 )
+            } else if store.filteredWalletCardGroups().isEmpty && store.walletExpiryRows().isEmpty {
+                Color.clear
             } else {
-                ContentUnavailableView("请选择权益", systemImage: "creditcard")
+                Text("未选择项目")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }

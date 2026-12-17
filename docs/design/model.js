@@ -39,28 +39,19 @@ const issuers = {
   douyinpay: "抖音支付",
   meituanpay: "美团支付",
   ecny: "数字人民币",
+  otherpay: "其他支付平台",
   cathaypacific: "国泰航空",
   airchina: "中国国航",
 };
+const otherPaymentIssuers = ["applepay", "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny"];
 const groups = [
   ["我的银行", "cmb", "ccb", "bankcomm", "icbc"],
-  [
-    "支付平台",
-    "wechatpay",
-    "alipay",
-    "cloudquickpass",
-    "applepay",
-    "alipayhk",
-    "jdpay",
-    "douyinpay",
-    "meituanpay",
-    "ecny",
-  ],
+  ["支付平台", "wechatpay", "alipay", "cloudquickpass", "otherpay"],
   ["我的航司", "cathaypacific", "airchina"],
 ];
 const images = Object.fromEntries(
   Object.keys(issuers)
-    .filter((k) => k !== "alipayhk")
+    .filter((k) => k !== "alipayhk" && k !== "otherpay")
     .map((k) => [k, `assets/logos/${k}.png`]),
 );
 const poster = "assets/poster.png";
@@ -68,7 +59,7 @@ const qr = "sample-code.png";
 const logo = (k) =>
   images[k]
     ? `<img alt="" class="logo" src="${images[k]}">`
-    : `<span class="fallback">${icon(k === "alipayhk" ? "globe" : k === "other" ? "layers" : "note", 18)}</span>`;
+    : `<span class="fallback">${icon(k === "otherpay" ? "wallet" : k === "alipayhk" ? "globe" : k === "other" ? "layers" : "note", 18)}</span>`;
 const aliases = {
   cmb: "招行 zhaohang 招商",
   ccb: "建行 jianhang",
@@ -701,7 +692,9 @@ const orgName = (x) => issuers[x.bank] + (x.other ? " × " + issuers[x.other] : 
 const fitOf = (id) => db.fit[id] ?? offers[id].fit;
 const cardName = (id) =>
   db.cards[id] ? `${db.cards[id][1]}${db.cards[id][2] ? " · " + db.cards[id][2] : ""}` : "独立权益";
-const hasOrg = (o, k) => !k || o.bank === k || o.other === k;
+const matchesOrgKey = (bank, org) =>
+  !org || (org === "otherpay" ? otherPaymentIssuers.includes(bank) : bank === org);
+const hasOrg = (o, k) => !k || matchesOrgKey(o.bank, k) || matchesOrgKey(o.other, k);
 const live = (id) => !db.trash.includes(id) && !db.purgedOffers.includes(id);
 const hidden = (id) => !live(id) || db.hidden.includes(id);
 const seriesIgnored = (id) => Boolean(offers[id]?.series && db.ignoredSeries.includes(offers[id].series));
@@ -935,7 +928,7 @@ function walletList(d) {
   return benefits()
     .filter(
       (x) =>
-        (!d.org || x.bank === d.org) &&
+        matchesOrgKey(x.bank, d.org) &&
         (d.status === 0 ? ![4, 5, 7, 8].includes(x.status) : x.status === d.status) &&
         matches(benefitSearchText(x), d.query),
     )

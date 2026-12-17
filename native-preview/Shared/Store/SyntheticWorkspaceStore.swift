@@ -132,7 +132,18 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
 
     public var selectedInstitutionName: String? {
         guard let key = selectedInstitutionKey else { return nil }
+        if key == SyntheticWorkspaceFixtures.otherPaymentPlatformKey {
+            return "其他支付平台"
+        }
         return IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+    }
+
+    public func matchesInstitution(_ rawIssuer: String, filterKey: String) -> Bool {
+        let canonical = IssuerRegistry.canonicalKey(for: rawIssuer)
+        if filterKey == SyntheticWorkspaceFixtures.otherPaymentPlatformKey {
+            return SyntheticWorkspaceFixtures.otherPaymentPlatformKeys.contains(canonical)
+        }
+        return canonical == filterKey
     }
 
     public var ignoredSeriesKeys: [String] {
@@ -299,7 +310,17 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let ignored = Set(userProfile.ignoredSeriesKeys)
         func items(_ keys: [String]) -> [InstitutionSidebarItem] {
             keys.compactMap { key in
-                guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return nil }
+                let isOtherPay = key == SyntheticWorkspaceFixtures.otherPaymentPlatformKey
+                let displayName: String
+                let domain: IssuerDomain
+                if isOtherPay {
+                    displayName = "其他支付平台"
+                    domain = .payment
+                } else {
+                    guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return nil }
+                    displayName = known.canonicalName
+                    domain = known.domain
+                }
                 let count = offers.filter {
                     OfferVisibility.includes(
                         $0,
@@ -308,9 +329,9 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                         catalogInitialized: userProfile.catalogInitialized,
                         ignoredSeriesKeys: ignored,
                         now: previewInstant
-                    ) && IssuerRegistry.canonicalKey(for: $0.issuer) == key
+                    ) && matchesInstitution($0.issuer, filterKey: key)
                 }.count
-                return InstitutionSidebarItem(key: known.key, name: known.canonicalName, domain: known.domain, offerCount: count)
+                return InstitutionSidebarItem(key: key, name: displayName, domain: domain, offerCount: count)
             }
         }
         return [
@@ -364,13 +385,22 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         sortOrder: DiscoverySortOrder
     ) -> [OfferSummary] {
         var tokens: [SearchTokenFilter] = []
+        var aggregateKeys: [String] = []
         if let key = institutionKey, !key.isEmpty {
-            let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
-            tokens.append(.issuer(name))
+            if key == SyntheticWorkspaceFixtures.otherPaymentPlatformKey {
+                aggregateKeys.append(key)
+            } else {
+                let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+                tokens.append(.issuer(name))
+            }
         }
         if let issuerFilter, !issuerFilter.isEmpty {
-            let name = IssuerRegistry.allIssuers.first(where: { $0.key == issuerFilter })?.canonicalName ?? issuerFilter
-            tokens.append(.issuer(name))
+            if issuerFilter == SyntheticWorkspaceFixtures.otherPaymentPlatformKey {
+                aggregateKeys.append(issuerFilter)
+            } else {
+                let name = IssuerRegistry.allIssuers.first(where: { $0.key == issuerFilter })?.canonicalName ?? issuerFilter
+                tokens.append(.issuer(name))
+            }
         }
         if let categoryFilter {
             tokens.append(.category(categoryFilter))
@@ -385,7 +415,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let effectiveScope: OfferScope = (scope == .favorites) ? .favorites : .discovery
         let effectiveIncludeIneligible = includeIneligible || fitFilter == .ineligible
 
-        let hits = searchEngine.search(
+        let rawHits = searchEngine.search(
             query: searchQuery,
             tokens: tokens,
             scope: effectiveScope,
@@ -395,6 +425,11 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
             ignoredSeriesKeys: Set(userProfile.ignoredSeriesKeys),
             now: previewInstant
         )
+        let hits = aggregateKeys.isEmpty
+            ? rawHits
+            : rawHits.filter { hit in
+                aggregateKeys.allSatisfy { matchesInstitution(hit.offer.issuer, filterKey: $0) }
+            }
 
         var summaries = hits.map { hit -> OfferSummary in
             let offer = hit.offer
@@ -464,7 +499,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
             guard offer.deletedAt == nil, let part = activeParticipation(for: offer.id), part.trackingEnabled else { return nil }
-            if let key = institutionKey, !key.isEmpty, IssuerRegistry.canonicalKey(for: offer.issuer) != key {
+            if let key = institutionKey, !key.isEmpty, !matchesInstitution(offer.issuer, filterKey: key) {
                 return nil
             }
             if !trimmedQuery.isEmpty {
@@ -513,7 +548,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         )
         guard let instKey = selectedInstitutionKey, !instKey.isEmpty else { return raw }
         return raw.filter { event in
-            if let issuer = event.issuer, IssuerRegistry.canonicalKey(for: issuer) == instKey {
+            if let issuer = event.issuer, matchesInstitution(issuer, filterKey: instKey) {
                 return true
             }
             return false
@@ -565,7 +600,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let filteredEntitlements = entitlements.filter { ent in
             if let statusFilter, !statusFilter.matches(ent.state) { return false }
             if let instKey = institutionKey, !instKey.isEmpty,
-               IssuerRegistry.canonicalKey(for: ent.issuer) != instKey {
+               !matchesInstitution(ent.issuer, filterKey: instKey) {
                 return false
             }
             if !trimmed.isEmpty {
@@ -578,7 +613,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         let visibleHoldings = holdings.filter { holding in
             guard holding.active && (holding.kind == .card || holding.kind == .account) else { return false }
             if let instKey = institutionKey, !instKey.isEmpty,
-               IssuerRegistry.canonicalKey(for: holding.institution) != instKey {
+               !matchesInstitution(holding.institution, filterKey: instKey) {
                 return false
             }
             if !trimmed.isEmpty {
@@ -623,7 +658,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
         // 1. Strictly dated non-airline entitlements matching status filter
         for ent in entitlements where ent.family != .pointsMilesAccount {
             guard selectedWalletStatus.matches(ent.state) else { continue }
-            if let instFilter, !instFilter.isEmpty, IssuerRegistry.canonicalKey(for: ent.issuer) != instFilter {
+            if let instFilter, !instFilter.isEmpty, !matchesInstitution(ent.issuer, filterKey: instFilter) {
                 continue
             }
             if !trimmed.isEmpty {
@@ -661,7 +696,7 @@ public final class SyntheticWorkspaceStore: RewardsWorkspaceContract {
                 localTimeZone: previewZone
             )
             for air in airlineEvents {
-                if let instFilter, !instFilter.isEmpty, IssuerRegistry.canonicalKey(for: air.issuer) != instFilter {
+                if let instFilter, !instFilter.isEmpty, !matchesInstitution(air.issuer, filterKey: instFilter) {
                     continue
                 }
                 if !trimmed.isEmpty {

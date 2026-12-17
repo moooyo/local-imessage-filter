@@ -6,10 +6,13 @@ import Foundation
 public enum SyntheticWorkspaceFixtures {
     public static let referenceDate = CivilDate(year: 2026, month: 12, day: 18)
 
+    public static let otherPaymentPlatformKey = "otherpay"
+    public static let otherPaymentPlatformKeys: Set<String> = [
+        "applepay", "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny",
+    ]
     public static let sidebarBankKeys = ["cmb", "bocom", "ccb", "icbc"]
     public static let sidebarPaymentKeys = [
-        "wechatpay", "alipay", "cloudquickpass", "applepay",
-        "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny",
+        "wechatpay", "alipay", "cloudquickpass", otherPaymentPlatformKey,
     ]
     public static let sidebarAirlineKeys = ["cathaypacific", "airchina"]
 

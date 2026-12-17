@@ -195,7 +195,7 @@ function walletExpiryList(d) {
   const nonAir = walletList(d).filter((x) => !x.airKey && x.rank < 500 && x.status !== 6);
   const air = airlineExpiryItems().filter(
     (x) =>
-      (!d.org || x.bank === d.org) &&
+      matchesOrgKey(x.bank, d.org) &&
       (d.status === 0 ? true : d.status === 1) &&
       matches(benefitSearchText(x), d.query),
   );
@@ -246,7 +246,7 @@ function walletRows(d) {
     for (const id of [...Object.keys(db.cards), "manual"]) {
       const card = db.cards[id],
         arr = items.filter((x) => (id === "manual" ? !x.owners.length : x.owners.includes(id)));
-      if (d.org && card?.[0] !== d.org) continue;
+      if (d.org && !matchesOrgKey(card?.[0], d.org)) continue;
       if (!arr.length && (!card || d.status || !matches(cardName(id) + " " + issuers[card[0]], d.query)))
         continue;
       html += card
@@ -549,9 +549,11 @@ function drawDevice(d) {
   }
   const detail =
     scenario === "empty" && !db.changed
-      ? blank("准备就绪", "点「+」使用 AI 识别或手动新建，也可先配置数据源。")
+      ? `<div class="detailEmpty" aria-hidden="true"></div>`
       : !d.selected
-        ? blank("暂无选择", "选择一项查看详细信息。")
+        ? listIds.length
+          ? `<div class="detailEmpty"><p>未选择项目</p></div>`
+          : `<div class="detailEmpty" aria-hidden="true"></div>`
         : d.space === 0
           ? offerDetail(d, d.selected)
           : deletedTracking

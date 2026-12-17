@@ -43,9 +43,22 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
   assert(artRect.bottom <= dockRect.top + 1, "actiondock flex footer never occludes article");
   assert(find(".sidefoot .health.ok"), "healthy sidebar icon class");
   assert(
-    target("institution:douyinpay") && target("institution:meituanpay") && target("institution:ecny"),
-    "all 9 supported payment platforms in sidebar",
+    target("institution:wechatpay") &&
+      target("institution:alipay") &&
+      target("institution:cloudquickpass") &&
+      target("institution:otherpay") &&
+      !target("institution:applepay") &&
+      !target("institution:douyinpay") &&
+      !target("institution:meituanpay") &&
+      !target("institution:ecny"),
+    "sidebar shows primary payment platforms plus 其他支付平台 group",
   );
+  // Empty institution view centers single empty state without competing detail icon
+  m("institution:otherpay");
+  assert(text(".macbar h2").includes("其他支付平台"), "其他支付平台 opens cleanly");
+  assert(find(".listing > .blank") && find(".detailEmpty") && !find(".detailEmpty svg"), "empty list leaves detail canvas quiet without duplicate icon");
+  assert(matchesOrgKey("applepay", "otherpay") && matchesOrgKey("ecny", "otherpay") && !matchesOrgKey("alipay", "otherpay"), "otherpay aggregates secondary payment platforms");
+  m("back");
   // Health sheet does not inherit sidebar footer styles
   m("health");
   const healthSheet = find("section.sheet.health");
