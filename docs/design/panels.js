@@ -6,6 +6,14 @@ function menu(a, leading, title, sub = "", end = "") {
     "menurow",
   );
 }
+function menuItem(a, key, title, end = "", cls = "") {
+  return button(
+    a,
+    `<span class="menuIcon">${icon(key, 15)}</span><span class="grow">${title}</span>${end ? `<span class="menuEnd">${end}</span>` : ""}`,
+    cls ? `menuItem ${cls}` : "menuItem",
+  );
+}
+const menuSep = '<hr class="menuSep">';
 const line = (a, key, title, sub = "", end = "") => menu(a, icon(key), title, sub, end);
 const selectMenu = (prefix, values, active) =>
   stack(
@@ -622,43 +630,48 @@ function sheetData(d) {
       const sideHidden = !d.showSide || layout === 1;
       return [
         "更多",
-        stack(
-          line("consumed", "flag", "已消费信息 · 错例标记", `短信 / 微信分栏 · 已标错例 ${flagCount} 条`) +
-            line("hidden", "eye", "不感兴趣与忽略系列", "查看或恢复已隐藏活动与系列") +
-            line("trash", "trash", "回收站", "活动与权益保留 30 天") +
-            line("reprocess", "reset", "重新分析", "按活动或日期范围重算") +
-            line("exportData", "download", "导出 JSON / Markdown", "本地可读导出预览") +
-            line("menubar", "layers", "菜单栏伴随窗口") +
-            (sideHidden ? line("settings", "gear", "设置") : ""),
-        ),
+        menuItem(
+          "consumed",
+          "flag",
+          "已消费信息",
+          flagCount ? `<span class="menuPill danger">${flagCount} 错例</span>` : "",
+        ) +
+          menuItem("hidden", "eye", "不感兴趣与忽略系列") +
+          menuItem("trash", "trash", "回收站") +
+          menuSep +
+          menuItem("reprocess", "reset", "重新分析") +
+          menuItem("exportData", "download", "导出 JSON / Markdown") +
+          menuSep +
+          menuItem("menubar", "layers", "菜单栏伴随窗口") +
+          (sideHidden ? menuItem("settings", "gear", "设置", "<kbd>⌘,</kbd>") : ""),
       ];
     }
     case "menubar":
       return [
         "Rewards Filter",
-        `<div class="between"><small>关闭主窗口后仍在后台运行</small>${button("pause", db.paused ? "继续" : "暂停", "text")}</div>` +
-          stack(
-            line("pending", "todo", "待办汇总", badgeCount() + " 项行动") +
-              line("import", "upload", "快速导入") +
-              line("consumed", "flag", "已消费信息") +
-              line("health", "check", "运行状态") +
-              line("close", "mac", "回到工作区"),
-          ),
+        `<div class="between menubarStatus"><small>关闭主窗口后仍在后台运行</small>${button("pause", db.paused ? "继续" : "暂停", "text")}</div>` +
+          menuSep +
+          menuItem("pending", "todo", "待办汇总", badgeCount() ? `<span class="menuPill">${badgeCount()}</span>` : "") +
+          menuItem("import", "upload", "快速导入", "<kbd>⌘I</kbd>") +
+          menuItem("consumed", "flag", "已消费信息") +
+          menuItem("health", "check", "运行状态") +
+          menuSep +
+          menuItem("close", "mac", "回到工作区"),
       ];
     case "offerMenu":
       return [
         x.name,
-        stack(
-          line("note:" + id, "edit", "我的笔记") +
-            line("edit:" + id, "lock", "修改收益与锁定字段") +
-            line("fit:" + id, "cards", "资格判定") +
-            line("summary:" + id, "layers", "按需总结") +
-            line("merge:" + id, "link", "合并或按来源拆分") +
-            line("reprocess:" + id, "reset", "重新分析") +
-            line("hide:" + id, "eye", "不感兴趣", "隐藏此活动，保留收藏、跟踪和权益") +
-            line("ignoreSeries:" + id, "minus", "永久忽略此系列", `不再推荐「${esc(x.series || x.name)}」`) +
-            line("delete:" + id, "trash", "移入回收站", "30 天内可恢复"),
-        ),
+        menuItem("note:" + id, "edit", "我的笔记") +
+          menuItem("edit:" + id, "lock", "修改收益与锁定") +
+          menuItem("fit:" + id, "cards", "资格判定") +
+          menuSep +
+          menuItem("summary:" + id, "layers", "按需总结") +
+          menuItem("merge:" + id, "link", "合并或按来源拆分") +
+          menuItem("reprocess:" + id, "reset", "重新分析") +
+          menuSep +
+          menuItem("hide:" + id, "eye", "不感兴趣") +
+          menuItem("ignoreSeries:" + id, "minus", "永久忽略此系列", "", "danger") +
+          menuItem("delete:" + id, "trash", "移入回收站", "", "danger"),
       ];
     case "ignoreSeries":
       return form(
@@ -668,22 +681,20 @@ function sheetData(d) {
         "ignoreSeriesYes",
         "永久忽略系列",
       );
-    case "walletItemMenu":
+    case "walletItemMenu": {
       if (!ent) return ["权益操作", helpText("该权益已不在当前卡包中。")];
-      return [
-        ent.name,
-        stack(
-          (ent.status === 1 && ent.code
-            ? line("credential:" + id, "ticket", "查看券码") + line("markUsed:" + id, "check", "标记已用")
-            : "") +
-            ([1, 2].includes(ent.status) && ent.rank < 100
-              ? line("mute:" + id, "bell", db.mute.includes(id) ? "恢复此项提醒" : "静音此项提醒")
-              : "") +
-            (ent.airKey
-              ? line("memberPeek:" + ent.airKey, "person", "打开会员账户速览")
-              : line("deleteBenefit:" + id, "trash", "移入回收站", "30 天内可恢复，支持批量恢复")),
-        ),
-      ];
+      const topItems =
+        (ent.status === 1 && ent.code
+          ? menuItem("credential:" + id, "ticket", "查看券码") + menuItem("markUsed:" + id, "check", "标记已用")
+          : "") +
+        ([1, 2].includes(ent.status) && ent.rank < 100
+          ? menuItem("mute:" + id, "bell", db.mute.includes(id) ? "恢复此项提醒" : "静音此项提醒")
+          : "");
+      const bottomItem = ent.airKey
+        ? menuItem("memberPeek:" + ent.airKey, "person", "打开会员账户速览")
+        : menuItem("deleteBenefit:" + id, "trash", "移入回收站", "", "danger");
+      return [ent.name, topItems + (topItems ? menuSep : "") + bottomItem];
+    }
     case "deleteBenefit":
       if (!ent) return ["移入回收站", helpText("该权益已删除。")];
       return form(
@@ -791,14 +802,13 @@ function sheetData(d) {
     case "trackMenu":
       return [
         x.name,
-        stack(
-          db.stopped.includes(id)
-            ? line("track:" + id, "track", "重新加入跟踪", "只安排本期后续场次，默认关闭提醒")
-            : (id === "coffee"
-                ? line("direct:2:claim", "bell", "在卡包管理领取提醒", "领取资格在卡包独立提醒与静音")
-                : line("reminder:" + id, "bell", "设置提醒")) +
-                line("stop:" + id, "close", "停止跟踪", "结束未来安排，清理个人提醒，不删除已获得权益"),
-        ),
+        db.stopped.includes(id)
+          ? menuItem("track:" + id, "track", "重新加入跟踪")
+          : (id === "coffee"
+              ? menuItem("direct:2:claim", "bell", "在卡包管理提醒")
+              : menuItem("reminder:" + id, "bell", "设置提醒")) +
+              menuSep +
+              menuItem("stop:" + id, "close", "停止跟踪", "", "danger"),
       ];
     case "stop":
       return form(
@@ -948,19 +958,11 @@ function sheetData(d) {
     case "add":
       return [
         "新建",
-        `<div class="stack aiFeatureStack">${line(
-          "aiRecognize",
-          "spark",
-          "AI 识别",
-          "粘贴文字、链接或图片，自动解析入库",
-          tag("推荐", "blue"),
-        )}</div>` +
-          heading("手动新建") +
-          stack(
-            navAdd
-              .map((n, j) => line("draft:" + j, ["discover", "track", "wallet", "cards", "person"][j], n))
-              .join(""),
-          ),
+        menuItem("aiRecognize", "spark", "AI 识别", "<kbd>⌘I</kbd>", "featured") +
+          menuSep +
+          navAdd
+            .map((n, j) => menuItem("draft:" + j, ["discover", "track", "wallet", "cards", "person"][j], n))
+            .join(""),
       ];
     case "aiRecognize":
     case "import":
@@ -1109,11 +1111,13 @@ function showSheet(d) {
   }
   prior?.remove();
   const [title, body] = sheetData(d);
-  const pop = ["pending", "menubar", "more", "add", "offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
-  root.insertAdjacentHTML(
-    "beforeend",
-    `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${esc(title)}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`,
-  );
+  const isMenu = ["more", "add", "offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
+  const namedMenu = ["offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
+  const pop = isMenu || ["pending", "menubar"].includes(d.sheet);
+  const markup = isMenu
+    ? `<div class="overlay popover"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet menuSheet ${d.sheet}"><div class="scroll menuBody">${namedMenu ? `<div class="menuTitle">${esc(title)}</div>` : ""}${body}</div></section></div>`
+    : `<div class="overlay ${pop ? "popover" : ""}"><section role="dialog" tabindex="-1" aria-label="${esc(title)}" class="sheet ${d.sheet}"><div class="sheethead">${d.panels.length ? tool("left", "panelBack", "返回上一级", 16) : ""}<h2 class="grow">${esc(title)}</h2>${tool("close", "close", "关闭", 16)}</div><div class="scroll sheetbody">${body}</div></section></div>`;
+  root.insertAdjacentHTML("beforeend", markup);
   $(".overlay", root).dataset.target = d.target;
   focusPanel(d, retained);
   if (d.sheet === "use") previewDebit(d);

@@ -68,8 +68,11 @@ body.opaque .trackrow.stopped {
   opacity: 1;
 }
 .callout.stoppedNote {
-  border: 1px solid var(--line);
+  border: 0;
   color: var(--dim);
+}
+body.opaque .callout.stoppedNote {
+  border: 1px solid var(--line);
 }
 .large .device .calMonthLabel {
   font-size: 19px;

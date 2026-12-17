@@ -700,107 +700,103 @@ public struct TrackingReminderSheet: View {
             }
 
             // Official reminder rule selector
-            GroupBox("官方规则提醒（与个人定时独立叠加）") {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        levelButton("关", level: .off, current: currentLevel)
-                        levelButton("开（常规）", level: .normal, current: currentLevel)
-                        if isTimedDrop {
-                            levelButton("必抢（免打扰穿透）", level: .mustGrab, current: currentLevel)
-                        }
+            QuietCard {
+                Text("官方规则提醒（与个人定时独立叠加）")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    levelButton("关", level: .off, current: currentLevel)
+                    levelButton("开（常规）", level: .normal, current: currentLevel)
+                    if isTimedDrop {
+                        levelButton("必抢（免打扰穿透）", level: .mustGrab, current: currentLevel)
                     }
-                    Text(
-                        isTimedDrop
-                            ? "截止前 1 天 / 1 小时提醒，开抢前 10 分钟提醒；「必抢」在免打扰时段按时提醒。"
-                            : "截止前 1 天 / 1 小时提醒（纯日期按白天固定时间提醒）。关闭官方提醒不会清除个人定时。"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 }
-                .padding(6)
+                Text(
+                    isTimedDrop
+                        ? "截止前 1 天 / 1 小时提醒，开抢前 10 分钟提醒；「必抢」在免打扰时段按时提醒。"
+                        : "截止前 1 天 / 1 小时提醒（纯日期按白天固定时间提醒）。关闭官方提醒不会清除个人定时。"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             // Independent additive personal reminders
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("个人定时提醒（独立叠加）", systemImage: "alarm")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Button(showAddPersonalForm ? "收起" : "添加个人提醒") {
-                            showAddPersonalForm.toggle()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+            QuietCard {
+                HStack {
+                    Label("个人定时提醒（独立叠加）", systemImage: "alarm")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button(showAddPersonalForm ? "收起" : "添加个人提醒") {
+                        showAddPersonalForm.toggle()
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
 
-                    if showAddPersonalForm {
-                        VStack(alignment: .leading, spacing: 8) {
-                            DatePicker("提醒时间", selection: $personalFireDate, displayedComponents: [.date, .hourAndMinute])
-                            TextField("备注标签", text: $personalLabel)
-                                .textFieldStyle(.roundedBorder)
-                            HStack {
-                                Spacer()
-                                Button("保存个人提醒") {
-                                    do {
-                                        _ = try store.savePersonalReminder(
-                                            offerId: offerId,
-                                            fireAt: personalFireDate,
-                                            label: personalLabel
-                                        )
-                                        showAddPersonalForm = false
-                                        errorMessage = nil
-                                    } catch {
-                                        errorMessage = error.localizedDescription
-                                    }
+                if showAddPersonalForm {
+                    VStack(alignment: .leading, spacing: 8) {
+                        DatePicker("提醒时间", selection: $personalFireDate, displayedComponents: [.date, .hourAndMinute])
+                        TextField("备注标签", text: $personalLabel)
+                            .textFieldStyle(.roundedBorder)
+                        HStack {
+                            Spacer()
+                            Button("保存个人提醒") {
+                                do {
+                                    _ = try store.savePersonalReminder(
+                                        offerId: offerId,
+                                        fireAt: personalFireDate,
+                                        label: personalLabel
+                                    )
+                                    showAddPersonalForm = false
+                                    errorMessage = nil
+                                } catch {
+                                    errorMessage = error.localizedDescription
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
                             }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
-                        .padding(8)
-                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                     }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
 
-                    let reminders = detail?.personalReminders ?? []
-                    if reminders.isEmpty {
-                        Text("尚未设置个人定时提醒。添加后会自动投影到跟踪日历。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(reminders, id: \.id) { pr in
-                            HStack(spacing: 8) {
-                                Toggle("", isOn: Binding(
-                                    get: { pr.enabled },
-                                    set: { next in
-                                        try? store.togglePersonalReminder(offerId: offerId, id: pr.id, enabled: next)
-                                    }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
+                let reminders = detail?.personalReminders ?? []
+                if reminders.isEmpty {
+                    Text("尚未设置个人定时提醒。添加后会自动投影到跟踪日历。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(reminders, id: \.id) { pr in
+                        HStack(spacing: 8) {
+                            Toggle("", isOn: Binding(
+                                get: { pr.enabled },
+                                set: { next in
+                                    try? store.togglePersonalReminder(offerId: offerId, id: pr.id, enabled: next)
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(pr.label ?? "个人提醒")
-                                        .font(.footnote.weight(.medium))
-                                    Text(String(pr.fireAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    try? store.deletePersonalReminder(offerId: offerId, id: pr.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.caption)
-                                }
-                                .buttonStyle(.borderless)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pr.label ?? "个人提醒")
+                                    .font(.footnote.weight(.medium))
+                                Text(String(pr.fireAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
                             }
+                            Spacer()
+                            Button(role: .destructive) {
+                                try? store.deletePersonalReminder(offerId: offerId, id: pr.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
                         }
                     }
                 }
-                .padding(4)
             }
 
             if let errorMessage {

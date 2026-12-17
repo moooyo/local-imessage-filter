@@ -344,11 +344,13 @@ public struct PendingPanelView: View {
     }
 
     private func pendingItemsSection(title: String, items: [PreviewPendingItem]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
 
-            ForEach(items) { item in
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 Button {
                     switch item.kind {
                     case .trackedDeadline(let offerId):
@@ -359,39 +361,47 @@ public struct PendingPanelView: View {
                         break
                     }
                 } label: {
-                    QuietCard {
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text(item.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 8)
-                            Text(item.dueDisplay)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.orange)
-                                .monospacedDigit()
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text(item.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                        Spacer(minLength: 8)
+                        Text(item.dueDisplay)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .monospacedDigit()
                     }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                if index < items.count - 1 {
+                    Divider()
+                }
             }
         }
     }
 
     private func activeProgressSection(_ items: [PendingActionItem]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("进行中进度 · 不计角标")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 SemanticTag("\(items.count) 项", tone: .neutral)
             }
+            .padding(.bottom, 2)
 
-            ForEach(items, id: \.identity.stableID) { item in
+            ForEach(Array(items.enumerated()), id: \.element.identity.stableID) { index, item in
                 Button {
                     if let matchedRow = store.trackedCampaigns(filter: .all).first(where: {
                         $0.currentParticipation.id == item.targetRecordID
@@ -403,25 +413,31 @@ public struct PendingPanelView: View {
                         }
                     }
                 } label: {
-                    QuietCard {
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text(item.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            Spacer(minLength: 8)
-                            Text("查看")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text(item.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
                         }
+                        Spacer(minLength: 8)
+                        Text("查看")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
                     }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                if index < items.count - 1 {
+                    Divider()
+                }
             }
         }
     }

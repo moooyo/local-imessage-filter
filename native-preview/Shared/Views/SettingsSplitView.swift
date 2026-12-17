@@ -312,8 +312,13 @@ public struct SettingsSplitView: View {
                 )
                 .frame(minHeight: 160)
             } else {
-                ForEach(items, id: \.source.id) { summary in
-                    consumedMessageCard(summary)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.source.id) { index, summary in
+                        consumedMessageCard(summary)
+                        if index < items.count - 1 && !summary.source.errorFlag {
+                            Divider()
+                        }
+                    }
                 }
             }
         }
@@ -371,7 +376,7 @@ public struct SettingsSplitView: View {
         let outcome = sourceOutcomeDisplay(summary.outcome)
         let isEditing = editingErrorSourceId == src.id
 
-        return QuietCard {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Text(src.senderId ?? src.streamKey)
                     .font(.subheadline.weight(.semibold))
@@ -411,7 +416,7 @@ public struct SettingsSplitView: View {
                     .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .font(.caption.weight(.medium))
 
@@ -446,7 +451,6 @@ public struct SettingsSplitView: View {
             }
 
             if isEditing {
-                Divider()
                 VStack(alignment: .leading, spacing: 8) {
                     Picker("错误类型", selection: $draftErrorCategory) {
                         ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
@@ -486,8 +490,18 @@ public struct SettingsSplitView: View {
                             .font(.caption)
                     }
                 }
+                .padding(10)
+                .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
+        .padding(.vertical, 12)
+        .padding(.horizontal, src.errorFlag ? 10 : 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            src.errorFlag ? Color.red.opacity(0.05) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .padding(.vertical, src.errorFlag ? 3 : 0)
     }
 
     // MARK: - Tab 3: Data Sources & Local Models
