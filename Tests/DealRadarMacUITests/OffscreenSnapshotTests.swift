@@ -87,12 +87,21 @@ final class OffscreenSnapshotTests: XCTestCase {
             statusMessage: "已识别并入库 1 条新活动"
         )
 
+        let queuedOutcome = ManualAIRecognitionOutcome(
+            sourceId: "snapshot-queued-import", discoveredOfferIds: [], mergedOfferIds: [],
+            factsApplied: 0, pendingFactsQueued: 0, storedImageHash: nil, queuedOffline: true,
+            statusMessage: "本机 oMLX 未就绪，已将材料保存在待识别队列中，服务就绪后将自动识别。"
+        )
+
         return [
             Snapshot("ai-recognize-input", width: 560, height: 540) {
                 AIRecognizeSheetView(store: store, onOpenSettingsTab: { _ in })
             },
             Snapshot("ai-recognize-imported", width: 560, height: 540) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, outcome: outcome, onOpenSettingsTab: { _ in })
+            },
+            Snapshot("ai-recognize-queued", width: 560, height: 540) {
+                AIRecognizeSheetView(store: store, draft: importedDraft, outcome: queuedOutcome, onOpenSettingsTab: { _ in })
             },
             Snapshot("discovery-row", width: 400, height: 100) {
                 DiscoveryOfferRowView(summary: discovery, isSelected: true, showDateInMeta: true)
