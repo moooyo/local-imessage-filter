@@ -193,7 +193,7 @@ function managePane() {
         db.complete ? "已完成 · 点按改为未完成" : "未完成 · 缺少卡片仅表示未知",
       ) +
         line("add", "plus", "新增卡片、账户或权益") +
-        line("import", "upload", "从银行截图导入", "核对后再录入") +
+        line("aiRecognize", "spark", "AI 识别银行截图", "核对后再录入") +
         line("exportData", "download", "导出数据（JSON / Markdown）", "导出为 JSON 或 Markdown"),
     )
   );
@@ -647,7 +647,7 @@ function sheetData(d) {
         `<div class="between menubarStatus"><small>关闭主窗口后仍在后台运行</small>${button("pause", db.paused ? "继续" : "暂停", "text")}</div>` +
           menuSep +
           menuItem("pending", "todo", "待办汇总", badgeCount() ? `<span class="menuPill">${badgeCount()}</span>` : "") +
-          menuItem("import", "upload", "快速导入", "<kbd>⌘I</kbd>") +
+          menuItem("aiRecognize", "spark", "AI 识别", "<kbd>⌘I</kbd>") +
           menuItem("consumed", "flag", "已消费信息") +
           menuItem("health", "check", "运行状态") +
           menuSep +

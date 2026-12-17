@@ -70,13 +70,6 @@ struct MacRootView: View {
                     }
                 }
 
-                Button {
-                    ui.showAIRecognize = true
-                } label: {
-                    Label("导入", systemImage: "square.and.arrow.down")
-                }
-                .help("AI 识别导入 (⌘I)")
-
                 inlineSearchToolbarControl
 
                 Button {
