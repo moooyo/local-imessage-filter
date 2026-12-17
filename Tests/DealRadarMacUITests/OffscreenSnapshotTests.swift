@@ -80,7 +80,20 @@ final class OffscreenSnapshotTests: XCTestCase {
             latestChangeText: nil, expiryDisplay: "12/31 到期"
         )
 
+        let importedDraft = AIRecognitionDraft(text: "【招商银行】12 月周末单笔满 100 元立减 20 元，每月限 2 次。")
+        let outcome = ManualAIRecognitionOutcome(
+            sourceId: "snapshot-manual-import", discoveredOfferIds: [offer.id], mergedOfferIds: [],
+            factsApplied: 0, pendingFactsQueued: 0, storedImageHash: nil, queuedOffline: false,
+            statusMessage: "已识别并入库 1 条新活动"
+        )
+
         return [
+            Snapshot("ai-recognize-input", width: 560, height: 540) {
+                AIRecognizeSheetView(store: store, onOpenSettingsTab: { _ in })
+            },
+            Snapshot("ai-recognize-imported", width: 560, height: 540) {
+                AIRecognizeSheetView(store: store, draft: importedDraft, outcome: outcome, onOpenSettingsTab: { _ in })
+            },
             Snapshot("discovery-row", width: 400, height: 100) {
                 DiscoveryOfferRowView(summary: discovery, isSelected: true, showDateInMeta: true)
                     .padding(8)

@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 import AppKit
 #endif
 
-/// `AI 识别` intake sheet supporting pasted text, clipboard image paste, drag-and-drop image,
-/// file image selection, real `MacEngineRuntime` recognition + synthetic preview pipeline, and review before commit.
+/// `AI 识别` intake sheet for pasted text and pasted, dropped, or selected images.
+/// Production submits directly to the recognition pipeline; the synthetic preview has its own draft flow.
 public struct AIRecognizeSheetView: View {
     let store: WorkspaceStore
     let onOpenSettingsTab: (SettingsTab) -> Void
@@ -27,8 +27,19 @@ public struct AIRecognizeSheetView: View {
         store: WorkspaceStore,
         onOpenSettingsTab: @escaping (SettingsTab) -> Void
     ) {
+        self.init(store: store, draft: AIRecognitionDraft(), outcome: nil, onOpenSettingsTab: onOpenSettingsTab)
+    }
+
+    init(
+        store: WorkspaceStore,
+        draft: AIRecognitionDraft,
+        outcome: ManualAIRecognitionOutcome?,
+        onOpenSettingsTab: @escaping (SettingsTab) -> Void
+    ) {
         self.store = store
         self.onOpenSettingsTab = onOpenSettingsTab
+        _draft = State(initialValue: draft)
+        _realOutcome = State(initialValue: outcome)
     }
 
     public var body: some View {
