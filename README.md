@@ -33,7 +33,7 @@ swift build
 swift test
 ```
 
-Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with `swift test --filter OffscreenSnapshotTests`. They cover the Discovery, Tracking, and Wallet rows, the activity detail, an empty state, the Pending overview and shared-pool receipt review, and all six Settings tabs in both appearances. Tests use synthetic data and a windowless AppKit host; no screen recording or production library access is needed. The macOS 27.3 references are compared pixel-for-pixel; other macOS versions still run a rendering smoke test because system fonts and SwiftUI rendering can change between releases. A mismatch prints the actual PNG path in the temporary directory.
+Run only the [offscreen Mac snapshots](Tests/DealRadarMacUITests/Snapshots) with `swift test --filter OffscreenSnapshotTests`. They cover the Discovery, Tracking, and Wallet rows, the activity detail, an empty state, the Pending overview and shared-pool receipt review, all six Settings tabs, and the AI Recognize input and post-import result in both appearances. Tests use synthetic data and a windowless AppKit host; no screen recording or production library access is needed. The macOS 27.3 references are compared pixel-for-pixel; other macOS versions still run a rendering smoke test because system fonts and SwiftUI rendering can change between releases. A mismatch prints the actual PNG path in the temporary directory.
 
 For an intentional UI change, regenerate on macOS 27.3 with `DEALRADAR_RECORD_SNAPSHOTS=1 swift test --filter OffscreenSnapshotTests`, review the PNG changes, then rerun without the flag. Native window placement, hover, keyboard routing, and popover interactions are outside the snapshot tests.
 
