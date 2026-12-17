@@ -662,7 +662,7 @@ function perform(d, command) {
       return;
     case "draft": {
       sheet(d, "draft", v);
-      if (d.org && +v > 2) $("#issuer", root).value = d.org;
+      if (d.org && d.org !== "otherpay" && +v > 2) $("#issuer", root).value = d.org;
       return;
     }
     case "memberPeek":

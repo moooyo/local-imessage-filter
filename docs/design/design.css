@@ -1438,14 +1438,26 @@ aside.sidebar .issuer {
 .bottomlink {
   margin-top: 17px;
 }
+.listing:has(> .blank) {
+  display: flex;
+  flex-direction: column;
+}
 .blank {
   margin: auto;
   display: grid;
   place-items: center;
   text-align: center;
   gap: 10px;
-  padding: 80px 26px;
+  padding: 40px 26px 56px;
   color: var(--dim);
+}
+.detailEmpty {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  place-items: center;
+  color: var(--dim);
+  font-size: 14px;
 }
 .blank h3 {
   font-size: 19px;

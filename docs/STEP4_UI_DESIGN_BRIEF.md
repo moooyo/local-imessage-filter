@@ -32,7 +32,7 @@ Use Liquid Glass for navigation, toolbars, compact floating actions, popovers an
 | Surface | Mac behavior |
 |---|---|
 | Start | First use Discovery. Restore workspace, selection, scroll position and column widths on relaunch. |
-| Navigation | Adaptive sidebar, list and detail. Three primary spaces (**Discovery / Tracking / Wallet**). Collapsible owned banks, supported payment platforms and tracked airlines. Health at the bottom (linking directly to Operations Center and Consumed Message Log). |
+| Navigation | Adaptive sidebar, list and detail. Three primary spaces (**Discovery / Tracking / Wallet**). Collapsible owned banks, primary payment platforms (**WeChat Pay / Alipay / UnionPay QuickPass** plus an aggregated **Other Payment Platforms (`其他支付平台`)** group for Apple Pay, AlipayHK, JD Pay, Douyin Pay, Meituan Pay and e-CNY), and tracked airlines. Health at the bottom (linking directly to Operations Center and Consumed Message Log). When the list is empty, center a single empty state in the list pane and leave the detail canvas quiet without a competing duplicate icon. |
 | Pending | Toolbar popover plus menu bar access, including ambiguous personal receipt confirmations. |
 | Search | Inline toolbar `.searchable(tokens:)` field starting in the current scope; the right-side `全局` pill and `⌘K` toggle Global search **in place** inside the workspace list (no separate modal search page; `Esc` exits back). |
 | Input | Unified `+` New menu featuring **AI Recognize (`AI 识别`)** at the top (paste text, links or images/screenshots directly into the local AI pipeline; shortcut `⌘I`), followed by manual entries (offer, tracking, benefit, card, account/membership). Paste or drop only by explicit action. |

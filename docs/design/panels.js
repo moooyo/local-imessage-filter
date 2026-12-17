@@ -89,7 +89,7 @@ function searchResults(d, q, global = true) {
       stack(items.map((x) => result(2, x.id, x.name, x.value, x.bank)).join(""));
   const cards = Object.keys(db.cards).filter(
     (k) =>
-      (global || !d.org || db.cards[k][0] === d.org) &&
+      (global || matchesOrgKey(db.cards[k][0], d.org)) &&
       matches([cardName(k), issuers[db.cards[k][0]], aliases[db.cards[k][0]], db.cards[k][0]].join(" "), q),
   );
   if ((global || d.space === 2) && cards.length)
@@ -961,7 +961,7 @@ function sheetData(d) {
               input("desc", "说明（选填）", "", "条件、期限或笔记")
             : +id > 2
               ? `<label class="input">机构<select id="issuer">${Object.entries(issuers)
-                  .filter(([k]) => k !== "other" && k !== "manual")
+                  .filter(([k]) => k !== "other" && k !== "manual" && k !== "otherpay")
                   .map(([k, v]) => `<option value="${k}">${v}</option>`)
                   .join("")}</select></label>` +
                 input("tail", +id === 4 ? "会员号 / 账号尾号（选填，支持字母数字）" : "尾号（选填，4 位数字）")

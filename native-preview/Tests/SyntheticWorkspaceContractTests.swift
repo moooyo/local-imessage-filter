@@ -944,18 +944,21 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         XCTAssertNil(IssuerLogoResources.imageURL(for: "个人记录"))
     }
 
-    func testSidebarExposesAll9PaymentsAnd2AirlinesAndGlobalSearchCrossesAllSpaces() {
+    func testSidebarGroupsPrimaryPaymentsPlusOtherPaymentsAndGlobalSearchCrossesAllSpaces() {
         let store = SyntheticWorkspaceStore()
         let groups = store.institutionGroups()
-        let payments = groups.first(where: { $0.id == "payments" })?.items.map(\.key) ?? []
+        let payments = groups.first(where: { $0.id == "payments" })?.items ?? []
         let airlines = groups.first(where: { $0.id == "airlines" })?.items.map(\.key) ?? []
 
-        XCTAssertEqual(payments.count, 9)
-        XCTAssertEqual(
-            Set(payments),
-            Set(["wechatpay", "alipay", "cloudquickpass", "applepay", "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny"])
-        )
+        XCTAssertEqual(payments.map(\.key), ["wechatpay", "alipay", "cloudquickpass", "otherpay"])
+        XCTAssertEqual(payments.last?.name, "其他支付平台")
         XCTAssertEqual(Set(airlines), Set(["cathaypacific", "airchina"]))
+        XCTAssertTrue(store.matchesInstitution("Apple Pay", filterKey: "otherpay"))
+        XCTAssertTrue(store.matchesInstitution("数字人民币", filterKey: "otherpay"))
+        XCTAssertFalse(store.matchesInstitution("支付宝", filterKey: "otherpay"))
+        store.openInstitution("otherpay")
+        XCTAssertEqual(store.selectedInstitutionName, "其他支付平台")
+        store.openSpace(.discovery)
 
         // In-place Global Search across Offers, Tracking, Wallet Entitlements, and Holdings.
         store.isGlobalSearch = true

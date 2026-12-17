@@ -19,7 +19,7 @@ function bundle() {
         const names = {};
         const issuers = js.slice(js.indexOf("const issuers ="), js.indexOf("const groups ="));
         for (const [, k] of issuers.matchAll(/^\s*(\w+):/gm)) {
-          if (k !== "alipayhk") names[k] = png(`assets/logos/${k}.png`);
+          if (k !== "alipayhk" && k !== "otherpay") names[k] = png(`assets/logos/${k}.png`);
         }
         js = js
           .replace(

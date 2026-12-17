@@ -145,9 +145,11 @@ public struct IssuerMarkView: View {
     }
 
     private var fallbackBadge: some View {
-        let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)
+        let domain: IssuerDomain? = issuer == SyntheticWorkspaceFixtures.otherPaymentPlatformKey
+            ? .payment
+            : IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain
         let symbol: String = {
-            switch known?.domain {
+            switch domain {
             case .bank: return "building.columns"
             case .airline: return "airplane"
             case .payment: return "qrcode"
@@ -156,7 +158,7 @@ public struct IssuerMarkView: View {
             }
         }()
         let tint: Color = {
-            switch known?.domain {
+            switch domain {
             case .bank: return .blue
             case .airline: return .indigo
             case .payment: return .teal
