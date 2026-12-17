@@ -737,7 +737,7 @@ function sheetData(d) {
       }
       return [
         x.entry || "扫码打开",
-        `<div class="qrPopBody"><div class="qrPopWhite"><img class="qrHoverImg" alt="${esc(x.entry)}二维码" src="${qr}"></div><div class="entryLinkBox"><code>${esc(info.value)}</code></div><div class="qrPopActions">${button("copyEntry:" + id, "复制链接", "primary")}${button("openBrowser:" + id, "浏览器打开", "secondary")}</div></div>`,
+        `<div class="qrPopOnly"><img class="qrHoverImg" alt="${esc(x.entry)}二维码" src="${qr}"></div>`,
       ];
     }
     case "open": {
