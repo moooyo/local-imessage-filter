@@ -21,12 +21,16 @@ public struct TrackedCampaignRowView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                IssuerMarkView(issuer: row.offer.issuer, size: 22)
+                IssuerMarkView(issuer: row.offer.issuer, size: 20)
                 Text(row.offer.title)
-                    .font(.headline)
-                    .lineLimit(2)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(row.offer.issuer)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
                 SemanticTag(
                     reminderLevelDisplay(row.currentParticipation.reminderLevel),
@@ -34,21 +38,14 @@ public struct TrackedCampaignRowView: View {
                 )
             }
 
-            Text(row.offer.benefit)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-                .monospacedDigit()
-
-            HStack(spacing: 8) {
-                Text(row.periodLabel)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Text("·")
-                    .foregroundStyle(.secondary)
-                Text(row.statusText)
-                    .font(.caption.weight(.medium))
+            HStack(spacing: 6) {
+                Text("\(row.periodLabel) · \(row.statusText)")
+                    .font(.caption)
                     .foregroundStyle(statusColor)
                     .monospacedDigit()
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
 
                 let activePersonalCount = row.currentParticipation.personalReminders.filter(\.isActive).count
                 if activePersonalCount > 0 {
@@ -57,20 +54,21 @@ public struct TrackedCampaignRowView: View {
             }
 
             if let prior = row.priorPeriodNote {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.caption2)
                         .foregroundStyle(.orange)
                     Text("\(prior.label) · \(prior.statusText)")
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
                 .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
         .contextMenu {
             if let store {
                 if let occ = row.openOccurrence, occ.canConfirmNow {

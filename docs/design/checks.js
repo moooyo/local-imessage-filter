@@ -61,9 +61,12 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
   m("back");
   // Entry A+2B: split button for web URL (click copies + browser toast; QR button opens anchored popover; zero hover misfires) + 4 entry types
   {
+    const split = find(".actiondock .splitEntry");
+    const sibling = find('.actiondock button[data-action^="confirm:"]');
     const mainBtn = find('.actiondock [data-action="copyEntry:market"]');
     const qrBtn = find('.actiondock [data-action="entryQr:market"]');
     assert(mainBtn && mainBtn.textContent.includes("打开报名页") && qrBtn, "web URL entry renders split [打开报名页 | QR] button");
+    assert(split && getComputedStyle(split).paddingTop === "0px" && Math.abs(split.offsetHeight - sibling.offsetHeight) <= 1, "split entry button has zero outer padding and matches sibling action height");
     mainBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
     assert(!find(".qrPopSheet") && !find(".qrHover"), "hovering main button never triggers accidental QR popup");
     m("copyEntry:market");
@@ -162,7 +165,9 @@ assert(Object.values(db.cards).some((c) => c[2] === "CX88A"), "alphanumeric acco
 reset();
 m("select:coffee");
 assert(!target("reminder:coffee") && target("direct:2:claim"), "coffee routes reminder directly to Wallet in Discovery");
-m("space:1", "select:coffee", "trackMenu:coffee");
+m("space:1", "select:coffee");
+assert(find('.trackrow[data-track="coffee"]').offsetHeight < 92, "compact Tracking rows match Discovery density");
+m("trackMenu:coffee");
 assert(!target("reminder:coffee") && target("direct:2:claim"), "coffee trackMenu routes reminder to Wallet");
 assert(find(".sheet.menuSheet") && !find(".sheethead") && !find(".sheet .stack"), "trackMenu renders as single-layer menuSheet");
 key("Escape");
