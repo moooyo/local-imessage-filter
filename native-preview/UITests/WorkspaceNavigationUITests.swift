@@ -56,9 +56,13 @@ final class WorkspaceNavigationUITests: XCTestCase {
 
     private func assertWorkspaceTitle(_ title: String, in window: XCUIElement,
                                       file: StaticString = #filePath, line: UInt = #line) {
-        let titleText = window.staticTexts
-            .matching(NSPredicate(format: "identifier == %@ AND label == %@", "workspace.toolbar.title", title))
-            .firstMatch
-        XCTAssertTrue(titleText.waitForExistence(timeout: 5), "Expected workspace title: \(title)", file: file, line: line)
+        let titleText = window.staticTexts["workspace.toolbar.title"]
+        // macOS exposes the SwiftUI toolbar text as an accessibility value, not a label.
+        let match = window.staticTexts.matching(NSPredicate(
+            format: "identifier == %@ AND value == %@", "workspace.toolbar.title", title
+        )).firstMatch
+        let found = match.waitForExistence(timeout: 5)
+        XCTAssertTrue(found, "Expected workspace title: \(title); actual value: \(String(describing: titleText.value))",
+                      file: file, line: line)
     }
 }
