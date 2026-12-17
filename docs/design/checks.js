@@ -65,13 +65,19 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
     assert(openBtn && openBtn.textContent.includes("打开报名页"), "market detail exposes 打开报名页");
     openBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
     const pop = find(".qrHover");
-    assert(pop && find(".qrHoverImg") && pop.textContent.includes("手机扫码打开"), "hovering 打开报名页 renders QR popover");
+    assert(pop && find(".qrHoverImg") && pop.textContent.trim() === "", "hovering 打开报名页 renders clean QR-only popover");
     const pr = pop.getBoundingClientRect();
     const rr = rootFor().getBoundingClientRect();
     assert(pr.left >= rr.left && pr.right <= rr.right && pr.top >= rr.top && pr.bottom <= rr.bottom, "QR hover popover stays within Mac window bounds");
     openBtn.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
     hideQrHover();
     assert(!find(".qrHover"), "QR hover popover dismisses cleanly");
+    // Clicking "打开报名页" shows full URL and working Copy Link button
+    m("open:market");
+    assert(text(".entryLinkBox").includes("https://") && target("copyEntry:market"), "open sheet shows full link and copy button");
+    m("copyEntry:market");
+    assert(text(".toast").includes("已复制链接"), "copyEntry copies link with toast confirmation");
+    m("close");
   }
   // Health sheet does not inherit sidebar footer styles
   m("health");

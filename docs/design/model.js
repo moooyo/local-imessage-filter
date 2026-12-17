@@ -688,6 +688,24 @@ let db = initial(),
   contrast = false,
   larger = false,
   seq = 0;
+const entryUrls = {
+  market: "https://creditcard.bankcomm.example/events/super-friday/2026-12/enroll",
+  coffee: "https://credit.ccb.example/benefits/coffee-25/claim?period=2026-12",
+  trip: "https://market.cmbchina.example/activity/winter-spend-challenge-2026",
+  fly: "https://www.cathaypacific.example/cx/zh_CN/offers/asia-miles-winter-2026.html",
+  winterFlight: "https://ffp.airchina.example/campaigns/2026-winter-bonus-register",
+  lounge: "https://market.cmbchina.example/privileges/classic-platinum-lounge",
+  cinema: "https://campaign.icbc.example/weekend-cinema-2026",
+  supermarket: "https://pay.weixin.example/activity/weekend-mart-coupon",
+  dinner: "https://promo.unionpay.example/dining/december-friday",
+  transit: "https://render.alipay.example/p/s/transit-pass-2026",
+  fuel: "https://credit.ccb.example/events/fuel-200-30",
+};
+const entryUrl = (id) => {
+  const x = offers[id];
+  if (!x) return "";
+  return x.url || entryUrls[id] || `https://offers.example/${x.bank || "activity"}/${encodeURIComponent(id)}`;
+};
 const orgName = (x) => issuers[x.bank] + (x.other ? " × " + issuers[x.other] : "");
 const fitOf = (id) => db.fit[id] ?? offers[id].fit;
 const cardName = (id) =>

@@ -264,25 +264,16 @@ public struct EntryQRHoverButton: View {
             }
         }
         .popover(isPresented: $showQRPopover, arrowEdge: .top) {
-            VStack(spacing: 8) {
+            Group {
                 if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 148) {
                     Image(decorative: cgImage, scale: 1.0)
                         .interpolation(.none)
                         .resizable()
                         .frame(width: 140, height: 140)
-                        .padding(10)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                Text("手机扫码打开")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text(titleOverride ?? entry.label)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
-            .padding(12)
-            .frame(width: 184)
+            .padding(14)
+            .background(Color.white)
             .onHover { hovering in
                 hoverLeaveTask?.cancel()
                 if !hovering {
@@ -304,6 +295,79 @@ public struct EntryQRHoverButton: View {
         hoverLeaveTask?.cancel()
         showQRPopover = false
         onTap()
+    }
+}
+
+/// Sheet shown when clicking an official entry button: scannable QR, full selectable link, and one-click Copy Link.
+public struct EntryLinkSheet: View {
+    let entry: OfferEntry
+    let campaignTitle: String?
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    public init(entry: OfferEntry, campaignTitle: String? = nil) {
+        self.entry = entry
+        self.campaignTitle = campaignTitle
+    }
+
+    public var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Text(entry.label)
+                    .font(.headline)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let campaignTitle, !campaignTitle.isEmpty {
+                Text(campaignTitle)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if let cgImage = QRCodeRenderer.generateCGImage(from: entry.value, dimension: 180) {
+                Image(decorative: cgImage, scale: 1.0)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 168, height: 168)
+                    .padding(14)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            Text(entry.value)
+                .font(.system(.footnote, design: .monospaced))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 10) {
+                Button("关闭") {
+                    dismiss()
+                }
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button {
+                    copyTextToPasteboard(entry.value)
+                    copied = true
+                } label: {
+                    Label(copied ? "已复制链接" : "复制链接", systemImage: copied ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(width: 380)
     }
 }
 

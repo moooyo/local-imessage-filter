@@ -396,6 +396,7 @@ public struct TrackingDetailView: View {
     @State private var errorMessage: String?
     @State private var showProgressSheet = false
     @State private var showReminderSheet = false
+    @State private var entryPreviewSheet: OfferEntry?
 
     public init(
         store: SyntheticWorkspaceStore,
@@ -468,7 +469,7 @@ public struct TrackingDetailView: View {
                                     if occurrence.canConfirmNow {
                                         if let primaryEntry = row.offer.entries.first {
                                             EntryQRHoverButton(entry: primaryEntry, prominent: false, compact: true) {
-                                                copyTextToPasteboard(primaryEntry.value)
+                                                entryPreviewSheet = primaryEntry
                                             }
                                         }
 
@@ -579,6 +580,14 @@ public struct TrackingDetailView: View {
                 }
                 .sheet(isPresented: $showReminderSheet) {
                     TrackingReminderSheet(store: store, offerId: row.offer.id)
+                }
+                .sheet(isPresented: Binding(
+                    get: { entryPreviewSheet != nil },
+                    set: { if !$0 { entryPreviewSheet = nil } }
+                )) {
+                    if let entry = entryPreviewSheet {
+                        EntryLinkSheet(entry: entry, campaignTitle: row.offer.title)
+                    }
                 }
             } else {
                 ContentUnavailableView(
