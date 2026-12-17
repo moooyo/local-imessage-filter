@@ -71,14 +71,26 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
     assert(!find(".qrPopSheet") && !find(".qrHover"), "hovering main button never triggers accidental QR popup");
     m("copyEntry:market");
     assert(text(".toast").includes("已复制链接") && target("openBrowser:market"), "2B click copies full URL with Browser action in toast");
-    m("entryQr:market");
+    qrBtn.click();
     const qrPop = find(".sheet.qrPopSheet");
     assert(qrPop && find(".qrHoverImg") && text(".qrPopSheet .entryLinkBox").includes("https://"), "clicking QR half opens anchored popover with QR + full URL");
     const pr = qrPop.getBoundingClientRect();
     const rr = rootFor().getBoundingClientRect();
+    const masterRect = find(".master").getBoundingClientRect();
+    const qrBtnRect = qrBtn.getBoundingClientRect();
+    assert(qrPop.offsetWidth <= 270, "qrPopSheet stays compact (~264px), not bloated to 384px");
+    assert(pr.left >= masterRect.right - 2 && pr.bottom <= qrBtnRect.top + 2, "entryQr popover anchors directly above actiondock button inside detail pane");
     assert(pr.left >= rr.left && pr.right <= rr.right && pr.top >= rr.top && pr.bottom <= rr.bottom, "anchored QR popover stays within Mac window bounds");
+    assert(parseFloat(getComputedStyle(find(".identity .orgname")).paddingLeft) >= 4, "orgname hover target has balanced horizontal padding");
     key("Escape");
     assert(!find(".sheet.qrPopSheet"), "Esc dismisses anchored QR popover");
+
+    // Pending popover docks cleanly below its toolbar trigger without overlapping it
+    const pendBtn = target("pending");
+    m("pending");
+    const pendPop = find(".sheet.pending");
+    assert(pendPop && pendPop.getBoundingClientRect().top >= pendBtn.getBoundingClientRect().bottom, "pending popover docks cleanly below toolbar trigger");
+    m("close");
 
     // Mini Program jump code (#小程序://): no fake QR button, direct 1-click copy
     m("select:dining");
@@ -171,7 +183,13 @@ m("trackMenu:coffee");
 assert(!target("reminder:coffee") && target("direct:2:claim"), "coffee trackMenu routes reminder to Wallet");
 assert(find(".sheet.menuSheet") && !find(".sheethead") && !find(".sheet .stack"), "trackMenu renders as single-layer menuSheet");
 key("Escape");
-m("space:2", "select:claim:dragon", "claim", "claimYes", "grant", "grantYes");
+m("space:2");
+{
+  const chipTops = $$(".chips button", $("#mac")).map((b) => Math.round(b.getBoundingClientRect().top));
+  assert(Math.max(...chipTops) - Math.min(...chipTops) <= 2, "Wallet filter chips stay on a single horizontal row without orphan wrap");
+  assert(find(".walletrow").offsetHeight < 90, "compact Wallet rows match Discovery/Tracking density");
+}
+m("select:claim:dragon", "claim", "claimYes", "grant", "grantYes");
 assert(db.claim === 2, "claim delivered");
 m("space:0", "select:coffee");
 assert(!text(".actiondock").includes("打开领取页") && text(".actiondock").includes("查看权益"), "delivered CTA");
