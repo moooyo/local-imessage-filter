@@ -104,6 +104,83 @@ final class OffscreenSnapshotTests: XCTestCase {
                                         systemImage: "calendar", actionTitle: "新建", action: {})
                     .background(DRColor.paper)
             },
+        ] + (try makePanelSnapshots())
+    }
+
+    private func makePanelSnapshots() throws -> [Snapshot] {
+        let container = try DatabaseContainer(inMemory: true)
+        let offers = OfferRepository(container: container)
+        let wallet = WalletRepository(container: container)
+        let sources = SourceRepository(container: container)
+        let day = CivilDate(year: 2026, month: 12, day: 18)
+        let offer = try offers.insertOffer(OfferRecord(
+            id: "snapshot-pending-offer", issuer: "招商银行", title: "周末餐饮消费奖励",
+            benefit: "单笔满 ¥100 减 ¥20", category: .taskCampaign, audience: .all,
+            deadline: "2026-12-24",
+            planningRules: OfferPlanningRules(enrollmentMode: .manual, enrollmentCycle: .monthly,
+                                              enrollmentDeadline: "2026-12-20"),
+            publishedAt: Self.timestamp, createdAt: Self.timestamp
+        ))
+        let participation = try wallet.enableTrackingAndReminders(
+            offerId: offer.id, periodKey: "2026-12", now: Self.timestamp
+        )
+        try wallet.recordManualProgress(
+            ProgressSnapshot(label: "已累计消费 ¥80", value: ScaledQuantity(minorUnits: 8_000, unit: .cny),
+                             cutoffDate: day, origin: .manualMac, createdAt: Self.timestamp),
+            basedOn: participation, now: Self.timestamp
+        )
+        _ = try wallet.grantEntitlements([
+            EntitlementRecord(id: "snapshot-expiring-voucher", family: .voucherInstance,
+                              issuer: "招商银行", title: "餐饮立减券", valueDisplay: "¥20",
+                              expiresAt: "2026-12-22", createdAt: Self.timestamp)
+        ] + ["机场贵宾厅", "高铁贵宾厅"].enumerated().map { index, title in
+            EntitlementRecord(id: "snapshot-lounge-\(index)", family: .allowancePool,
+                              issuer: "招商银行", title: title, valueDisplay: "6 点",
+                              logs: [EntitlementLogEntry(kind: .balanceCheckpoint, deltaMinorUnits: 600, unit: .points,
+                                                         effectiveAt: Self.timestamp, origin: .official, createdAt: Self.timestamp)],
+                              createdAt: Self.timestamp)
+        }, now: Self.timestamp)
+
+        let receiptText = "【招商银行】贵宾厅权益已核销 0.5 点，未注明权益池与卡尾号。"
+        let receipt = try sources.captureSource(SourceRecord(
+            id: "snapshot-sms-receipt", kind: .messages, streamKey: "snapshot:sms", senderId: "95555",
+            receivedAt: Self.timestamp, discoverStatus: .done, rawText: receiptText,
+            blocks: [SourceBlock(id: "B1", author: "招商银行", text: receiptText)],
+            createdAt: Self.timestamp, updatedAt: Self.timestamp
+        ), now: Self.timestamp)
+        let fact = FactReadItem(src: "B1", category: .usage, polarity: .confirmed, issuer: "招商银行",
+                                campaignName: "贵宾厅", summary: receiptText, amount: 0.5, unit: .points,
+                                cutoffDate: day.isoString)
+        _ = try sources.commitFacts([.init(fact: fact)], source: receipt, now: Self.timestamp)
+        _ = try sources.flagSourceError(id: receipt.id, category: .receiptOrProgressError,
+                                        note: "缺少权益池归属", now: Self.timestamp)
+        _ = try sources.captureSource(SourceRecord(
+            id: "snapshot-wechat", kind: .wxGroup, streamKey: "snapshot:wechat", senderId: "示例群聊",
+            receivedAt: Self.timestamp, discoverStatus: .done, factStatus: .done,
+            rawText: "今晚有餐饮活动，具体规则以官方页面为准。",
+            createdAt: Self.timestamp, updatedAt: Self.timestamp
+        ), now: Self.timestamp)
+
+        let store = WorkspaceStore(container: container, fixedReferenceDate: day)
+        let pending = store.pendingProjection()
+        XCTAssertEqual(pending.receipts.count, 1)
+        XCTAssertEqual(pending.expiryItems.count, 1)
+        XCTAssertFalse(pending.deadlineItems.isEmpty)
+        XCTAssertEqual(pending.progressItems.count, 1)
+        XCTAssertEqual(store.consumedChannelCounts().sms, 1)
+        XCTAssertEqual(store.consumedChannelCounts().wechat, 1)
+        XCTAssertEqual(store.flaggedErrorCounts().total, 1)
+
+        return [
+            Snapshot("pending-panel", width: 400, height: 520) {
+                PendingPanelView(store: store, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
+            },
+            Snapshot("settings-operations", width: 760, height: 630) {
+                SettingsSplitView(store: store, activeTab: .constant(.operations), onOpenOffer: { _ in }, onOpenReprocess: {})
+            },
+            Snapshot("settings-consumed", width: 760, height: 630) {
+                SettingsSplitView(store: store, activeTab: .constant(.consumed), onOpenOffer: { _ in })
+            },
         ]
     }
 
