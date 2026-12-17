@@ -962,15 +962,14 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         store.openSpace(.discovery)
 
         // In-place Global Search across Offers, Tracking, Wallet Entitlements, and Holdings.
-        store.isGlobalSearch = true
-        store.searchQuery = "龙腾"
+        store.globalSearchQuery = "龙腾"
         let loungeHits = store.globalSearchResults
         XCTAssertTrue(
             loungeHits.entitlements.contains(where: { $0.entitlement.id == SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool }),
             "Global search for 龙腾 must hit lounge entitlements via LocalSearchEngine.searchWorkspace."
         )
 
-        store.searchQuery = "招行"
+        store.globalSearchQuery = "招行"
         let cmbHits = store.globalSearchResults
         XCTAssertFalse(cmbHits.offers.isEmpty)
         XCTAssertFalse(cmbHits.tracking.isEmpty)

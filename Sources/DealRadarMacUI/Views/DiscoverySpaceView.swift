@@ -306,13 +306,9 @@ public struct DiscoveryFilterHeaderView: View {
                 }
             }
 
-            if store.hasActiveDiscoveryFilters || (!store.isGlobalSearch && !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            if store.hasActiveDiscoveryFilters {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        let q = store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !store.isGlobalSearch && !q.isEmpty {
-                            activeFilterToken("「\(q)」") { store.searchQuery = "" }
-                        }
                         if store.discoveryFitMode != .defaultRelevant {
                             activeFilterToken(store.discoveryFitMode.title) { store.discoveryFitMode = .defaultRelevant }
                         }
@@ -332,7 +328,6 @@ public struct DiscoveryFilterHeaderView: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 8)
-        .onChange(of: store.discoveryScope) { store.discoverySearchExpanded = false }
     }
 
     private func activeFilterToken(_ label: String, onRemove: @escaping () -> Void) -> some View {
@@ -443,7 +438,6 @@ public struct DiscoveryFilterSheetView: View {
                     EditorialSectionHeading("收藏范围")
                     Button {
                         store.discoveryScope = (store.discoveryScope == .favorites) ? .discovery : .favorites
-                        store.discoverySearchExpanded = false
                     } label: {
                         let on = store.discoveryScope == .favorites
                         HStack(spacing: 10) {

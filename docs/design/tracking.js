@@ -81,8 +81,7 @@ function phase(id) {
   return offers[id].manual && !joined ? [0] : [1];
 }
 
-function trackList(d) {
-  const query = d?.query || "";
+function trackList(d, query = "") {
   const org = d?.org || "";
   const filter = d?.filter || [];
   return allTrackedIds().filter((id) => {
@@ -97,7 +96,7 @@ function trackList(d) {
 }
 
 function calendarEvents(d) {
-  const scope = d || { month: 0, org: "", query: "", filter: [] };
+  const scope = d || { month: 0, org: "", filter: [] };
   const { year, month } = calendarMonth(scope.month || 0);
   const filter = scope.filter || [];
   const raw = [];
@@ -169,7 +168,6 @@ function calendarEvents(d) {
       const x = offers[e.id];
       if (!x || !live(e.id)) return false;
       if (!hasOrg(x, scope.org)) return false;
-      if (!matches(matchText(x), scope.query || "")) return false;
       if (filter.length && !filter.includes(e.eventPhase)) return false;
       return true;
     })

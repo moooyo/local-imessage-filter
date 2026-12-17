@@ -1,53 +1,76 @@
 import AppKit
 import SwiftUI
 
-/// Uses the macOS field editor, search bezel, and built-in clear button.
+/// The AppKit field supplies the bezel, field editor and Clear button. `nil` ends the search session.
 struct WorkspaceSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let prompt: String
+    @Binding var query: String?
     let focusRequest: Int
-    let isGlobalSearch: Bool
-    let onExitGlobalSearch: () -> Void
 
-    func makeNSView(context: Context) -> NSSearchField {
-        let field = NSSearchField()
+    func makeNSView(context: Context) -> SearchField {
+        let field = SearchField()
         field.controlSize = .large
+        field.placeholderString = "搜索活动、跟踪和卡包…"
+        field.toolTip = "全局搜索 (⌘K)"
+        field.setAccessibilityLabel("全局搜索")
+        field.setAccessibilityIdentifier("workspace.search.field")
         field.delegate = context.coordinator
         field.target = context.coordinator
         field.action = #selector(Coordinator.updateQuery(_:))
-        field.setAccessibilityIdentifier("workspace.search.field")
+        field.onActivate = { [weak coordinator = context.coordinator] in coordinator?.beginSearch() }
         return field
     }
 
-    func updateNSView(_ field: NSSearchField, context: Context) {
+    func updateNSView(_ field: SearchField, context: Context) {
         let coordinator = context.coordinator
-        coordinator.configuration = self
-        field.placeholderString = prompt
+        coordinator.query = $query
+        if query == nil, field.currentEditor() != nil {
+            field.window?.makeFirstResponder(nil)
+        }
+        let text = query ?? ""
         if field.stringValue != text { field.stringValue = text }
 
         if coordinator.lastFocusRequest != focusRequest {
             coordinator.lastFocusRequest = focusRequest
-            // Toolbar content can be reattached while the workspace title is changing.
-            DispatchQueue.main.async { [weak field] in
-                guard let field else { return }
+            DispatchQueue.main.async { [weak field, weak coordinator] in
+                guard let field, let coordinator, coordinator.query.wrappedValue != nil else { return }
                 field.window?.makeFirstResponder(field)
             }
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(configuration: self) }
+    func makeCoordinator() -> Coordinator { Coordinator(query: $query) }
+
+    @MainActor
+    final class SearchField: NSSearchField {
+        var onActivate: (() -> Void)?
+
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            onActivate?()
+            return true
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            onActivate?()
+            super.mouseDown(with: event)
+        }
+    }
 
     @MainActor
     final class Coordinator: NSObject, NSSearchFieldDelegate {
-        var configuration: WorkspaceSearchField
+        var query: Binding<String?>
         var lastFocusRequest = 0
 
-        init(configuration: WorkspaceSearchField) {
-            self.configuration = configuration
+        init(query: Binding<String?>) {
+            self.query = query
+        }
+
+        func beginSearch() {
+            if query.wrappedValue == nil { query.wrappedValue = "" }
         }
 
         @objc func updateQuery(_ field: NSSearchField) {
-            configuration.text = field.stringValue
+            if query.wrappedValue != nil { query.wrappedValue = field.stringValue }
         }
 
         func controlTextDidChange(_ notification: Notification) {
@@ -56,15 +79,8 @@ struct WorkspaceSearchField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
-            if configuration.isGlobalSearch {
-                configuration.onExitGlobalSearch()
-                control.window?.makeFirstResponder(nil)
-                return true
-            }
-            guard !configuration.text.isEmpty else { return false }
-            configuration.text = ""
-            textView.string = ""
+            guard commandSelector == #selector(NSResponder.cancelOperation(_:)), query.wrappedValue != nil else { return false }
+            query.wrappedValue = nil
             return true
         }
     }

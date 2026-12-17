@@ -54,7 +54,7 @@ final class WorkspaceNavigationUITests: XCTestCase {
         assertWorkspaceTitle("跟踪", in: window)
     }
 
-    func testNativeSearchClickAndClearKeepCurrentSpace() {
+    func testNativeSearchClickOpensGlobalAndExitReturnsToDiscovery() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
@@ -65,10 +65,13 @@ final class WorkspaceNavigationUITests: XCTestCase {
         let search = window.descendants(matching: .any)["workspace.search.field"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.click()
+        let resultsHeader = window.staticTexts["workspace.search.results"]
+        XCTAssertTrue(resultsHeader.waitForExistence(timeout: 5))
         app.typeText("5392")
         XCTAssertEqual(search.value as? String, "5392")
 
-        app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
+        window.buttons["workspace.search.exit"].click()
+        XCTAssertTrue(resultsHeader.waitForNonExistence(timeout: 5))
         XCTAssertEqual(search.value as? String, "")
         assertWorkspaceTitle("发现", in: window)
     }

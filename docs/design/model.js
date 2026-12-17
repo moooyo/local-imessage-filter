@@ -664,9 +664,7 @@ const session = () => ({
   fold: [],
   sheet: "",
   target: "",
-  query: "",
-  globalSearch: false,
-  expanded: false,
+  search: null,
   warning: true,
   scroll: 0,
   showSide: true,
@@ -842,8 +840,8 @@ function facetMatch(x, id, facets) {
   };
   return Object.entries(facets).every(([k, v]) => v.some((t) => values[k].includes(t)));
 }
-function discoverList(d, expanded = false) {
-  const favOnly = Boolean(d.scope && !expanded);
+function discoverList(d) {
+  const favOnly = Boolean(d.scope);
   const result = db.order.filter((id) => {
     const x = offers[id];
     if (!x || hidden(id) || x.unrelated || x.expired || seriesIgnored(id)) return false;
@@ -852,8 +850,7 @@ function discoverList(d, expanded = false) {
     const fit = fitOf(id);
     // Favorites hides expired offers while retaining favorited ineligible offers by default.
     const fitOk = d.fit === 0 ? fit !== 2 || favOnly : d.fit === 4 || fit === d.fit - 1;
-    if (!fitOk) return false;
-    return matches(matchText(x), d.query);
+    return fitOk;
   });
   return d.byOrg
     ? result.sort((a, b) => issuers[offers[a].bank].localeCompare(issuers[offers[b].bank], "zh"))
@@ -994,8 +991,7 @@ function walletList(d) {
     .filter(
       (x) =>
         matchesOrgKey(x.bank, d.org) &&
-        (d.status === 0 ? ![4, 5, 7, 8].includes(x.status) : x.status === d.status) &&
-        matches(benefitSearchText(x), d.query),
+        (d.status === 0 ? ![4, 5, 7, 8].includes(x.status) : x.status === d.status),
     )
     .sort((a, b) => a.rank - b.rank);
 }

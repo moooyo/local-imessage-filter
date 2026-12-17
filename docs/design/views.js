@@ -52,7 +52,7 @@ const badgeCount = () => pending().filter((x) => x[0] !== 3).length;
 function backLabel(d) {
   if (d.detail && !d.last?.returnDirect) return "返回 " + screenTitle(d);
   if (d.last) {
-    if (d.last.globalSearch) return "返回 全局搜索";
+    if (d.last.search) return "返回 搜索结果";
     return "返回 " + screenTitle(d.last);
   }
   if (d.org) return "返回 " + spaces[d.space];
@@ -85,9 +85,8 @@ function sidebar(d) {
 }
 function macbar(d) {
   const noSide = !d.showSide || layout === 1;
-  const globalOn = Boolean(d.globalSearch);
-  const globalBtn = `<button data-action="toggleGlobal" class="globalPill${globalOn ? " on" : ""}" aria-pressed="${globalOn}" aria-label="${globalOn ? "退出全局搜索" : "全局搜索 (⌘K)"}" title="${globalOn ? "退出全局搜索 (Esc)" : "全局搜索 (⌘K)"}">全局</button>`;
-  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${d.org || d.last || (narrow() && d.detail) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div><div class="searchField${globalOn ? " global" : ""}">${icon("search", 15)}<input id="inlineSearch" type="search" value="${esc(d.query)}" placeholder="${globalOn ? "全局搜索 发现 / 跟踪 / 卡包…" : `筛选${screenTitle(d)}…`}" aria-label="${globalOn ? "全局搜索" : "筛选当前列表"}" autocomplete="off">${d.query ? button("clearQ", icon("close", 12), "searchClear", "清除搜索") : ""}${globalBtn}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "新建")}${tool("dots", "more", "更多")}</div></div>`;
+  const query = d.search?.query || "";
+  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${!d.search && (d.org || d.last || (narrow() && d.detail)) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div><div class="searchField"><label for="inlineSearch" title="搜索 (⌘K)">${icon("search", 15)}</label><input id="inlineSearch" type="search" value="${esc(query)}" placeholder="搜索全部空间…" aria-label="搜索" aria-keyshortcuts="Meta+K" autocomplete="off">${query ? button("clearSearch", icon("close", 12), "searchClear", "清除搜索") : ""}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "新建")}${tool("dots", "more", "更多")}</div></div>`;
 }
 function banner(d) {
   if (!d.warning) return "";
@@ -123,24 +122,12 @@ function listTools(d) {
     chips = `<div class="chips">${walletFilterChips.map((s) => button("filter:" + s, states[s], d.status === s ? "active" : "")).join("")}</div>`;
   }
   const tokens =
-    d.query || (!d.space && (d.fit || Object.keys(d.facets).length))
-      ? `<div class="tokens">${d.query ? button("clearQ", esc(d.query) + icon("close", 12), "token") : ""}${!d.space && d.fit ? button("clearFit", (fitNames[d.fit - 1] || "含不适用") + icon("close", 12), "token") : ""}${
-          !d.space
-            ? Object.entries(d.facets)
-                .map(([k, values]) =>
-                  values
-                    .map((t) =>
-                      button(
-                        "facet:" + k + ":" + dimensions[k][1].indexOf(t),
-                        (issuers[t] || t) + icon("close", 12),
-                        "token",
-                      ),
-                    )
-                    .join(""),
-                )
-                .join("")
-            : ""
-        }</div>`
+    !d.space && (d.fit || Object.keys(d.facets).length)
+      ? `<div class="tokens">${d.fit ? button("clearFit", (fitNames[d.fit - 1] || "含不适用") + icon("close", 12), "token") : ""}${Object.entries(d.facets)
+          .map(([k, values]) => values.map((t) =>
+            button("facet:" + k + ":" + dimensions[k][1].indexOf(t), (issuers[t] || t) + icon("close", 12), "token"),
+          ).join(""))
+          .join("")}</div>`
       : "";
   return `${orgSwitch ? `<div class="orgswitch">${orgSwitch}</div>` : ""}<div class="listtools">${controls}</div>${chips}${tokens}`;
 }
@@ -169,8 +156,7 @@ function offerRow(d, id) {
     </div></div>`;
 }
 function feed(d) {
-  const ids = discoverList(d, d.expanded),
-    more = d.scope && d.query && !d.expanded ? discoverList(d, true).length - ids.length : 0;
+  const ids = discoverList(d);
   let last = "";
   const html = ids
     .map((id) => {
@@ -189,15 +175,12 @@ function feed(d) {
       return h + offerRow(d, id);
     })
     .join("");
-  return `${scenario === "arrival" && db.newCount && !d.scope && !d.query && !d.org && facetMatch(offers.cinema, "cinema", d.facets) && [0, 1, 4].includes(d.fit) ? `<div class="arrival">${button("arrive", icon("up", 15) + "1 条新活动", "primary")}</div>` : ""}${more ? button("expand", `发现里另有 ${more} 条匹配 · 展开`, "expand") : ""}${d.expanded ? button("collapseQ", "已扩展到发现 · 返回收藏", "expand") : ""}${html || emptyList(d)}`;
+  return `${scenario === "arrival" && db.newCount && !d.scope && !d.org && facetMatch(offers.cinema, "cinema", d.facets) && [0, 1, 4].includes(d.fit) ? `<div class="arrival">${button("arrive", icon("up", 15) + "1 条新活动", "primary")}</div>` : ""}${html || emptyList(d)}`;
 }
 function walletExpiryList(d) {
   const nonAir = walletList(d).filter((x) => !x.airKey && x.rank < 500 && x.status !== 6);
   const air = airlineExpiryItems().filter(
-    (x) =>
-      matchesOrgKey(x.bank, d.org) &&
-      (d.status === 0 ? true : d.status === 1) &&
-      matches(benefitSearchText(x), d.query),
+    (x) => matchesOrgKey(x.bank, d.org) && (d.status === 0 || d.status === 1),
   );
   return [...nonAir, ...air].sort((a, b) => a.rank - b.rank);
 }
@@ -247,8 +230,7 @@ function walletRows(d) {
       const card = db.cards[id],
         arr = items.filter((x) => (id === "manual" ? !x.owners.length : x.owners.includes(id)));
       if (d.org && !matchesOrgKey(card?.[0], d.org)) continue;
-      if (!arr.length && (!card || d.status || !matches(cardName(id) + " " + issuers[card[0]], d.query)))
-        continue;
+      if (!arr.length && (!card || d.status)) continue;
       html += card
         ? `<div class="cardhead" data-card="${id}">${button(arr.length ? "fold:" + id : "card:" + id, logo(card[0]) + `<span class="grow"><b>${esc(cardName(id))}</b><small>${issuers[card[0]]} · ${arr.length ? card[3] : "暂无已记录权益"}</small></span>` + (arr.length ? icon(d.collapsed.includes(id) ? "right" : "down", 13) : ""), "cardtitle")}${button("card:" + id, "资料", "text")}</div>`
         : heading("独立权益");
@@ -279,11 +261,10 @@ function firstWalletItem(d, items) {
 }
 function emptyList(d) {
   const filtered =
-    d.query ||
     (!d.space && (d.fit || Object.keys(d.facets).length)) ||
     (d.space === 1 && d.filter.length) ||
     (d.space === 2 && d.status);
-  if (filtered) return blank("没有匹配结果", "试试调整搜索范围或筛选条件。", "clearFilters");
+  if (filtered) return blank("没有匹配结果", "试试调整筛选条件。", "clearFilters");
   if (!d.space && d.scope) return blank("暂无收藏", "在活动详情点星标，即可在这里回看。");
   return blank(
     (d.org ? screenTitle(d) + " · " : "") + ["暂无相关优惠", "暂无跟踪记录", "暂无卡片或权益"][d.space],
@@ -295,8 +276,9 @@ function blank(title, desc, a = "", extra = "") {
   return `<div class="blank">${icon("layers", 30)}<h3>${title}</h3><p>${desc}</p>${a ? button(a, a === "clearFilters" ? "清除筛选" : "新建", "secondary") : ""}${extra}</div>`;
 }
 function list(d) {
-  if (d.globalSearch) {
-    return `<div class="master"><div class="globalSearchBar"><span>${icon("search", 14)}全局搜索 · 跨发现、跟踪与卡包</span>${button("exitGlobal", "退出全局", "text")}</div><div class="scroll listing globalListing">${searchResults(d, d.query, true)}</div></div>`;
+  if (d.search) {
+    const { count, html } = searchResults(d.search.query);
+    return `<section class="master" aria-labelledby="searchResultsTitle"><div class="searchResultsBar"><h3 id="searchResultsTitle">搜索结果${count === null ? "" : ` <small>${count} 条</small>`}</h3>${tool("close", "exitSearch", "退出搜索", 15)}</div><div class="scroll listing searchListing">${html}</div></section>`;
   }
   const html =
     scenario === "empty" && !db.changed
@@ -549,7 +531,7 @@ function drawDevice(d) {
   const key = () => [d.space, d.org, d.selected, d.part, d.mode].join("/");
   const listIds =
     d.space === 0
-      ? discoverList(d, d.expanded)
+      ? discoverList(d)
       : d.space === 1
         ? d.mode
           ? calendarEvents(d)
@@ -566,7 +548,7 @@ function drawDevice(d) {
     d.selected &&
     offers[d.selected] &&
     !hidden(d.selected) &&
-    (offers[d.selected].unrelated || fitOf(d.selected) === 2);
+    (offers[d.selected].unrelated || offers[d.selected].expired || fitOf(d.selected) === 2);
   if (d.space !== 2 && !listIds.includes(d.selected) && !d.detail && !deletedTracking && !keepDirectOffer)
     d.selected = listIds[0] || "";
   if (d.detail && ((d.space === 2 && !benefit(d.selected)) || (d.space !== 2 && !offers[d.selected]))) {
@@ -594,10 +576,10 @@ function drawDevice(d) {
             : d.space === 1
               ? trackDetail(d, d.selected)
               : benefitDetail(d, d.selected);
-  const contents = `<div class="content ${d.space === 1 && d.mode ? "calendarMode" : ""}">${narrow() ? (d.detail ? detail : list(d)) : list(d) + detail}</div>`;
+  const contents = `<div class="content ${!d.search && d.space === 1 && d.mode ? "calendarMode" : ""}">${narrow() ? (d.detail && !d.search ? detail : list(d)) : list(d) + detail}</div>`;
 
   root.innerHTML = `${d.showSide && layout !== 1 ? sidebar(d) : ""}<div class="main">${macbar(d)}${banner(d)}${contents}</div>`;
-  if ($(".listing", root)) $(".listing", root).scrollTop = d.scroll;
+  if ($(".listing", root)) $(".listing", root).scrollTop = d.search?.scroll ?? d.scroll;
   if (d.part) {
     const p = $(`[data-part="${d.part}"]`, root),
       article = $(".article", root);

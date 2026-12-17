@@ -37,21 +37,17 @@ const saveBar = (a, t = "保存") =>
   `<div class="savebar">${button("panelBack", "取消", "neutral")}${primary(a, t)}</div>`;
 const navAdd = ["优惠", "跟踪", "权益", "卡片", "账户 / 会籍"];
 
-function searchResults(d, q, global = true) {
+function searchResults(q) {
+  if (!q.trim()) return { count: null, html: blank("输入关键词开始搜索", "可搜索活动、跟踪记录、卡片和权益。") };
   const result = (space, id, label, desc, k) =>
     menu("direct:" + space + ":" + id, logo(k), esc(label), esc(desc));
-  const hits = global
-    ? db.order.filter((id) => !hidden(id) && !offers[id]?.expired && !seriesIgnored(id) && matches(matchText(offers[id]), q))
-    : discoverList({ ...d, query: q });
-  const searchSpace = global ? { org: "", filter: [], status: 0, query: q } : { ...d, query: q };
-  const track = trackList(searchSpace),
-    items = global
-      ? benefits().filter((x) => matches(benefitSearchText(x), q))
-      : walletList(searchSpace);
+  const hits = db.order.filter((id) => !hidden(id) && !seriesIgnored(id) && matches(matchText(offers[id]), q));
+  const track = trackList(null, q),
+    items = benefits().filter((x) => matches(benefitSearchText(x), q));
   let html = "";
-  if ((global || d.space === 0) && hits.length) {
+  if (hits.length) {
     html +=
-      heading(!global && d.scope ? "收藏" : "发现", `<small>${hits.length}</small>`) +
+      heading("发现", `<small>${hits.length}</small>`) +
       stack(
         hits
           .map((id) => {
@@ -60,14 +56,14 @@ function searchResults(d, q, global = true) {
               0,
               id,
               db.edits[id] || x.value,
-              x.unrelated ? "尚未关联" : `${orgName(x)} · ${fitNames[fitOf(id)]}`,
+              (x.unrelated ? "尚未关联" : `${orgName(x)} · ${fitNames[fitOf(id)]}`) + (x.expired ? " · 已结束" : ""),
               x.bank,
             );
           })
           .join(""),
       );
   }
-  if ((global || d.space === 1) && track.length)
+  if (track.length)
     html +=
       heading("跟踪", `<small>${track.length}</small>`) +
       stack(
@@ -83,16 +79,14 @@ function searchResults(d, q, global = true) {
           )
           .join(""),
       );
-  if ((global || d.space === 2) && items.length)
+  if (items.length)
     html +=
       heading("卡包 · 权益", `<small>${items.length}</small>`) +
       stack(items.map((x) => result(2, x.id, x.name, x.value, x.bank)).join(""));
   const cards = Object.keys(db.cards).filter(
-    (k) =>
-      (global || matchesOrgKey(db.cards[k][0], d.org)) &&
-      matches([cardName(k), issuers[db.cards[k][0]], aliases[db.cards[k][0]], db.cards[k][0]].join(" "), q),
+    (k) => matches([cardName(k), issuers[db.cards[k][0]], aliases[db.cards[k][0]], db.cards[k][0]].join(" "), q),
   );
-  if ((global || d.space === 2) && cards.length)
+  if (cards.length)
     html +=
       heading("卡包 · 资料", `<small>${cards.length}</small>`) +
       stack(
@@ -100,7 +94,10 @@ function searchResults(d, q, global = true) {
           .map((k) => menu("card:" + k, logo(db.cards[k][0]), esc(cardName(k)), issuers[db.cards[k][0]]))
           .join(""),
       );
-  return html || blank("没有匹配结果", "试试其他关键词，或退出全局搜索。");
+  return {
+    count: hits.length + track.length + items.length + cards.length,
+    html: html || blank("没有匹配结果", "试试其他关键词。"),
+  };
 }
 
 function pendingSheet() {
@@ -320,7 +317,7 @@ function localExportPayload(format) {
   const activeOffers = db.order
     .filter((id) => !hidden(id) && !offers[id]?.expired && !seriesIgnored(id))
     .map((id) => offers[id]);
-  const activeTracked = trackList({ org: "", filter: [], query: "" }).map((id) => offers[id]);
+  const activeTracked = trackList().map((id) => offers[id]);
   const activeBenefits = benefits();
   if (format === 1) {
     return JSON.stringify(
@@ -1011,7 +1008,7 @@ function sheetData(d) {
         segment("exportFormat", ["Markdown 摘要", "JSON 结构化"], fmt) +
           kv(
             "当前资料统计",
-            `活动 ${db.order.filter((k) => !hidden(k) && !offers[k]?.expired && !seriesIgnored(k)).length} · 跟踪 ${trackList({ org: "", filter: [], query: "" }).length} · 权益 ${benefits().length} · 卡片 ${Object.keys(db.cards).length}`,
+            `活动 ${db.order.filter((k) => !hidden(k) && !offers[k]?.expired && !seriesIgnored(k)).length} · 跟踪 ${trackList().length} · 权益 ${benefits().length} · 卡片 ${Object.keys(db.cards).length}`,
           ) +
           `<pre class="exportPreview">${esc(payload)}</pre>` +
           primary("copyExport:data", icon("copy", 15) + (fmt ? " 复制 JSON" : " 复制 Markdown")),

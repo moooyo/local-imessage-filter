@@ -18,35 +18,43 @@ public struct GlobalSearchResultsView: View {
 
     public var body: some View {
         let results = store.globalSearchResults
+        let hasQuery = !(store.globalSearchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .semibold))
-                Text("全局搜索 · 跨发现、跟踪与卡包")
+            HStack(spacing: 8) {
+                Text("搜索结果")
                     .accessibilityIdentifier("workspace.search.results")
                     .font(.system(size: 12.5, weight: .semibold))
-                Spacer()
-                Button("退出全局") {
-                    store.isGlobalSearch = false
+                    .foregroundStyle(DRColor.ink)
+                if hasQuery {
+                    Text("\(results.totalCount) 条")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
                 }
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(DRColor.accent)
+                Spacer()
+                Button(action: store.endGlobalSearch) {
+                    Label("退出搜索", systemImage: "xmark")
+                        .labelStyle(.iconOnly)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .foregroundStyle(DRColor.dim)
                 .buttonStyle(.plain)
+                .help("退出搜索 (Esc)")
+                .accessibilityIdentifier("workspace.search.exit")
             }
-            .foregroundStyle(DRColor.accent)
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(DRColor.tint.opacity(0.55))
+            .padding(.vertical, 7)
 
             Rectangle()
                 .fill(DRColor.line)
                 .frame(height: 1)
 
-            if results.isEmpty {
+            if !hasQuery || results.isEmpty {
                 WorkspaceEmptyStateView(
-                    title: "没有匹配结果",
-                    message: "试试其他关键词，或退出全局搜索。",
+                    title: hasQuery ? "没有匹配结果" : "输入关键词开始搜索",
+                    message: hasQuery ? "试试其他关键词。" : "可搜索活动、跟踪记录、卡片和权益。",
                     systemImage: "magnifyingglass"
                 )
             } else {

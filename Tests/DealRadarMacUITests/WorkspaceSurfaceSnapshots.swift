@@ -100,17 +100,17 @@ extension OffscreenSnapshotTests {
         airlineStore.openInstitution("airchina")
         let airlineRoot = MacRootView(store: airlineStore, ui: PreviewUIActions())
         let search = fixtures.makeStore()
-        search.searchQuery = "招商银行"
-        search.isGlobalSearch = true
+        search.globalSearchQuery = "招商银行"
         let results = search.globalSearchResults
         XCTAssertFalse(results.offers.isEmpty)
         XCTAssertFalse(results.tracking.isEmpty)
         XCTAssertFalse(results.entitlements.isEmpty)
         XCTAssertFalse(results.holdings.isEmpty)
         let emptySearch = fixtures.makeStore()
-        emptySearch.searchQuery = "未收录的演示关键词"
-        emptySearch.isGlobalSearch = true
+        emptySearch.globalSearchQuery = "未收录的演示关键词"
         XCTAssertTrue(emptySearch.globalSearchResults.isEmpty)
+        let promptSearch = fixtures.makeStore()
+        promptSearch.beginGlobalSearch()
         let end = try XCTUnwrap(fixtures.day.date(in: "UTC"))
         let start = try XCTUnwrap(fixtures.day.addingDays(-7).date(in: "UTC"))
         let toast = WorkspaceToast(
@@ -157,6 +157,9 @@ extension OffscreenSnapshotTests {
             },
             Snapshot("search-empty", width: 440, height: 390) {
                 GlobalSearchResultsView(store: emptySearch, onEditHolding: { _ in })
+            },
+            Snapshot("search-prompt", width: 440, height: 390) {
+                GlobalSearchResultsView(store: promptSearch, onEditHolding: { _ in })
             },
             Snapshot("popover-create", width: 246, height: 286) {
                 root.addNewPopoverContent
