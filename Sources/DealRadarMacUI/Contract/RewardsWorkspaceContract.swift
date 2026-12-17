@@ -609,6 +609,12 @@ public struct PriorPeriodInlineNote: Hashable, Sendable {
     public let periodKey: String
     public let label: String
     public let statusText: String
+
+    public init(periodKey: String, label: String, statusText: String) {
+        self.periodKey = periodKey
+        self.label = label
+        self.statusText = statusText
+    }
 }
 
 public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
@@ -787,6 +793,71 @@ public struct PendingProjection: Hashable, Sendable {
     /// Panel empty state checks displayable entries independently of badge count.
     public var isEmpty: Bool {
         receipts.isEmpty && deadlineItems.isEmpty && expiryItems.isEmpty && progressItems.isEmpty
+    }
+}
+
+// MARK: - Sidebar Payment Platform Grouping & Optional Display Metadata
+
+public enum WorkspacePaymentGrouping {
+    public static let otherPaymentPlatformKey = "otherpay"
+    public static let otherPaymentPlatformKeys: Set<String> = [
+        "applepay", "alipayhk", "jdpay", "douyinpay", "meituanpay", "ecny",
+    ]
+    public static let sidebarPaymentKeys = [
+        "wechatpay", "alipay", "cloudquickpass", otherPaymentPlatformKey,
+    ]
+}
+
+public struct OfferDisplayMeta: Hashable, Sendable {
+    public let conditionSummary: String
+    public let deadlineDisplay: String
+    public let periodKey: String
+    public let periodDisplay: String
+    public let matchedHoldingsSummary: String
+    public let eligibilityExplanation: String
+
+    public init(
+        conditionSummary: String,
+        deadlineDisplay: String,
+        periodKey: String,
+        periodDisplay: String,
+        matchedHoldingsSummary: String,
+        eligibilityExplanation: String
+    ) {
+        self.conditionSummary = conditionSummary
+        self.deadlineDisplay = deadlineDisplay
+        self.periodKey = periodKey
+        self.periodDisplay = periodDisplay
+        self.matchedHoldingsSummary = matchedHoldingsSummary
+        self.eligibilityExplanation = eligibilityExplanation
+    }
+}
+
+public struct ReceiptDisplayMeta: Hashable, Sendable {
+    public let headline: String
+    public let receivedDisplay: String
+
+    public init(headline: String, receivedDisplay: String) {
+        self.headline = headline
+        self.receivedDisplay = receivedDisplay
+    }
+}
+
+public struct WorkspaceDisplayCatalog: Sendable {
+    public let offerMeta: [String: OfferDisplayMeta]
+    public let priorPeriodNotes: [String: PriorPeriodInlineNote]
+    public let receiptMeta: [String: ReceiptDisplayMeta]
+
+    public static let empty = WorkspaceDisplayCatalog(offerMeta: [:], priorPeriodNotes: [:], receiptMeta: [:])
+
+    public init(
+        offerMeta: [String: OfferDisplayMeta] = [:],
+        priorPeriodNotes: [String: PriorPeriodInlineNote] = [:],
+        receiptMeta: [String: ReceiptDisplayMeta] = [:]
+    ) {
+        self.offerMeta = offerMeta
+        self.priorPeriodNotes = priorPeriodNotes
+        self.receiptMeta = receiptMeta
     }
 }
 

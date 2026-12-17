@@ -4,9 +4,9 @@ import SwiftUI
 /// In-place Global Search results rendered directly inside the master list pane when
 /// `store.isGlobalSearch == true`, backed by `LocalSearchEngine.searchWorkspace`.
 public struct GlobalSearchResultsView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
 
-    public init(store: SyntheticWorkspaceStore) {
+    public init(store: WorkspaceStore) {
         self.store = store
     }
 

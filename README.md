@@ -19,11 +19,12 @@ Open [the interactive design prototype](docs/design/index.html) locally in a bro
 
 Target macOS 26+ with Xcode 26+ and Swift 6.2+. Ongoing recognition uses local oMLX in a compact hybrid setup: `d3-flash-oQ4e` (`/v1/decisions`) for gating, candidate matching, and link safety paired with `Qwen3.5-4B-8bit` for open-ended extraction, poster vision, and summaries (with an optional temporary remote OpenAI-compatible HTTP endpoint for the one-time initial full history scan). Automatic Messages monitoring requires Full Disk Access on the Mac; manual use does not.
 
-[Package.swift](Package.swift) currently exports three library products:
+[Package.swift](Package.swift) exports four library products:
 
 - [DealRadarCore](Sources/DealRadarCore) — domain, local GRDB SQLite persistence, eligibility, offline search, reminders and local notification reconciliation.
 - [DealRadarAI](Sources/DealRadarAI) — recognition contracts, model transport and visual analysis.
 - [DealRadarMacEngine](Sources/DealRadarMacEngine) — Mac input adapters, processing orchestration and airline account services.
+- [DealRadarMacUI](Sources/DealRadarMacUI) — production macOS SwiftUI workspace, observable `WorkspaceStore`, and `MacEngineRuntime` binding (`MessagesAdapter`, `WxDBAdapter`, `OMLXClient`, `PipelineOrchestrator`, `NotificationReconciler`, native `NSSavePanel` exports).
 
 Build and test the Swift package on a Mac with the full Xcode developer directory selected:
 
@@ -32,7 +33,13 @@ swift build
 swift test
 ```
 
-These commands build and test the library kernel. The [isolated macOS SwiftUI preview](native-preview/README.md) runs against synthetic in-memory data to exercise the UI contract (`RewardsWorkspaceContract`). Use fresh, disposable libraries for kernel tests: the unreleased clean schema (`v1_mac_local`) has no legacy migration. Step 4 still requires building the production Mac app shell.
+Generate and build the production macOS app ([macOS/project.yml](macOS/project.yml), bundle ID `dev.moooyo.rewardsfilter`, including `MenuBarExtra`):
+
+```bash
+cd macOS && xcodegen generate && xcodebuild build -project DealRadar.xcodeproj -scheme DealRadar -destination 'platform=macOS'
+```
+
+The [isolated macOS SwiftUI preview](native-preview/README.md) reuses `DealRadarMacUI` against synthetic in-memory fixtures to exercise `RewardsWorkspaceContract` without touching your local SQLite library. Use fresh, disposable libraries for kernel tests: the unreleased clean schema (`v1_mac_local`) has no legacy migration.
 
 Do not treat older packaging scripts as release evidence. The kernel has no built-in library backup or full restore. Per-item 30-day trash and targeted undo remain independent.
 

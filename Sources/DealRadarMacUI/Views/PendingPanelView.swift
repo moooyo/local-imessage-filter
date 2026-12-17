@@ -4,7 +4,7 @@ import SwiftUI
 /// Pending actions projection (Mac toolbar popover).
 /// Includes ambiguous personal receipt confirmation alongside upcoming deadlines and expiries.
 public struct PendingPanelView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
     let onSelectTrackedOffer: ((String) -> Void)?
@@ -17,7 +17,7 @@ public struct PendingPanelView: View {
     @State private var cycles: [String: EnrollmentCycle] = [:]
 
     public init(
-        store: SyntheticWorkspaceStore,
+        store: WorkspaceStore,
         onSelectOffer: @escaping (String) -> Void,
         onSelectEntitlement: @escaping (String) -> Void,
         onSelectTrackedOffer: ((String) -> Void)? = nil,
@@ -158,7 +158,7 @@ public struct PendingPanelView: View {
         Binding(get: { cycles[key] }, set: { cycles[key] = $0 })
     }
 
-    static func poolReceiptButtonTitle(poolTitle: String, target: ReceiptTargetKind) -> String {
+    public static func poolReceiptButtonTitle(poolTitle: String, target: ReceiptTargetKind) -> String {
         switch target {
         case .sharedPoolUsage(let quantity):
             return "记入\(poolTitle)（扣减 \(quantity.formattedString)）"

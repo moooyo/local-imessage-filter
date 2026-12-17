@@ -1,26 +1,30 @@
+import DealRadarAI
 import DealRadarCore
+import DealRadarMacEngine
 import SwiftUI
 
 /// Shared UI command bus between `.commands` menu shortcuts and `MacRootView`.
 @MainActor
 @Observable
-final class PreviewUIActions {
-    var showSettings = false
-    var settingsTab: SettingsTab = .operations
-    var showAIRecognize = false
-    var manualCreateKind: ManualCreateKind? = nil
-    var showMenuBarPopover = false
-    var focusSearchTrigger: Int = 0
+public final class PreviewUIActions {
+    public var showSettings = false
+    public var settingsTab: SettingsTab = .operations
+    public var showAIRecognize = false
+    public var manualCreateKind: ManualCreateKind? = nil
+    public var showMenuBarPopover = false
+    public var focusSearchTrigger: Int = 0
 
-    func openSettings(_ tab: SettingsTab) {
+    public init() {}
+
+    public func openSettings(_ tab: SettingsTab) {
         settingsTab = tab
         showSettings = true
     }
 }
 
-/// Three-column adaptive single-Mac preview shell wired directly to `SyntheticWorkspaceStore` (`DealRadarCore`).
-struct MacRootView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+/// Three-column adaptive single-Mac workspace shell wired directly to `WorkspaceStore` (`DealRadarCore` + `MacEngineRuntime`).
+public struct MacRootView: View {
+    @Bindable var store: WorkspaceStore
     @Bindable var ui: PreviewUIActions
 
     @State private var showPendingPopover = false
@@ -29,7 +33,12 @@ struct MacRootView: View {
     @State private var editingHolding: IdentifiableHolding?
     @FocusState private var isSearchFocused: Bool
 
-    var body: some View {
+    public init(store: WorkspaceStore, ui: PreviewUIActions) {
+        self.store = store
+        self.ui = ui
+    }
+
+    public var body: some View {
         NavigationSplitView {
             sidebarView
         } content: {
@@ -159,16 +168,30 @@ struct MacRootView: View {
 
                     Divider()
 
-                    Button {
-                        store.simulateNewArrival()
-                    } label: {
-                        Label("模拟新活动到达", systemImage: "sparkles")
-                    }
+                    if store.isSyntheticPreview {
+                        Button {
+                            store.simulateNewArrival()
+                        } label: {
+                            Label("模拟新活动到达", systemImage: "sparkles")
+                        }
 
-                    Button {
-                        store.resetSyntheticLibrary()
-                    } label: {
-                        Label("重置示例", systemImage: "arrow.counterclockwise")
+                        Button {
+                            store.resetSyntheticLibrary()
+                        } label: {
+                            Label("重置示例", systemImage: "arrow.counterclockwise")
+                        }
+                    } else {
+                        Button {
+                            Task { await store.triggerLiveMessageScan() }
+                        } label: {
+                            Label("立即扫描短信与队列", systemImage: "arrow.clockwise")
+                        }
+
+                        Button {
+                            Task { await store.triggerHistoricalBackfillStep() }
+                        } label: {
+                            Label("回扫一批历史短信", systemImage: "clock.arrow.circlepath")
+                        }
                     }
                 } label: {
                     Label("更多", systemImage: "ellipsis.circle")
@@ -397,7 +420,7 @@ struct MacRootView: View {
                             Circle()
                                 .fill(healthDotColor)
                                 .frame(width: 7, height: 7)
-                            Text(store.healthStatus.label)
+                            Text(store.runtime?.sidebarHealthHeadline ?? store.healthStatus.label)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -426,6 +449,10 @@ struct MacRootView: View {
     }
 
     private var healthDotColor: Color {
+        if let runtime = store.runtime {
+            if runtime.isPaused { return .secondary }
+            return runtime.isHealthy ? .green : .orange
+        }
         switch store.healthStatus {
         case .healthy: return .green
         case .paused: return .secondary
@@ -465,11 +492,15 @@ struct MacRootView: View {
             DiscoveryFilterHeaderView(store: store)
             Divider()
             if items.isEmpty {
-                ContentUnavailableView(
-                    "暂无匹配活动",
-                    systemImage: "magnifyingglass",
-                    description: Text("请调整筛选条件或清空搜索关键词。")
-                )
+                if !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && store.searchQuery.isEmpty {
+                    emptyLibraryOnboardingView
+                } else {
+                    ContentUnavailableView(
+                        "暂无匹配活动",
+                        systemImage: "magnifyingglass",
+                        description: Text("请调整筛选条件或清空搜索关键词。")
+                    )
+                }
             } else {
                 List(items, selection: $store.selectedOfferId) { summary in
                     DiscoveryOfferRowView(summary: summary, store: store)
@@ -478,6 +509,59 @@ struct MacRootView: View {
                 .listStyle(.inset)
             }
         }
+    }
+
+    private var emptyLibraryOnboardingView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 32))
+                .foregroundStyle(.secondary)
+            Text("还没有记录")
+                .font(.title3.weight(.semibold))
+            Text("配置本机数据源开始自动识别，或先手动录入第一张卡片 / 粘贴活动材料。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 280)
+
+            VStack(spacing: 8) {
+                if let runtime = store.runtime, runtime.messagesPermission != .authorized {
+                    Button {
+                        runtime.openFullDiskAccessSettings()
+                    } label: {
+                        Label("开启完全磁盘访问（读取短信）", systemImage: "lock.shield")
+                            .frame(maxWidth: 240)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button {
+                        Task { await store.triggerHistoricalBackfillStep() }
+                    } label: {
+                        Label("开始扫描本机短信", systemImage: "arrow.clockwise")
+                            .frame(maxWidth: 240)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        ui.showAIRecognize = true
+                    } label: {
+                        Label("AI 识别", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        ui.manualCreateKind = .card
+                    } label: {
+                        Label("添加卡片", systemImage: "creditcard")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var trackingListColumn: some View {
@@ -655,14 +739,28 @@ struct MacRootView: View {
 }
 
 /// Companion Menu Bar popover surface (used both in `MenuBarExtra` and in-app `更多 → 菜单栏伴随窗口`).
-struct MenuBarCompanionContentView: View {
-    let store: SyntheticWorkspaceStore
+public struct MenuBarCompanionContentView: View {
+    let store: WorkspaceStore
     let onOpenAI: () -> Void
     let onOpenSettings: (SettingsTab) -> Void
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
 
-    var body: some View {
+    public init(
+        store: WorkspaceStore,
+        onOpenAI: @escaping () -> Void,
+        onOpenSettings: @escaping (SettingsTab) -> Void,
+        onSelectOffer: @escaping (String) -> Void,
+        onSelectEntitlement: @escaping (String) -> Void
+    ) {
+        self.store = store
+        self.onOpenAI = onOpenAI
+        self.onOpenSettings = onOpenSettings
+        self.onSelectOffer = onSelectOffer
+        self.onSelectEntitlement = onSelectEntitlement
+    }
+
+    public var body: some View {
         let pending = store.pendingProjection()
         let flags = store.flaggedErrorCounts()
 

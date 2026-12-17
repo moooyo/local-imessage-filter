@@ -3,9 +3,9 @@ import SwiftUI
 
 /// Inline institution sub-space switcher (`优惠 / 跟踪 / 卡片权益`, or `优惠 / 跟踪` for airlines).
 public struct InstitutionSpaceSwitcherView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
 
-    public init(store: SyntheticWorkspaceStore) {
+    public init(store: WorkspaceStore) {
         self.store = store
     }
 
@@ -42,12 +42,12 @@ public struct InstitutionSpaceSwitcherView: View {
 /// Three-line Discovery offer row led by concrete benefit, with changeHistory pill & right-click context menu.
 public struct DiscoveryOfferRowView: View {
     let summary: OfferSummary
-    let store: SyntheticWorkspaceStore?
+    let store: WorkspaceStore?
     let onEdit: (() -> Void)?
 
     public init(
         summary: OfferSummary,
-        store: SyntheticWorkspaceStore? = nil,
+        store: WorkspaceStore? = nil,
         onEdit: (() -> Void)? = nil
     ) {
         self.summary = summary
@@ -162,10 +162,10 @@ public struct DiscoveryOfferRowView: View {
 
 /// Discovery list controls: scope switcher, sort order, 4-dimension filter popover, active tokens, and non-jumping arrival banner.
 public struct DiscoveryFilterHeaderView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
     @State private var showFilterPopover = false
 
-    public init(store: SyntheticWorkspaceStore) {
+    public init(store: WorkspaceStore) {
         self.store = store
     }
 
@@ -301,7 +301,7 @@ public struct DiscoveryFilterHeaderView: View {
 
 /// 4-Dimension Filter Popover (Eligibility, Institution, 5 Categories, Favorites-only).
 private struct DiscoveryFourDimFilterPopover: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
     let onClose: () -> Void
 
     private let filterIssuers = ["cmb", "bocom", "ccb", "icbc", "wechatpay", "cathaypacific"]
@@ -425,7 +425,7 @@ private struct DiscoveryFourDimFilterPopover: View {
 /// Offer Detail reading view with non-occluding bottom action footer, clickable evidence highlighting,
 /// poster zoom sheet, field editing with non-reverting AI unlock, notes, fit override, merge/split, and reprocess.
 public struct OfferDetailView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let offerId: String
 
     @State private var showOfficialEvidence = true
@@ -439,7 +439,7 @@ public struct OfferDetailView: View {
     @State private var showPosterSheet = false
     @State private var showReminderSheet = false
 
-    public init(store: SyntheticWorkspaceStore, offerId: String) {
+    public init(store: WorkspaceStore, offerId: String) {
         self.store = store
         self.offerId = offerId
     }
@@ -455,6 +455,22 @@ public struct OfferDetailView: View {
                                 openOccurrenceCard(occurrence)
                             }
                             eligibilitySection(detail)
+                            if let summary = detail.offer.aiSummaryMarkdown, !summary.isEmpty {
+                                QuietCard {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "sparkles")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.accentColor)
+                                        Text("本机 AI 总结")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(summary)
+                                        .font(.footnote)
+                                        .foregroundStyle(.primary)
+                                        .textSelection(.enabled)
+                                }
+                            }
                             if let notes = detail.userNotes, !notes.isEmpty {
                                 notesCard(notes)
                             }
@@ -481,7 +497,7 @@ public struct OfferDetailView: View {
                     OfferMergeSplitSheet(store: store, detail: detail)
                 }
                 .sheet(isPresented: $showPosterSheet) {
-                    OfferPosterZoomSheet(detail: detail)
+                    OfferPosterZoomSheet(detail: detail, posterURL: store.posterImageURL(for: detail.offer))
                 }
                 .sheet(isPresented: $showReminderSheet) {
                     TrackingReminderSheet(store: store, offerId: detail.offer.id)
@@ -868,6 +884,17 @@ public struct OfferDetailView: View {
             .buttonStyle(.bordered)
 
             Menu {
+                if store.runtime != nil {
+                    Button("生成本机 AI 总结") {
+                        Task {
+                            do {
+                                _ = try await store.generateRealAISummary(for: detail.id)
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                }
                 Button("合并 / 拆分来源…") { showMergeSplitSheet = true }
                 Button("重新分析原始来源") { store.requeueOfferSources(offerId: detail.id) }
                 Divider()
@@ -896,7 +923,7 @@ public struct OfferDetailView: View {
 // MARK: - Offer Detail Sheets
 
 private struct OfferEditWithLockSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let detail: OfferDetailProjection
     @Environment(\.dismiss) private var dismiss
 
@@ -907,7 +934,7 @@ private struct OfferEditWithLockSheet: View {
     @State private var path: String
     @State private var errorMessage: String?
 
-    init(store: SyntheticWorkspaceStore, detail: OfferDetailProjection) {
+    init(store: WorkspaceStore, detail: OfferDetailProjection) {
         self.store = store
         self.detail = detail
         _title = State(initialValue: detail.offer.title)
@@ -998,12 +1025,12 @@ private struct OfferEditWithLockSheet: View {
 }
 
 private struct OfferNotesSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let detail: OfferDetailProjection
     @Environment(\.dismiss) private var dismiss
     @State private var notes: String
 
-    init(store: SyntheticWorkspaceStore, detail: OfferDetailProjection) {
+    init(store: WorkspaceStore, detail: OfferDetailProjection) {
         self.store = store
         self.detail = detail
         _notes = State(initialValue: detail.userNotes ?? "")
@@ -1035,7 +1062,7 @@ private struct OfferNotesSheet: View {
 }
 
 private struct OfferMergeSplitSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let detail: OfferDetailProjection
     @Environment(\.dismiss) private var dismiss
 
@@ -1135,6 +1162,7 @@ private struct OfferMergeSplitSheet: View {
 
 private struct OfferPosterZoomSheet: View {
     let detail: OfferDetailProjection
+    let posterURL: URL?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1152,30 +1180,22 @@ private struct OfferPosterZoomSheet: View {
                 Button("关闭") { dismiss() }
             }
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.accentColor.opacity(0.14), Color.orange.opacity(0.14)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(height: 260)
-
-                VStack(spacing: 12) {
-                    IssuerMarkView(issuer: detail.offer.issuer, size: 48)
-                    Text(detail.offer.benefit)
-                        .font(.title2.weight(.bold))
-                        .multilineTextAlignment(.center)
-                    Text(detail.conditionSummary)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    SemanticTag(detail.deadlineDisplay, systemImage: "clock", tone: .warning)
+            #if canImport(AppKit)
+            if let posterURL, let nsImage = NSImage(contentsOf: posterURL) {
+                ScrollView([.horizontal, .vertical]) {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 460, maxHeight: 420)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .padding(24)
+                .frame(maxHeight: 420)
+            } else {
+                fallbackPosterCard
             }
+            #else
+            fallbackPosterCard
+            #endif
 
             if let firstOfficial = detail.officialEvidence.first {
                 Text("原文摘录：\(firstOfficial.note)")
@@ -1185,5 +1205,32 @@ private struct OfferPosterZoomSheet: View {
         }
         .padding(20)
         .frame(width: 500)
+    }
+
+    private var fallbackPosterCard: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.accentColor.opacity(0.14), Color.orange.opacity(0.14)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(height: 260)
+
+            VStack(spacing: 12) {
+                IssuerMarkView(issuer: detail.offer.issuer, size: 48)
+                Text(detail.offer.benefit)
+                    .font(.title2.weight(.bold))
+                    .multilineTextAlignment(.center)
+                Text(detail.conditionSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                SemanticTag(detail.deadlineDisplay, systemImage: "clock", tone: .warning)
+            }
+            .padding(24)
+        }
     }
 }

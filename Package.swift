@@ -10,7 +10,8 @@ let package = Package(
     products: [
         .library(name: "DealRadarCore", targets: ["DealRadarCore"]),
         .library(name: "DealRadarAI", targets: ["DealRadarAI"]),
-        .library(name: "DealRadarMacEngine", targets: ["DealRadarMacEngine"])
+        .library(name: "DealRadarMacEngine", targets: ["DealRadarMacEngine"]),
+        .library(name: "DealRadarMacUI", targets: ["DealRadarMacUI"])
     ],
     dependencies: [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.4.0")
@@ -42,6 +43,12 @@ let package = Package(
                 .linkedLibrary("sqlite3")
             ]
         ),
+        // Production macOS SwiftUI workspace, observable store, and Mac runtime binding.
+        .target(
+            name: "DealRadarMacUI",
+            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarMacEngine"],
+            path: "Sources/DealRadarMacUI"
+        ),
         .testTarget(
             name: "DealRadarCoreTests",
             dependencies: ["DealRadarCore"],
@@ -51,6 +58,11 @@ let package = Package(
             name: "DealRadarStep2Tests",
             dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarMacEngine"],
             path: "Tests/DealRadarStep2Tests"
+        ),
+        .testTarget(
+            name: "DealRadarMacUITests",
+            dependencies: ["DealRadarCore", "DealRadarAI", "DealRadarMacEngine", "DealRadarMacUI"],
+            path: "Tests/DealRadarMacUITests"
         )
     ]
 )

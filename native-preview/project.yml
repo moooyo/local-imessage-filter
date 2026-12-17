@@ -28,6 +28,8 @@ targets:
     dependencies:
       - package: DealRadarPackage
         product: DealRadarCore
+      - package: DealRadarPackage
+        product: DealRadarMacUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.mac
@@ -43,6 +45,8 @@ targets:
     dependencies:
       - package: DealRadarPackage
         product: DealRadarCore
+      - package: DealRadarPackage
+        product: DealRadarMacUI
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.tests

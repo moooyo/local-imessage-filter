@@ -145,7 +145,7 @@ public struct IssuerMarkView: View {
     }
 
     private var fallbackBadge: some View {
-        let domain: IssuerDomain? = issuer == SyntheticWorkspaceFixtures.otherPaymentPlatformKey
+        let domain: IssuerDomain? = issuer == WorkspacePaymentGrouping.otherPaymentPlatformKey
             ? .payment
             : IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain
         let symbol: String = {

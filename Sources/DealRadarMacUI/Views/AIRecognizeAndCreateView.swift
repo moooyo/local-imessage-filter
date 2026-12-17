@@ -8,12 +8,14 @@ import AppKit
 /// `AI 识别` pipeline intake sheet: supports pasted text, clipboard image paste, file image selection,
 /// 3 quick sample triggers, 3-step pipeline display, editable parsed preview, dedup detection, and real DB commit with undo.
 public struct AIRecognizeSheetView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let onOpenSettingsTab: ((SettingsTab) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft = AIRecognitionDraft()
     @State private var showFileImporter = false
+    @State private var isRunningRealAI = false
+    @State private var realOutcome: ManualAIRecognitionOutcome?
     @State private var errorMessage: String?
 
     private let selectableIssuers: [CanonicalIssuer] = IssuerRegistry.allIssuers.filter {
@@ -21,7 +23,7 @@ public struct AIRecognizeSheetView: View {
     }
 
     public init(
-        store: SyntheticWorkspaceStore,
+        store: WorkspaceStore,
         onOpenSettingsTab: ((SettingsTab) -> Void)? = nil
     ) {
         self.store = store
@@ -41,6 +43,36 @@ public struct AIRecognizeSheetView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     inputArea
+                    if isRunningRealAI {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在通过本机 AI 管线解析（JointGate → Discover → 匹配归属）…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    if let realOutcome {
+                        QuietCard {
+                            HStack(spacing: 8) {
+                                Image(systemName: realOutcome.queuedOffline ? "clock.badge.exclamationmark" : "checkmark.circle.fill")
+                                    .foregroundStyle(realOutcome.queuedOffline ? .orange : .green)
+                                Text(realOutcome.statusMessage)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            if realOutcome.queuedOffline, let onOpenSettingsTab {
+                                Button("检查本机 oMLX 设置…") {
+                                    dismiss()
+                                    onOpenSettingsTab(.sources)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
                     if let result = draft.result {
                         pipelineBar(result.steps)
                         reviewCard(result)
@@ -171,18 +203,44 @@ public struct AIRecognizeSheetView: View {
                 Spacer()
 
                 Button {
-                    draft.result = store.runAIRecognition(
-                        text: draft.text,
-                        imageData: draft.imageData,
-                        imageName: draft.imageName,
-                        sampleKind: draft.sampleKind
-                    )
+                    errorMessage = nil
+                    realOutcome = nil
+                    if store.runtime != nil && !store.isSyntheticPreview {
+                        isRunningRealAI = true
+                        let textInput = draft.text
+                        let imgData = draft.imageData
+                        let ext = (draft.imageName as NSString?)?.pathExtension.lowercased()
+                        let finalExt = (ext?.isEmpty == false) ? ext! : "png"
+                        Task {
+                            defer { isRunningRealAI = false }
+                            do {
+                                let outcome = try await store.recognizeManualInputWithAI(
+                                    text: textInput,
+                                    imageData: imgData,
+                                    imageExtension: finalExt
+                                )
+                                realOutcome = outcome
+                                if !outcome.queuedOffline && (!outcome.discoveredOfferIds.isEmpty || !outcome.mergedOfferIds.isEmpty) {
+                                    dismiss()
+                                }
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    } else {
+                        draft.result = store.runAIRecognition(
+                            text: draft.text,
+                            imageData: draft.imageData,
+                            imageName: draft.imageName,
+                            sampleKind: draft.sampleKind
+                        )
+                    }
                 } label: {
-                    Label("开始 AI 识别", systemImage: "sparkles")
+                    Label(isRunningRealAI ? "识别中…" : "开始 AI 识别", systemImage: "sparkles")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!draft.hasInput)
+                .disabled(!draft.hasInput || isRunningRealAI)
             }
         }
     }
@@ -384,7 +442,7 @@ public enum ManualCreateKind: String, CaseIterable, Identifiable, Hashable, Send
 }
 
 public struct ManualCreateSheetView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let kind: ManualCreateKind
     @Environment(\.dismiss) private var dismiss
 
@@ -411,7 +469,7 @@ public struct ManualCreateSheetView: View {
     @State private var selectedExistingOfferId = ""
     @State private var errorMessage: String?
 
-    public init(store: SyntheticWorkspaceStore, kind: ManualCreateKind) {
+    public init(store: WorkspaceStore, kind: ManualCreateKind) {
         self.store = store
         self.kind = kind
     }

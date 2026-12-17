@@ -4,13 +4,13 @@ import SwiftUI
 /// One row per tracked campaign, ordered newest-added first, with unsettled prior periods inline & context menu.
 public struct TrackedCampaignRowView: View {
     let row: TrackedCampaignRow
-    let store: SyntheticWorkspaceStore?
+    let store: WorkspaceStore?
     let onOpenReminder: (() -> Void)?
     let onOpenProgress: (() -> Void)?
 
     public init(
         row: TrackedCampaignRow,
-        store: SyntheticWorkspaceStore? = nil,
+        store: WorkspaceStore? = nil,
         onOpenReminder: (() -> Void)? = nil,
         onOpenProgress: (() -> Void)? = nil
     ) {
@@ -123,9 +123,9 @@ public struct TrackedCampaignRowView: View {
 
 /// Tracking space header: `列表 / 日历` switcher + multi-select phase filter chips.
 public struct TrackingHeaderControlsView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
 
-    public init(store: SyntheticWorkspaceStore) {
+    public init(store: WorkspaceStore) {
         self.store = store
     }
 
@@ -171,11 +171,11 @@ public struct TrackingHeaderControlsView: View {
 
 /// Interactive multi-month Tracking Calendar backed by `CalendarPlanner.planCalendarEvents(..., options: .trackingWorkspace)`.
 public struct TrackingCalendarView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
 
     private let weekdayHeaders = ["一", "二", "三", "四", "五", "六", "日"]
 
-    public init(store: SyntheticWorkspaceStore) {
+    public init(store: WorkspaceStore) {
         self.store = store
     }
 
@@ -387,7 +387,7 @@ public struct TrackingCalendarView: View {
 
 /// Detail surface for a tracked campaign: occurrence confirm/skip, manual progress editor, and additive reminder sheet.
 public struct TrackingDetailView: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let offerId: String
     let onOpenOfferInDiscovery: ((String) -> Void)?
 
@@ -397,7 +397,7 @@ public struct TrackingDetailView: View {
     @State private var entryPreviewSheet: OfferEntry?
 
     public init(
-        store: SyntheticWorkspaceStore,
+        store: WorkspaceStore,
         offerId: String,
         onOpenOfferInDiscovery: ((String) -> Void)? = nil
     ) {
@@ -614,7 +614,7 @@ public struct TrackingDetailView: View {
 // MARK: - Tracking Sheets (Progress & Additive Reminder Sheet)
 
 private struct ManualProgressEditorSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let offerId: String
     let offerTitle: String
     @Environment(\.dismiss) private var dismiss
@@ -676,7 +676,7 @@ private struct ManualProgressEditorSheet: View {
 /// Full Reminder Sheet supporting official `关 / 开 / 必抢` (including opt-in for `fit == .pending` M1=B)
 /// plus independent additive personal reminders (persisted via `WalletRepository.savePersonalReminder`).
 public struct TrackingReminderSheet: View {
-    let store: SyntheticWorkspaceStore
+    let store: WorkspaceStore
     let offerId: String
     @Environment(\.dismiss) private var dismiss
 
@@ -686,7 +686,7 @@ public struct TrackingReminderSheet: View {
     @State private var personalLabel = "提醒自己提前检查名额"
     @State private var errorMessage: String?
 
-    public init(store: SyntheticWorkspaceStore, offerId: String) {
+    public init(store: WorkspaceStore, offerId: String) {
         self.store = store
         self.offerId = offerId
     }

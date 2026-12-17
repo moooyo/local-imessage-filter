@@ -1,4 +1,5 @@
 import DealRadarCore
+import DealRadarMacUI
 import Foundation
 
 /// Strictly synthetic in-memory fixtures for the native Mac preview shell.
@@ -81,25 +82,9 @@ public enum SyntheticWorkspaceFixtures {
         )
     }
 
-    public struct OfferDisplayMeta: Hashable, Sendable {
-        public let conditionSummary: String
-        public let deadlineDisplay: String
-        public let periodKey: String
-        public let periodDisplay: String
-        public let matchedHoldingsSummary: String
-        public let eligibilityExplanation: String
-    }
-
-    public struct ReceiptDisplayMeta: Hashable, Sendable {
-        public let headline: String
-        public let receivedDisplay: String
-    }
-
-    public struct DisplayCatalog: Sendable {
-        public let offerMeta: [String: OfferDisplayMeta]
-        public let priorPeriodNotes: [String: PriorPeriodInlineNote]
-        public let receiptMeta: [String: ReceiptDisplayMeta]
-    }
+    public typealias OfferDisplayMeta = DealRadarMacUI.OfferDisplayMeta
+    public typealias ReceiptDisplayMeta = DealRadarMacUI.ReceiptDisplayMeta
+    public typealias DisplayCatalog = WorkspaceDisplayCatalog
 
     public static func makeDisplayCatalog() -> DisplayCatalog {
         DisplayCatalog(

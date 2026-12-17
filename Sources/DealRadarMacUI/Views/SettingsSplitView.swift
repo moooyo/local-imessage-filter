@@ -1,9 +1,12 @@
+import DealRadarAI
 import DealRadarCore
+import DealRadarMacEngine
 import SwiftUI
+import UserNotifications
 
 /// macOS split-pane Settings sheet (~780×560) with 6 left-nav tabs backed by real `DealRadarCore` APIs.
 public struct SettingsSplitView: View {
-    @Bindable var store: SyntheticWorkspaceStore
+    @Bindable var store: WorkspaceStore
     @Binding var activeTab: SettingsTab
     let onOpenOffer: (String) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -30,6 +33,10 @@ public struct SettingsSplitView: View {
     @State private var quietEndHour: Int = 8
     @State private var daytimeReminderHour: Int = 9
 
+    // AI endpoint & temporary remote backfill config state
+    @State private var aiPrefs: AIRuntimePreferences = .defaultLocal
+    @State private var remoteAPIKeyInput: String = ""
+
     @State private var errorMessage: String?
 
     public enum ExportFormat: String, CaseIterable, Identifiable {
@@ -46,7 +53,7 @@ public struct SettingsSplitView: View {
     }
 
     public init(
-        store: SyntheticWorkspaceStore,
+        store: WorkspaceStore,
         activeTab: Binding<SettingsTab>,
         onOpenOffer: @escaping (String) -> Void
     ) {
@@ -133,6 +140,10 @@ public struct SettingsSplitView: View {
             quietStartHour = store.userProfile.quietStartHour
             quietEndHour = store.userProfile.quietEndHour
             daytimeReminderHour = store.userProfile.daytimeReminderHour
+            if let runtime = store.runtime {
+                aiPrefs = runtime.aiPreferences
+                Task { await runtime.refreshDiagnostics() }
+            }
         }
         .confirmationDialog(
             "确定要清空回收站吗？",
@@ -186,13 +197,46 @@ public struct SettingsSplitView: View {
 
             QuietCard {
                 LabeledContent("短信权限") {
-                    SemanticTag("已授权", tone: .positive)
+                    if let runtime = store.runtime {
+                        switch runtime.messagesPermission {
+                        case .authorized:
+                            SemanticTag("已授权", tone: .positive)
+                        case .denied:
+                            HStack(spacing: 6) {
+                                SemanticTag("未授权", tone: .warning)
+                                Button("打开系统设置") {
+                                    runtime.openFullDiskAccessSettings()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        case .unavailable(let reason):
+                            SemanticTag(reason, tone: .neutral)
+                        }
+                    } else {
+                        SemanticTag("合成预览", tone: .neutral)
+                    }
                 }
                 LabeledContent("本机识别管线") {
-                    SemanticTag(
-                        store.isRecognitionPaused ? "已暂停" : "就绪 · oMLX",
-                        tone: store.isRecognitionPaused ? .warning : .positive
-                    )
+                    if let runtime = store.runtime {
+                        if runtime.isPaused {
+                            SemanticTag("已暂停", tone: .warning)
+                        } else {
+                            switch runtime.aiHealth {
+                            case .ready(let models):
+                                SemanticTag("就绪 · \(models.count) 模型", tone: .positive)
+                            case .modelMissing(let expected, _):
+                                SemanticTag("缺少 \(expected)", tone: .warning)
+                            case .offline:
+                                SemanticTag("oMLX 未连接", tone: .warning)
+                            }
+                        }
+                    } else {
+                        SemanticTag(
+                            store.isRecognitionPaused ? "已暂停" : "就绪 · oMLX",
+                            tone: store.isRecognitionPaused ? .warning : .positive
+                        )
+                    }
                 }
                 LabeledContent("已采集来源总数", value: "\(stats.totalCount) 条")
                     .monospacedDigit()
@@ -202,18 +246,39 @@ public struct SettingsSplitView: View {
                     .monospacedDigit()
                 LabeledContent("待重试附件 (.icloud)", value: "\(stats.pendingAttachmentRetryCount) 条")
                     .monospacedDigit()
-                LabeledContent("资料库位置", value: "仅本机 SQLite（单 Mac 离线）")
+                LabeledContent("资料库位置", value: store.libraryRootURL?.path ?? "内存预览数据库")
             }
 
             QuietCard {
                 Text("快捷操作")
                     .font(.subheadline.weight(.semibold))
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button(store.isRecognitionPaused ? "继续本机识别" : "暂停本机识别") {
                         store.toggleRecognitionPaused()
                     }
                     .buttonStyle(.borderedProminent)
 
+                    if let runtime = store.runtime {
+                        Button(runtime.isScanningMessages ? "扫描中…" : "立即扫描短信") {
+                            Task { await store.triggerLiveMessageScan() }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(runtime.isScanningMessages)
+
+                        Button(runtime.isRunningBackfill ? "回扫中…" : "回扫历史短信") {
+                            Task { await store.triggerHistoricalBackfillStep() }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(runtime.isRunningBackfill)
+
+                        Button("重新检测") {
+                            Task { await runtime.refreshDiagnostics() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                HStack(spacing: 8) {
                     Button("重试失败项目（\(stats.failedCount)）") {
                         store.retryFailedSources()
                     }
@@ -248,15 +313,27 @@ public struct SettingsSplitView: View {
                         .monospacedDigit()
                 }
                 Spacer()
-                Button {
-                    jsonlExportScope = nil
-                    showJSONLPreview.toggle()
-                } label: {
-                    Label("导出错例 JSONL", systemImage: "square.and.arrow.up")
+                HStack(spacing: 6) {
+                    if store.runtime != nil {
+                        Button {
+                            store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
+                        } label: {
+                            Label("保存 .jsonl…", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(flagCounts.total == 0)
+                    }
+                    Button {
+                        jsonlExportScope = nil
+                        showJSONLPreview.toggle()
+                    } label: {
+                        Label(showJSONLPreview ? "收起 JSONL" : "预览 JSONL", systemImage: "doc.text")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(flagCounts.total == 0)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(flagCounts.total == 0)
             }
 
             // Strictly separated SMS vs WeChat tabs
@@ -513,29 +590,119 @@ public struct SettingsSplitView: View {
 
             QuietCard {
                 LabeledContent("信息（SMS / iMessage）") {
-                    SemanticTag("全量覆盖 · 已授权", tone: .positive)
+                    if let runtime = store.runtime {
+                        switch runtime.messagesPermission {
+                        case .authorized:
+                            SemanticTag("全量覆盖 · 已授权", tone: .positive)
+                        case .denied:
+                            Button("前往开启完全磁盘访问") {
+                                runtime.openFullDiskAccessSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        case .unavailable(let reason):
+                            SemanticTag(reason, tone: .neutral)
+                        }
+                    } else {
+                        SemanticTag("全量覆盖 · 已授权", tone: .positive)
+                    }
                 }
-                Text("读取本地信息记录，支持海报附件延迟重试")
+                Text("本地只读读取 ~/Library/Messages/chat.db，支持海报附件延迟重试")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             QuietCard {
                 LabeledContent("wx-db（微信数据源）") {
-                    SemanticTag("API 拉取 · 已接入", tone: .accent)
+                    if store.runtime != nil {
+                        SemanticTag("待接入外部 API", tone: .neutral)
+                    } else {
+                        SemanticTag("API 拉取 · 预览", tone: .accent)
+                    }
                 }
-                Text("通过 wx-db 拉取已选群聊与公众号")
+                Text("仅通过 wx-db 外部接口拉取已选群聊与公众号，不直接读取微信数据库")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             QuietCard {
-                LabeledContent("oMLX 本机混合推理") {
-                    SemanticTag("常驻本地 · 就绪", tone: .positive)
+                HStack {
+                    Text("oMLX 本机混合推理")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if let runtime = store.runtime {
+                        switch runtime.aiHealth {
+                        case .ready:
+                            SemanticTag("已连接", tone: .positive)
+                        case .modelMissing(let expected, _):
+                            SemanticTag("缺少 \(expected)", tone: .warning)
+                        case .offline:
+                            SemanticTag("未连接", tone: .warning)
+                        }
+                    } else {
+                        SemanticTag("常驻本地 · 就绪", tone: .positive)
+                    }
                 }
-                Text("d3-flash-oQ4e + Qwen3.5-4B-8bit · 本机常驻")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+
+                TextField("本机端点 URL", text: $aiPrefs.localBaseURLString)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 8) {
+                    TextField("决策模型 (Decision API)", text: $aiPrefs.localDecisionModel)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("提取/视觉模型", text: $aiPrefs.localChatModel)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                Divider()
+
+                Toggle("临时启用高速远程 API（仅用于一次性全量历史回扫）", isOn: $aiPrefs.remoteBackfillEnabled)
+                    .font(.subheadline)
+
+                if aiPrefs.remoteBackfillEnabled {
+                    TextField("远程 OpenAI 兼容 Base URL", text: $aiPrefs.remoteBaseURLString)
+                        .textFieldStyle(.roundedBorder)
+                    HStack(spacing: 8) {
+                        TextField("远程模型 ID", text: $aiPrefs.remoteModel)
+                            .textFieldStyle(.roundedBorder)
+                        Stepper("并发 \(aiPrefs.remoteConcurrency)", value: $aiPrefs.remoteConcurrency, in: 1...16)
+                            .monospacedDigit()
+                            .frame(width: 130)
+                    }
+                    HStack(spacing: 8) {
+                        SecureField(
+                            store.runtime?.hasStoredRemoteAPIKey == true ? "已保存至本机钥匙串（留空保持不变）" : "输入 API Key（存入本机钥匙串）",
+                            text: $remoteAPIKeyInput
+                        )
+                        .textFieldStyle(.roundedBorder)
+
+                        if store.runtime?.hasStoredRemoteAPIKey == true {
+                            Button("清除 Key", role: .destructive) {
+                                Task { await store.runtime?.clearRemoteAPIKey() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if let runtime = store.runtime {
+                    HStack {
+                        Spacer()
+                        Button("保存并检测连接") {
+                            let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            Task {
+                                await runtime.saveAIPreferences(
+                                    aiPrefs,
+                                    newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
+                                )
+                                remoteAPIKeyInput = ""
+                                store.showToast(runtime.lastRuntimeNote)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
             }
         }
     }
@@ -548,7 +715,28 @@ public struct SettingsSplitView: View {
                 .font(.title3.weight(.semibold))
 
             QuietCard {
-                LabeledContent("通知渠道", value: "Mac 本地系统通知（仅定时提醒）")
+                LabeledContent("通知渠道") {
+                    if let runtime = store.runtime {
+                        switch runtime.notificationAuthStatus {
+                        case .authorized, .provisional:
+                            SemanticTag("Mac 系统通知 · 已授权", tone: .positive)
+                        case .denied:
+                            SemanticTag("系统通知已关闭", tone: .warning)
+                        default:
+                            Button("开启系统通知") {
+                                Task {
+                                    let granted = await runtime.requestNotificationAuthorization()
+                                    store.showToast(granted ? "已开启 Mac 本地定时通知" : "未获得系统通知权限")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    } else {
+                        Text("Mac 本地系统通知（仅定时提醒）")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     Stepper("免打扰开始：\(quietStartHour):00", value: $quietStartHour, in: 0...23)
                     Spacer()
@@ -559,6 +747,17 @@ public struct SettingsSplitView: View {
                     .monospacedDigit()
 
                 HStack {
+                    if let runtime = store.runtime {
+                        Button("立即同步系统提醒") {
+                            Task {
+                                if let sum = await runtime.reconcileNotifications() {
+                                    store.showToast("提醒队列已同步（计划 \(sum.desiredCount) 条 · 新增 \(sum.addedCount) · 清理 \(sum.removedCount)）")
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                     Spacer()
                     Button("保存提醒设置") {
                         store.updateNotificationSettings(
@@ -566,6 +765,7 @@ public struct SettingsSplitView: View {
                             quietEndHour: quietEndHour,
                             daytimeReminderHour: daytimeReminderHour
                         )
+                        store.scheduleNotificationReconcile()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -624,18 +824,29 @@ public struct SettingsSplitView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button(showExportPreview ? "收起预览" : "生成预览") {
-                        showExportPreview.toggle()
+                    if store.runtime != nil {
+                        Button {
+                            store.exportLibraryToFile(asJSON: exportFormat == .json)
+                        } label: {
+                            Label("保存 \(exportFormat.rawValue) 文件…", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    Button {
+                        copyTextToPasteboard(exportedText)
+                        store.showToast("已复制 \(exportFormat.rawValue) 到剪贴板")
+                    } label: {
+                        Label("复制 \(exportFormat.rawValue)", systemImage: "doc.on.doc")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button {
-                        copyTextToPasteboard(exportedText)
-                    } label: {
-                        Label("复制 \(exportFormat.rawValue)", systemImage: "doc.on.doc")
+                    Button(showExportPreview ? "收起预览" : "生成预览") {
+                        showExportPreview.toggle()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
 

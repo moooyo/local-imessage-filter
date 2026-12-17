@@ -1,0 +1,207 @@
+import DealRadarAI
+import DealRadarCore
+import DealRadarMacEngine
+import DealRadarMacUI
+import Foundation
+import XCTest
+
+private final class StubProductionAITransport: AIInferenceTransport, @unchecked Sendable {
+    let discoverJSON: String
+
+    init(discoverJSON: String) {
+        self.discoverJSON = discoverJSON
+    }
+
+    func probeHealth() async -> OMLXHealthStatus {
+        .ready(loadedModels: ["Qwen3.5-4B-8bit"])
+    }
+
+    func send(_ request: AIChatRequest) async throws -> AIChatResponse {
+        switch request.schemaName {
+        case "discover_offers":
+            return AIChatResponse(content: discoverJSON)
+        case "fact_gate":
+            return AIChatResponse(content: #"{"hasFact":false}"#)
+        case "fit_predicate":
+            return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
+        case "offer_summary":
+            return AIChatResponse(content: "- 核心收益：满 100 减 20\n- 参与方式：微信支付")
+        default:
+            return AIChatResponse(content: "{}")
+        }
+    }
+}
+
+private final class StubNotificationClient: NotificationCenterClient, @unchecked Sendable {
+    private var scheduled: [ScheduledReminder] = []
+
+    func pendingRequests() async -> [PendingNotificationSnapshot] {
+        scheduled.map {
+            PendingNotificationSnapshot(
+                identifier: $0.stableID,
+                title: $0.title,
+                body: $0.body,
+                fireDate: $0.fireDate,
+                isMustGrab: $0.isMustGrab
+            )
+        }
+    }
+
+    func removePendingRequests(withIdentifiers identifiers: [String]) async {
+        let drop = Set(identifiers)
+        scheduled.removeAll { drop.contains($0.stableID) }
+    }
+
+    func schedule(_ reminder: ScheduledReminder) async throws {
+        scheduled.removeAll { $0.stableID == reminder.stableID }
+        scheduled.append(reminder)
+    }
+}
+
+@MainActor
+final class ProductionWorkspaceStoreTests: XCTestCase {
+    private func makeTempRoot() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rf-prod-ui-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return url
+    }
+
+    func testProductionOnDiskLibraryBootsEmptyAndPersistsAcrossReopen() throws {
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.\(UUID().uuidString)")!
+
+        let store = try WorkspaceStore.production(
+            libraryRoot: root,
+            notificationClient: StubNotificationClient(),
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+        XCTAssertFalse(store.isSyntheticPreview)
+        XCTAssertTrue(store.isEmptyLibrary)
+
+        // Sidebar before adding cards exposes Payment Platforms (3 primary + 其他支付平台), no fake banks/airlines.
+        let initialGroups = store.institutionGroups()
+        XCTAssertEqual(initialGroups.map(\.id), ["payments"])
+        XCTAssertEqual(
+            initialGroups.first?.items.map(\.key),
+            ["wechatpay", "alipay", "cloudquickpass", "otherpay"]
+        )
+
+        // Create a real bank card + manual offer + track it, then reopen a fresh store from the same SQLite directory.
+        let holding = try store.createManualHolding(
+            kind: .card,
+            institution: "招商银行",
+            name: "经典白金卡",
+            network: .unionpay,
+            tier: .platinum,
+            cardType: .credit,
+            last4: "8812",
+            region: "中国内地"
+        )
+        let offer = try store.createManualOffer(
+            issuer: "招商银行",
+            title: "十元风暴冬日加赠",
+            benefit: "满 500 返 50",
+            category: .taskCampaign,
+            deadline: "2027-01-31",
+            cadence: "当期 1 次",
+            path: "掌上生活 App 搜索「十元风暴」",
+            notes: "手动录入测试"
+        )
+        _ = store.toggleTracking(offerId: offer.id)
+
+        // Dynamic sidebar now derives 招商银行 from the user's real holding!
+        let updatedGroups = store.institutionGroups()
+        XCTAssertEqual(updatedGroups.first(where: { $0.id == "banks" })?.items.map(\.key), ["cmb"])
+
+        let reopened = try WorkspaceStore.production(
+            libraryRoot: root,
+            notificationClient: StubNotificationClient(),
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+        XCTAssertFalse(reopened.isEmptyLibrary)
+        XCTAssertEqual(reopened.holdings.map(\.id), [holding.id])
+        XCTAssertTrue(reopened.filteredDiscoveryOffers().contains(where: { $0.id == offer.id }))
+        XCTAssertTrue(reopened.filteredTrackedCampaigns().contains(where: { $0.id == offer.id }))
+    }
+
+    func testProductionManualAIRecognitionRunsRealOrchestratorAndPersistsPosterAndOffer() async throws {
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.\(UUID().uuidString)")!
+        let discoverPayload = """
+        [
+          {
+            "issuer": "微信支付",
+            "title": "周末商超随机立减",
+            "benefit": "单笔满 50 减 10",
+            "category": "direct_discount",
+            "audience": "all",
+            "cadence": "每周末 1 次",
+            "deadline": "2027-01-15",
+            "path": "微信支付小程序报名"
+          }
+        ]
+        """
+
+        let transport = StubProductionAITransport(discoverJSON: discoverPayload)
+        let notifClient = StubNotificationClient()
+        let store = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: transport,
+            notificationClient: notifClient,
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let outcome = try await store.recognizeManualInputWithAI(
+            text: "微信支付周末商超单笔满50减10，截止2027-01-15，https://pay.weixin.example/weekend-mart",
+            imageData: pngBytes,
+            imageExtension: "png"
+        )
+        XCTAssertFalse(outcome.queuedOffline)
+        XCTAssertEqual(outcome.discoveredOfferIds.count, 1)
+        XCTAssertNotNil(outcome.storedImageHash)
+
+        let offerID = try XCTUnwrap(outcome.discoveredOfferIds.first)
+        let detail = try XCTUnwrap(store.offerDetail(offerId: offerID))
+        XCTAssertEqual(detail.offer.title, "周末商超随机立减")
+        XCTAssertEqual(detail.offer.benefit, "单笔满 50 减 10")
+
+        // Generate real on-demand AI summary via PipelineOrchestrator.
+        let summarized = try await store.generateRealAISummary(for: offerID)
+        XCTAssertTrue(summarized.aiSummaryMarkdown?.contains("满 100 减 20") == true)
+
+        // Export library JSON & Markdown cleanly.
+        XCTAssertTrue(store.exportLibraryJSON().contains("周末商超随机立减"))
+        XCTAssertTrue(store.exportLibraryMarkdown().contains("周末商超随机立减"))
+
+        // Reconcile notifications via real NotificationReconciler.
+        let reconcile = await store.runtime?.reconcileNotifications()
+        XCTAssertNotNil(reconcile)
+    }
+
+    func testEntryPresentationModeClassifiesAllFourRealTypesWithoutFabricatingQR() {
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "打开报名页", kind: .url, value: "https://example.invalid/enroll", purpose: .enrollment)),
+            .webURL
+        )
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "复制小程序码", kind: .url, value: "#小程序://掌上生活/活动/123", purpose: .enrollment)),
+            .miniProgramJumpCode
+        )
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "扫码报名", kind: .url, value: "poster", purpose: .enrollment, fromPoster: true)),
+            .posterSunCode
+        )
+        XCTAssertEqual(
+            EntryPresentationMode.classify(OfferEntry(label: "复制口令", kind: .passphrase, value: "周五餐饮", purpose: .enrollment)),
+            .appPassphrase
+        )
+    }
+}
