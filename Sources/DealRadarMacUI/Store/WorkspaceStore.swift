@@ -691,14 +691,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private func formatPublishedDayHeading(_ isoDay: String) -> String {
         let today = referenceDate
         if isoDay == today.isoString {
-            return "今天 · \(today.month) 月 \(today.day) 日"
+            return "今天 · \(today.month)月\(today.day)日"
         }
         let yesterday = today.addingDays(-1)
         if isoDay == yesterday.isoString {
-            return "昨天 · \(yesterday.month) 月 \(yesterday.day) 日"
+            return "昨天 · \(yesterday.month)月\(yesterday.day)日"
         }
         if let parsed = CivilDate(isoString: isoDay) {
-            return "\(parsed.month) 月 \(parsed.day) 日"
+            return "\(parsed.month)月\(parsed.day)日"
         }
         return isoDay
     }

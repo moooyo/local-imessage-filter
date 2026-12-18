@@ -137,10 +137,16 @@ public enum DRColor {
         dark: (1.0, 0.420, 0.376, 0.16)
     )
 
-    /// Evidence / search match highlight (`--hl`: rgba(255,204,0,.36) / rgba(255,204,0,.26))
+    /// Evidence / search match highlight (`--hl`: rgba(255,204,0,.36) / rgba(255,214,10,.26))
     public static let evidenceHighlight = dynamic(
         light: (1.0, 0.800, 0.0, 0.36),
-        dark: (1.0, 0.800, 0.0, 0.26)
+        dark: (1.0, 0.839, 0.039, 0.24)
+    )
+
+    /// Elevated chip fill inside grouped cards (pure white in light mode, subtle translucent light in dark mode)
+    public static let chipSurface = dynamic(
+        light: (1.0, 1.0, 1.0, 1.0),
+        dark: (1.0, 1.0, 1.0, 0.08)
     )
 
     /// Toolbar numeric badge red (`#D93025`)

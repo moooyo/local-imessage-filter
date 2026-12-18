@@ -227,7 +227,13 @@ public struct MacRootView: View {
                 Button {
                     store.endGlobalSearch()
                 } label: {
-                    Label("退出搜索", systemImage: "xmark")
+                    HStack(spacing: 5) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("退出搜索")
+                            .font(DRFont.footnoteStrong)
+                    }
+                    .padding(.horizontal, 4)
                 }
                 .accessibilityIdentifier("workspace.search.exit")
             }
@@ -310,10 +316,16 @@ public struct MacRootView: View {
         // 2. Detail item actions (strictly at most ONE `.glassProminent` per toolbar)
         detailActionToolbarItems
 
-        // 3. Global right cluster: [Pending | New▾] + Spacer + [Search ⌘K]
-        ToolbarItemGroup(placement: .primaryAction) {
-            pendingToolbarButton
-            addToolbarMenu
+        // 3. Global right cluster: unified [Pending | New▾] glass capsule + Spacer + [Search ⌘K] glass capsule
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 4) {
+                pendingToolbarButton
+                Rectangle()
+                    .fill(DRColor.line)
+                    .frame(width: 1, height: 16)
+                addToolbarMenu
+            }
+            .padding(.horizontal, 4)
         }
 
         ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -321,7 +333,6 @@ public struct MacRootView: View {
         ToolbarItem(placement: .primaryAction) {
             inlineSearchToolbarControl
         }
-        .sharedBackgroundVisibility(.hidden)
     }
 
     @ToolbarContentBuilder
@@ -419,7 +430,13 @@ public struct MacRootView: View {
                         Button {
                             _ = store.toggleTracking(offerId: detail.id)
                         } label: {
-                            Label(detail.isTracked ? "已跟踪" : "跟踪", systemImage: "checklist")
+                            HStack(spacing: 5) {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(detail.isTracked ? "已跟踪" : "跟踪")
+                                    .font(DRFont.bodyStrong)
+                            }
+                            .padding(.horizontal, 6)
                         }
                         .buttonStyle(.glassProminent)
                     }
@@ -434,7 +451,13 @@ public struct MacRootView: View {
                         Button {
                             ui.triggerDetailAction(.trackingReminder(row.id))
                         } label: {
-                            Label(remOn ? "提醒 · 开" : "提醒 · 关", systemImage: "bell")
+                            HStack(spacing: 5) {
+                                Image(systemName: "bell")
+                                    .foregroundStyle(remOn ? DRColor.accent : DRColor.dim)
+                                Text(remOn ? "提醒 · 开" : "提醒 · 关")
+                                    .font(DRFont.footnoteStrong)
+                            }
+                            .padding(.horizontal, 4)
                         }
 
                         Menu {
@@ -495,7 +518,13 @@ public struct MacRootView: View {
                                 Button {
                                     ui.triggerDetailAction(.walletCredential(ent.id))
                                 } label: {
-                                    Label("查看券码", systemImage: "qrcode")
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "qrcode")
+                                            .font(.system(size: 13, weight: .semibold))
+                                        Text("查看券码")
+                                            .font(DRFont.bodyStrong)
+                                    }
+                                    .padding(.horizontal, 6)
                                 }
                                 .buttonStyle(.glassProminent)
                             }
@@ -589,9 +618,20 @@ public struct MacRootView: View {
             Button("添加卡片…") { ui.manualCreateKind = .card }
             Button("添加账户 / 会籍…") { ui.manualCreateKind = .account }
         } label: {
-            Label("新建", systemImage: "plus")
-                .labelStyle(.iconOnly)
+            HStack(spacing: 3) {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .medium))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(DRColor.dim)
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 26)
+            .contentShape(Capsule())
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
         .accessibilityIdentifier("workspace.add")
         .help("新建或 AI 识别 (⌘N / ⌘I)")
     }
@@ -603,18 +643,23 @@ public struct MacRootView: View {
             isPresented.wrappedValue.toggle()
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "tray.full")
+                Image(systemName: "tray")
+                    .font(.system(size: 14, weight: .medium))
                 if count > 0 {
-                    Text("\(count)")
+                    Text(count > 99 ? "99+" : "\(count)")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.white)
                         .monospacedDigit()
                         .padding(.horizontal, 5)
-                        .frame(minWidth: 18, minHeight: 18)
+                        .frame(minWidth: 18, minHeight: 17)
                         .background(DRColor.badgeRed, in: Capsule())
                 }
             }
+            .padding(.horizontal, 6)
+            .frame(height: 26)
+            .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
         .help("待办汇总（未来 7 天）")
         .accessibilityLabel("待办汇总")
         .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")
@@ -816,59 +861,60 @@ public struct MacRootView: View {
     }
 
     private var sidebarView: some View {
-        List(selection: sidebarSelection) {
-            ForEach(PrimarySpace.allCases) { space in
-                let count = store.sidebarBadgeCount(for: space)
-                HStack(spacing: 9) {
-                    Image(systemName: space.systemImage)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(DRColor.accent)
-                        .frame(width: 18)
-                    Text(space.title)
-                        .font(DRFont.body)
-                        .foregroundStyle(DRColor.ink)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if count > 0 {
-                        Text("\(count)")
-                            .font(DRFont.footnote)
-                            .foregroundStyle(DRColor.dim)
-                            .monospacedDigit()
-                    }
-                }
-                .tag(SidebarDestination.space(space))
-                .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
-            }
-
-            ForEach(store.institutionGroups()) { group in
-                Section(isExpanded: groupExpandedBinding(for: group.id)) {
-                    ForEach(group.items) { item in
-                        HStack(spacing: 9) {
-                            IssuerMarkView(issuer: item.key, size: 18, cornerRadius: 5)
-                            Text(item.name)
-                                .font(DRFont.body)
-                                .foregroundStyle(DRColor.ink)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if let countText = store.sidebarCardCountBadge(forInstitutionKey: item.key) {
-                                Text(countText)
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                                    .monospacedDigit()
-                            }
+        VStack(spacing: 0) {
+            List(selection: sidebarSelection) {
+                ForEach(PrimarySpace.allCases) { space in
+                    let count = store.sidebarBadgeCount(for: space)
+                    HStack(spacing: 9) {
+                        Image(systemName: space.systemImage)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(DRColor.accent)
+                            .frame(width: 18)
+                        Text(space.title)
+                            .font(DRFont.body)
+                            .foregroundStyle(DRColor.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if count > 0 {
+                            Text(count.formatted(.number.grouping(.automatic)))
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
                         }
-                        .tag(SidebarDestination.institution(item.key))
-                        .accessibilityLabel(item.name)
                     }
-                } header: {
-                    Text(group.title)
-                        .font(DRFont.captionStrong)
-                        .foregroundStyle(DRColor.dim)
+                    .tag(SidebarDestination.space(space))
+                    .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
+                }
+
+                ForEach(store.institutionGroups()) { group in
+                    Section(isExpanded: groupExpandedBinding(for: group.id)) {
+                        ForEach(group.items) { item in
+                            HStack(spacing: 9) {
+                                IssuerMarkView(issuer: item.key, size: 18, cornerRadius: 5)
+                                Text(item.name)
+                                    .font(DRFont.body)
+                                    .foregroundStyle(DRColor.ink)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if let countText = store.sidebarCardCountBadge(forInstitutionKey: item.key) {
+                                    Text(countText)
+                                        .font(DRFont.footnote)
+                                        .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
+                                }
+                            }
+                            .tag(SidebarDestination.institution(item.key))
+                            .accessibilityLabel(item.name)
+                        }
+                    } header: {
+                        Text(group.title)
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.dim)
+                    }
                 }
             }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            .listStyle(.sidebar)
+
             sidebarHealthFooter
         }
         .navigationSplitViewColumnWidth(min: 220, ideal: 232, max: 260)
@@ -953,7 +999,8 @@ public struct MacRootView: View {
             if !runtime.isHealthy {
                 return (DRColor.gold, runtime.sidebarHealthHeadline, runtime.lastRuntimeNote, nil)
             }
-            return (DRColor.good, "本地识别正常", "已采集 \(store.sourceHealthStats.totalCount) 条", nil)
+            let groupedCount = store.sourceHealthStats.totalCount.formatted(.number.grouping(.automatic))
+            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条", nil)
         }
         switch store.healthStatus {
         case .healthy:

@@ -252,9 +252,13 @@ public struct DiscoveryOfferRowView: View {
         return shortMonthDay(iso)
     }
 
+    private static let hiddenDeadlinePlaceholders: Set<String> = [
+        "长期有效", "未记录", "未注明", "暂无", "未知", "长期", "不限", "无", "无截止日"
+    ]
+
     private var formattedRowDeadline: (text: String, isSoon: Bool)? {
         let raw = summary.deadlineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, raw != "长期有效" else { return nil }
+        guard !raw.isEmpty, !Self.hiddenDeadlinePlaceholders.contains(raw) else { return nil }
         let isSoon: Bool = {
             guard let ref = store?.referenceDate else { return false }
             let candidate = summary.offer.planningRules?.enrollmentDeadline ?? summary.offer.deadline
@@ -761,10 +765,16 @@ public struct OfferDetailView: View {
     // MARK: - 2. Hero Benefit
 
     private func offerHeadlines(_ detail: OfferDetailProjection) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let benefitLen = detail.offer.benefit.count
+        let heroFont: Font = benefitLen <= 14
+            ? DRFont.benefitHero
+            : (benefitLen <= 24 ? .system(size: 25, weight: .bold) : .system(size: 22, weight: .bold))
+
+        return VStack(alignment: .leading, spacing: 6) {
             Text(detail.offer.benefit)
-                .font(DRFont.benefitHero)
-                .tracking(-0.4)
+                .font(heroFont)
+                .tracking(benefitLen <= 14 ? -0.4 : -0.2)
+                .lineSpacing(3)
                 .foregroundStyle(DRColor.ink)
                 .monospacedDigit()
 
@@ -1174,10 +1184,11 @@ public struct OfferDetailView: View {
 
     private func highlightedEvidenceText(_ note: String, benefit: String) -> AttributedString {
         var attr = AttributedString(note)
+        let noteLen = max(1, note.count)
         let candidates = [
             benefit,
             benefit.replacingOccurrences(of: "¥", with: "").trimmingCharacters(in: .whitespaces),
-        ].filter { $0.count >= 4 }
+        ].filter { $0.count >= 4 && Double($0.count) / Double(noteLen) <= 0.65 }
 
         for target in candidates {
             if let range = attr.range(of: target) {
@@ -1185,10 +1196,10 @@ public struct OfferDetailView: View {
                 return attr
             }
         }
-        // Highlight key Chinese discount / quota phrases when present.
-        if let regex = try? NSRegularExpression(pattern: "(立减\\s*\\d+\\s*元[^。；，]*|满\\s*\\d+\\s*元[^。；]*|每月[^。；，]*次)") {
+        if let regex = try? NSRegularExpression(pattern: "(立减\\s*\\d+\\s*元[^。；，]*|再减\\s*\\d+\\s*元[^。；，]*|满\\s*\\d+\\s*元[^。；]*|每月[^。；，]*次)") {
             let ns = note as NSString
             if let match = regex.firstMatch(in: note, range: NSRange(location: 0, length: ns.length)),
+               Double(match.range.length) / Double(noteLen) <= 0.7,
                let swiftRange = Range(match.range, in: note),
                let attrRange = Range(swiftRange, in: attr) {
                 attr[attrRange].backgroundColor = DRColor.evidenceHighlight
@@ -1232,7 +1243,7 @@ public struct OfferDetailView: View {
         .padding(.leading, 9)
         .padding(.trailing, canOpenWxDB ? 8 : 9)
         .frame(height: 24)
-        .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(DRColor.chipSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(DRColor.line, lineWidth: 0.5)

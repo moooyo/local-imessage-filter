@@ -10,16 +10,28 @@ struct WorkspaceToolbarSearch: View {
     let onActivate: () -> Void
 
     var body: some View {
-        WorkspaceSearchField(query: $query, focusRequest: focusRequest,
-                             isToolbarPanelPresented: isToolbarPanelPresented,
-                             placeholder: isCompact ? "搜索…" : "搜索活动、跟踪与卡包", onActivate: onActivate)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(width: isCompact ? 150 : 250)
-            .frame(height: 36)
+        ZStack(alignment: .trailing) {
+            WorkspaceSearchField(query: $query, focusRequest: focusRequest,
+                                 isToolbarPanelPresented: isToolbarPanelPresented,
+                                 placeholder: isCompact ? "搜索…" : "搜索活动、跟踪与卡包", onActivate: onActivate)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: isCompact ? 156 : 244)
+                .frame(height: 28)
+
+            if !isCompact && (query ?? "").isEmpty {
+                Text("⌘K")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .padding(.trailing, 10)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 4)
     }
 }
 
-/// The AppKit field supplies the bezel, field editor and Clear button. `nil` ends the search session.
+/// The AppKit field supplies the field editor and Clear button inside the native Liquid Glass toolbar pill. `nil` ends the search session.
 struct WorkspaceSearchField: NSViewRepresentable {
     @Binding var query: String?
     let focusRequest: Int
@@ -29,7 +41,12 @@ struct WorkspaceSearchField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> SearchField {
         let field = SearchField()
-        field.controlSize = .large
+        field.controlSize = .regular
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13)
         field.toolTip = "全局搜索 (⌘K)"
         field.setAccessibilityLabel("全局搜索")
         field.setAccessibilityIdentifier("workspace.search.field")

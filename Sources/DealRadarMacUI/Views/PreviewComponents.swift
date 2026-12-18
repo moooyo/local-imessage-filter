@@ -156,11 +156,11 @@ public struct IssuerMarkView: View {
         Group {
             #if canImport(AppKit)
             if let url = IssuerLogoResources.imageURL(for: issuer),
-               let nsImage = Self.cachedImage(for: url) {
+               let cached = Self.cachedImage(for: url) {
                 if circular {
-                    logoImage(nsImage, shape: Circle())
+                    logoImage(cached.image, needsLightBacking: cached.needsLightBacking, shape: Circle())
                 } else {
-                    logoImage(nsImage, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    logoImage(cached.image, needsLightBacking: cached.needsLightBacking, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 }
             } else {
                 fallbackBadge
@@ -174,18 +174,35 @@ public struct IssuerMarkView: View {
 
     #if canImport(AppKit)
     @ViewBuilder
-    private func logoImage<S: InsettableShape>(_ nsImage: NSImage, shape: S) -> some View {
-        Image(nsImage: nsImage)
-            .resizable()
-            .interpolation(.high)
-            .scaledToFill()
-            .frame(width: size, height: size)
-            .clipShape(shape)
-            .overlay {
-                if colorScheme == .dark {
-                    shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+    private func logoImage<S: InsettableShape>(_ nsImage: NSImage, needsLightBacking: Bool, shape: S) -> some View {
+        if needsLightBacking {
+            Image(nsImage: nsImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .padding(max(2, size * 0.12))
+                .frame(width: size, height: size)
+                .background(Color.white.opacity(colorScheme == .dark ? 0.94 : 1.0), in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.06),
+                        lineWidth: 0.5
+                    )
                 }
-            }
+                .clipShape(shape)
+        } else {
+            Image(nsImage: nsImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(shape)
+                .overlay {
+                    if colorScheme == .dark {
+                        shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                    }
+                }
+        }
     }
     #endif
 
@@ -228,14 +245,47 @@ public struct IssuerMarkView: View {
     }
 
     #if canImport(AppKit)
-    @MainActor private static var imageCache: [URL: NSImage] = [:]
+    private struct CachedLogo {
+        let image: NSImage
+        let needsLightBacking: Bool
+    }
+
+    @MainActor private static var imageCache: [URL: CachedLogo] = [:]
 
     @MainActor
-    private static func cachedImage(for url: URL) -> NSImage? {
+    private static func cachedImage(for url: URL) -> CachedLogo? {
         if let existing = imageCache[url] { return existing }
         guard let loaded = NSImage(contentsOf: url) else { return nil }
-        imageCache[url] = loaded
-        return loaded
+        let needsBacking = detectNeedsLightBacking(loaded)
+        let entry = CachedLogo(image: loaded, needsLightBacking: needsBacking)
+        imageCache[url] = entry
+        return entry
+    }
+
+    private static func detectNeedsLightBacking(_ image: NSImage) -> Bool {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return false
+        }
+        let sampleSize = 32
+        var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: sampleSize,
+            height: sampleSize,
+            bitsPerComponent: 8,
+            bytesPerRow: sampleSize * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return false
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+        var transparentCount = 0
+        for i in stride(from: 3, to: pixels.count, by: 4) {
+            if pixels[i] < 128 { transparentCount += 1 }
+        }
+        // Bare transparent symbol PNGs (e.g. cmb, bankcomm, ccb, psbc) exceed 45% transparency and need a light backing badge.
+        return Double(transparentCount) / Double(sampleSize * sampleSize) > 0.45
     }
     #endif
 }
