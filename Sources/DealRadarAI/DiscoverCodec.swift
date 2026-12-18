@@ -17,7 +17,7 @@ public enum DiscoverCodec {
     4. 明确正收益边界：
        - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay/翼支付等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品、限时免首年年费、以及银行存款/资产提升达标送明确立减金/卡券的活动属于有效优惠。
        - 必须明确识别出具体主办机构；若截图/正文无法确认具体银行、卡组织、支付平台、航司或酒店品牌，直接返回 {"offers": []}，绝不要填“银行”“未知”“未明确”“信用卡”或活动名充当 `issuer`。
-       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、纯卡片常驻年费/盗失险介绍（非限时新活动）、仍需支付息费的账单/现金分期或取现/透支手续费打折、以及**无额外满减/立减/返现的纯免息分期**（如纯 12/24 期 0 息），均不属于本应用范围（返回 {"offers": []}）。
+       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、仅罗列某张信用卡常驻基础权益（如常驻返现比例、机场贵宾厅、代驾、盗失险、常驻年费/达标免年费政策，且无新户/首刷/限时开卡赠礼）的卡片介绍、仍需支付息费的账单/现金分期或取现/透支手续费打折、以及**无额外满减/立减/返现的纯免息分期**（如纯 12/24 期 0 息），均不属于本应用范围（返回 {"offers": []}）。
        - **无保底纯概率抽奖/盲盒/开运签/瓜分**（如“至高抽88元”“瓜分万份好礼”“1分钱抽奖赢会员”且无明确保底金额）一律返回 {"offers": []}；若明确写有 **>=5 元保底金额**（如“抽5-20元微信立减金”“保底得10元”）则属于有效优惠。
        - 普通电商商品打折、商场自身团购/开业券（如万象天地/皇庭广场无银行补贴）、外卖/餐饮平台自身补贴（如京东外卖/美团无银行补贴）、非银行会员卡（如小红书小红卡、京东PLUS联名会员）、运营商普通话费/流量包、听歌体验卡、1～2 元极低面额凑单小券，均返回 {"offers": []}。
        - 基金/理财体验金、付费买保险才返券的搭售活动、以及 **POS 机/电签/码牌/刷卡机售卖或费率推广**（含押金/流量费/万25码牌等灰产广告），返回 {"offers": []}。
@@ -208,10 +208,13 @@ public enum DiscoverCodec {
     private static let paymentFirstBindMarkers = [
         "首绑", "首次绑定", "首次成功绑定",
     ]
-    private static let activeApplyIncentiveMarkers = [
-        "首刷", "开卡礼", "新户", "新客", "核卡", "办卡", "申卡", "推荐办", "邀友",
-        "限时", "首年免年费", "免首年", "首年免费", "减免首年", "返年费", "首年年费减半",
-        "激活", "立减金", "刷卡金", "返现", "赠", "送", "红包", "券包", "礼遇",
+    private static let newCardApplyEventMarkers = [
+        "新户", "新客", "新办", "新开", "首刷", "核卡", "开卡礼", "办卡", "申卡",
+        "成功办理", "首次申请", "首次核发", "推荐办", "邀友", "加办", "下卡", "网申", "首发",
+        "首年免年费", "免首年", "首年免费", "减免首年", "返年费", "首年年费", "开卡送", "办卡送",
+    ]
+    private static let activeCampaignFallbackMarkers = [
+        "报名", "奖池有限", "注册入会",
     ]
     private static let yearMonthDeadlineRegex = try! NSRegularExpression(
         pattern: #"^(\d{4})[-/.年](\d{1,2})月?$"#
@@ -300,15 +303,20 @@ public enum DiscoverCodec {
             let isPaymentFirstBind = paymentFirstBindMarkers.contains(where: { titleBenefit.contains($0) })
                 && !["新办", "办理", "申请", "申卡", "核卡", "开卡", "首刷"].contains(where: { titleBenefit.contains($0) })
 
+            let hasNewCardEvent = newCardApplyEventMarkers.contains(where: { titleBenefit.contains($0) })
+                || (titleBenefit.contains("激活") && ["立减金", "刷卡金", "红包", "券包", "年费", "会籍", "礼"].contains(where: { titleBenefit.contains($0) }))
+
             if isDebitOrDeposit || isExistingUpgrade {
                 resolvedCategory = .taskCampaign
             } else if isPaymentFirstBind {
                 resolvedCategory = .directDiscount
-            } else if titleBenefit.contains("有效期内免年费") && !titleBenefit.contains("返现") && !titleBenefit.contains("立减") {
-                return nil
+            } else if !hasNewCardEvent {
+                if activeCampaignFallbackMarkers.contains(where: { titleBenefit.contains($0) }) {
+                    resolvedCategory = .taskCampaign
+                } else {
+                    return nil
+                }
             } else if titleBenefit.contains("刷免首年年费") && card.audience != .newCustomer && !titleBenefit.contains("新户") && !titleBenefit.contains("限时") {
-                return nil
-            } else if !activeApplyIncentiveMarkers.contains(where: { titleBenefit.contains($0) }) {
                 return nil
             }
         } else if pointsBonusCueRegex.firstMatch(in: titleBenefit, range: tbRange) != nil {

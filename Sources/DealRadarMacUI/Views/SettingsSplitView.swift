@@ -64,6 +64,7 @@ public struct SettingsSplitView: View {
     @State private var confirmClearWxDBToken: Bool = false
 
     @State private var errorMessage: String?
+    @State private var isRunningLibraryCleanup: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public enum ExportFormat: String, CaseIterable, Identifiable {
@@ -665,6 +666,54 @@ public struct SettingsSplitView: View {
                         Button("按日期重新分析…", action: onOpenReprocess)
                             .buttonStyle(.drCompactNeutral)
                     }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+
+                settingsCardDivider
+
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("资料库整理与去重")
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                        Text("合并重复活动、修正分类与截止日期，并将噪声移入回收站（30 天可恢复）")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    Spacer()
+                    if isRunningLibraryCleanup {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button(isRunningLibraryCleanup ? "整理中…" : "一键整理去重") {
+                        guard !isRunningLibraryCleanup else { return }
+                        isRunningLibraryCleanup = true
+                        Task {
+                            defer { isRunningLibraryCleanup = false }
+                            do {
+                                let report = try await store.runLibraryCleanup()
+                                let changed = report.mergedDuplicateOffers
+                                    + report.softDeletedNoiseOffers
+                                    + report.normalizedCategories
+                                    + report.normalizedDeadlines
+                                    + report.normalizedIssuers
+                                    + report.softDeletedFalseClaimEntitlements
+                                if changed == 0 {
+                                    store.showToast("资料库已很整洁，暂无可合并或清理项")
+                                } else {
+                                    store.showToast(
+                                        "整理完成：合并重复 \(report.mergedDuplicateOffers) 条 · 移入回收站 \(report.softDeletedNoiseOffers) 条 · 修正分类 \(report.normalizedCategories) 条"
+                                    )
+                                }
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                    .disabled(isRunningLibraryCleanup)
+                    .accessibilityIdentifier("settings.operations.libraryCleanup")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 9)

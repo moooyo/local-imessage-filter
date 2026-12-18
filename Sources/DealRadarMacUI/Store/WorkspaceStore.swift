@@ -2502,6 +2502,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         activeToast = WorkspaceToast(message: count > 0 ? "已重新排队 \(count) 条失败来源" : "当前没有失败项目")
     }
 
+    @discardableResult
+    public func runLibraryCleanup() async throws -> LibraryCleanupReport {
+        let db = container
+        let stamp = nextTimestamp()
+        let report = try await Task.detached(priority: .userInitiated) {
+            try LibraryMaintenanceService.cleanupExistingLibrary(container: db, now: stamp)
+        }.value
+        reload()
+        return report
+    }
+
     // MARK: - Production Engine Actions (AI Recognition, AI Summary, Posters, Native File Export, Notification Routing)
 
     public func startProductionRuntime() async {

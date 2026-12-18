@@ -207,6 +207,21 @@ struct TrivialGroupNoiseFilterTests {
             category: .cardApply, audience: .newCustomer
         ))
         #expect(firstBind?.category == .directDiscount)
+
+        // Standing card-benefit descriptions dropped; enrollment-based cashback moved out of card_apply
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "广发银行", title: "银联臻萃白金卡权益", benefit: "10大知名咖啡茶饮10%返现、携程消费2%返现、800元/年达标免年费",
+            category: .cardApply, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国建设银行", title: "尊享白金卡商旅健康权益", benefit: "3次境内机场/高铁接送服务、6次代驾服务",
+            category: .cardApply, audience: .newCustomer
+        )) == nil)
+        let enrollCashback = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行", title: "Visa全球支付卡跨境返现", benefit: "报名后跨境线上商务场景笔笔返1.5%，奖池有限；有效期内免年费",
+            category: .cardApply, audience: .all
+        ))
+        #expect(enrollCashback?.category == .taskCampaign)
     }
 
     @Test("HardCandidateFilter deterministicOfferMatch merges exact duplicate titles even when >=2 copies exist")

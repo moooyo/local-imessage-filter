@@ -368,4 +368,35 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(store.selectedSpace, .cardApply)
         XCTAssertEqual(store.selectedOfferId, cardApply.id)
     }
+
+    @MainActor
+    func testRunLibraryCleanupReloadsStoreAfterMergingAndTrashingNoise() async throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        _ = try offerRepo.insertOffer(OfferRecord(
+            issuer: "广发银行", title: "银联臻萃白金卡权益",
+            benefit: "10大知名咖啡茶饮10%返现、携程消费2%返现、800元/年达标免年费",
+            category: .cardApply, audience: .all, publishedAt: "2026-12-18T00:00:00Z"
+        ))
+        _ = try offerRepo.insertOffer(OfferRecord(
+            issuer: "兴业银行", title: "中石油充值满300减20",
+            benefit: "云闪付充值300元满300减20",
+            category: .directDiscount, audience: .all, publishedAt: "2026-12-01T00:00:00Z"
+        ))
+        _ = try offerRepo.insertOffer(OfferRecord(
+            issuer: "兴业银行", title: "中石油充值满300减20",
+            benefit: "中油好客e站云闪付充值300元满300减20",
+            category: .directDiscount, audience: .all, publishedAt: "2026-12-12T00:00:00Z"
+        ))
+
+        let store = WorkspaceStore(container: container)
+        XCTAssertEqual(try offerRepo.fetchActiveOffers().count, 3)
+
+        let report = try await store.runLibraryCleanup()
+        XCTAssertEqual(report.softDeletedNoiseOffers, 1)
+        XCTAssertEqual(report.mergedDuplicateOffers, 1)
+        XCTAssertEqual(report.finalActiveOffers, 1)
+        XCTAssertEqual(try offerRepo.fetchActiveOffers().count, 1)
+        XCTAssertEqual(store.trashedOffers.count, 1)
+    }
 }
