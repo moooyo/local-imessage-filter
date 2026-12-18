@@ -93,6 +93,15 @@ extension OffscreenSnapshotTests {
         func emptyWorkspace() -> WorkspaceStore { WorkspaceStore(container: emptyDB, fixedReferenceDate: fixtures.day) }
         let emptyStore = emptyWorkspace()
         let root = MacRootView(store: fixtures.store, ui: PreviewUIActions())
+        let narrowDiscovery = WorkspaceStore(
+            container: fixtures.container, fixedReferenceDate: fixtures.day,
+            catalog: WorkspaceDisplayCatalog(offerMeta: [fixtures.offer.id: OfferDisplayMeta(
+                conditionSummary: "周末 · 上海指定连锁门店 · 经典白金主卡 · 每人每期最多两次",
+                deadlineDisplay: "2026-12-24", periodKey: "2026-12", periodDisplay: "12 月",
+                matchedHoldingsSummary: "经典白金卡", eligibilityExplanation: "请核对参与门店。"
+            )]),
+            initialSelection: (fixtures.offer.id, nil, nil)
+        )
         let pendingUI = PreviewUIActions()
         pendingUI.toolbarPanel = .pending
         let addUI = PreviewUIActions()
@@ -142,6 +151,10 @@ extension OffscreenSnapshotTests {
         ]
         let attachment = try Data(contentsOf: fixtures.posterURL)
         let panels = [
+            Snapshot("discovery-scroll-gutter", width: 330, height: 245) {
+                MacRootView(store: narrowDiscovery, ui: PreviewUIActions()).discoveryListColumn
+                    .background(DRColor.listBackground)
+            },
             Snapshot("toolbar-controls", width: 580, height: 80) {
                 ToolbarContentSnapshot(root: root, showsActions: true)
             },
