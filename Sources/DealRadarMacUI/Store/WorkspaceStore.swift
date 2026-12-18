@@ -673,7 +673,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 key = item.offer.canonicalIssuer
                 title = item.offer.issuer
             } else {
-                let dayKey = String(item.offer.publishedAt.prefix(10))
+                let dayKey: String = {
+                    if let date = ISO8601Timestamp.date(from: item.offer.publishedAt) {
+                        return CalendarPlanner.civilDate(of: date, in: .current).isoString
+                    }
+                    return String(item.offer.publishedAt.prefix(10))
+                }()
                 key = dayKey
                 title = formatPublishedDayHeading(dayKey)
             }

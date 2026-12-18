@@ -112,7 +112,8 @@ public struct DiscoveryOfferRowView: View {
                     }
                 }
 
-                Text(summary.offer.benefit)
+                let rowHeadline = offerPrimaryHeadline(summary.offer)
+                Text(rowHeadline.headline)
                     .font(DRFont.rowTitle)
                     .foregroundStyle(DRColor.ink)
                     .lineLimit(2)
@@ -122,7 +123,10 @@ public struct DiscoveryOfferRowView: View {
                     FitStatusBadge(status: summary.fitStatus)
                         .layoutPriority(2)
 
-                    Text(summary.conditionSummary.isEmpty ? summary.offer.title : summary.conditionSummary)
+                    let subtitle = summary.conditionSummary.isEmpty
+                        ? (rowHeadline.detailSummary ?? summary.offer.title)
+                        : summary.conditionSummary
+                    Text(subtitle)
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
@@ -249,6 +253,12 @@ public struct DiscoveryOfferRowView: View {
         if showDateInMeta || hideIssuerLogo {
             return shortMonthDay(iso)
         }
+        if let date = ISO8601Timestamp.date(from: iso) {
+            let c = Calendar(identifier: .gregorian).dateComponents(in: .current, from: date)
+            if let h = c.hour, let m = c.minute {
+                return String(format: "%02d:%02d", h, m)
+            }
+        }
         if iso.count >= 16 {
             let start = iso.index(iso.startIndex, offsetBy: 11)
             let end = iso.index(iso.startIndex, offsetBy: 16)
@@ -310,6 +320,10 @@ public struct DiscoveryOfferRowView: View {
     }
 
     private func shortMonthDay(_ iso: String) -> String {
+        if let date = ISO8601Timestamp.date(from: iso) {
+            let day = CalendarPlanner.civilDate(of: date, in: .current)
+            return "\(day.month)月\(day.day)日"
+        }
         guard iso.count >= 10 else { return iso }
         let parts = String(iso.prefix(10)).split(separator: "-")
         if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
@@ -317,6 +331,16 @@ public struct DiscoveryOfferRowView: View {
         }
         return String(iso.prefix(10))
     }
+}
+
+/// Keeps list rows and detail hero headlines punchy when AI extraction places a multi-clause rule paragraph into `benefit`.
+private func offerPrimaryHeadline(_ offer: OfferRecord) -> (headline: String, detailSummary: String?) {
+    let benefit = offer.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = offer.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    if benefit.count > 32, !title.isEmpty, title.count < benefit.count, title.count <= 28 {
+        return (title, benefit)
+    }
+    return (benefit.isEmpty ? title : benefit, nil)
 }
 
 /// Discovery list top filter bar: `[按时间 ▾]` | centered opaque `[↑ N 个新活动]` | `[筛选]`.
@@ -764,9 +788,13 @@ public struct OfferDetailView: View {
     // MARK: - 1. Header
 
     private func recordHeader(_ detail: OfferDetailProjection) -> some View {
-        RecordIdentityHeaderView(
+        let primary = offerPrimaryHeadline(detail.offer)
+        let subtitle: String = primary.detailSummary != nil
+            ? "\(formatPublishedDate(detail.offer.publishedAt)) 发布"
+            : "\(detail.offer.title) · \(formatPublishedDate(detail.offer.publishedAt)) 发布"
+        return RecordIdentityHeaderView(
             issuer: IssuerRegistry.canonicalName(for: detail.offer.issuer),
-            subtitle: "\(detail.offer.title) · \(formatPublishedDate(detail.offer.publishedAt)) 发布",
+            subtitle: subtitle,
             onTapIssuer: {
                 let key = IssuerRegistry.canonicalKey(for: detail.offer.issuer)
                 store.openInstitution(WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(key)
@@ -782,18 +810,27 @@ public struct OfferDetailView: View {
     // MARK: - 2. Hero Benefit
 
     private func offerHeadlines(_ detail: OfferDetailProjection) -> some View {
-        let benefitLen = detail.offer.benefit.count
-        let heroFont: Font = benefitLen <= 12
+        let primary = offerPrimaryHeadline(detail.offer)
+        let headlineLen = primary.headline.count
+        let heroFont: Font = headlineLen <= 12
             ? DRFont.benefitHero
-            : (benefitLen <= 18 ? .system(size: 24, weight: .bold) : .system(size: 21, weight: .bold))
+            : (headlineLen <= 18 ? .system(size: 24, weight: .bold) : .system(size: 21, weight: .bold))
 
         return VStack(alignment: .leading, spacing: 6) {
-            Text(detail.offer.benefit)
+            Text(primary.headline)
                 .font(heroFont)
-                .tracking(benefitLen <= 12 ? -0.4 : -0.2)
+                .tracking(headlineLen <= 12 ? -0.4 : -0.2)
                 .lineSpacing(3)
                 .foregroundStyle(DRColor.ink)
                 .monospacedDigit()
+
+            if let detailSummary = primary.detailSummary {
+                Text(detailSummary)
+                    .font(DRFont.body)
+                    .foregroundStyle(DRColor.dim)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             let subline = heroSubline(detail)
             if !subline.isEmpty {
@@ -1490,6 +1527,10 @@ public struct OfferDetailView: View {
     }
 
     private func formatPublishedDate(_ iso: String) -> String {
+        if let date = ISO8601Timestamp.date(from: iso) {
+            let day = CalendarPlanner.civilDate(of: date, in: .current)
+            return "\(day.month)月\(day.day)日"
+        }
         guard iso.count >= 10 else { return iso }
         let parts = String(iso.prefix(10)).split(separator: "-")
         if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {

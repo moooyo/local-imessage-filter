@@ -343,12 +343,12 @@ public struct MacRootView: View {
 
     @ToolbarContentBuilder
     private var detailColumnToolbar: some ToolbarContent {
-        // 1. Detail item actions anchored strictly inside the right detail column (at most ONE `.glassProminent`)
+        // 1. Detail item actions anchored cleanly inside the right detail column (at most ONE `.glassProminent`)
         detailActionToolbarItems
 
-        ToolbarSpacer(.flexible, placement: .primaryAction)
+        ToolbarSpacer(.fixed, placement: .primaryAction)
 
-        // 2. Global trailing actions (native `.searchable` sits cleanly to the right of `.primaryAction`)
+        // 2. Global trailing actions (native minimized `.searchable` sits cleanly to the right of `.primaryAction`)
         ToolbarItemGroup(placement: .primaryAction) {
             pendingToolbarButton
             addToolbarMenu
@@ -381,7 +381,7 @@ public struct MacRootView: View {
         } else if store.activeSpace == .discovery {
             Picker("发现范围", selection: $store.discoveryScope) {
                 ForEach(DiscoveryScope.allCases, id: \.self) { scope in
-                    Text(scope.title).tag(scope)
+                    Text(scope == .discovery ? "全部" : scope.title).tag(scope)
                 }
             }
             .pickerStyle(.segmented)
