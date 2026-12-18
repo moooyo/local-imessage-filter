@@ -179,4 +179,48 @@ struct TrivialGroupNoiseFilterTests {
         #expect(reloaded?.discoverStatus == .done)
         #expect(reloaded?.factStatus == .done)
     }
+
+    @Test("PipelineOrchestrator never runs FactGate or FactRead on wx_group messages")
+    func wxGroupNeverRunsFactLane() async throws {
+        final class SchemaRecordingMock: AIInferenceTransport, @unchecked Sendable {
+            let schemas = OSAllocatedUnfairLock(initialState: [String]())
+            func probeHealth() async -> OMLXHealthStatus { .ready(loadedModels: ["test"]) }
+            func send(_ request: AIChatRequest) async throws -> AIChatResponse {
+                schemas.withLock { $0.append(request.schemaName) }
+                return AIChatResponse(content: #"{"offers":[]}"#, finishReason: "stop")
+            }
+        }
+
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("wx-nofact-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let attachments = try AttachmentStore(libraryRoot: tempDir)
+        let mock = SchemaRecordingMock()
+
+        let orchestrator = PipelineOrchestrator(
+            offerRepository: offerRepo,
+            sourceRepository: sourceRepo,
+            attachmentStore: attachments,
+            transport: mock
+        )
+
+        let saved = try sourceRepo.captureSource(makeSource(
+            kind: .wxGroup,
+            text: "群友实测：招商银行12月消费满8000达标，今天刚收到50元立减金到账通知"
+        ))
+        let outcome = try await orchestrator.processSource(saved, priority: .live)
+        #expect(outcome.factsApplied == 0)
+        #expect(outcome.pendingFactsQueued == 0)
+
+        let called = mock.schemas.withLock { $0 }
+        #expect(called.contains("discover_offers"))
+        #expect(!called.contains("fact_gate"))
+        #expect(!called.contains("fact_read"))
+
+        let reloaded = try sourceRepo.fetchSource(id: saved.id)
+        #expect(reloaded?.discoverStatus == .done)
+        #expect(reloaded?.factStatus == .done)
+    }
 }

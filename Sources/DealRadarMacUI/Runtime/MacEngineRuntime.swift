@@ -900,11 +900,22 @@ public final class MacEngineRuntime {
 
                     var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
                     for src in textOnly {
-                        if let decision = batchDecisions[src.id], !decision.hasOffer, !decision.hasFact {
-                            gatedNoiseTargets.append((src.id, src.revision))
+                        if let decision = batchDecisions[src.id] {
+                            let effectiveHasFact = (src.kind == .wxGroup) ? false : decision.hasFact
+                            if !decision.hasOffer && !effectiveHasFact {
+                                gatedNoiseTargets.append((src.id, src.revision))
+                            } else {
+                                let normalized = JointGateDecision(
+                                    hasOffer: decision.hasOffer,
+                                    offerProbability: decision.offerProbability,
+                                    hasFact: effectiveHasFact,
+                                    factProbability: effectiveHasFact ? decision.factProbability : 0.0
+                                )
+                                workItems.append((src, normalized))
+                            }
                         } else {
-                            // Passed gate OR missing from batch response (fail-open).
-                            workItems.append((src, batchDecisions[src.id]))
+                            // Missing from batch response -> fail-open.
+                            workItems.append((src, nil))
                         }
                     }
                     if !gatedNoiseTargets.isEmpty {
@@ -1093,10 +1104,21 @@ public final class MacEngineRuntime {
                 }
                 var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
                 for src in textOnly {
-                    if let decision = batchDecisions[src.id], !decision.hasOffer, !decision.hasFact {
-                        gatedNoiseTargets.append((src.id, src.revision))
+                    if let decision = batchDecisions[src.id] {
+                        let effectiveHasFact = (src.kind == .wxGroup) ? false : decision.hasFact
+                        if !decision.hasOffer && !effectiveHasFact {
+                            gatedNoiseTargets.append((src.id, src.revision))
+                        } else {
+                            let normalized = JointGateDecision(
+                                hasOffer: decision.hasOffer,
+                                offerProbability: decision.offerProbability,
+                                hasFact: effectiveHasFact,
+                                factProbability: effectiveHasFact ? decision.factProbability : 0.0
+                            )
+                            workItems.append((src, normalized))
+                        }
                     } else {
-                        workItems.append((src, batchDecisions[src.id]))
+                        workItems.append((src, nil))
                     }
                 }
                 if !gatedNoiseTargets.isEmpty {

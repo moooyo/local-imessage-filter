@@ -314,13 +314,15 @@ public final class PipelineOrchestrator: Sendable {
             }
         }
 
-        // Lane 2: Unified high-recall FactGate (reusing JointGate when active) -> 18-field FactRead(b512) -> EvidenceGuard
+        // Lane 2: Personal receipt Fact lane (FactGate -> 18-field FactRead(b512) -> EvidenceGuard).
+        // WeChat group chat (`wx_group`) is third-party discussion and never produces personal receipts;
+        // community offer evidence is already recorded on the Discover/Match lane.
         var factsApplied = 0
         var pendingQueued = 0
         if source.factStatus == .pending {
             do {
                 let hasFact: Bool
-                if !hasTextMaterial {
+                if source.kind == .wxGroup || !hasTextMaterial {
                     hasFact = false
                 } else if let gate = jointGate {
                     hasFact = gate.hasFact
