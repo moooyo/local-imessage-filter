@@ -1,0 +1,96 @@
+import DealRadarAI
+import DealRadarCore
+import DealRadarMacEngine
+import Foundation
+import os
+import Testing
+
+@Suite("Trivial WeChat Group Noise Filter")
+struct TrivialGroupNoiseFilterTests {
+    private final class CountingTransport: AIInferenceTransport, AIDecisionTransport, @unchecked Sendable {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        func probeHealth() async -> OMLXHealthStatus { .ready(loadedModels: ["test"]) }
+        func send(_ request: AIChatRequest) async throws -> AIChatResponse {
+            calls.withLock { $0 += 1 }
+            return AIChatResponse(content: #"{"offers":[]}"#, finishReason: "stop")
+        }
+        func decide(_ request: AIDecisionRequest) async throws -> AIDecisionResponse {
+            calls.withLock { $0 += 1 }
+            return AIDecisionResponse(answers: [
+                "hasOffer": .predicate(name: "hasOffer", probability: 0.01),
+                "hasFact": .predicate(name: "hasFact", probability: 0.01),
+            ])
+        }
+    }
+
+    private func makeSource(
+        kind: SourceKind = .wxGroup,
+        text: String,
+        assets: [String] = []
+    ) -> SourceRecord {
+        SourceRecord(
+            id: UUID().uuidString,
+            kind: kind,
+            streamKey: kind == .wxGroup ? "wxdb:room:grp1" : "messages:default",
+            upstreamId: UUID().uuidString,
+            receivedAt: "2026-12-18T00:00:00Z",
+            rawText: text,
+            blocks: text.isEmpty ? [] : [SourceBlock(id: "B1", author: "群友", quoted: false, text: text)],
+            assetHashes: assets
+        )
+    }
+
+    @Test("skips pure placeholders, emojis, and <=15-char signal-free WeChat group chit-chat")
+    func skipsPureNoiseInWeChatGroup() {
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "[表情]")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "[动画表情][微笑]😂😂")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "哈哈哈哈太真实了")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "收到谢谢大佬")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "")) == true)
+    }
+
+    @Test("never skips messages with posters, digits, URLs, deal signals, longer text, or non-group channels")
+    func preservesAllPotentialOfferOrFeedbackSignals() {
+        // Poster attachment always kept even if text is empty or emoji.
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "[表情]", assets: ["abc.png"])) == false)
+        // Digits, URLs, bank/deal/feedback signals always kept even when ultra-short.
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "满100减20")) == false)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "招行到账了")) == false)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "这个活动已黄")) == false)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "https://a.cn")) == false)
+        // Longer chat (>15 chars) always goes to AI decision gate.
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "大家觉得今天下午的咖啡厅排队的人多不多呀")) == false)
+        // SMS and official accounts are never pre-skipped.
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(kind: .messages, text: "已退订")) == false)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(kind: .wxOfficial, text: "[表情]")) == false)
+    }
+
+    @Test("PipelineOrchestrator marks trivial wx_group noise done with zero AI calls")
+    func orchestratorBypassesAIForTrivialNoise() async throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("noise-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let attachments = try AttachmentStore(libraryRoot: tempDir)
+        let mock = CountingTransport()
+
+        let orchestrator = PipelineOrchestrator(
+            offerRepository: offerRepo,
+            sourceRepository: sourceRepo,
+            attachmentStore: attachments,
+            transport: mock,
+            decisionTransport: mock
+        )
+
+        let saved = try sourceRepo.captureSource(makeSource(text: "[表情]"))
+        let outcome = try await orchestrator.processSource(saved, priority: .backfill)
+        #expect(outcome.discoveredOfferIds.isEmpty)
+        #expect(outcome.factsApplied == 0)
+        #expect(mock.calls.withLock { $0 } == 0)
+
+        let reloaded = try sourceRepo.fetchSource(id: saved.id)
+        #expect(reloaded?.discoverStatus == .done)
+        #expect(reloaded?.factStatus == .done)
+    }
+}
