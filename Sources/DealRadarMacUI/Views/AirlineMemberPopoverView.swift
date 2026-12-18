@@ -79,6 +79,7 @@ public struct AirlineMemberPopoverView: View {
                     .padding(.bottom, 12)
 
                     summaryFooterBar(acc)
+                    .transition(reduceMotion ? .identity : .opacity)
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -98,6 +99,7 @@ public struct AirlineMemberPopoverView: View {
                             }
                         }
                     }
+                    .transition(reduceMotion ? .identity : .opacity)
                 }
             } else {
                 WorkspaceEmptyStateView(
@@ -107,18 +109,31 @@ public struct AirlineMemberPopoverView: View {
                 )
             }
         }
+        .onKeyPress(.escape) {
+            guard page == .validity else { return .ignored }
+            focusedEvent = nil
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { page = .summary }
+            return .handled
+        }
     }
 
     private func headerBar(acc: AirlineAccountProjection, accounts: [AirlineAccountProjection]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 if page == .validity {
-                    CircularIconButton(systemImage: "chevron.left", help: "返回账户速览", size: 28) {
+                    Button {
                         focusedEvent = nil
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { page = .summary }
+                    } label: {
+                        Image(systemName: "chevron.left")
                     }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.small)
+                    .help("返回账户速览")
+                    .accessibilityLabel("返回账户速览")
                 } else {
-                    IssuerMarkView(issuer: acc.entitlement.issuer, size: 40, circular: true)
+                    IssuerMarkView(issuer: acc.entitlement.issuer, size: 40, cornerRadius: 10)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -400,8 +415,15 @@ public struct AirlineMemberPopoverView: View {
     @ViewBuilder
     private func validityBody(_ acc: AirlineAccountProjection) -> some View {
         let meta = acc.entitlement.airlineMetadata
-        DRSegmentedControl(selection: $unitFilter, options: UnitFilter.allCases, fillsWidth: true, title: \.rawValue)
-            .accessibilityLabel("到期类别")
+        Picker("到期类别", selection: $unitFilter) {
+            ForEach(UnitFilter.allCases, id: \.self) { unit in
+                Text(unit.rawValue).tag(unit)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel("到期类别")
             .onChange(of: unitFilter) { _, _ in focusedEvent = nil }
 
         if meta.sessionNeedsReauth {

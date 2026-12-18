@@ -52,6 +52,7 @@ public struct SettingsSplitView: View {
     @State private var isWxDBRoomPickerExpanded: Bool = true
 
     @State private var errorMessage: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public enum ExportFormat: String, CaseIterable, Identifiable {
         case markdown = "Markdown"
@@ -138,7 +139,6 @@ public struct SettingsSplitView: View {
                         .background(tabIconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     Text(tab.title)
                         .font(DRFont.body)
-                        .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                 }
                 .badge(tab == .operations ? attentionCount : (tab == .consumed ? flaggedCount : 0))
@@ -194,7 +194,7 @@ public struct SettingsSplitView: View {
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityIdentifier("settings.pane.title")
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 26)
+                            .padding(.horizontal, 20)
                             .padding(.top, 16)
                             .padding(.bottom, 8)
                             .background(DRColor.paper)
@@ -320,7 +320,8 @@ public struct SettingsSplitView: View {
                 Button(store.isRecognitionPaused ? "继续全部识别" : "暂停全部识别") {
                     store.toggleRecognitionPaused()
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             // 1. 实时识别
@@ -400,7 +401,10 @@ public struct SettingsSplitView: View {
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     Capsule().fill(DRColor.line).frame(height: 6)
-                                    Capsule().fill(DRColor.solid).frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0), height: 6)
+                                    Capsule()
+                                        .fill(DRColor.solid)
+                                        .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0), height: 6)
+                                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: pct)
                                 }
                             }
                             .frame(height: 6)
@@ -409,14 +413,17 @@ public struct SettingsSplitView: View {
                         if let runtime = store.runtime {
                             if runtime.oneTimeBackfill.isRunning {
                                 Button("暂停") { store.cancelOneTimeInitialBackfill() }
-                                    .buttonStyle(.drCompactNeutral)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                             } else {
                                 Button("开始回扫") { store.startOneTimeInitialBackfill() }
-                                    .buttonStyle(.drCompactNeutral)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                             }
                         } else {
                             Button("暂停") { store.toggleRecognitionPaused() }
-                                .buttonStyle(.drCompactNeutral)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -437,7 +444,8 @@ public struct SettingsSplitView: View {
                         Spacer()
                         if let onOpenReprocess {
                             Button("按日期重新分析…", action: onOpenReprocess)
-                                .buttonStyle(.drCompactNeutral)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -465,7 +473,8 @@ public struct SettingsSplitView: View {
                                 subtitle: "需要“完全磁盘访问权限”"
                             ) {
                                 Button("打开系统设置…") { runtime.openFullDiskAccessSettings() }
-                                    .buttonStyle(.drCompactPrimary)
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                             }
                         }
 
@@ -477,7 +486,8 @@ public struct SettingsSplitView: View {
                                 subtitle: acc.entitlement.airlineMetadata.lastRefreshedAt.map { "余额停在 \(String($0.prefix(10)))" } ?? "历史快照"
                             ) {
                                 Button("重新登录…") { activeTab = .sources }
-                                    .buttonStyle(.drCompactPrimary)
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
                             }
                         }
 
@@ -504,11 +514,14 @@ public struct SettingsSplitView: View {
                                                     .font(.system(size: 10, weight: .bold))
                                             }
                                         }
-                                        .buttonStyle(.drCompactSecondary)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .tint(DRColor.accent)
                                         .help("在浏览器中打开 wx-db 查看上下文")
                                     }
                                     Button("重试") { store.retryFailedSources() }
-                                        .buttonStyle(.drCompactNeutral)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
                                 }
                             }
                         }
@@ -608,44 +621,33 @@ public struct SettingsSplitView: View {
                         showJSONLPreview.toggle()
                     }
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("导出错例 JSONL · \(flagCounts.total)")
-                            .monospacedDigit()
-                    }
+                    Label("导出错例 JSONL · \(flagCounts.total)", systemImage: "arrow.down.to.line")
+                        .monospacedDigit()
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(flagCounts.total == 0)
             }
 
             // Filter bar
             HStack(spacing: 10) {
                 Picker("渠道", selection: $store.consumedChannel) {
-                    Text("短信 · \(counts.sms)").tag(ConsumedSourceChannel.sms)
-                    Text("微信 · \(counts.wechat)").tag(ConsumedSourceChannel.wechat)
+                    Text("短信 · \(counts.sms.formatted(.number.grouping(.automatic)))").tag(ConsumedSourceChannel.sms)
+                    Text("微信 · \(counts.wechat.formatted(.number.grouping(.automatic)))").tag(ConsumedSourceChannel.wechat)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .fixedSize()
 
-                Menu {
-                    Button("全部") { store.consumedOutcomeFilter = nil }
-                    Button("入库") { store.consumedOutcomeFilter = .ingested }
-                    Button("已过滤") { store.consumedOutcomeFilter = .filteredOut }
-                    Button("失败") { store.consumedOutcomeFilter = .failed }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("结果：\(consumedOutcomeLabel(store.consumedOutcomeFilter))")
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                    }
-                    .font(DRFont.footnote)
-                    .foregroundStyle(DRColor.ink)
+                Picker("结果", selection: $store.consumedOutcomeFilter) {
+                    Text("结果：全部").tag(SourceConsumptionOutcome?.none)
+                    Text("结果：入库").tag(SourceConsumptionOutcome?.some(.ingested))
+                    Text("结果：已过滤").tag(SourceConsumptionOutcome?.some(.filteredOut))
+                    Text("结果：失败").tag(SourceConsumptionOutcome?.some(.failed))
                 }
-                .menuStyle(.button)
-                .buttonStyle(DRInlineRoundedButtonStyle(height: 28, cornerRadius: 8, horizontalPadding: 10))
-                .menuIndicator(.hidden)
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
                 .fixedSize()
 
                 Spacer()
@@ -753,7 +755,8 @@ public struct SettingsSplitView: View {
 
                 if let firstOfferId = summary.linkedOfferIds.first {
                     Button("打开活动") { onOpenOffer(firstOfferId) }
-                        .buttonStyle(.drCompactNeutral)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
 
                 // WeChat sources only: open in browser via wx-db (Handoff §8)
@@ -767,7 +770,9 @@ public struct SettingsSplitView: View {
                                 .font(.system(size: 10, weight: .bold))
                         }
                     }
-                    .buttonStyle(.drCompactSecondary)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(DRColor.accent)
                     .help("在浏览器中打开 wx-db 查看上下文")
                 }
             }
@@ -799,28 +804,26 @@ public struct SettingsSplitView: View {
                         HStack(spacing: 6) {
                             ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
                                 let isActive = src.errorFlag && src.errorCategory == cat
-                                Button {
-                                    draftErrorCategory = cat
-                                    draftErrorNote = src.errorNote ?? ""
-                                    editingErrorSourceId = src.id
-                                    do {
-                                        _ = try store.flagSourceError(id: src.id, category: cat, note: draftErrorNote)
-                                    } catch {
-                                        errorMessage = error.localizedDescription
-                                    }
-                                } label: {
-                                    Text(sourceErrorCategoryShortDisplay(cat))
-                                        .font(DRFont.footnote.weight(isActive ? .semibold : .regular))
-                                        .foregroundStyle(isActive ? DRColor.danger : DRColor.ink)
-                                        .padding(.horizontal, 10)
-                                        .frame(height: 26)
-                                        .background(isActive ? DRColor.dangerTint : DRColor.paper, in: Capsule())
-                                        .overlay {
-                                            Capsule()
-                                                .strokeBorder(isActive ? DRColor.danger.opacity(0.35) : DRColor.line, lineWidth: 0.5)
+                                Toggle(isOn: Binding(
+                                    get: { isActive },
+                                    set: { _ in
+                                        draftErrorCategory = cat
+                                        draftErrorNote = src.errorNote ?? ""
+                                        editingErrorSourceId = src.id
+                                        do {
+                                            _ = try store.flagSourceError(id: src.id, category: cat, note: draftErrorNote)
+                                        } catch {
+                                            errorMessage = error.localizedDescription
                                         }
+                                    }
+                                )) {
+                                    Text(sourceErrorCategoryShortDisplay(cat))
+                                        .fixedSize()
                                 }
-                                .buttonStyle(.plain)
+                                .toggleStyle(.button)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                                .tint(isActive ? DRColor.danger : nil)
                             }
                         }
                     }
@@ -831,6 +834,14 @@ public struct SettingsSplitView: View {
                         TextField("备注", text: $draftErrorNote, prompt: Text("补充预期提取或归属结果（选填）…"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                do {
+                                    _ = try store.flagSourceError(id: src.id, category: draftErrorCategory, note: draftErrorNote)
+                                    editingErrorSourceId = nil
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
 
                         Button("保存") {
                             do {
@@ -840,7 +851,8 @@ public struct SettingsSplitView: View {
                                 errorMessage = error.localizedDescription
                             }
                         }
-                        .buttonStyle(.drCompactPrimary)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
 
                         if src.errorFlag {
                             Button("取消标记") {
@@ -851,7 +863,8 @@ public struct SettingsSplitView: View {
                                     errorMessage = error.localizedDescription
                                 }
                             }
-                            .buttonStyle(.drCompactNeutral)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
                 } else if let note = src.errorNote, !note.isEmpty {
@@ -879,9 +892,11 @@ public struct SettingsSplitView: View {
                     Text("仅微信").tag(ConsumedSourceChannel.wechat)
                 }
                 .labelsHidden()
+                .controlSize(.small)
                 .fixedSize()
                 Button("复制 JSONL") { copyTextToPasteboard(payload) }
-                    .buttonStyle(.drCompactPrimary)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(payload.isEmpty)
             }
 
@@ -1273,8 +1288,27 @@ public struct SettingsSplitView: View {
                     isExpanded: $isWxDBRoomPickerExpanded
                 ) {
                     HStack(spacing: 8) {
-                        TextField("搜索群聊或公众号名称…", text: $wxDBRoomSearch)
-                            .textFieldStyle(.roundedBorder)
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(DRFont.footnote)
+                                .foregroundStyle(.secondary)
+                            TextField("搜索群聊或公众号名称…", text: $wxDBRoomSearch)
+                                .textFieldStyle(.plain)
+                            if !wxDBRoomSearch.isEmpty {
+                                Button {
+                                    wxDBRoomSearch = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(DRFont.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("清除搜索")
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         Picker("类型", selection: $wxDBRoomKindFilter) {
                             Text("全部").tag(WxDBRoomKind?.none)
                             Text("群聊").tag(WxDBRoomKind?.some(.group))
@@ -1379,12 +1413,12 @@ public struct SettingsSplitView: View {
                 Toggle("开启免打扰时段", isOn: $quietHoursEnabled)
                     .toggleStyle(.switch)
 
-                if quietHoursEnabled {
-                    Stepper("免打扰开始：\(String(format: "%02d:00", quietStartHour))", value: $quietStartHour, in: 0...23)
-                        .monospacedDigit()
-                    Stepper("免打扰结束：\(String(format: "%02d:00", quietEndHour))", value: $quietEndHour, in: 0...23)
-                        .monospacedDigit()
-                }
+                Stepper("免打扰开始：\(String(format: "%02d:00", quietStartHour))", value: $quietStartHour, in: 0...23)
+                    .monospacedDigit()
+                    .disabled(!quietHoursEnabled)
+                Stepper("免打扰结束：\(String(format: "%02d:00", quietEndHour))", value: $quietEndHour, in: 0...23)
+                    .monospacedDigit()
+                    .disabled(!quietHoursEnabled)
                 Stepper("纯日期白天提醒时刻：\(String(format: "%02d:00", daytimeReminderHour))", value: $daytimeReminderHour, in: 6...21)
                     .monospacedDigit()
 
@@ -1412,6 +1446,36 @@ public struct SettingsSplitView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 }
+            }
+            .onChange(of: quietHoursEnabled) { _, _ in
+                store.updateNotificationSettings(
+                    quietStartHour: quietHoursEnabled ? quietStartHour : 0,
+                    quietEndHour: quietHoursEnabled ? quietEndHour : 0,
+                    daytimeReminderHour: daytimeReminderHour
+                )
+            }
+            .onChange(of: quietStartHour) { _, _ in
+                guard quietHoursEnabled else { return }
+                store.updateNotificationSettings(
+                    quietStartHour: quietStartHour,
+                    quietEndHour: quietEndHour,
+                    daytimeReminderHour: daytimeReminderHour
+                )
+            }
+            .onChange(of: quietEndHour) { _, _ in
+                guard quietHoursEnabled else { return }
+                store.updateNotificationSettings(
+                    quietStartHour: quietStartHour,
+                    quietEndHour: quietEndHour,
+                    daytimeReminderHour: daytimeReminderHour
+                )
+            }
+            .onChange(of: daytimeReminderHour) { _, _ in
+                store.updateNotificationSettings(
+                    quietStartHour: quietHoursEnabled ? quietStartHour : 0,
+                    quietEndHour: quietHoursEnabled ? quietEndHour : 0,
+                    daytimeReminderHour: daytimeReminderHour
+                )
             }
 
             Section("默认提醒") {

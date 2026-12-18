@@ -62,9 +62,16 @@ public struct PendingPanelView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if focusedReceipt != nil {
-                    CircularIconButton(systemImage: "chevron.left", help: "返回待办汇总", size: 28) {
+                    Button {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = nil }
+                    } label: {
+                        Image(systemName: "chevron.left")
                     }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.small)
+                    .help("返回待办汇总")
+                    .accessibilityLabel("返回待办汇总")
                     .accessibilityIdentifier("pending.back")
                 }
 
@@ -191,7 +198,7 @@ public struct PendingPanelView: View {
                         }
 
                         if !projection.progressItems.isEmpty {
-                            sectionHeader("进行中")
+                            sectionHeader("进行中 · \(projection.progressItems.count)")
                             VStack(spacing: 6) {
                                 ForEach(projection.progressItems, id: \.identity.stableID) { item in
                                     if let part = store.pendingProgressRoute(for: item.identity),
@@ -248,6 +255,13 @@ public struct PendingPanelView: View {
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
             }
+        }
+        .onKeyPress(.escape) {
+            guard activeReceiptId != nil else { return .ignored }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                activeReceiptId = nil
+            }
+            return .handled
         }
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
@@ -641,7 +655,9 @@ public struct PendingPanelView: View {
     private func confirm(receiptId: String, choice: ReceiptConfirmationChoice) {
         do {
             _ = try store.confirmReceipt(receiptId: receiptId, choice: choice)
-            activeReceiptId = nil
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                activeReceiptId = nil
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

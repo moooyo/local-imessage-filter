@@ -44,9 +44,16 @@ public struct WorkspaceCommands: Commands {
             }
             .keyboardShortcut("i", modifiers: .command)
 
-            Button("新建菜单…") {
+            Button("新建…") {
                 ui.closeAllModals()
-                ui.toolbarPanel = .add
+                switch store.activeSpace {
+                case .discovery, .cardApply:
+                    ui.manualCreateKind = .offer
+                case .tracking:
+                    ui.manualCreateKind = .tracking
+                case .wallet:
+                    ui.manualCreateKind = .entitlement
+                }
             }
             .keyboardShortcut("n", modifiers: .command)
 

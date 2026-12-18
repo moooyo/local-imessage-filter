@@ -100,12 +100,10 @@ public struct TargetedUndoToastView: View {
 
     private func actionButton(_ title: String, isPrimary: Bool, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .font(DRFont.captionStrong)
-            .foregroundStyle(isPrimary ? DRColor.accent : DRColor.ink)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(isPrimary ? DRColor.tint : DRColor.hover, in: Capsule())
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .tint(isPrimary ? DRColor.accent : nil)
             .fixedSize()
     }
 }
@@ -134,11 +132,13 @@ private struct ToastGlassSurface<S: InsettableShape>: ViewModifier {
                         .allowsHitTesting(false)
                 }
                 .overlay {
-                    if contrast == .increased {
-                        shape.strokeBorder(Color.primary.opacity(0.4), lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
+                    shape.strokeBorder(
+                        contrast == .increased ? Color.primary.opacity(0.4) : DRColor.line,
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
+                    .allowsHitTesting(false)
                 }
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         }
     }
 }

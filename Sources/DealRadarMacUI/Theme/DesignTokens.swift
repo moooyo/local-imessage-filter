@@ -203,33 +203,6 @@ public enum DRFont {
     public static let monoFootnote: Font = .system(size: 11, weight: .regular, design: .monospaced)
 }
 
-/// Native macOS 26 segmented control wrapper for automatic Liquid Glass refraction, dark-mode contrast, and focus rings.
-struct DRSegmentedControl<Value: Hashable>: View {
-    @Binding var selection: Value
-    let options: [Value]
-    let title: (Value) -> String
-    let fillsWidth: Bool
-
-    init(selection: Binding<Value>, options: [Value], fillsWidth: Bool = false,
-         title: @escaping (Value) -> String) {
-        _selection = selection
-        self.options = options
-        self.title = title
-        self.fillsWidth = fillsWidth
-    }
-
-    var body: some View {
-        Picker("", selection: $selection) {
-            ForEach(options, id: \.self) { option in
-                Text(title(option)).tag(option)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: fillsWidth ? .infinity : nil)
-    }
-}
-
 // MARK: - Unified macOS 26 Native Content Button Styles (Opaque, Never Glass)
 
 public struct DRPillButtonStyle: ButtonStyle {
@@ -245,6 +218,7 @@ public struct DRPillButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isCompactDetail) private var isCompactDetail
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     public init(_ variant: Variant, compact: Bool = false) {
@@ -267,7 +241,9 @@ public struct DRPillButtonStyle: ButtonStyle {
             }
             .contentShape(Capsule())
             .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1) : (contrast == .increased ? 0.68 : 0.45))
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .scaleEffect(reduceMotion || !configuration.isPressed ? 1 : 0.985)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
             .onHover { isHovered = $0 }
     }
 
@@ -300,35 +276,6 @@ public struct DRPillButtonStyle: ButtonStyle {
         case .destructive:
             return isHighlighted ? DRColor.danger.opacity(0.22) : DRColor.dangerTint
         }
-    }
-}
-
-/// Compact inline neutral button (`h: 30`, `r: 8`, `neutralFill`) used inside content views (e.g. `调整`, `我的笔记`, `AI 总结`).
-struct DRInlineRoundedButtonStyle: ButtonStyle {
-    var height: CGFloat = 30
-    var cornerRadius: CGFloat = 8
-    var horizontalPadding: CGFloat = 12
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var isHovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(DRFont.footnote)
-            .foregroundStyle(DRColor.ink)
-            .padding(.horizontal, horizontalPadding)
-            .frame(minHeight: height)
-            .background(isEnabled && isHovered ? DRColor.line : DRColor.hover,
-                        in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay {
-                if contrast == .increased {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
-            .onHover { isHovered = $0 }
     }
 }
 
@@ -603,103 +550,6 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
     }
 }
 
-/// Circular subtle icon button for compact controls.
-public struct CircularIconButton: View {
-    let systemImage: String
-    let isActive: Bool
-    let helpText: String
-    let size: CGFloat
-    let action: () -> Void
-    @State private var isHovered = false
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    public init(
-        systemImage: String,
-        isActive: Bool = false,
-        help: String,
-        size: CGFloat = 32,
-        action: @escaping () -> Void
-    ) {
-        self.systemImage = systemImage
-        self.isActive = isActive
-        self.helpText = help
-        self.size = size
-        self.action = action
-    }
-
-    public var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(DRFont.footnote.weight(.medium))
-                .foregroundStyle(isActive ? DRColor.accent : DRColor.ink)
-                .frame(width: size, height: size)
-                .background(
-                    isActive ? DRColor.tint : (isHovered ? DRColor.line : DRColor.hover),
-                    in: Circle()
-                )
-                .overlay {
-                    if contrast == .increased {
-                        Circle()
-                            .strokeBorder(isActive ? DRColor.accent.opacity(0.5) : Color.primary.opacity(0.35), lineWidth: 1)
-                    }
-                }
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .help(helpText)
-        .accessibilityLabel(helpText)
-        .onHover { isHovered = $0 }
-    }
-}
-
-/// Circular menu button that preserves its circular chrome without `.menuStyle(.borderlessButton)` clipping it.
-struct CircularMenuButton<MenuContent: View>: View {
-    let systemImage: String
-    let helpText: String
-    let size: CGFloat
-    let content: MenuContent
-    @State private var isHovered = false
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    init(
-        systemImage: String = "ellipsis",
-        help: String,
-        size: CGFloat = 32,
-        @ViewBuilder content: () -> MenuContent
-    ) {
-        self.systemImage = systemImage
-        self.helpText = help
-        self.size = size
-        self.content = content()
-    }
-
-    var body: some View {
-        Menu {
-            content
-        } label: {
-            Image(systemName: systemImage)
-                .font(DRFont.footnote.weight(.medium))
-                .foregroundStyle(DRColor.ink)
-                .frame(width: size, height: size)
-                .contentShape(Circle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: size, height: size)
-        .background(isHovered ? DRColor.line : DRColor.hover, in: Circle())
-        .overlay {
-            if contrast == .increased {
-                Circle()
-                    .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
-        .help(helpText)
-        .accessibilityLabel(helpText)
-        .onHover { isHovered = $0 }
-    }
-}
-
 /// Clean section heading (13pt bold inside detail panes).
 public struct EditorialSectionHeading: View {
     let title: String
@@ -734,6 +584,7 @@ public struct EditorialDisclosure<Content: View>: View {
     @Binding var isExpanded: Bool
     let content: Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
 
     public init(_ title: String, isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content) {
         self.title = title
@@ -758,21 +609,24 @@ public struct EditorialDisclosure<Content: View>: View {
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(DRFont.captionStrong)
-                        .foregroundStyle(DRColor.dim)
+                        .foregroundStyle(isHovered ? DRColor.ink : DRColor.dim)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 }
                 .padding(.vertical, 12)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 8) {
                     content
                 }
                 .padding(.bottom, 14)
+                .transition(reduceMotion ? .identity : .opacity)
             }
         }
+        .clipped()
     }
 }
 

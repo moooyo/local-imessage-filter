@@ -10,6 +10,7 @@ public struct AIRecognizeSheetView: View {
     let store: WorkspaceStore
     let onOpenSettingsTab: (SettingsTab) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var draft = AIRecognitionDraft()
     @State private var showFileImporter = false
@@ -143,7 +144,7 @@ public struct AIRecognizeSheetView: View {
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.drNeutral)
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("ai-recognize.close")
 
@@ -155,7 +156,7 @@ public struct AIRecognizeSheetView: View {
                     } label: {
                         Text(isRunningRealAI ? "识别中…" : "开始识别 ⌘↩")
                     }
-                    .buttonStyle(.drPrimary)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!draft.hasInput || isRunningRealAI || realOutcome != nil)
                 }
@@ -289,16 +290,22 @@ public struct AIRecognizeSheetView: View {
 
             SheetFooterBar {
                 Button("继续识别") {
-                    draft = AIRecognitionDraft()
-                    realOutcome = nil
-                    errorMessage = nil
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                        draft = AIRecognitionDraft()
+                        realOutcome = nil
+                        errorMessage = nil
+                    }
                 }
-                .buttonStyle(.drNeutral)
+                .buttonStyle(.bordered)
 
                 Button("完成") { dismiss() }
-                    .buttonStyle(.drPrimary)
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             }
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
         }
     }
 
@@ -448,7 +455,8 @@ public struct AIRecognizeSheetView: View {
                                 sampleKind: kind
                             )
                         }
-                        .buttonStyle(DRInlineRoundedButtonStyle(height: 26, cornerRadius: 7, horizontalPadding: 9))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                     Spacer()
                 }
@@ -460,20 +468,23 @@ public struct AIRecognizeSheetView: View {
                 Button("粘贴图片 ⌘V") {
                     pasteImageFromPasteboard()
                 }
-                .buttonStyle(DRInlineRoundedButtonStyle(height: 28, cornerRadius: 8, horizontalPadding: 10))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Button("选择图片…") {
                     showFileImporter = true
                 }
-                .buttonStyle(DRInlineRoundedButtonStyle(height: 28, cornerRadius: 8, horizontalPadding: 10))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Spacer()
 
+                let isEffectiveReady = modelStatus.isReady && realOutcome?.queuedOffline != true
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(modelStatus.isReady ? DRColor.good : DRColor.gold)
+                        .fill(isEffectiveReady ? DRColor.good : DRColor.gold)
                         .frame(width: 7, height: 7)
-                    Text(modelStatus.label)
+                    Text(isEffectiveReady ? modelStatus.label : "本机模型未就绪")
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 }
@@ -609,7 +620,8 @@ public struct AIRecognizeSheetView: View {
 
         case .existingCard:
             Button("查看已有卡片") { commit(result) }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
 
         case .merge:
             Button("确认合并来源") { commit(result) }

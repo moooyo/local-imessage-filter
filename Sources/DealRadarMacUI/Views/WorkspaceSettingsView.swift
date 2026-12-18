@@ -14,6 +14,7 @@ public struct WorkspaceSettingsView: View {
     @Bindable private var ui: PreviewUIActions
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -41,18 +42,22 @@ public struct WorkspaceSettingsView: View {
             }
         )
         .overlay(alignment: .bottom) {
-            if let toast = store.activeToast {
-                TargetedUndoToastView(
-                    toast: toast,
-                    onUndo: { token in
-                        if !store.performUndo(token) {
-                            store.showToast("这项操作已无法撤销")
-                        }
-                    },
-                    onDismiss: { store.dismissToast() }
-                )
-                .padding(.bottom, 12)
+            ZStack {
+                if let toast = store.activeToast {
+                    TargetedUndoToastView(
+                        toast: toast,
+                        onUndo: { token in
+                            if !store.performUndo(token) {
+                                store.showToast("这项操作已无法撤销")
+                            }
+                        },
+                        onDismiss: { store.dismissToast() }
+                    )
+                    .padding(.bottom, 12)
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
         }
     }
 

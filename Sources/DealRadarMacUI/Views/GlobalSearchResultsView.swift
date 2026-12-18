@@ -205,7 +205,8 @@ private struct GlobalResultRow: View {
         var attr = AttributedString(text)
         guard !keyword.isEmpty else { return attr }
         if let range = attr.range(of: keyword, options: .caseInsensitive) {
-            attr[range].backgroundColor = DRColor.evidenceHighlight
+            attr[range].foregroundColor = DRColor.accent
+            attr[range].font = DRFont.bodyStrong
         }
         return attr
     }

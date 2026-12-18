@@ -25,24 +25,32 @@ public struct WalletHeaderControlsView: View {
                 HStack(spacing: 6) {
                     ForEach(filters) { filter in
                         let on = store.selectedWalletStatus == filter
-                        Button {
-                            store.selectedWalletStatus = filter
-                        } label: {
-                            Text(filter.title)
-                                .font(DRFont.footnote.weight(on ? .semibold : .regular))
-                                .foregroundStyle(on ? Color.white : DRColor.ink)
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .background(on ? DRColor.solid : DRColor.hover, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(on ? .isSelected : [])
+                        walletFilterPill(filter: filter, isSelected: on)
                     }
                 }
                 .padding(.horizontal, 16)
             }
             .padding(.top, 6)
             .padding(.bottom, 6)
+        }
+    }
+
+    @ViewBuilder
+    private func walletFilterPill(filter: WalletStatusFilter, isSelected: Bool) -> some View {
+        let btn = Button {
+            store.selectedWalletStatus = filter
+        } label: {
+            Text(filter.title)
+                .fixedSize()
+        }
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+
+        if isSelected {
+            btn.buttonStyle(.borderedProminent)
+        } else {
+            btn.buttonStyle(.bordered)
         }
     }
 }
@@ -399,6 +407,7 @@ public struct WalletDetailView: View {
     let onOpenAirlineMember: ((String) -> Void)?
     let ui: PreviewUIActions?
     @Environment(\.isCompactDetail) private var isCompact
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showDeductionSheet = false
     @State private var showCalibrationSheet = false
@@ -704,7 +713,9 @@ public struct WalletDetailView: View {
                         .foregroundStyle(DRColor.ink)
                     Spacer()
                     Button(showLedgerInline ? "收起" : "展开") {
-                        showLedgerInline.toggle()
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                            showLedgerInline.toggle()
+                        }
                     }
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.accent)
@@ -876,27 +887,22 @@ public struct WalletDetailView: View {
                 Spacer(minLength: 4)
 
                 Button(revealVoucherCode ? "隐藏" : "显示") {
-                    revealVoucherCode.toggle()
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                        revealVoucherCode.toggle()
+                    }
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Button {
                     copyTextToPasteboard(code)
                     store.showToast("已复制券码")
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("复制券码")
-                    }
-                    .font(DRFont.footnoteStrong)
-                    .foregroundStyle(DRColor.accent)
-                    .padding(.horizontal, 12)
-                    .frame(height: 28)
-                    .background(DRColor.paper, in: Capsule())
-                    .overlay { Capsule().strokeBorder(DRColor.line, lineWidth: 0.5) }
+                    Label("复制券码", systemImage: "doc.on.doc")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(DRColor.accent)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -1497,16 +1503,12 @@ struct VoucherCredentialSheet: View {
                     copyTextToPasteboard(code)
                     copied = true
                 } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        Text(copied ? "已复制券码" : "复制券码")
-                    }
-                    .font(DRFont.bodyStrong)
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .background(DRColor.solid, in: Capsule())
+                    Label(copied ? "已复制券码" : "复制券码", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
 
                 if entitlement.state == .available {
@@ -1514,12 +1516,11 @@ struct VoucherCredentialSheet: View {
                         confirmMarkUsed = true
                     } label: {
                         Text("标记已用…")
-                            .font(DRFont.bodyStrong)
-                            .foregroundStyle(DRColor.ink)
-                            .frame(maxWidth: .infinity, minHeight: 38)
-                            .background(DRColor.hover, in: Capsule())
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
                 }
             }
 
@@ -1531,7 +1532,8 @@ struct VoucherCredentialSheet: View {
 
             SheetFooterBar {
                 Button("完成") { dismiss() }
-                    .buttonStyle(.drCompactNeutral)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .keyboardShortcut(.cancelAction)
             }
             .padding(.top, 4)
