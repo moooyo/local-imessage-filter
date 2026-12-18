@@ -532,7 +532,14 @@ public struct OfferDetailView: View {
     @State private var confirmIgnoreSeries = false
     @State private var confirmDeleteOffer = false
     @State private var entryPreviewSheet: OfferEntry?
+    @State private var contextSheetTarget: SourceContextSheetTarget?
     @State private var errorMessage: String?
+
+    private struct SourceContextSheetTarget: Identifiable {
+        let id: String
+        let sourceId: String
+        let evidenceNote: String
+    }
 
     public init(store: WorkspaceStore, offerId: String) {
         self.store = store
@@ -637,6 +644,9 @@ public struct OfferDetailView: View {
             if let entry = entryPreviewSheet {
                 EntryLinkSheet(entry: entry, campaignTitle: store.offerDetail(offerId: offerId)?.offer.title)
             }
+        }
+        .sheet(item: $contextSheetTarget) { target in
+            SourceContextSheet(store: store, sourceId: target.sourceId, evidenceNote: target.evidenceNote)
         }
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
@@ -799,9 +809,26 @@ public struct OfferDetailView: View {
                     ForEach(detail.officialEvidence, id: \.dedupKey) { item in
                         let isHighlighted = highlightedFact.map { supports(item, fact: $0) } == true
                         VStack(alignment: .leading, spacing: 4) {
-                            Text([item.blockId, String(item.observedAt.prefix(10))].compactMap { $0 }.joined(separator: " · "))
-                                .font(DRFont.monoFootnote)
-                                .foregroundStyle(DRColor.dim)
+                            HStack(spacing: 6) {
+                                Text([item.blockId, String(item.observedAt.prefix(10))].compactMap { $0 }.joined(separator: " · "))
+                                    .font(DRFont.monoFootnote)
+                                    .foregroundStyle(DRColor.dim)
+                                Spacer()
+                                if store.hasSourceRecord(id: item.sourceId) {
+                                    Button {
+                                        contextSheetTarget = SourceContextSheetTarget(
+                                            id: item.dedupKey,
+                                            sourceId: item.sourceId,
+                                            evidenceNote: item.note
+                                        )
+                                    } label: {
+                                        Label("查看原上下文", systemImage: "bubble.left.and.bubble.right")
+                                            .font(DRFont.caption)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(DRColor.accent)
+                                }
+                            }
                             Text(item.note)
                                 .font(DRFont.callout)
                                 .foregroundStyle(DRColor.ink)
@@ -825,12 +852,42 @@ public struct OfferDetailView: View {
             if !detail.communityEvidence.isEmpty {
                 EditorialDisclosure("社区反馈 · 非官方", isExpanded: $showCommunityEvidence) {
                     ForEach(detail.communityEvidence, id: \.dedupKey) { item in
-                        Text(item.note)
-                            .font(DRFont.callout)
-                            .foregroundStyle(DRColor.dim)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .drElevatedCard(cornerRadius: 10)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(item.note)
+                                .font(DRFont.callout)
+                                .foregroundStyle(DRColor.dim)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if item.speaker != nil || store.hasSourceRecord(id: item.sourceId) {
+                                HStack(spacing: 8) {
+                                    if let speaker = item.speaker, !speaker.isEmpty {
+                                        Text("\(speaker) · \(String(item.observedAt.prefix(10)))")
+                                            .font(DRFont.caption)
+                                            .foregroundStyle(DRColor.dim)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if store.hasSourceRecord(id: item.sourceId) {
+                                        Button {
+                                            contextSheetTarget = SourceContextSheetTarget(
+                                                id: item.dedupKey,
+                                                sourceId: item.sourceId,
+                                                evidenceNote: item.note
+                                            )
+                                        } label: {
+                                            Label("查看原上下文", systemImage: "bubble.left.and.bubble.right")
+                                                .font(DRFont.caption)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .foregroundStyle(DRColor.accent)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .drElevatedCard(cornerRadius: 10)
                     }
                 }
             }
@@ -1713,5 +1770,158 @@ struct OfferPosterZoomSheet: View {
         }
         .padding(20)
         .frame(width: 540)
+    }
+}
+
+private struct SourceContextSheet: View {
+    let store: WorkspaceStore
+    let sourceId: String
+    let evidenceNote: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var radius: Int = 6
+
+    private var window: SourceContextWindow? {
+        store.sourceContext(forSourceId: sourceId, beforeCount: radius, afterCount: radius)
+    }
+
+    private func channelTitle(_ kind: SourceKind) -> String {
+        switch kind {
+        case .wxGroup: return "微信群聊"
+        case .wxOfficial: return "微信公众号"
+        case .messages: return "短信"
+        case .poster: return "海报导入"
+        case .manual: return "手动导入"
+        }
+    }
+
+    private func formattedTimestamp(_ iso: String) -> String {
+        let cleaned = iso.replacingOccurrences(of: "T", with: " ")
+        return String(cleaned.prefix(16))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let window {
+                let target = window.target
+                HStack(alignment: .center, spacing: 8) {
+                    SemanticTag(channelTitle(target.kind), tone: target.kind == .wxGroup ? .neutral : .accent)
+                    Text(target.senderId ?? target.streamKey)
+                        .font(DRFont.rowTitle)
+                        .lineLimit(1)
+                    Spacer()
+                    if window.hasEarlier || window.hasLater {
+                        Button("展开更多上下文") {
+                            radius = min(30, radius + 10)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(window.messages, id: \.id) { msg in
+                                let isTarget = (msg.id == target.id)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Text(msg.senderId ?? msg.streamKey)
+                                            .font(DRFont.captionStrong)
+                                            .foregroundStyle(isTarget ? DRColor.accent : DRColor.ink)
+                                            .lineLimit(1)
+                                        if isTarget {
+                                            SemanticTag("命中原文", tone: .accent)
+                                        }
+                                        Spacer()
+                                        Text(formattedTimestamp(msg.receivedAt))
+                                            .font(DRFont.monoFootnote)
+                                            .foregroundStyle(DRColor.dim)
+                                    }
+
+                                    let quotedBlocks = msg.evidenceBlocks.filter(\.quoted)
+                                    ForEach(quotedBlocks, id: \.id) { qb in
+                                        Text("引用 \(qb.author)：\(qb.text)")
+                                            .font(DRFont.caption)
+                                            .foregroundStyle(DRColor.dim)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    }
+
+                                    let bodyText = msg.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !bodyText.isEmpty {
+                                        Text(bodyText)
+                                            .font(DRFont.callout)
+                                            .foregroundStyle(isTarget ? DRColor.ink : DRColor.dim)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    } else if !msg.assetHashes.isEmpty {
+                                        Text("[图片消息 · \(msg.assetHashes.count) 张附件]")
+                                            .font(DRFont.footnote)
+                                            .foregroundStyle(DRColor.dim)
+                                    }
+
+                                    #if canImport(AppKit)
+                                    if isTarget,
+                                       let firstAsset = msg.assetHashes.first,
+                                       let url = store.attachmentImageURL(forFilename: firstAsset),
+                                       let img = NSImage(contentsOf: url) {
+                                        Image(nsImage: img)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(maxWidth: 260, maxHeight: 200)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                    #endif
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    isTarget ? DRColor.sand : DRColor.page,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(
+                                            isTarget ? DRColor.accent.opacity(0.45) : DRColor.cardBorder,
+                                            lineWidth: isTarget ? 1.25 : 0.75
+                                        )
+                                }
+                                .id(msg.id)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .frame(minHeight: 260, maxHeight: 440)
+                    .onAppear {
+                        proxy.scrollTo(target.id, anchor: .center)
+                    }
+                }
+
+                SheetFooterBar(leading: {
+                    Button("复制命中原文") {
+                        copyTextToPasteboard(target.rawText.isEmpty ? evidenceNote : target.rawText)
+                        store.showToast("已复制命中原文")
+                    }
+                    .buttonStyle(.bordered)
+                }) {
+                    Button("完成") { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.cancelAction)
+                }
+            } else {
+                Text("未找到该条目的本地原始消息记录。")
+                    .font(DRFont.callout)
+                    .foregroundStyle(DRColor.dim)
+                SheetFooterBar {
+                    Button("完成") { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 600)
     }
 }

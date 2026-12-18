@@ -45,6 +45,21 @@ public struct SourceHealthStats: Equatable, Sendable {
     public var failedCount: Int { max(discoverFailed, factFailed) }
 }
 
+/// Chronological conversation context surrounding a captured `SourceRecord`.
+public struct SourceContextWindow: Equatable, Sendable {
+    public let target: SourceRecord
+    public let messages: [SourceRecord]
+    public let hasEarlier: Bool
+    public let hasLater: Bool
+
+    public init(target: SourceRecord, messages: [SourceRecord], hasEarlier: Bool, hasLater: Bool) {
+        self.target = target
+        self.messages = messages
+        self.hasEarlier = hasEarlier
+        self.hasLater = hasLater
+    }
+}
+
 /// Manages Mac-local `sources` dual-lane queue, atomic stream cursors in `local_kv`,
 /// bounded `.icloud` attachment retries (max 2) and ambiguous `receipt_facts` confirmation flow.
 public final class SourceRepository: Sendable {
@@ -89,6 +104,84 @@ public final class SourceRepository: Sendable {
                 try LocalKVStore.writeCodable(cursorValue, key: cursorKey, in: db, now: now)
             }
             return saved
+        }
+    }
+
+    /// Fetches a captured `SourceRecord` together with chronological neighboring messages in the same stream
+    /// (same WeChat group / official account, or same SMS sender shortcode) for on-demand context inspection.
+    public func fetchSourceContext(
+        sourceId: String,
+        beforeCount: Int = 6,
+        afterCount: Int = 6
+    ) throws -> SourceContextWindow? {
+        try db.read { db in
+            guard let target = try SourceRecord.fetchOne(db, key: sourceId) else {
+                return nil
+            }
+            guard target.kind == .wxGroup || target.kind == .wxOfficial || target.kind == .messages else {
+                return SourceContextWindow(target: target, messages: [target], hasEarlier: false, hasLater: false)
+            }
+
+            let safeBefore = max(0, beforeCount)
+            let safeAfter = max(0, afterCount)
+            let filterSameSender = (target.kind == .messages && target.senderId != nil)
+
+            let earlierSQL: String
+            let earlierArgs: StatementArguments
+            if filterSameSender, let sender = target.senderId {
+                earlierSQL = """
+                    SELECT * FROM sources
+                    WHERE stream_key = ? AND sender_id = ? AND id != ?
+                      AND (received_at < ? OR (received_at = ? AND id < ?))
+                    ORDER BY received_at DESC, id DESC
+                    LIMIT ?
+                """
+                earlierArgs = [target.streamKey, sender, target.id, target.receivedAt, target.receivedAt, target.id, safeBefore + 1]
+            } else {
+                earlierSQL = """
+                    SELECT * FROM sources
+                    WHERE stream_key = ? AND id != ?
+                      AND (received_at < ? OR (received_at = ? AND id < ?))
+                    ORDER BY received_at DESC, id DESC
+                    LIMIT ?
+                """
+                earlierArgs = [target.streamKey, target.id, target.receivedAt, target.receivedAt, target.id, safeBefore + 1]
+            }
+
+            let laterSQL: String
+            let laterArgs: StatementArguments
+            if filterSameSender, let sender = target.senderId {
+                laterSQL = """
+                    SELECT * FROM sources
+                    WHERE stream_key = ? AND sender_id = ? AND id != ?
+                      AND (received_at > ? OR (received_at = ? AND id > ?))
+                    ORDER BY received_at ASC, id ASC
+                    LIMIT ?
+                """
+                laterArgs = [target.streamKey, sender, target.id, target.receivedAt, target.receivedAt, target.id, safeAfter + 1]
+            } else {
+                laterSQL = """
+                    SELECT * FROM sources
+                    WHERE stream_key = ? AND id != ?
+                      AND (received_at > ? OR (received_at = ? AND id > ?))
+                    ORDER BY received_at ASC, id ASC
+                    LIMIT ?
+                """
+                laterArgs = [target.streamKey, target.id, target.receivedAt, target.receivedAt, target.id, safeAfter + 1]
+            }
+
+            let rawEarlier = try SourceRecord.fetchAll(db, sql: earlierSQL, arguments: earlierArgs)
+            let rawLater = try SourceRecord.fetchAll(db, sql: laterSQL, arguments: laterArgs)
+            let hasEarlier = rawEarlier.count > safeBefore
+            let hasLater = rawLater.count > safeAfter
+            let earlier = Array(rawEarlier.prefix(safeBefore).reversed())
+            let later = Array(rawLater.prefix(safeAfter))
+            return SourceContextWindow(
+                target: target,
+                messages: earlier + [target] + later,
+                hasEarlier: hasEarlier,
+                hasLater: hasLater
+            )
         }
     }
 

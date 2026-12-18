@@ -247,4 +247,27 @@ struct TrivialGroupNoiseFilterTests {
         let ordered = try repo.fetchPendingSources(limit: 10).map(\.id)
         #expect(ordered == ["sms-older", "biz-mid", "wx-newest"])
     }
+
+    @Test("fetchSourceContext returns chronological before/after window scoped to same group or SMS sender")
+    func fetchSourceContextWindow() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let repo = SourceRepository(container: container)
+
+        for i in 1...5 {
+            _ = try repo.captureSource(SourceRecord(
+                id: "g-\(i)", kind: .wxGroup, streamKey: "wxdb:roomA", upstreamId: "\(i)",
+                senderId: "群友\(i)", receivedAt: "2026-12-18T10:0\(i):00Z", rawText: "消息\(i)"
+            ))
+        }
+        _ = try repo.captureSource(SourceRecord(
+            id: "other-room", kind: .wxGroup, streamKey: "wxdb:roomB", upstreamId: "99",
+            senderId: "别群", receivedAt: "2026-12-18T10:03:30Z", rawText: "别群消息"
+        ))
+
+        let window = try #require(try repo.fetchSourceContext(sourceId: "g-3", beforeCount: 1, afterCount: 1))
+        #expect(window.target.id == "g-3")
+        #expect(window.messages.map(\.id) == ["g-2", "g-3", "g-4"])
+        #expect(window.hasEarlier == true)
+        #expect(window.hasLater == true)
+    }
 }

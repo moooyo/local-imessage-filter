@@ -2345,6 +2345,32 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return nil
     }
 
+    public func attachmentImageURL(forFilename filename: String) -> URL? {
+        guard let store = runtime?.attachmentStore else { return nil }
+        let parts = filename.split(separator: ".", maxSplits: 1)
+        guard parts.count == 2 else { return nil }
+        let ref = AttachmentRef(sha256: String(parts[0]), ext: String(parts[1]), role: .poster)
+        return store.exists(sha256: ref.sha256, ext: ref.ext) ? store.fileURL(for: ref) : nil
+    }
+
+    public func hasSourceRecord(id: String) -> Bool {
+        guard !id.isEmpty else { return false }
+        return (try? sourceRepo.fetchSource(id: id)) != nil
+    }
+
+    public func sourceContext(
+        forSourceId sourceId: String,
+        beforeCount: Int = 6,
+        afterCount: Int = 6
+    ) -> SourceContextWindow? {
+        guard !sourceId.isEmpty else { return nil }
+        return try? sourceRepo.fetchSourceContext(
+            sourceId: sourceId,
+            beforeCount: beforeCount,
+            afterCount: afterCount
+        )
+    }
+
     public func exportFlaggedErrorsToFile(channel: ConsumedSourceChannel? = nil) {
         let jsonl = exportFlaggedErrorCasesJSONL(channel: channel)
         guard !jsonl.isEmpty else {
