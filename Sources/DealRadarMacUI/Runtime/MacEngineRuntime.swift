@@ -756,7 +756,7 @@ public final class MacEngineRuntime {
         await orchestrator.setChatConcurrency(chatConcurrency)
         let usingHybridDecisionGate = localDecisionAvailable.withLock { $0 }
         let endpointLabel = aiPreferences.isRemoteBackfillActive
-            ? "\(aiPreferences.remoteModel)（批量\(BatchGateCodec.defaultBatchSize)条初筛 · 并发 \(chatConcurrency)）"
+            ? "\(aiPreferences.remoteModel)（批量20条初筛 · 并发 \(chatConcurrency)）"
             : "\(aiPreferences.localChatModel)（本机并发 \(chatConcurrency)）"
 
         var state = OneTimeBackfillState()
@@ -879,7 +879,7 @@ public final class MacEngineRuntime {
                 var nonTrivial: [SourceRecord] = []
                 nonTrivial.reserveCapacity(batch.count)
                 for src in batch {
-                    if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
+                    if TrivialGroupNoiseFilter.shouldSkip(src) || TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(src) {
                         trivialTargets.append((src.id, src.revision))
                     } else {
                         nonTrivial.append(src)
@@ -926,8 +926,7 @@ public final class MacEngineRuntime {
                     var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
                     for src in textOnly {
                         if let decision = batchDecisions[src.id] {
-                            let forcedFact = TrivialGroupNoiseFilter.shouldForceFactGatePass(src)
-                            let effectiveHasFact = (src.kind == .wxGroup) ? false : (decision.hasFact || forcedFact)
+                            let effectiveHasFact = (src.kind == .wxGroup) ? false : decision.hasFact
                             if !decision.hasOffer && !effectiveHasFact {
                                 gatedNoiseTargets.append((src.id, src.revision))
                             } else {
@@ -935,7 +934,7 @@ public final class MacEngineRuntime {
                                     hasOffer: decision.hasOffer,
                                     offerProbability: decision.offerProbability,
                                     hasFact: effectiveHasFact,
-                                    factProbability: effectiveHasFact ? max(decision.factProbability, forcedFact ? 1.0 : 0.0) : 0.0
+                                    factProbability: effectiveHasFact ? decision.factProbability : 0.0
                                 )
                                 workItems.append((src, normalized))
                             }
