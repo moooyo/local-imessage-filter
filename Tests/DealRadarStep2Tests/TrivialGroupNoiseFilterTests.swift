@@ -115,7 +115,7 @@ struct TrivialGroupNoiseFilterTests {
         #expect(IssuerRegistry.canonicalKey(for: "CX (国泰航空)") == "cathaypacific")
     }
 
-    @Test("DiscoverCodec deterministically drops one-off sold-out cards while keeping recurring weekly promos")
+    @Test("DiscoverCodec deterministically drops sold-out, WeChat shake-deal, and Xianyu proxy-booking cards while keeping real promos")
     func dropsTerminalSoldOutCards() async throws {
         final class SoldOutMock: AIInferenceTransport {
             func probeHealth() async -> OMLXHealthStatus { .ready(loadedModels: ["test"]) }
@@ -123,6 +123,8 @@ struct TrivialGroupNoiseFilterTests {
                 let json = """
                 {"offers":[
                   {"issuer":"廊坊特价奶站","title":"奶站零食折扣券","benefit":"50元代金券售价25元（5折），目前已售罄","category":"timed_drop","audience":"all","cadence":null,"deadline":null,"path":"最红星期五活动页面抢购"},
+                  {"issuer":"微信支付","title":"微信摇一摇立减优惠","benefit":"可选中国银行立减金6.18元","category":"timed_drop","audience":"all","cadence":null,"deadline":null,"path":"在微信支付摇一摇页面选择优惠领取"},
+                  {"issuer":"招商银行","title":"白金卡酒店贵宾价","benefit":"300精选酒店贵宾价+服务费55元/间/晚","category":"direct_discount","audience":"all","cadence":null,"deadline":null,"path":"建议至少提前3天由卖家代订"},
                   {"issuer":"交通银行","title":"最红星期五半价券","benefit":"每周五上午10点抢5折券（本期已抢完）","category":"timed_drop","audience":"all","cadence":"每周五","deadline":null,"path":"买单吧App"}
                 ]}
                 """

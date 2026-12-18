@@ -21,7 +21,7 @@ public enum DiscoverCodec {
        - 基金/理财体验金（如“基金体验券”）、以及必须先付费购买保险/延误保障才返券的搭售活动，不属于优惠（返回 {"offers": []}）。
        - 正文或海报明确标注“已售罄”“已抢完”“已结束”“名额已满”且无周期补货说明的失效信息，返回 {"offers": []}。
        - 微信「摇优惠 / 摇一摇」随机摇出的立减金或红包（例如页面顶部出现“摇优惠”、定位城市或随机摇奖领取结果），不属于特定银行的通用活动，无需提示，直接返回 {"offers": []}。
-       - 拼多多砍一刀/拉人助力、群友个人二手出收/代拍代订信息，直接返回 {"offers": []}。
+       - 拼多多砍一刀/拉人助力、群友个人二手出收/代拍代订信息、闲鱼/转转商品截图（含“卖家代订”“收取服务费代订酒店/权益”等第三方代订交易），直接返回 {"offers": []}。
     5. 回执、晒单与模糊图片硬隔离：
        - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/入账/账单/扣款截屏、群友“领取成功 / 已存入微信账号”等个人晒单截图、提问与闲聊，本身绝不是新优惠。
        - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
@@ -140,14 +140,26 @@ public enum DiscoverCodec {
     private static let recurringCadenceMarkers = [
         "每周", "每月", "每日", "每天", "下周", "下月", "每逢", "逢周",
     ]
+    private static let shakeDealMarkers = [
+        "摇一摇", "摇优惠", "摇立减金",
+    ]
+    private static let proxyBookingOrSecondhandMarkers = [
+        "卖家代订", "代订", "代拍", "闲鱼", "咸鱼", "转转", "拍前联系", "联系卖家", "私聊卖家",
+    ]
 
-    private static func isTerminalSoldOut(_ card: DiscoverCard) -> Bool {
-        let combined = "\(card.title) \(card.benefit)"
-        guard terminalSoldOutMarkers.contains(where: { combined.contains($0) }) else {
-            return false
+    private static func shouldDropExtractedCard(_ card: DiscoverCard) -> Bool {
+        let combined = "\(card.title) \(card.benefit) \(card.path ?? "")"
+        if shakeDealMarkers.contains(where: { combined.contains($0) }) {
+            return true
         }
-        let cadenceText = "\(card.cadence ?? "") \(card.title) \(card.benefit)"
-        return !recurringCadenceMarkers.contains(where: { cadenceText.contains($0) })
+        if proxyBookingOrSecondhandMarkers.contains(where: { combined.contains($0) }) {
+            return true
+        }
+        if terminalSoldOutMarkers.contains(where: { combined.contains($0) }) {
+            let cadenceText = "\(card.cadence ?? "") \(card.title) \(card.benefit)"
+            return !recurringCadenceMarkers.contains(where: { cadenceText.contains($0) })
+        }
+        return false
     }
 
     private static func decodeValidatedCards(from resp: AIChatResponse) throws -> [DiscoverCard] {
@@ -160,6 +172,6 @@ public enum DiscoverCodec {
                 throw OMLXClientError.decodeFailed("blank_required_discover_field")
             }
         }
-        return decoded.filter { !isTerminalSoldOut($0) }
+        return decoded.filter { !shouldDropExtractedCard($0) }
     }
 }
