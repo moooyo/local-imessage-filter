@@ -285,6 +285,9 @@ public struct AppIconMarkView: View {
 
     #if canImport(AppKit)
     @MainActor
+    public static var nsImage: NSImage? { loadedIconImage }
+
+    @MainActor
     private static let loadedIconImage: NSImage? = {
         if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
            let img = NSImage(contentsOf: url) {

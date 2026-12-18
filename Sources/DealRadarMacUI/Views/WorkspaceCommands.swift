@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// The same keyboard commands drive the production and seeded preview workspaces.
 @MainActor
@@ -13,6 +16,27 @@ public struct WorkspaceCommands: Commands {
     }
 
     public var body: some Commands {
+        #if canImport(AppKit)
+        CommandGroup(replacing: .appInfo) {
+            Button("关于 Rewards Filter") {
+                var options: [NSApplication.AboutPanelOptionKey: Any] = [
+                    .applicationName: "Rewards Filter",
+                    .credits: NSAttributedString(
+                        string: "全部数据与本机识别仅保存在这台 Mac。",
+                        attributes: [
+                            .font: NSFont.systemFont(ofSize: 11),
+                            .foregroundColor: NSColor.secondaryLabelColor
+                        ]
+                    )
+                ]
+                if let icon = AppIconMarkView.nsImage {
+                    options[.applicationIcon] = icon
+                }
+                NSApp.orderFrontStandardAboutPanel(options: options)
+            }
+        }
+        #endif
+
         CommandGroup(replacing: .newItem) {
             Button("AI 识别…") {
                 ui.closeAllModals()

@@ -1157,9 +1157,8 @@ public struct MacRootView: View {
 
     private var emptyLibraryOnboardingView: some View {
         VStack(spacing: 12) {
-            Image(systemName: "square.stack.3d.up")
-                .font(.largeTitle.weight(.light))
-                .foregroundStyle(DRColor.dim)
+            AppIconMarkView(size: 64)
+                .padding(.bottom, 2)
             Text("还没有记录")
                 .font(DRFont.sheetTitle)
                 .foregroundStyle(DRColor.ink)
