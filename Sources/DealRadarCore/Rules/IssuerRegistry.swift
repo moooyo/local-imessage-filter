@@ -239,11 +239,23 @@ public enum IssuerRegistry {
         let key = normalizeKey(trimmed)
         if let exact = aliasLookup[key] { return exact }
 
-        let prefixStripped = stripLeadingRegionPrefix(trimmed)
-        if prefixStripped != trimmed, let matched = aliasLookup[normalizeKey(prefixStripped)] {
+        // Strip trailing parenthetical annotations like "中信银行（动卡空间）" or "招商银行(信用卡)".
+        let parenStripped = stripParentheticalAnnotations(trimmed)
+        if parenStripped != trimmed, let matched = aliasLookup[normalizeKey(parenStripped)] {
             return matched
         }
-        let branchStripped = stripRegionalBranchAffixes(trimmed)
+
+        // Strip bank app / channel suffixes like "农业银行掌银" or "广发银行发现精彩".
+        let appStripped = stripChannelSuffixes(parenStripped)
+        if appStripped != parenStripped, let matched = aliasLookup[normalizeKey(appStripped)] {
+            return matched
+        }
+
+        let prefixStripped = stripLeadingRegionPrefix(appStripped)
+        if prefixStripped != appStripped, let matched = aliasLookup[normalizeKey(prefixStripped)] {
+            return matched
+        }
+        let branchStripped = stripRegionalBranchAffixes(appStripped)
         if let matched = aliasLookup[normalizeKey(branchStripped)] {
             return matched
         }
@@ -253,11 +265,45 @@ public enum IssuerRegistry {
                 ("农行", "abc"), ("中行", "boc"), ("工行", "icbc"), ("建行", "ccb"),
                 ("交行", "bocom"), ("招行", "cmb"), ("邮储", "psbc"), ("北银", "bob"),
             ]
-            for (suffix, code) in suffixes where trimmed.hasSuffix(suffix) {
+            for (suffix, code) in suffixes where appStripped.hasSuffix(suffix) {
                 if let entry = aliasLookup[code] { return entry }
             }
         }
         return nil
+    }
+
+    private static let parentheticalRegex = try! NSRegularExpression(
+        pattern: #"[（(][^）)]+[）)]"#,
+        options: []
+    )
+
+    private static let channelSuffixes: [String] = [
+        "手机银行", "网上银行", "信用卡中心", "信用卡", "借记卡",
+        "掌银", "动卡空间", "掌上生活", "买单吧", "发现精彩", "口袋银行",
+        "缤纷生活", "阳光惠生活", "全民生活", "华彩生活", "工银e生活",
+        "建行生活", "兴业生活", "浦大喜奔", "小程序", "APP", "App", "app",
+    ]
+
+    private static func stripParentheticalAnnotations(_ raw: String) -> String {
+        let stripped = parentheticalRegex.stringByReplacingMatches(
+            in: raw,
+            range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
+            withTemplate: ""
+        )
+        return stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func stripChannelSuffixes(_ raw: String) -> String {
+        var current = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var changed = true
+        while changed {
+            changed = false
+            for suffix in channelSuffixes where current.count > suffix.count && current.hasSuffix(suffix) {
+                current = String(current.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+            }
+        }
+        return current
     }
 
     /// Classifies both registered issuers and open-world newly discovered institutions

@@ -505,8 +505,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
         for h in holdings where h.active { recordDynamicMeta(rawIssuer: h.institution) }
         for e in entitlements where e.deletedAt == nil { recordDynamicMeta(rawIssuer: e.issuer) }
-        for o in offers where o.deletedAt == nil && !o.isDismissed { recordDynamicMeta(rawIssuer: o.issuer) }
         for o in visibleOffers {
+            recordDynamicMeta(rawIssuer: o.issuer)
             let key = IssuerRegistry.canonicalKey(for: o.issuer)
             offerCountsByKey[key, default: 0] += 1
         }
@@ -538,7 +538,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
 
-        func autoCollectKeys(for targetDomain: IssuerDomain, includePointsMilesOnly: Bool = false) -> [String] {
+        // Only surface institutions that actually have at least one active holding, active entitlement,
+        // or visible Discovery offer so the sidebar never displays empty banks or payment platforms.
+        func autoCollectKeys(for targetDomain: IssuerDomain) -> [String] {
             var seen = Set<String>()
             var heldOrdered: [String] = []
             for h in holdings where h.active {
@@ -549,15 +551,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
             var discoveredKeys: [String] = []
             for e in entitlements where e.deletedAt == nil {
-                if includePointsMilesOnly && e.family != .pointsMilesAccount && IssuerRegistry.inferDomain(for: e.issuer) != targetDomain {
-                    continue
-                }
                 let key = IssuerRegistry.canonicalKey(for: e.issuer)
                 guard IssuerRegistry.inferDomain(for: e.issuer) == targetDomain,
                       seen.insert(key).inserted else { continue }
                 discoveredKeys.append(key)
             }
-            for o in offers where o.deletedAt == nil && !o.isDismissed {
+            for o in visibleOffers {
                 let key = IssuerRegistry.canonicalKey(for: o.issuer)
                 guard IssuerRegistry.inferDomain(for: o.issuer) == targetDomain,
                       seen.insert(key).inserted else { continue }
@@ -573,24 +572,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         let bankKeys: [String] = sidebarBankKeysOverride ?? autoCollectKeys(for: .bank)
-
-        let paymentKeys: [String] = {
-            if isSyntheticPreview {
-                return WorkspacePaymentGrouping.sidebarPaymentKeys
-            }
-            let primary = ["wechatpay", "alipay", "cloudquickpass"]
-            var seen = Set(primary)
-            var ordered = primary
-            let discovered = autoCollectKeys(for: .payment).filter { seen.insert($0).inserted }
-            ordered.append(contentsOf: discovered)
-            // Keep "其他支付平台" when empty (baseline sidebar) or when other payment keys still exist unpromoted.
-            let remainingOther = WorkspacePaymentGrouping.otherPaymentPlatformKeys.subtracting(seen)
-            if discovered.isEmpty || visibleOffers.contains(where: { remainingOther.contains(IssuerRegistry.canonicalKey(for: $0.issuer)) }) {
-                ordered.append(WorkspacePaymentGrouping.otherPaymentPlatformKey)
-            }
-            return ordered
-        }()
-
+        let paymentKeys: [String] = isSyntheticPreview
+            ? WorkspacePaymentGrouping.sidebarPaymentKeys
+            : autoCollectKeys(for: .payment)
         let airlineKeys: [String] = sidebarAirlineKeysOverride ?? autoCollectKeys(for: .airline)
 
         var result: [InstitutionSidebarGroup] = []
@@ -598,7 +582,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if !bankItems.isEmpty {
             result.append(InstitutionSidebarGroup(id: "banks", title: "我的银行", items: bankItems))
         }
-        result.append(InstitutionSidebarGroup(id: "payments", title: "支付平台", items: items(paymentKeys)))
+        let paymentItems = items(paymentKeys)
+        if !paymentItems.isEmpty {
+            result.append(InstitutionSidebarGroup(id: "payments", title: "支付平台", items: paymentItems))
+        }
         let airlineItems = items(airlineKeys)
         if !airlineItems.isEmpty {
             result.append(InstitutionSidebarGroup(id: "airlines", title: "我的航司", items: airlineItems))

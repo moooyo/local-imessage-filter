@@ -532,6 +532,11 @@ public struct MacRootView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial)
+            .overlay(alignment: .top) {
+                Divider().opacity(0.6)
+            }
         }
         .navigationSplitViewColumnWidth(min: 200, ideal: 214, max: 250)
     }

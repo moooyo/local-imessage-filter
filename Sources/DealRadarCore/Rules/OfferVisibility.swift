@@ -37,8 +37,11 @@ public enum OfferVisibility {
             if !ignoredSeriesKeys.isEmpty && ignoredSeriesKeys.contains(offer.effectiveSeriesKey) {
                 return false
             }
+            let hasActiveHoldings = holdings.contains { $0.active && $0.kind != .region }
             guard !hasEnded(offer, now: now),
-                  offer.isManual || isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else {
+                  offer.isManual
+                    || (!catalogInitialized && !hasActiveHoldings)
+                    || isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else {
                 return false
             }
             if includeIneligible { return true }
