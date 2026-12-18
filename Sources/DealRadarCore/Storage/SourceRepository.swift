@@ -202,7 +202,15 @@ public final class SourceRepository: Sendable {
                     SELECT * FROM sources
                     WHERE discover_status = 'pending'
                        OR (discover_status IN ('done', 'skipped') AND fact_status = 'pending')
-                    ORDER BY received_at DESC
+                    ORDER BY
+                        CASE kind
+                            WHEN 'manual' THEN 0
+                            WHEN 'poster' THEN 0
+                            WHEN 'messages' THEN 1
+                            WHEN 'wx_official' THEN 2
+                            ELSE 3
+                        END ASC,
+                        received_at DESC
                     LIMIT ?
                 """,
                 arguments: [limit]

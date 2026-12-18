@@ -225,4 +225,26 @@ struct TrivialGroupNoiseFilterTests {
         #expect(reloaded?.discoverStatus == .done)
         #expect(reloaded?.factStatus == .done)
     }
+
+    @Test("fetchPendingSources prioritizes personal SMS and official accounts ahead of high-volume wx_group")
+    func fetchPendingPrioritizesSMSOverWeChatGroups() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let repo = SourceRepository(container: container)
+
+        _ = try repo.captureSource(SourceRecord(
+            id: "wx-newest", kind: .wxGroup, streamKey: "wxdb:g1", upstreamId: "1",
+            receivedAt: "2026-12-18T12:00:00Z", rawText: "最新群聊"
+        ))
+        _ = try repo.captureSource(SourceRecord(
+            id: "biz-mid", kind: .wxOfficial, streamKey: "wxdb:b1", upstreamId: "2",
+            receivedAt: "2026-12-17T12:00:00Z", rawText: "公众号消息"
+        ))
+        _ = try repo.captureSource(SourceRecord(
+            id: "sms-older", kind: .messages, streamKey: "messages:default", upstreamId: "3",
+            receivedAt: "2026-12-10T12:00:00Z", rawText: "历史银行短信"
+        ))
+
+        let ordered = try repo.fetchPendingSources(limit: 10).map(\.id)
+        #expect(ordered == ["sms-older", "biz-mid", "wx-newest"])
+    }
 }
