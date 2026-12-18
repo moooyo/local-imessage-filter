@@ -30,6 +30,7 @@ public enum FactAndExtractCodec {
     - 纯公开优惠活动宣传广告（全文没有任何针对“您”的已报名/已达标/尚未达标/发奖/核销状态）
     - 贵宾厅/服务的单纯预约确认或服务后评价邀请（未实际扣减/核销）
     - 信用卡升级/提额/办卡/分期营销邀请（如“您拥有白金卡升级资格/可提额”——属于营销推广而非已获得的待领奖励）
+    - 普通餐饮/门店自身发送的会员菜品券或生日/到期提醒（如海底捞免费招牌菜、餐厅会员赠菜/门店优惠券，无银行/支付平台/卡组织/航司/酒店常旅客背景）
     - 微信群普通闲聊、单纯提问（无实际晒单或规则经验）
 
     仅输出 JSON 对象。
@@ -99,7 +100,7 @@ public enum FactAndExtractCodec {
        - “已获领取资格请手动领取”用 category="claim_unlocked" 且 polarity="confirmed"（领取截止日填 expiresAt）。
        - 实际已发放券码或刷卡金/返现已自动入账，统一用 category="award_delivered" 且 polarity="confirmed"（现金入账填 rewardKind="cash_credit"，券/立减金填 rewardKind="voucher"；两张不同券码拆为两条各填 quantity=1 与 credentialCode）。
     3. 微信群硬边界：当 sourceKind="wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则经验，必须输出 category="community_report" 且 polarity="attributed_other"（切勿漏判返回 []）；普通群聊问句、闲聊、或纯公开活动分享返回 []。
-    4. 噪声与纯公开活动宣传硬排除：普通刷卡消费/入账/退款/可用额度提醒、信用卡账单、验证码、快递、12306出票、贵宾厅预约确认/邀请评价、信用卡升级/提额/分期营销邀请（如“白金卡升级资格/可提额度”绝不能标为 claim_unlocked）、以及纯公开优惠活动宣传/预告广告（无针对“您”的报名/达标/进度/发奖/核销状态），一律返回 []！混合消息前半段是个人回执、后半段另附公开新活动宣传时，只提取前半段个人事实，绝对禁止把后半段公开活动写成 award_promised/usage/enrollment！
+    4. 噪声与纯公开活动宣传硬排除：普通刷卡消费/入账/退款/可用额度提醒、信用卡账单、验证码、快递、12306出票、贵宾厅预约确认/邀请评价、信用卡升级/提额/分期营销邀请（如“白金卡升级资格/可提额度”绝不能标为 claim_unlocked）、普通餐饮/零售门店自身发送的会员赠菜/到期券提醒（如海底捞免费菜等，无银行/支付/卡组织/航司/酒店常旅客背景）、以及纯公开优惠活动宣传/预告广告（无针对“您”的报名/达标/进度/发奖/核销状态），一律返回 []！混合消息前半段是个人回执、后半段另附公开新活动宣传时，只提取前半段个人事实，绝对禁止把后半段公开活动写成 award_promised/usage/enrollment！
     5. 进度缺口与权益核销：“目标8000元，距达标还差2400元”是当前确认进度，必须填 category="progress", polarity="confirmed", progressKind="remaining_gap", amount=2400, unit="cny"，禁止标为 expected_future，禁止自行减法编造 5600；明确“已核销1次，剩余5次”输出两条："usage"(confirmed) 与 "balance_checkpoint"(confirmed)。
     仅输出 JSON 对象 {"facts": [...]}。
     """
