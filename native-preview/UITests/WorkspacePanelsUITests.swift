@@ -52,21 +52,40 @@ final class WorkspacePanelsUITests: XCTestCase {
         XCTAssertTrue(workspace.exists)
     }
 
-    func testMoreOpensExportSettingsAndAIActionReturnsToExistingWorkspace() {
+    func testExportSettingsAndAIActionReturnsToExistingWorkspace() {
         let app = launchPreview()
         defer { app.terminate() }
         let workspaces = app.windows.containing(.button, identifier: "workspace.pending")
         let settings = app.windows.containing(.any, identifier: "settings.tab.operations").firstMatch
 
-        app.descendants(matching: .any)["workspace.more"].firstMatch.click()
-        app.menuItems["导出数据"].click()
+        app.typeKey(",", modifierFlags: .command)
         XCTAssertTrue(settings.waitForExistence(timeout: timeout))
+        settings.descendants(matching: .any)["settings.tab.walletExport"].click()
+        XCTAssertTrue(settings.buttons["生成预览"].waitForExistence(timeout: timeout))
         let recognize = settings.buttons["AI 识别银行卡截图"]
         XCTAssertTrue(recognize.waitForExistence(timeout: timeout))
         recognize.click()
         XCTAssertTrue(settings.waitForNonExistence(timeout: timeout))
         XCTAssertTrue(workspaces.firstMatch.buttons["ai-recognize.close"].waitForExistence(timeout: timeout))
         XCTAssertEqual(workspaces.count, 1)
+    }
+
+    func testPreviewCommandsStayAvailableWithoutMoreInTheToolbar() {
+        let app = launchPreview()
+        defer { app.terminate() }
+        let workspace = app.windows.containing(.button, identifier: "workspace.pending").firstMatch
+        XCTAssertFalse(workspace.descendants(matching: .any)["workspace.more"].exists)
+
+        let menu = app.menuBars.menuBarItems["预览"]
+        XCTAssertTrue(menu.waitForExistence(timeout: timeout))
+        menu.click()
+        menu.menuItems["模拟新活动到达"].click()
+        let arrival = workspace.staticTexts["1 条新活动"]
+        XCTAssertTrue(arrival.waitForExistence(timeout: timeout))
+
+        menu.click()
+        menu.menuItems["重置示例"].click()
+        XCTAssertTrue(arrival.waitForNonExistence(timeout: timeout))
     }
 
     func testSettingsActionReopensClosedWorkspace() {

@@ -11,7 +11,6 @@ public final class PreviewUIActions {
     public var showAIRecognize = false
     public var showAddPopover = false
     public var manualCreateKind: ManualCreateKind? = nil
-    public var showMenuBarPopover = false
     public var showReprocessSheet = false
     public var showWalletManageSheet = false
     public var showOnboardingSheet = false
@@ -23,7 +22,6 @@ public final class PreviewUIActions {
         showAIRecognize = false
         showAddPopover = false
         manualCreateKind = nil
-        showMenuBarPopover = false
         showReprocessSheet = false
         showWalletManageSheet = false
         showOnboardingSheet = false
@@ -240,8 +238,6 @@ public struct MacRootView: View {
             .popover(isPresented: $ui.showAddPopover, arrowEdge: .bottom) {
                 addNewPopoverContent
             }
-
-            moreToolbarMenu
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
@@ -300,97 +296,6 @@ public struct MacRootView: View {
             .frame(width: 400, height: 520)
         }
 
-    }
-
-    private var moreToolbarMenu: some View {
-        // `···` More menu
-        Menu {
-            Button {
-                showSettings(.consumed)
-            } label: {
-                let count = store.flaggedErrorCounts().total
-                Label(count > 0 ? "已消费信息 · \(count) 错例" : "已消费信息", systemImage: "flag")
-            }
-
-            Button {
-                showSettings(.hiddenTrash)
-            } label: {
-                Label("不感兴趣与忽略系列", systemImage: "eye.slash")
-            }
-
-            Button {
-                showSettings(.hiddenTrash)
-            } label: {
-                let count = store.trashedOffers.count + store.trashedEntitlements.count
-                Label(count > 0 ? "回收站（\(count)）" : "回收站", systemImage: "trash")
-            }
-
-            Button {
-                showSettings(.walletExport)
-            } label: {
-                Label("导出数据", systemImage: "square.and.arrow.up")
-            }
-
-            Button {
-                ui.showReprocessSheet = true
-            } label: {
-                Label("按日期重新分析…", systemImage: "arrow.trianglehead.2.counterclockwise")
-            }
-
-            Divider()
-
-            Button {
-                ui.showMenuBarPopover = true
-            } label: {
-                Label("菜单栏伴随窗口", systemImage: "menubar.rectangle")
-            }
-
-            if store.isSyntheticPreview {
-                Divider()
-                Button {
-                    store.simulateNewArrival()
-                } label: {
-                    Label("模拟新活动到达", systemImage: "sparkles")
-                }
-                Button {
-                    store.resetSyntheticLibrary()
-                } label: {
-                    Label("重置示例", systemImage: "arrow.counterclockwise")
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(DRColor.ink)
-                .frame(width: 30, height: 30)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .help("更多")
-        .accessibilityLabel("更多")
-        .accessibilityIdentifier("workspace.more")
-        .popover(isPresented: $ui.showMenuBarPopover, arrowEdge: .bottom) {
-            MenuBarCompanionContentView(
-                store: store,
-                onOpenAI: {
-                    ui.showMenuBarPopover = false
-                    ui.showAIRecognize = true
-                },
-                onOpenSettings: { tab in
-                    ui.showMenuBarPopover = false
-                    showSettings(tab)
-                },
-                onSelectOffer: { id in
-                    ui.showMenuBarPopover = false
-                    store.openOffer(id: id, fromTitle: "菜单栏")
-                },
-                onSelectEntitlement: { id in
-                    ui.showMenuBarPopover = false
-                    store.openEntitlement(id: id, fromTitle: "菜单栏")
-                }
-            )
-            .frame(width: 340)
-        }
     }
 
     // MARK: - Airline Toolbar Pill (`会员账户 ⌄` or `+ 添加会籍`)
@@ -1508,7 +1413,7 @@ public struct OnboardingSetupSheet: View {
     }
 }
 
-/// Companion Menu Bar popover surface (used both in `MenuBarExtra` and in-app `更多 → 菜单栏伴随窗口`).
+/// Content of the system menu bar companion window.
 public struct MenuBarCompanionContentView: View {
     let store: WorkspaceStore
     let onOpenAI: () -> Void
