@@ -42,6 +42,9 @@ extension OffscreenSnapshotTests {
             let time = "2026-12-18T02:00:0\(3 - index)Z"
             _ = try listOffers.insertOffer(sample)
             try listWallet.enableTrackingAndReminders(offerId: id, periodKey: "2026-12", now: time)
+            if index == 2 {
+                try listWallet.confirmEnrollment(offerId: id, periodKey: "2026-12", now: time)
+            }
             if index == 1 {
                 let participation = try listWallet.confirmEnrollment(offerId: id, periodKey: "2026-12", now: time)
                 try listWallet.recordManualProgress(
@@ -51,6 +54,12 @@ extension OffscreenSnapshotTests {
                 )
             }
         }
+        _ = try listWallet.grantEntitlements([
+            EntitlementRecord(id: "snapshot-tracking-coffee-right", family: .recurringClaimRight,
+                              issuer: "招商银行", title: "咖啡券领取资格", valueDisplay: "¥25 咖啡券",
+                              linkedOfferId: ids[2], periodKey: "2026-12", state: .claimable,
+                              createdAt: fixtures.timestamp)
+        ], now: fixtures.timestamp)
         let catalog = WorkspaceDisplayCatalog(priorPeriodNotes: [ids[1]: PriorPeriodInlineNote(
             periodKey: "2026-11", label: "上期（11 月期）· 2 次接送机资格",
             statusText: "待发放 · 预计 12/20 到账（最晚 12/25）"
@@ -59,8 +68,12 @@ extension OffscreenSnapshotTests {
             let workspace = WorkspaceStore(container: listDB, fixedReferenceDate: fixtures.day, catalog: catalog,
                                            initialSelection: (nil, selected, nil))
             workspace.openSpace(.tracking)
-            XCTAssertEqual(workspace.filteredTrackedCampaigns().map(\.id), ids)
-            XCTAssertEqual(workspace.trackedCampaign(offerId: ids[1])?.statusText, "手动记录 · 已完成 2 / 5 笔")
+            let rows = workspace.filteredTrackedCampaigns()
+            XCTAssertEqual(rows.map(\.id), ids)
+            XCTAssertEqual(rows.map { row in
+                row.listStatus(fitStatus: workspace.offerDetail(offerId: row.id)?.fitStatus,
+                               currentAwards: workspace.linkedEntitlements(offerId: row.id, periodKey: row.currentParticipation.periodKey))
+            }, ["未报名 · 2026-12-24", "待完成 · 已完成 2 / 5 笔", "待领取"])
             return MacRootView(store: workspace, ui: PreviewUIActions()).trackingListColumn
                 .background(DRColor.listBackground)
         }
