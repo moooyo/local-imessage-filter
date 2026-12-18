@@ -149,6 +149,14 @@ extension OffscreenSnapshotTests {
         ]
         let attachment = try Data(contentsOf: fixtures.posterURL)
         let panels = [
+            Snapshot("compact-offer-detail", width: 260, height: 680) {
+                OfferDetailView(store: narrowDiscovery, offerId: fixtures.offer.id)
+                    .adaptiveDetailLayout()
+            },
+            Snapshot("compact-tracking-detail", width: 240, height: 680) {
+                TrackingDetailView(store: trackingStore, offerId: fixtures.offer.id)
+                    .adaptiveDetailLayout()
+            },
             Snapshot("discovery-scroll-gutter", width: 330, height: 245) {
                 MacRootView(store: narrowDiscovery, ui: PreviewUIActions()).discoveryListColumn
                     .background(DRColor.listBackground)

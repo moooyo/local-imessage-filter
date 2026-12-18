@@ -364,6 +364,7 @@ public struct WalletDetailView: View {
     let contextHoldingId: String?
     let onEditHolding: ((HoldingRecord) -> Void)?
     let onOpenAirlineMember: ((String) -> Void)?
+    @Environment(\.isCompactDetail) private var isCompact
 
     @State private var showDeductionSheet = false
     @State private var showCalibrationSheet = false
@@ -416,8 +417,11 @@ public struct WalletDetailView: View {
 
                             // Prominent balance hero for pools & airline miles
                             if detail.entitlement.family == .allowancePool || detail.entitlement.family == .pointsMilesAccount {
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                let balanceLayout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
+                                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                                balanceLayout {
                                     Text(detail.remainingBalance?.formattedString ?? detail.entitlement.valueDisplay)
+                                        .accessibilityIdentifier("wallet.detail.balance")
                                         .font(.system(size: 31, weight: .bold))
                                         .foregroundStyle(DRColor.ink)
                                         .monospacedDigit()
@@ -524,7 +528,7 @@ public struct WalletDetailView: View {
                                 .padding(.top, 20)
                             }
                         }
-                        .padding(.horizontal, 30)
+                        .padding(.horizontal, isCompact ? 16 : 30)
                         .padding(.top, 24)
                         .padding(.bottom, 32)
                     }

@@ -75,12 +75,13 @@ public struct MacRootView: View {
             contentColumnView
                 .overlay(alignment: .top) { workspaceHeaderSeparator }
                 .navigationSplitViewColumnWidth(
-                    min: isCalendarWideMode ? 430 : 330,
-                    ideal: isCalendarWideMode ? 500 : 400,
+                    min: isCalendarWideMode ? (isCompactWorkspace ? 310 : 430) : (isCompactWorkspace ? 260 : 330),
+                    ideal: isCalendarWideMode ? (isCompactWorkspace ? 330 : 500) : (isCompactWorkspace ? 280 : 400),
                     max: isCalendarWideMode ? 600 : 490
                 )
         } detail: {
             detailColumnView
+                .adaptiveDetailLayout()
                 .background(DRColor.paper)
                 .overlay(alignment: .top) { workspaceHeaderSeparator }
         }
@@ -860,7 +861,7 @@ public struct MacRootView: View {
         return VStack(spacing: 0) {
             TrackingHeaderControlsView(store: store)
             if store.trackingDisplayMode == .calendar {
-                TrackingCalendarView(store: store)
+                TrackingCalendarView(store: store, showsCompactCells: isCompactWorkspace)
             } else if rows.isEmpty {
                 if hasFilter {
                     WorkspaceEmptyStateView(

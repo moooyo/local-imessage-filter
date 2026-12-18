@@ -331,9 +331,11 @@ public struct TrackingCalendarView: View {
     @Bindable var store: WorkspaceStore
 
     private let weekdayHeaders = ["一", "二", "三", "四", "五", "六", "日"]
+    private let showsCompactCells: Bool
 
-    public init(store: WorkspaceStore) {
+    public init(store: WorkspaceStore, showsCompactCells: Bool = false) {
         self.store = store
+        self.showsCompactCells = showsCompactCells
     }
 
     public var body: some View {
@@ -453,13 +455,19 @@ public struct TrackingCalendarView: View {
 
                                     if let first = dayEvents.first {
                                         HStack(spacing: 2) {
-                                            Text(shortCalendarLabel(first))
-                                                .lineLimit(1)
-                                            if dayEvents.count > 1 {
-                                                Text("+\(dayEvents.count - 1)")
-                                                    .fixedSize()
+                                            if showsCompactCells {
+                                                Image(systemName: "circle.fill").font(.system(size: 5))
+                                                Text(dayEvents.count.formatted()).monospacedDigit()
+                                            } else {
+                                                Text(shortCalendarLabel(first))
+                                                    .lineLimit(1)
+                                                if dayEvents.count > 1 {
+                                                    Text("+\(dayEvents.count - 1)")
+                                                        .fixedSize()
+                                                }
                                             }
                                         }
+                                        .accessibilityHidden(true)
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(dayEvents.allSatisfy(\.isInformational) ? DRColor.plum : DRColor.accent)
                                     }
@@ -634,6 +642,7 @@ public struct TrackingDetailView: View {
     let focusedPeriodKey: String?
     let focusedOccurrence: OccurrenceIdentity?
     let onOpenOfferInDiscovery: ((String) -> Void)?
+    @Environment(\.isCompactDetail) private var isCompact
 
     @State private var errorMessage: String?
     @State private var showProgressSheet = false
@@ -826,7 +835,7 @@ public struct TrackingDetailView: View {
                     .padding(.top, 16)
                 }
             }
-            .padding(.horizontal, 30)
+            .padding(.horizontal, isCompact ? 16 : 30)
             .padding(.top, 24)
             .padding(.bottom, 32)
         }
@@ -880,7 +889,7 @@ public struct TrackingDetailView: View {
                     .font(.system(size: 13.5))
                     .foregroundStyle(DRColor.dim)
                 if !row.isStopped, award == nil, !row.phases.contains(.claimable), row.openOccurrence == nil {
-                    HStack(spacing: 8) {
+                    DetailActionGroup {
                         entry(for: row, prominent: false)
                         if row.canRecordProgress {
                             Button("记录进度") { showProgressSheet = true }
@@ -912,7 +921,7 @@ public struct TrackingDetailView: View {
                 .font(.system(size: 13.5))
                 .foregroundStyle(DRColor.dim)
                 .monospacedDigit()
-            HStack(spacing: 8) {
+            DetailActionGroup {
                 if slot.state == .pending && isEnrollment {
                     entry(for: row, prominent: true)
                     Button("我已报名") { writeSlot { _ = try store.confirmOpenOccurrence(identity: slot.id) } }
@@ -1012,12 +1021,16 @@ public struct TrackingDetailView: View {
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                Spacer()
-                SemanticTag(tagText, tone: tagTone)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    periodTitle(title)
+                    Spacer(minLength: 8)
+                    SemanticTag(tagText, tone: tagTone)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    periodTitle(title)
+                    SemanticTag(tagText, tone: tagTone)
+                }
             }
             content()
         }
@@ -1028,6 +1041,12 @@ public struct TrackingDetailView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(isFocused ? DRColor.accent : .clear, lineWidth: 1.5)
         )
+    }
+
+    private func periodTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(DRColor.ink)
     }
 
     private func reminderSummaryText(level: ReminderLevel, personalCount: Int) -> String {

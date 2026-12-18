@@ -241,9 +241,49 @@ public extension ButtonStyle where Self == DRPillButtonStyle {
 
 // MARK: - Editorial Layout Chrome Helpers
 
+extension EnvironmentValues {
+    @Entry var isCompactDetail = false
+}
+
+extension View {
+    func adaptiveDetailLayout() -> some View {
+        modifier(AdaptiveDetailLayout())
+    }
+}
+
+private struct AdaptiveDetailLayout: ViewModifier {
+    @State private var isCompact = false
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.isCompactDetail, isCompact)
+            .onGeometryChange(for: Bool.self, of: { $0.size.width < 350 }) { isCompact = $0 }
+    }
+}
+
+/// Keeps related controls on one line when they fit without compressing their labels.
+struct DetailActionGroup<Content: View>: View {
+    let alignment: HorizontalAlignment
+    let content: Content
+
+    init(alignment: HorizontalAlignment = .leading, @ViewBuilder content: () -> Content) {
+        self.alignment = alignment
+        self.content = content()
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { content }
+            VStack(alignment: alignment, spacing: 8) { content }
+        }
+        .frame(maxWidth: .infinity, alignment: alignment == .trailing ? .trailing : .leading)
+    }
+}
+
 /// Fixed non-occluding bottom action dock matching `.actiondock` in `design.css`.
 public struct ActionDockBar<Content: View>: View {
     let content: Content
+    @Environment(\.isCompactDetail) private var isCompact
 
     public init(@ViewBuilder content: () -> Content) {
         self.content = content()
@@ -254,13 +294,10 @@ public struct ActionDockBar<Content: View>: View {
             Rectangle()
                 .fill(DRColor.line)
                 .frame(height: 1)
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                content
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .background(DRColor.paper)
+            DetailActionGroup(alignment: .trailing) { content }
+                .padding(.horizontal, isCompact ? 16 : 24)
+                .padding(.vertical, 12)
+                .background(DRColor.paper)
         }
     }
 }
@@ -318,7 +355,7 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
     let subtitle: String
     let onTapIssuer: (() -> Void)?
     let trailing: Trailing
-
+    @Environment(\.isCompactDetail) private var isCompact
     @State private var isOrgHovered = false
 
     public init(
@@ -334,6 +371,17 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
     }
 
     public var body: some View {
+        let layout = isCompact ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            identity
+            if !isCompact { Spacer(minLength: 8) }
+            trailing
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var identity: some View {
         HStack(spacing: 12) {
             IssuerMarkView(issuer: issuer, size: 40)
             VStack(alignment: .leading, spacing: 2) {
@@ -365,8 +413,7 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
                     .foregroundStyle(DRColor.dim)
                     .lineLimit(2)
             }
-            Spacer(minLength: 8)
-            trailing
+            if isCompact { Spacer(minLength: 0) }
         }
     }
 }
@@ -488,6 +535,7 @@ public struct EditorialDisclosure<Content: View>: View {
 public struct EditorialKVRow: View {
     let label: String
     let value: String
+    @Environment(\.isCompactDetail) private var isCompact
 
     public init(_ label: String, value: String) {
         self.label = label
@@ -496,11 +544,13 @@ public struct EditorialKVRow: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
+            let layout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 14))
+            layout {
                 Text(label)
                     .font(.system(size: 13))
                     .foregroundStyle(DRColor.dim)
-                    .frame(width: 96, alignment: .leading)
+                    .frame(width: isCompact ? nil : 96, alignment: .leading)
                 Text(value)
                     .font(.system(size: 13.5))
                     .foregroundStyle(DRColor.ink)

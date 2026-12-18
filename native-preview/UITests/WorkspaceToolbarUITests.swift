@@ -8,7 +8,7 @@ final class WorkspaceToolbarUITests: XCTestCase {
         let app = launchPreview()
         defer { app.terminate() }
         let window = app.windows.firstMatch
-        narrow(window)
+        resizeWorkspaceToMinimumWidth(window)
 
         let search = window.descendants(matching: .any)["workspace.search.field"]
         let pending = window.buttons["workspace.pending"]
@@ -43,7 +43,7 @@ final class WorkspaceToolbarUITests: XCTestCase {
         let app = launchPreview()
         defer { app.terminate() }
         let window = app.windows.firstMatch
-        narrow(window)
+        resizeWorkspaceToMinimumWidth(window)
 
         window.buttons["国泰航空"].click()
         let account = window.buttons["会员账户"]
@@ -104,16 +104,5 @@ final class WorkspaceToolbarUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 10))
         return app
-    }
-
-    private func narrow(_ window: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        // Drag the native resize border below the toolbar to the window's 760-point minimum width.
-        let width = window.frame.width
-        if width > 785 {
-            let leftEdge = window.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
-            let rightEdge = leftEdge.withOffset(CGVector(dx: width - 1, dy: 0))
-            rightEdge.click(forDuration: 0.1, thenDragTo: leftEdge.withOffset(CGVector(dx: 750, dy: 0)))
-        }
-        XCTAssertLessThanOrEqual(window.frame.width, 785, "Native window did not resize to its narrow layout", file: file, line: line)
     }
 }

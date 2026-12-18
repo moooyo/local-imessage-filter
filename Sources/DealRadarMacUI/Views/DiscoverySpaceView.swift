@@ -509,6 +509,7 @@ public struct DiscoveryFilterSheetView: View {
 public struct OfferDetailView: View {
     let store: WorkspaceStore
     let offerId: String
+    @Environment(\.isCompactDetail) private var isCompact
 
     @State private var showOfficialEvidence = false
     @State private var showCommunityEvidence = false
@@ -566,7 +567,7 @@ public struct OfferDetailView: View {
 
                                 detailDisclosures(detail)
                             }
-                            .padding(.horizontal, 30)
+                            .padding(.horizontal, isCompact ? 16 : 30)
                             .padding(.top, 24)
                             .padding(.bottom, 32)
                         }
@@ -720,15 +721,22 @@ public struct OfferDetailView: View {
                 .padding(.top, 6)
 
             // 4. Deadline & cadence line
-            HStack(spacing: 6) {
-                Image(systemName: "clock")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(DRColor.accent)
-                Text(detail.deadlineDisplay)
-                    .monospacedDigit()
+            let scheduleLayout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(spacing: 6))
+            scheduleLayout {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(DRColor.accent)
+                        .accessibilityHidden(true)
+                    Text(detail.deadlineDisplay)
+                        .monospacedDigit()
+                        .accessibilityIdentifier("offer.detail.deadline")
+                }
                 if let cadence = detail.offer.cadence, !cadence.isEmpty {
-                    Text("·").opacity(0.6)
+                    if !isCompact { Text("·").opacity(0.6).accessibilityHidden(true) }
                     Text(cadence)
+                        .accessibilityIdentifier("offer.detail.cadence")
                 }
             }
             .font(.system(size: 13))
@@ -916,17 +924,20 @@ public struct OfferDetailView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                FitStatusBadge(status: detail.fitStatus)
-                Text(detail.isManualFitOverride ? "手动判断" : detail.matchedHoldingsSummary)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                    .lineLimit(1)
-                Spacer()
-                Button("调整") { showFitSheet = true }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DRColor.accent)
+            if isCompact {
+                HStack {
+                    FitStatusBadge(status: detail.fitStatus)
+                    Spacer(minLength: 8)
+                    adjustFitButton
+                }
+                fitSummary(detail)
+            } else {
+                HStack(spacing: 8) {
+                    FitStatusBadge(status: detail.fitStatus)
+                    fitSummary(detail).lineLimit(1)
+                    Spacer()
+                    adjustFitButton
+                }
             }
 
             if detail.isManualFitOverride {
@@ -959,6 +970,19 @@ public struct OfferDetailView: View {
         .background(bg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 
+    private func fitSummary(_ detail: OfferDetailProjection) -> some View {
+        Text(detail.isManualFitOverride ? "手动判断" : detail.matchedHoldingsSummary)
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(DRColor.ink)
+    }
+
+    private var adjustFitButton: some View {
+        Button("调整") { showFitSheet = true }
+            .buttonStyle(.plain)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(DRColor.accent)
+    }
+
     private func trackedQuickStrip(_ detail: OfferDetailProjection) -> some View {
         let joined = detail.openOccurrence?.enrollmentState == .enrolled
         let personalCount = detail.personalReminders.filter(\.isActive).count
@@ -971,7 +995,9 @@ public struct OfferDetailView: View {
             return "关"
         }()
 
-        return HStack {
+        let layout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout())
+        return layout {
             Button {
                 store.openTrackedOffer(id: detail.id, fromTitle: "发现")
             } label: {
@@ -987,7 +1013,7 @@ public struct OfferDetailView: View {
             }
             .buttonStyle(.plain)
 
-            Spacer()
+            if !isCompact { Spacer() }
 
             Button {
                 showReminderSheet = true
@@ -998,6 +1024,7 @@ public struct OfferDetailView: View {
             }
             .buttonStyle(.plain)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
         .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -1153,6 +1180,7 @@ private struct OfferFactRowButton: View {
     let label: String
     let value: String
     let action: (() -> Void)?
+    @Environment(\.isCompactDetail) private var isCompact
     @State private var isHovered = false
 
     var body: some View {
@@ -1173,20 +1201,25 @@ private struct OfferFactRowButton: View {
     }
 
     private var row: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
-            Text(label)
-                .font(.system(size: 13))
-                .foregroundStyle(DRColor.dim)
-                .frame(width: 84, alignment: .leading)
-            Text(value)
-                .font(.system(size: 13.5))
-                .foregroundStyle(DRColor.ink)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let fields = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 14))
+        return HStack(alignment: isCompact ? .center : .firstTextBaseline, spacing: 14) {
+            fields {
+                Text(label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(DRColor.dim)
+                    .frame(width: isCompact ? nil : 84, alignment: .leading)
+                Text(value)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(DRColor.ink)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if action != nil {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(DRColor.dim.opacity(0.65))
+                    .accessibilityHidden(true)
             }
         }
         .padding(.vertical, 10)

@@ -110,6 +110,10 @@ extension OffscreenSnapshotTests {
             Snapshot("wallet-pool-detail", width: 610, height: 650) {
                 WalletDetailView(store: store, entitlementId: pool.id, contextHoldingId: card.id)
             },
+            Snapshot("compact-wallet-detail", width: 260, height: 680) {
+                WalletDetailView(store: store, entitlementId: pool.id, contextHoldingId: card.id)
+                    .adaptiveDetailLayout()
+            },
             Snapshot("wallet-miles-detail", width: 610, height: 720) {
                 WalletDetailView(store: store, entitlementId: miles.id, contextHoldingId: account.id)
             },
