@@ -272,6 +272,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
     @ObservationIgnored private var oneTimeBackfillTask: Task<Void, Never>?
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
+    @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
 
     public init(
         container: DatabaseContainer,
@@ -381,6 +382,10 @@ public final class MacEngineRuntime {
 
     public func attachDataChangeHandler(_ handler: @escaping @MainActor () -> Void) {
         self.onDataChanged = handler
+    }
+
+    public func attachStatsChangeHandler(_ handler: @escaping @MainActor () -> Void) {
+        self.onStatsChanged = handler
     }
 
     // MARK: - Lifecycle & Health Probes
@@ -854,7 +859,7 @@ public final class MacEngineRuntime {
         let orchestrator = self.orchestrator
         var attemptedIds: Set<String> = []
         var lastUIRefresh = Date()
-        var completionsSinceRefresh = 0
+        var hasContentDeltaSinceRefresh = false
 
         do {
             while !Task.isCancelled && !isPaused {
@@ -976,18 +981,26 @@ public final class MacEngineRuntime {
                             oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - 1)
                             switch result {
                             case .success(let outcome):
+                                let offerDelta = outcome.discoveredOfferIds.count + outcome.mergedIntoOfferIds.count
+                                let factDelta = outcome.factsApplied + outcome.pendingFactsQueued
                                 oneTimeBackfill.offersDiscovered += outcome.discoveredOfferIds.count
-                                oneTimeBackfill.factsApplied += outcome.factsApplied + outcome.pendingFactsQueued
+                                oneTimeBackfill.factsApplied += factDelta
+                                if offerDelta > 0 || factDelta > 0 {
+                                    hasContentDeltaSinceRefresh = true
+                                }
                             case .failure:
                                 oneTimeBackfill.failedCount += 1
                             }
 
-                            completionsSinceRefresh += 1
                             let now = Date()
-                            if completionsSinceRefresh >= 15 || now.timeIntervalSince(lastUIRefresh) >= 2.0 {
-                                completionsSinceRefresh = 0
+                            if now.timeIntervalSince(lastUIRefresh) >= 2.5 {
                                 lastUIRefresh = now
-                                onDataChanged?()
+                                if hasContentDeltaSinceRefresh {
+                                    hasContentDeltaSinceRefresh = false
+                                    onDataChanged?()
+                                } else {
+                                    onStatsChanged?()
+                                }
                             }
 
                             if !Task.isCancelled && !isPaused, let next = iterator.next() {
@@ -1009,9 +1022,9 @@ public final class MacEngineRuntime {
                     }
                 } else {
                     let now = Date()
-                    if now.timeIntervalSince(lastUIRefresh) >= 1.5 {
+                    if now.timeIntervalSince(lastUIRefresh) >= 2.0 {
                         lastUIRefresh = now
-                        onDataChanged?()
+                        onStatsChanged?()
                     }
                 }
             }
@@ -1087,7 +1100,7 @@ public final class MacEngineRuntime {
             }
             if !trivialTargets.isEmpty {
                 processedCount += try sourceRepo.markSourcesDoneBatch(trivialTargets)
-                onDataChanged?()
+                onStatsChanged?()
             }
 
             // Step B: When temporary remote backfill API is active, batch-20 screen text-only sources on the
@@ -1141,7 +1154,7 @@ public final class MacEngineRuntime {
                 }
                 if !gatedNoiseTargets.isEmpty {
                     processedCount += try sourceRepo.markSourcesDoneBatch(gatedNoiseTargets)
-                    onDataChanged?()
+                    onStatsChanged?()
                 }
                 for src in withMedia {
                     workItems.append((src, nil))
@@ -1150,40 +1163,56 @@ public final class MacEngineRuntime {
                 workItems = nonTrivial.map { ($0, nil) }
             }
 
+            var hasAnyContentDelta = false
             if !workItems.isEmpty {
                 var lastUIRefresh = Date()
-                var completionsSinceRefresh = 0
-                await withTaskGroup(of: Void.self) { group in
+                var hasDeltaSinceRefresh = false
+                await withTaskGroup(of: Bool.self) { group in
                     var iterator = workItems.makeIterator()
                     var inFlight = 0
                     while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
                         inFlight += 1
                         group.addTask {
-                            _ = try? await orchestrator.processSource(
+                            guard let outcome = try? await orchestrator.processSource(
                                 next.source,
                                 priority: priority,
                                 precomputedGate: next.gate
-                            )
+                            ) else { return false }
+                            return !outcome.discoveredOfferIds.isEmpty
+                                || !outcome.mergedIntoOfferIds.isEmpty
+                                || outcome.factsApplied > 0
+                                || outcome.pendingFactsQueued > 0
                         }
                     }
-                    while await group.next() != nil {
+                    while let changed = await group.next() {
                         inFlight -= 1
                         processedCount += 1
-                        completionsSinceRefresh += 1
+                        if changed {
+                            hasDeltaSinceRefresh = true
+                            hasAnyContentDelta = true
+                        }
                         let now = Date()
-                        if completionsSinceRefresh >= 10 || now.timeIntervalSince(lastUIRefresh) >= 2.0 {
-                            completionsSinceRefresh = 0
+                        if now.timeIntervalSince(lastUIRefresh) >= 2.5 {
                             lastUIRefresh = now
-                            onDataChanged?()
+                            if hasDeltaSinceRefresh {
+                                hasDeltaSinceRefresh = false
+                                onDataChanged?()
+                            } else {
+                                onStatsChanged?()
+                            }
                         }
                         if !isPaused, !Task.isCancelled, let next = iterator.next() {
                             inFlight += 1
                             group.addTask {
-                                _ = try? await orchestrator.processSource(
+                                guard let outcome = try? await orchestrator.processSource(
                                     next.source,
                                     priority: priority,
                                     precomputedGate: next.gate
-                                )
+                                ) else { return false }
+                                return !outcome.discoveredOfferIds.isEmpty
+                                    || !outcome.mergedIntoOfferIds.isEmpty
+                                    || outcome.factsApplied > 0
+                                    || outcome.pendingFactsQueued > 0
                             }
                         }
                     }
@@ -1192,8 +1221,12 @@ public final class MacEngineRuntime {
 
             if processedCount > 0 {
                 lastRuntimeNote = "已完成 \(processedCount) 条来源识别"
-                onDataChanged?()
-                await reconcileNotifications()
+                if hasAnyContentDelta {
+                    onDataChanged?()
+                    await reconcileNotifications()
+                } else {
+                    onStatsChanged?()
+                }
             }
         } catch {
             lastRuntimeNote = "待识别队列读取失败：\(error.localizedDescription)"

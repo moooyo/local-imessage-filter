@@ -244,6 +244,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         runtime?.attachDataChangeHandler { [weak self] in
             self?.reload()
         }
+        runtime?.attachStatsChangeHandler { [weak self] in
+            self?.refreshSourceHealthStats()
+        }
     }
 
     public var isEmptyLibrary: Bool {
@@ -3050,6 +3053,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     // MARK: - Private Helpers
+
+    public func refreshSourceHealthStats() {
+        if let stats = try? sourceRepo.fetchSourceStats() {
+            sourceHealthStats = stats
+        }
+    }
 
     public func reload() {
         holdings = (try? walletRepo.fetchHoldings(activeOnly: true)) ?? []

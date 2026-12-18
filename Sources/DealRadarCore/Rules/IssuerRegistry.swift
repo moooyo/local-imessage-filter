@@ -391,12 +391,89 @@ public enum IssuerRegistry {
 
     // Index the fixed vocabulary once. Short ASCII codes are valid for exact issuer
     // lookup but too ambiguous to match as substrings in an offer or message.
-    private static let textAliases = allIssuers.map { issuer in
+    private struct AliasAutomaton: Sendable {
+        struct Node: Sendable {
+            var next: [UInt8: Int] = [:]
+            var fail: Int = 0
+            var outputs: [String] = []
+        }
+
+        let nodes: [Node]
+
+        init(entries: [(key: String, aliases: Set<String>)]) {
+            var nodes = [Node()]
+            for entry in entries {
+                for alias in entry.aliases {
+                    var state = 0
+                    for byte in alias.utf8 {
+                        if let nextState = nodes[state].next[byte] {
+                            state = nextState
+                        } else {
+                            let newState = nodes.count
+                            nodes.append(Node())
+                            nodes[state].next[byte] = newState
+                            state = newState
+                        }
+                    }
+                    if !nodes[state].outputs.contains(entry.key) {
+                        nodes[state].outputs.append(entry.key)
+                    }
+                }
+            }
+
+            // Build Aho-Corasick failure links via BFS.
+            var queue: [Int] = []
+            for (_, nextState) in nodes[0].next {
+                nodes[nextState].fail = 0
+                queue.append(nextState)
+            }
+            var head = 0
+            while head < queue.count {
+                let current = queue[head]
+                head += 1
+                for (byte, child) in nodes[current].next {
+                    var f = nodes[current].fail
+                    while f != 0 && nodes[f].next[byte] == nil {
+                        f = nodes[f].fail
+                    }
+                    let targetFail = nodes[f].next[byte] ?? 0
+                    nodes[child].fail = targetFail
+                    for key in nodes[targetFail].outputs where !nodes[child].outputs.contains(key) {
+                        nodes[child].outputs.append(key)
+                    }
+                    queue.append(child)
+                }
+            }
+            self.nodes = nodes
+        }
+
+        func collectMatches(in text: String, into keys: inout Set<String>) {
+            var state = 0
+            for byte in text.utf8 {
+                while state != 0 && nodes[state].next[byte] == nil {
+                    state = nodes[state].fail
+                }
+                if let nextState = nodes[state].next[byte] {
+                    state = nextState
+                }
+                let matched = nodes[state].outputs
+                if !matched.isEmpty {
+                    for key in matched {
+                        keys.insert(key)
+                    }
+                }
+            }
+        }
+    }
+
+    private static let textAliases: [(key: String, aliases: Set<String>)] = allIssuers.map { issuer in
         let aliases = ([issuer.canonicalName] + issuer.aliases)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { $0.count >= 4 || ($0.count >= 2 && !$0.allSatisfy(\.isASCII)) }
         return (key: issuer.key, aliases: Set(aliases))
     }
+
+    private static let aliasAutomaton = AliasAutomaton(entries: textAliases)
 
     /// Extract normalized keys from the supplied terms, independently of historical recall.
     public static func extractEntityKeys(issuer: String, title: String = "", text: String = "") -> [String] {
@@ -407,9 +484,7 @@ public enum IssuerRegistry {
         }
 
         let haystack = "\(issuer) \(title) \(text)".lowercased()
-        for entry in textAliases where !keys.contains(entry.key) && entry.aliases.contains(where: { haystack.contains($0) }) {
-            keys.insert(entry.key)
-        }
+        aliasAutomaton.collectMatches(in: haystack, into: &keys)
         return keys.sorted()
     }
 
