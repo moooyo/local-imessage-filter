@@ -42,6 +42,10 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+## Preview app icon
+
+The preview target compiles the editable [Icon Composer draft](Resources/PreviewAppIcon.icon) as its app icon. Open the document in Icon Composer to inspect its layers and appearance variants. The production target still uses its existing icon.
+
 ## Preview commands
 
 Use the preview app’s **预览** menu in the macOS menu bar to simulate a new arrival or reset the in-memory sample data. The production app does not show this menu.

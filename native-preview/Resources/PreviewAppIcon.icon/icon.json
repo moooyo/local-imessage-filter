@@ -1,0 +1,29 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.92157,0.94902,0.98824,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Blue Ticket",
+      "layers": [
+        { "name": "Yen Badge", "image-name": "Yen Badge.svg", "glass": false },
+        { "name": "Ticket", "image-name": "Blue Ticket.svg" }
+      ]
+    },
+    {
+      "name": "Green Ticket",
+      "layers": [
+        { "name": "Ticket and Message", "image-name": "Green Ticket.svg" }
+      ]
+    },
+    {
+      "name": "Red Ticket",
+      "layers": [
+        { "name": "Ticket and Sparkle", "image-name": "Red Ticket.svg" }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": ["macOS"]
+  }
+}

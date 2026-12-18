@@ -34,7 +34,8 @@ targets:
     sources:
       - path: Shared
       - path: MacApp
-      - path: ../assets/AppIcon.icns
+      - path: Resources/PreviewAppIcon.icon
+        type: file
         buildPhase: resources
     dependencies:
       - package: DealRadarPackage
@@ -45,7 +46,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.dealradar.preview.mac
         INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter Preview (Mac)
-        INFOPLIST_FILE: ../assets/AppIconInfo.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: PreviewAppIcon
         MACOSX_DEPLOYMENT_TARGET: "26.0"
 
   DealRadarPreviewTests:
