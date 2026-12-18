@@ -72,6 +72,31 @@ assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
   listing.scrollTop = 0;
 }
 
+for (const [actions, rowSelector, label] of [
+  [["space:1"], ".trackrow", "Tracking list"],
+  [["space:2", "walletMode:0"], ".walletrow", "Wallet by card"],
+  [["space:2", "walletMode:1"], ".walletrow", "Wallet by expiry"],
+]) {
+  m(...actions);
+  find(".master").style.width = "320px";
+  const listing = find(".listing");
+  const bounds = listing.getBoundingClientRect();
+  const scale = bounds.width / listing.offsetWidth;
+  assert(
+    Math.abs((bounds.right - find(rowSelector).getBoundingClientRect().right) / scale - 18) < 1,
+    `${label} reserves the same trailing scrollbar gutter as Discovery`,
+  );
+  if (label === "Wallet by card") {
+    assert(
+      Math.abs((bounds.right - find(".cardhead").getBoundingClientRect().right) / scale - 18) < 1,
+      "wallet card groups share the rows' trailing clearance",
+    );
+  }
+}
+m("space:1", "trackMode:1");
+assert(getComputedStyle(find(".listing")).paddingRight === "10px", "Tracking calendar keeps its existing margin");
+reset();
+
 // Visual / CSS bug fixes: actiondock non-occlusion (D3=A), sidebar/health scoping, 9 payment platforms
 {
   const artRect = find(".article").getBoundingClientRect();

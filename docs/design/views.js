@@ -292,7 +292,8 @@ function list(d) {
                 .map((id) => trackRow(d, id))
                 .join("") || emptyList(d)
           : walletRows(d);
-  return `<div class="master">${listTools(d)}<div class="scroll listing${d.space === 0 ? " discoveryListing" : ""}">${html}</div></div>`;
+  const isCalendar = d.space === 1 && d.mode;
+  return `<div class="master">${listTools(d)}<div class="scroll listing${isCalendar ? "" : " workspaceListGutter"}">${html}</div></div>`;
 }
 function disclosure(title, html, name, open = false) {
   return `<details data-section="${name}" ${open ? "open" : ""}><summary>${title}${icon("right", 15)}</summary><div class="disclosed">${html}</div></details>`;

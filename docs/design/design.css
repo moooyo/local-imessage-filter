@@ -866,7 +866,7 @@ aside.sidebar .issuer {
   flex: 1;
   position: relative;
 }
-.discoveryListing {
+.workspaceListGutter {
   padding-inline-end: 18px;
 }
 .heading {

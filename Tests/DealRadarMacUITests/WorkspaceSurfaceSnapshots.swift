@@ -109,6 +109,11 @@ extension OffscreenSnapshotTests {
         let trackingStore = fixtures.makeStore()
         trackingStore.openSpace(.tracking)
         let trackingRoot = MacRootView(store: trackingStore, ui: PreviewUIActions())
+        let walletStore = fixtures.makeStore()
+        walletStore.openSpace(.wallet)
+        let expiryStore = fixtures.makeStore()
+        expiryStore.openSpace(.wallet)
+        expiryStore.walletDisplayMode = .byExpiry
         let airlineStore = fixtures.makeStore()
         airlineStore.openInstitution("airchina")
         let airlineRoot = MacRootView(store: airlineStore, ui: PreviewUIActions())
@@ -153,6 +158,17 @@ extension OffscreenSnapshotTests {
         let panels = [
             Snapshot("discovery-scroll-gutter", width: 330, height: 245) {
                 MacRootView(store: narrowDiscovery, ui: PreviewUIActions()).discoveryListColumn
+                    .background(DRColor.listBackground)
+            },
+            Snapshot("tracking-scroll-gutter", width: 330, height: 280) {
+                trackingRoot.trackingListColumn.background(DRColor.listBackground)
+            },
+            Snapshot("wallet-scroll-gutter", width: 330, height: 350) {
+                MacRootView(store: walletStore, ui: PreviewUIActions()).walletListColumn
+                    .background(DRColor.listBackground)
+            },
+            Snapshot("wallet-expiry-scroll-gutter", width: 330, height: 300) {
+                MacRootView(store: expiryStore, ui: PreviewUIActions()).walletListColumn
                     .background(DRColor.listBackground)
             },
             Snapshot("toolbar-controls", width: 580, height: 80) {

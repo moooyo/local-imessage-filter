@@ -39,6 +39,8 @@ public final class PreviewUIActions {
 
 /// Three-column adaptive single-Mac workspace shell aligned 1:1 with `docs/design/index.html`.
 public struct MacRootView: View {
+    private static let listScrollbarGutter: CGFloat = 8
+
     @Bindable var store: WorkspaceStore
     @Bindable var ui: PreviewUIActions
     @Environment(\.openSettings) private var openSettings
@@ -782,7 +784,7 @@ public struct MacRootView: View {
                         .padding(.bottom, 24)
                     }
                     // Reserve space for the system's overlay scrollbar even when it is hidden.
-                    .contentMargins(.trailing, 8, for: .scrollContent)
+                    .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
                 }
 
                 // Floating new-arrival pill (does not displace scroll position!)
@@ -848,7 +850,7 @@ public struct MacRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var trackingListColumn: some View {
+    var trackingListColumn: some View {
         let rows = store.filteredTrackedCampaigns()
         let hasFilter = !store.selectedTrackingPhases.isEmpty
 
@@ -910,11 +912,12 @@ public struct MacRootView: View {
                     .padding(.vertical, 6)
                     .padding(.bottom, 20)
                 }
+                .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
             }
         }
     }
 
-    private var walletListColumn: some View {
+    var walletListColumn: some View {
         let hasFilter = store.selectedWalletStatus != .current
 
         return VStack(spacing: 0) {
@@ -965,6 +968,7 @@ public struct MacRootView: View {
                                 .padding(.bottom, 20)
                         }
                     }
+                    .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
                 }
             } else {
                 let groups = store.filteredWalletCardGroups()
@@ -995,7 +999,8 @@ public struct MacRootView: View {
                                             editingHolding = IdentifiableHolding(holding: holding)
                                         }
                                     )
-                                    .padding(.horizontal, 10)
+                                    .padding(.leading, 10)
+                                    .padding(.trailing, 8)
                                     .padding(.top, 6)
                                 } else {
                                     Text(group.title)
@@ -1030,6 +1035,7 @@ public struct MacRootView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 24)
                     }
+                    .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
                 }
             }
         }
