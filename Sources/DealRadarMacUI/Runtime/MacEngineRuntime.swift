@@ -27,7 +27,7 @@ public struct AIRuntimePreferences: Equatable, Sendable {
         remoteBackfillEnabled: false,
         remoteBaseURLString: "",
         remoteModel: "",
-        remoteConcurrency: 6
+        remoteConcurrency: 4
     )
 
     public init(
@@ -326,7 +326,7 @@ public final class MacEngineRuntime {
             remoteBackfillEnabled: defaults.bool(forKey: DefaultsKey.remoteEnabled),
             remoteBaseURLString: defaults.string(forKey: DefaultsKey.remoteBaseURL) ?? "",
             remoteModel: defaults.string(forKey: DefaultsKey.remoteModel) ?? "",
-            remoteConcurrency: defaults.object(forKey: DefaultsKey.remoteConcurrency) as? Int ?? 6
+            remoteConcurrency: defaults.object(forKey: DefaultsKey.remoteConcurrency) as? Int ?? 4
         )
         self.aiPreferences = loadedPrefs
         self.isPaused = defaults.bool(forKey: DefaultsKey.paused)

@@ -15,13 +15,13 @@ public enum DiscoverCodec {
        - 绝对不要把文章总标题、或文末统一适用的报名/上限总则单独输出成数组元素；应将适用的公共前提/上限融入对应活动的描述中。
     4. 明确正收益边界：
        - 办卡首刷送明确立减金/赠品的活动（区分新户/老户/不限）属于有效优惠。
-       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、以及仍需支付息费的账单/现金分期手续费打折，不属于优惠（返回 []）。
+       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、以及仍需支付息费的账单/现金分期手续费打折，不属于优惠（返回 {"offers": []}）。
     5. 回执与噪声隔离：
        - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/账单提醒、提问与闲聊，本身绝不是新优惠。
        - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
     6. 群聊多发言人隔离：
        - 若输入包含不同 author 的群聊消息或他人 [QUOTED] 引用，绝对禁止把不同发言人的片段拼凑成一条优惠。
-    每个优惠输出为一个包含 8 个字段的 JSON 对象（无有效新优惠时返回 []）：
+    输出 JSON 对象 {"offers": [...]}，其中每个元素为包含 8 个字段的 JSON 对象（无有效新优惠时返回 {"offers": []}）：
     - issuer: 机构或品牌名
     - title: 简短中文标题（6-16字）
     - benefit: 核心正向收益与门槛（保留“最高/抽/首月免费/第二杯半价/共享上限”等限定词）
@@ -30,29 +30,52 @@ public enum DiscoverCodec {
     - cadence: 简短周期/限次/刷新规则（如“限1次”“每周五”“每月2次·周五至日”），原文未提填 null
     - deadline: 截止日期（如“2026-12-31”或“长期”），原文未提填 null
     - path: 一句话参与方式（如“先在App报名”“BoC Pay扫码”），原文未提填 null
-    绝对不要为了填满字段而编造原文未写明的信息；仅输出 JSON 数组。
+    绝对不要为了填满字段而编造原文未写明的信息；仅输出 JSON 对象。
     """
 
     public static let schemaJSON: Data = Data("""
     {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "issuer":   {"type": "string"},
-          "title":    {"type": "string"},
-          "benefit":  {"type": "string"},
-          "category": {"type": "string", "enum": ["task_campaign", "timed_drop", "direct_discount", "card_apply", "points_bonus"]},
-          "audience": {"type": "string", "enum": ["all", "new_customer", "existing_customer", "invited", "unknown"]},
-          "cadence":  {"type": ["string", "null"]},
-          "deadline": {"type": ["string", "null"]},
-          "path":     {"type": ["string", "null"]}
-        },
-        "required": ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path"],
-        "additionalProperties": false
-      }
+      "type": "object",
+      "properties": {
+        "offers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "issuer":   {"type": "string"},
+              "title":    {"type": "string"},
+              "benefit":  {"type": "string"},
+              "category": {"type": "string", "enum": ["task_campaign", "timed_drop", "direct_discount", "card_apply", "points_bonus"]},
+              "audience": {"type": "string", "enum": ["all", "new_customer", "existing_customer", "invited", "unknown"]},
+              "cadence":  {"type": ["string", "null"]},
+              "deadline": {"type": ["string", "null"]},
+              "path":     {"type": ["string", "null"]}
+            },
+            "required": ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["offers"],
+      "additionalProperties": false
     }
     """.utf8)
+
+    private struct OffersEnvelope: Decodable {
+        let offers: [DiscoverCard]
+
+        enum CodingKeys: String, CodingKey { case offers }
+
+        init(from decoder: Decoder) throws {
+            if let container = try? decoder.container(keyedBy: CodingKeys.self),
+               let wrapped = try? container.decode([DiscoverCard].self, forKey: .offers) {
+                self.offers = wrapped
+                return
+            }
+            let single = try decoder.singleValueContainer()
+            self.offers = try single.decode([DiscoverCard].self)
+        }
+    }
 
     public static func discover(
         source: SourceRecord,
@@ -105,7 +128,7 @@ public enum DiscoverCodec {
     }
 
     private static func decodeValidatedCards(from resp: AIChatResponse) throws -> [DiscoverCard] {
-        let decoded = try OMLXClient.decodeJSONResponse([DiscoverCard].self, from: resp)
+        let decoded = try OMLXClient.decodeJSONResponse(OffersEnvelope.self, from: resp).offers
         // Validate non-blank required fields before publication.
         for card in decoded {
             guard !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

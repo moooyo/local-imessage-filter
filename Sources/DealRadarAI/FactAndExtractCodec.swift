@@ -69,7 +69,7 @@ public enum FactAndExtractCodec {
 
     public static let factReadPrompt = """
     你负责从授权素材中提取「个人参与/权益事实」或「微信群社区反馈」。
-    仅输出 JSON 数组（无相关事实时返回 []）。每条对象必须包含以下 18 个字段（原文未明确提及则填 null，绝不编造）：
+    仅输出 JSON 对象 {"facts": [...]}（无相关事实时返回 {"facts": []}）。facts 中每条对象必须包含以下 18 个字段（原文未明确提及则填 null，绝不编造）：
     - "src": 输入中的块编号（如 "B1"）
     - "evidenceQuote": 从该块逐字原样复制只证明本次动作的最短完整分句，保留对应日期和金额；同一块有多笔时分别摘录，不要改写，不要拼入广告，绝对禁止在中文与数字/英文之间添加空格（如原文“12月”“200元”严禁写成“12 月”“200 元”）；无法逐字定位填 null
     - "category": 仅限 ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"] 之一
@@ -100,45 +100,68 @@ public enum FactAndExtractCodec {
     3. 微信群硬边界：当 sourceKind="wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则经验，必须输出 category="community_report" 且 polarity="attributed_other"（切勿漏判返回 []）；普通群聊问句、闲聊、或纯公开活动分享返回 []。
     4. 噪声与纯公开活动宣传硬排除：普通刷卡消费/入账/退款/可用额度提醒、信用卡账单、验证码、快递、12306出票、贵宾厅预约确认/邀请评价、以及纯公开优惠活动宣传/预告广告（无针对“您”的报名/达标/进度/发奖/核销状态），一律返回 []！混合消息前半段是个人回执、后半段另附公开新活动宣传时，只提取前半段个人事实，绝对禁止把后半段公开活动写成 award_promised/usage/enrollment！
     5. 进度缺口与权益核销：“目标8000元，距达标还差2400元”是当前确认进度，必须填 category="progress", polarity="confirmed", progressKind="remaining_gap", amount=2400, unit="cny"，禁止标为 expected_future，禁止自行减法编造 5600；明确“已核销1次，剩余5次”输出两条："usage"(confirmed) 与 "balance_checkpoint"(confirmed)。
-    仅输出 JSON 数组。
+    仅输出 JSON 对象 {"facts": [...]}。
     """
 
     public static let factReadSchemaJSON: Data = Data("""
     {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "src":            {"type": "string"},
-          "category":       {"type": "string", "enum": ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"]},
-          "polarity":       {"type": "string", "enum": ["confirmed", "negated_or_failed", "expected_future", "attributed_other"]},
-          "issuer":         {"type": "string"},
-          "campaignName":   {"type": ["string", "null"]},
-          "summary":        {"type": "string"},
-          "quantity":       {"type": ["integer", "null"]},
-          "amount":         {"type": ["number", "null"]},
-          "unit":           {"type": ["string", "null"], "enum": ["cny", "usd", "hkd", "count", "points", "miles", "percent", null]},
-          "progressKind":   {"type": ["string", "null"], "enum": ["total", "delta", "remaining_gap", "achieved", null]},
-          "cutoffDate":     {"type": ["string", "null"]},
-          "credentialCode": {"type": ["string", "null"]},
-          "expiresAt":      {"type": ["string", "null"]},
-          "period":         {"type": ["string", "null"]},
-          "cardLast4":      {"type": ["string", "null"]},
-          "rewardKind":     {"type": ["string", "null"], "enum": ["voucher", "cash_credit", null]},
-          "payoutDeadline": {"type": ["string", "null"]},
-          "evidenceQuote":  {"type": ["string", "null"]}
-        },
-        "required": ["src", "category", "polarity", "issuer", "campaignName", "summary", "quantity", "amount", "unit", "progressKind", "cutoffDate", "credentialCode", "expiresAt", "period", "cardLast4", "rewardKind", "payoutDeadline", "evidenceQuote"],
-        "additionalProperties": false
-      }
+      "type": "object",
+      "properties": {
+        "facts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "src":            {"type": "string"},
+              "category":       {"type": "string", "enum": ["enrollment", "achievement", "progress", "award_promised", "claim_unlocked", "award_delivered", "usage", "balance_checkpoint", "community_report"]},
+              "polarity":       {"type": "string", "enum": ["confirmed", "negated_or_failed", "expected_future", "attributed_other"]},
+              "issuer":         {"type": "string"},
+              "campaignName":   {"type": ["string", "null"]},
+              "summary":        {"type": "string"},
+              "quantity":       {"type": ["integer", "null"]},
+              "amount":         {"type": ["number", "null"]},
+              "unit":           {"type": ["string", "null"], "enum": ["cny", "usd", "hkd", "count", "points", "miles", "percent", null]},
+              "progressKind":   {"type": ["string", "null"], "enum": ["total", "delta", "remaining_gap", "achieved", null]},
+              "cutoffDate":     {"type": ["string", "null"]},
+              "credentialCode": {"type": ["string", "null"]},
+              "expiresAt":      {"type": ["string", "null"]},
+              "period":         {"type": ["string", "null"]},
+              "cardLast4":      {"type": ["string", "null"]},
+              "rewardKind":     {"type": ["string", "null"], "enum": ["voucher", "cash_credit", null]},
+              "payoutDeadline": {"type": ["string", "null"]},
+              "evidenceQuote":  {"type": ["string", "null"]}
+            },
+            "required": ["src", "category", "polarity", "issuer", "campaignName", "summary", "quantity", "amount", "unit", "progressKind", "cutoffDate", "credentialCode", "expiresAt", "period", "cardLast4", "rewardKind", "payoutDeadline", "evidenceQuote"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["facts"],
+      "additionalProperties": false
     }
     """.utf8)
+
+    private struct FactReadEnvelope: Decodable {
+        let facts: [FactReadItem]
+
+        enum CodingKeys: String, CodingKey { case facts }
+
+        init(from decoder: Decoder) throws {
+            if let container = try? decoder.container(keyedBy: CodingKeys.self),
+               let wrapped = try? container.decode([FactReadItem].self, forKey: .facts) {
+                self.facts = wrapped
+                return
+            }
+            let single = try decoder.singleValueContainer()
+            self.facts = try single.decode([FactReadItem].self)
+        }
+    }
 
     public static func runFactRead(
         source: SourceRecord,
         transport: any AIInferenceTransport
     ) async throws -> [FactReadItem] {
-        let raw: [FactReadItem] = try await OMLXClient.decodeWithThinkingFallback(
+        let envelope: FactReadEnvelope = try await OMLXClient.decodeWithThinkingFallback(
             transport: transport,
             systemPrompt: factReadPrompt,
             userContent: .text(OMLXClient.formatSourceInput(source)),
@@ -147,6 +170,7 @@ public enum FactAndExtractCodec {
             thinkingBudget: 512,
             maxThinkingOutputTokens: 768
         )
+        let raw = envelope.facts
         let blocksById = Dictionary(uniqueKeysWithValues: source.evidenceBlocks.map { ($0.id, $0.text) })
         return raw.map { item in
             let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -74,7 +74,7 @@ struct OneTimeBackfillTests {
             let json: String
             switch request.schemaName {
             case "discover_offers":
-                json = #"[{"issuer":"招商银行","title":"周五满100减20","benefit":"单笔满100元立减20元","category":"direct_discount","audience":"all","deadline":"2026-12-31"}]"#
+                json = #"{"offers":[{"issuer":"招商银行","title":"周五满100减20","benefit":"单笔满100元立减20元","category":"direct_discount","audience":"all","cadence":null,"deadline":"2026-12-31","path":null}]}"#
             case "extract_fit":
                 json = #"{"issuer":"招商银行","clauses":[]}"#
             default:
