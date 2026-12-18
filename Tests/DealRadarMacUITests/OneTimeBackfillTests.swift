@@ -53,7 +53,7 @@ struct OneTimeBackfillTests {
     }
 
     private final class ConcurrentChatMock: AIInferenceTransport, @unchecked Sendable {
-        let metrics = OSAllocatedUnfairLock(initialState: (active: 0, maxActive: 0, calls: 0))
+        let metrics = OSAllocatedUnfairLock(initialState: (active: 0, maxActive: 0, calls: 0, batchGateCalls: 0, discoverCalls: 0))
 
         func probeHealth() async -> OMLXHealthStatus {
             .ready(loadedModels: ["qwen4-35b-a3b"])
@@ -63,6 +63,8 @@ struct OneTimeBackfillTests {
             metrics.withLock { m in
                 m.active += 1
                 m.calls += 1
+                if request.schemaName == "batch_joint_gate" { m.batchGateCalls += 1 }
+                if request.schemaName == "discover_offers" { m.discoverCalls += 1 }
                 m.maxActive = max(m.maxActive, m.active)
             }
             defer {
@@ -73,6 +75,17 @@ struct OneTimeBackfillTests {
 
             let json: String
             switch request.schemaName {
+            case "batch_joint_gate":
+                if case .text(let body) = request.userContent {
+                    let lines = body.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                    let items: [String] = lines.enumerated().map { idx, line in
+                        let isNoise = line.contains("验证码")
+                        return #"{"id":\#(idx),"hasOffer":\#(isNoise ? "false" : "true"),"hasFact":false}"#
+                    }
+                    json = #"{"results":[\#(items.joined(separator: ","))]}"#
+                } else {
+                    json = #"{"results":[]}"#
+                }
             case "discover_offers":
                 json = #"{"offers":[{"issuer":"招商银行","title":"周五满100减20","benefit":"单笔满100元立减20元","category":"direct_discount","audience":"all","cadence":null,"deadline":"2026-12-31","path":null}]}"#
             case "extract_fit":
@@ -220,9 +233,11 @@ struct OneTimeBackfillTests {
         #expect(result.processedCount == 7)
         #expect(result.failedCount == 0)
 
-        // Hybrid local decision gate ran on all 7 sources; concurrent chat executed with overlap (> 1).
-        #expect(decisionMock.count.withLock { $0 } >= 7)
+        // Remote batch-20 gate screened all 7 text sources in 1 call, dropped the OTP noise,
+        // and only dispatched the 6 real offer sources concurrently to Discover!
         let chatMetrics = chatMock.metrics.withLock { $0 }
+        #expect(chatMetrics.batchGateCalls == 1)
+        #expect(chatMetrics.discoverCalls == 6)
         #expect(chatMetrics.maxActive >= 2)
 
         // Completion timestamp persisted and remoteBackfillEnabled auto-disabled back to steady-state local oMLX.

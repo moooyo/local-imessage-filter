@@ -100,10 +100,22 @@ public final class PipelineOrchestrator: Sendable {
 
     // MARK: - Full Same-Source Pipeline (JointGate -> Discover -> Match/Enrich -> FactRead)
 
+    /// Screens a chunk of text-only sources in one remote chat completion call under the chat concurrency queue.
+    public func runBatchGate(
+        for sources: [SourceRecord],
+        priority: InferencePriority = .backfill
+    ) async -> [String: JointGateDecision] {
+        guard !sources.isEmpty else { return [:] }
+        return (try? await queue.enqueue(priority: priority) { [transport] in
+            await BatchGateCodec.evaluateBatch(sources: sources, transport: transport)
+        }) ?? [:]
+    }
+
     @discardableResult
     public func processSource(
         _ source: SourceRecord,
         priority: InferencePriority = .live,
+        precomputedGate: JointGateDecision? = nil,
         now: Date = Date()
     ) async throws -> SourceProcessingOutcome {
         var discoveredIDs: [String] = []
@@ -127,9 +139,11 @@ public final class PipelineOrchestrator: Sendable {
 
         let decisionTransport = activeDecisionTransport
 
-        // Pre-gate: single-forward `JointGate` (`hasOffer` + `hasFact`) when local Decision API is active on text sources.
-        var jointGate: JointGateDecision?
-        if let decisionTransport,
+        // Pre-gate: reuse a batch-computed gate when supplied (one-time remote backfill),
+        // or run single-forward `JointGate` when local Decision API is active on text sources.
+        var jointGate: JointGateDecision? = precomputedGate
+        if jointGate == nil,
+           let decisionTransport,
            hasTextMaterial,
            (source.discoverStatus == .pending || source.factStatus == .pending) {
             do {

@@ -233,6 +233,38 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    /// Atomically marks a batch of pending noise sources as `done` on both lanes in a single SQLite write transaction.
+    @discardableResult
+    public func markSourcesDoneBatch(
+        _ targets: [(id: String, expectedRevision: Int)],
+        now: String = ISO8601Timestamp.string()
+    ) throws -> Int {
+        guard !targets.isEmpty else { return 0 }
+        return try db.write { db in
+            var updated = 0
+            for (id, expectedRev) in targets {
+                guard var src = try SourceRecord.fetchOne(db, key: id),
+                      src.revision == expectedRev else { continue }
+                var touched = false
+                if src.discoverStatus == .pending {
+                    src.discoverStatus = .done
+                    touched = true
+                }
+                if src.factStatus == .pending {
+                    src.factStatus = .done
+                    touched = true
+                }
+                if touched {
+                    src.failureReason = nil
+                    src.updatedAt = now
+                    try src.update(db)
+                    updated += 1
+                }
+            }
+            return updated
+        }
+    }
+
     // MARK: - Bounded .icloud Attachment Retries (Max 2)
 
     public func listAttachmentRetrySources() throws -> [SourceRecord] {

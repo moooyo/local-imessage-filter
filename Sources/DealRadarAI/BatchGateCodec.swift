@@ -1,0 +1,135 @@
+import DealRadarCore
+import Foundation
+
+/// High-throughput batch pre-gate codec for the one-time remote backfill path (e.g. LAN 4090).
+/// Screens up to 20 text-only `SourceRecord`s in a single `strict json_schema` object-root
+/// `/v1/chat/completions` call, returning per-source `JointGateDecision` values with strict
+/// fail-open semantics (any missing ID or transport/decode error falls back to per-source processing).
+public enum BatchGateCodec {
+    public static let defaultBatchSize = 20
+    public static let maxBatchCharacters = 10_000
+    public static let maxSnippetCharacters = 600
+
+    public static let systemPrompt = """
+    你是高召回批量前置初筛闸门。请对输入中编号 0..N-1 的每一条消息分别判断：
+    - hasOffer: 是否包含至少一个明确的、与银行/信用卡/借记卡/卡组织/支付平台/航司/酒店常旅客相关的正向收益新优惠机会（如消费满减、立减金、报名返现、定时抢券、积分/里程加赠、办卡首刷礼）。普通刷卡/账单/验证码/快递、纯个人回执、纯电商商品卖货、已售罄失效信息、群聊闲聊提问填 false；混合消息后半段附带新活动填 true。
+    - hasFact: 是否包含「个人活动报名/达标/进度/发券/核销/余额事实」或「微信群活动实测/到账晒单/规则避坑经验」。宁可误放复核，绝不漏判；普通消费/账单/验证码/快递/纯公开广告/普通闲聊提问填 false。
+    严格按编号输出全部消息的 JSON 对象 {"results": [{"id": 0, "hasOffer": false, "hasFact": false}, ...]}，绝不遗漏任何编号。
+    """
+
+    public static let schemaJSON: Data = Data("""
+    {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id":       {"type": "integer"},
+              "hasOffer": {"type": "boolean"},
+              "hasFact":  {"type": "boolean"}
+            },
+            "required": ["id", "hasOffer", "hasFact"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["results"],
+      "additionalProperties": false
+    }
+    """.utf8)
+
+    private struct BatchGateItem: Decodable {
+        let id: Int
+        let hasOffer: Bool
+        let hasFact: Bool
+    }
+
+    private struct BatchGateEnvelope: Decodable {
+        let results: [BatchGateItem]
+    }
+
+    /// Splits text-only sources into bounded chunks (at most `maxCount` items and `maxChars` characters).
+    public static func makeChunks(
+        from sources: [SourceRecord],
+        maxCount: Int = defaultBatchSize,
+        maxChars: Int = maxBatchCharacters
+    ) -> [[SourceRecord]] {
+        guard !sources.isEmpty else { return [] }
+        let safeMaxCount = max(1, maxCount)
+        let safeMaxChars = max(500, maxChars)
+        var chunks: [[SourceRecord]] = []
+        var current: [SourceRecord] = []
+        var currentChars = 0
+
+        for src in sources {
+            let cost = min(src.rawText.count, maxSnippetCharacters) + 80
+            if !current.isEmpty && (current.count >= safeMaxCount || currentChars + cost > safeMaxChars) {
+                chunks.append(current)
+                current = []
+                currentChars = 0
+            }
+            current.append(src)
+            currentChars += cost
+        }
+        if !current.isEmpty {
+            chunks.append(current)
+        }
+        return chunks
+    }
+
+    /// Evaluates a chunk of text-only sources in a single chat completion call.
+    /// Returns a map from `source.id` -> `JointGateDecision`. Missing IDs or errors are omitted (fail-open).
+    public static func evaluateBatch(
+        sources: [SourceRecord],
+        transport: any AIInferenceTransport
+    ) async -> [String: JointGateDecision] {
+        guard !sources.isEmpty else { return [:] }
+
+        var lines: [String] = []
+        lines.reserveCapacity(sources.count)
+        for (idx, src) in sources.enumerated() {
+            let kindLabel = src.kind == .wxGroup ? "wx_group" : src.kind.rawValue
+            let raw = src.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let condensed = raw
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            let snippet = condensed.count > maxSnippetCharacters
+                ? String(condensed.prefix(maxSnippetCharacters)) + "…"
+                : condensed
+            let sender = (src.senderId ?? src.streamKey).prefix(28)
+            lines.append("[\(idx)] (\(kindLabel) · \(sender)): \(snippet)")
+        }
+
+        let req = AIChatRequest(
+            systemPrompt: systemPrompt,
+            userContent: .text(lines.joined(separator: "\n")),
+            jsonSchema: schemaJSON,
+            schemaName: "batch_joint_gate",
+            thinkingBudget: nil,
+            maxTokens: max(256, sources.count * 32)
+        )
+
+        do {
+            let resp = try await transport.send(req)
+            let envelope = try OMLXClient.decodeJSONResponse(BatchGateEnvelope.self, from: resp)
+            var decisions: [String: JointGateDecision] = [:]
+            decisions.reserveCapacity(sources.count)
+            for item in envelope.results {
+                guard item.id >= 0, item.id < sources.count else { continue }
+                let src = sources[item.id]
+                decisions[src.id] = JointGateDecision(
+                    hasOffer: item.hasOffer,
+                    offerProbability: item.hasOffer ? 1.0 : 0.0,
+                    hasFact: item.hasFact,
+                    factProbability: item.hasFact ? 1.0 : 0.0
+                )
+            }
+            return decisions
+        } catch {
+            // Fail open: omit decisions so the caller falls back to normal per-source processing.
+            return [:]
+        }
+    }
+}

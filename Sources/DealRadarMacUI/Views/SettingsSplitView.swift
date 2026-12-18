@@ -728,13 +728,9 @@ public struct SettingsSplitView: View {
                         prompt: Text(store.runtime?.hasStoredRemoteAPIKey == true ? "已存入钥匙串（留空保持不变）" : "存入本机钥匙串")
                     )
 
-                    if let runtime = store.runtime {
-                        LabeledContent("初筛加速") {
-                            if runtime.localDecisionHealth.isReady {
-                                SemanticTag("本机 \(aiPrefs.localDecisionModel) 初筛 + 远程并发提取", tone: .positive)
-                            } else {
-                                SemanticTag("仅远程提取（本机决策模型未连接）", tone: .neutral)
-                            }
+                    if store.runtime != nil {
+                        LabeledContent("加速模式") {
+                            SemanticTag("远程批量 20 条初筛 + 并发 \(aiPrefs.remoteConcurrency) 提取", tone: .positive)
                         }
                     }
 

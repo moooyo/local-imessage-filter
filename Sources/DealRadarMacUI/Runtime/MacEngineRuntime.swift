@@ -731,7 +731,7 @@ public final class MacEngineRuntime {
         await orchestrator.setChatConcurrency(chatConcurrency)
         let usingHybridDecisionGate = localDecisionAvailable.withLock { $0 }
         let endpointLabel = aiPreferences.isRemoteBackfillActive
-            ? "\(aiPreferences.remoteModel)（并发 \(chatConcurrency)\(usingHybridDecisionGate ? " + 本机 \(aiPreferences.localDecisionModel) 初筛" : "")）"
+            ? "\(aiPreferences.remoteModel)（批量20条初筛 · 并发 \(chatConcurrency)）"
             : "\(aiPreferences.localChatModel)（本机并发 \(chatConcurrency)）"
 
         var state = OneTimeBackfillState()
@@ -825,10 +825,9 @@ public final class MacEngineRuntime {
         oneTimeBackfill.remainingPending = initialPending
         lastRuntimeNote = "正在并发回扫识别（共 \(initialPending) 条待处理）…"
 
-        let workerLimit = (aiPreferences.isRemoteBackfillActive && usingHybridDecisionGate)
-            ? min(24, chatConcurrency + 4)
-            : chatConcurrency
-        let batchLimit = max(40, workerLimit * 4)
+        let useRemoteBatchGate = aiPreferences.isRemoteBackfillActive
+        let workerLimit = useRemoteBatchGate ? max(1, chatConcurrency) : chatConcurrency
+        let batchLimit = useRemoteBatchGate ? max(160, chatConcurrency * BatchGateCodec.defaultBatchSize * 2) : max(40, workerLimit * 4)
         let orchestrator = self.orchestrator
         var attemptedIds: Set<String> = []
         var lastUIRefresh = Date()
@@ -844,53 +843,141 @@ public final class MacEngineRuntime {
                     attemptedIds.insert(src.id)
                 }
 
-                await withTaskGroup(of: Result<SourceProcessingOutcome, Error>.self) { group in
-                    var iterator = batch.makeIterator()
-                    var inFlight = 0
+                // Step A: Zero-AI instant bypass for trivial WeChat group emoji/short chit-chat in a single SQLite txn.
+                var trivialTargets: [(id: String, expectedRevision: Int)] = []
+                var nonTrivial: [SourceRecord] = []
+                nonTrivial.reserveCapacity(batch.count)
+                for src in batch {
+                    if TrivialGroupNoiseFilter.shouldSkip(src) {
+                        trivialTargets.append((src.id, src.revision))
+                    } else {
+                        nonTrivial.append(src)
+                    }
+                }
+                if !trivialTargets.isEmpty {
+                    let skippedCount = try sourceRepo.markSourcesDoneBatch(trivialTargets)
+                    oneTimeBackfill.processedCount += skippedCount
+                    oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - skippedCount)
+                }
 
-                    while inFlight < workerLimit, !Task.isCancelled, !isPaused, let next = iterator.next() {
-                        inFlight += 1
-                        group.addTask {
-                            do {
-                                let outcome = try await orchestrator.processSource(next, priority: .backfill)
-                                return .success(outcome)
-                            } catch {
-                                return .failure(error)
+                // Step B: When running one-time remote backfill (e.g. LAN 4090), screen text-only sources in
+                // concurrent 20-message batches (~28+ msg/s vs ~0.76 msg/s single-sequence local decision API).
+                var workItems: [(source: SourceRecord, gate: JointGateDecision?)] = []
+                if useRemoteBatchGate {
+                    let textOnly = nonTrivial.filter { $0.assetHashes.isEmpty && $0.attachmentRetryAttempts == 0 }
+                    let withMedia = nonTrivial.filter { !$0.assetHashes.isEmpty || $0.attachmentRetryAttempts > 0 }
+
+                    let chunks = BatchGateCodec.makeChunks(from: textOnly)
+                    var batchDecisions: [String: JointGateDecision] = [:]
+                    if !chunks.isEmpty {
+                        await withTaskGroup(of: [String: JointGateDecision].self) { group in
+                            var chunkIter = chunks.makeIterator()
+                            var inFlight = 0
+                            while inFlight < workerLimit, !Task.isCancelled, !isPaused, let chunk = chunkIter.next() {
+                                inFlight += 1
+                                group.addTask {
+                                    await orchestrator.runBatchGate(for: chunk, priority: .backfill)
+                                }
+                            }
+                            while let partial = await group.next() {
+                                inFlight -= 1
+                                for (k, v) in partial { batchDecisions[k] = v }
+                                if !Task.isCancelled, !isPaused, let chunk = chunkIter.next() {
+                                    inFlight += 1
+                                    group.addTask {
+                                        await orchestrator.runBatchGate(for: chunk, priority: .backfill)
+                                    }
+                                }
                             }
                         }
                     }
 
-                    while let result = await group.next() {
-                        inFlight -= 1
-                        oneTimeBackfill.processedCount += 1
-                        oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - 1)
-                        switch result {
-                        case .success(let outcome):
-                            oneTimeBackfill.offersDiscovered += outcome.discoveredOfferIds.count
-                            oneTimeBackfill.factsApplied += outcome.factsApplied + outcome.pendingFactsQueued
-                        case .failure:
-                            oneTimeBackfill.failedCount += 1
+                    var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
+                    for src in textOnly {
+                        if let decision = batchDecisions[src.id], !decision.hasOffer, !decision.hasFact {
+                            gatedNoiseTargets.append((src.id, src.revision))
+                        } else {
+                            // Passed gate OR missing from batch response (fail-open).
+                            workItems.append((src, batchDecisions[src.id]))
                         }
+                    }
+                    if !gatedNoiseTargets.isEmpty {
+                        let gatedCount = try sourceRepo.markSourcesDoneBatch(gatedNoiseTargets)
+                        oneTimeBackfill.processedCount += gatedCount
+                        oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - gatedCount)
+                    }
+                    for src in withMedia {
+                        workItems.append((src, nil))
+                    }
+                } else {
+                    workItems = nonTrivial.map { ($0, nil) }
+                }
 
-                        completionsSinceRefresh += 1
-                        let now = Date()
-                        if completionsSinceRefresh >= 15 || now.timeIntervalSince(lastUIRefresh) >= 2.0 {
-                            completionsSinceRefresh = 0
-                            lastUIRefresh = now
-                            onDataChanged?()
-                        }
+                guard !Task.isCancelled && !isPaused else { break }
 
-                        if !Task.isCancelled && !isPaused, let next = iterator.next() {
+                if !workItems.isEmpty {
+                    await withTaskGroup(of: Result<SourceProcessingOutcome, Error>.self) { group in
+                        var iterator = workItems.makeIterator()
+                        var inFlight = 0
+
+                        while inFlight < workerLimit, !Task.isCancelled, !isPaused, let next = iterator.next() {
                             inFlight += 1
                             group.addTask {
                                 do {
-                                    let outcome = try await orchestrator.processSource(next, priority: .backfill)
+                                    let outcome = try await orchestrator.processSource(
+                                        next.source,
+                                        priority: .backfill,
+                                        precomputedGate: next.gate
+                                    )
                                     return .success(outcome)
                                 } catch {
                                     return .failure(error)
                                 }
                             }
                         }
+
+                        while let result = await group.next() {
+                            inFlight -= 1
+                            oneTimeBackfill.processedCount += 1
+                            oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - 1)
+                            switch result {
+                            case .success(let outcome):
+                                oneTimeBackfill.offersDiscovered += outcome.discoveredOfferIds.count
+                                oneTimeBackfill.factsApplied += outcome.factsApplied + outcome.pendingFactsQueued
+                            case .failure:
+                                oneTimeBackfill.failedCount += 1
+                            }
+
+                            completionsSinceRefresh += 1
+                            let now = Date()
+                            if completionsSinceRefresh >= 15 || now.timeIntervalSince(lastUIRefresh) >= 2.0 {
+                                completionsSinceRefresh = 0
+                                lastUIRefresh = now
+                                onDataChanged?()
+                            }
+
+                            if !Task.isCancelled && !isPaused, let next = iterator.next() {
+                                inFlight += 1
+                                group.addTask {
+                                    do {
+                                        let outcome = try await orchestrator.processSource(
+                                            next.source,
+                                            priority: .backfill,
+                                            precomputedGate: next.gate
+                                        )
+                                        return .success(outcome)
+                                    } catch {
+                                        return .failure(error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let now = Date()
+                    if now.timeIntervalSince(lastUIRefresh) >= 1.5 {
+                        lastUIRefresh = now
+                        onDataChanged?()
                     }
                 }
             }
