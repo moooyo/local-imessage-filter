@@ -104,10 +104,14 @@ public struct WalletEntitlementRowView: View {
                             .foregroundStyle(DRColor.dim)
                     }
                     Spacer(minLength: 4)
-                    Text(formattedRowValue)
-                        .font(DRFont.calloutStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .monospacedDigit()
+                    if let compactValue = compactTrailingValue {
+                        Text(compactValue)
+                            .font(DRFont.calloutStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
 
                 if let desc = subtitleLine {
@@ -216,7 +220,15 @@ public struct WalletEntitlementRowView: View {
         if let balance = row.balance, balance.unit == .miles {
             return formattedGroupedQuantity(balance)
         }
-        return row.displayValue
+        return row.displayValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Only render concise metric tokens (e.g. `¥88`, `6 点`, `12,400 里程`) in the trailing slot;
+    /// long descriptive summaries fall back to the muted 1-line subtitle instead of squeezing the title.
+    private var compactTrailingValue: String? {
+        let value = formattedRowValue
+        guard !value.isEmpty, value.count <= 14 else { return nil }
+        return value
     }
 
     private func performWalletRowWrite(_ store: WorkspaceStore, write: () throws -> Void) {
@@ -253,6 +265,13 @@ public struct WalletEntitlementRowView: View {
         }
         if let latest = row.latestChangeText, !latest.isEmpty {
             parts.append(latest)
+        }
+        if parts.isEmpty, compactTrailingValue == nil {
+            let value = formattedRowValue
+            let title = row.entitlement.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty && value != title {
+                parts.append(value)
+            }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -293,12 +312,14 @@ public struct WalletExpiryRowView: View {
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(expiryAmount)
-                        .font(DRFont.calloutStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    if !expiryAmount.isEmpty && expiryAmount.count <= 14 {
+                        Text(expiryAmount)
+                            .font(DRFont.calloutStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
 
                 if case .airlineValidity(let event) = row.source {
@@ -464,11 +485,15 @@ public struct WalletDetailView: View {
                                 }
                                 .padding(.top, 8)
                             } else {
-                                Text(detail.entitlement.valueDisplay)
-                                    .font(DRFont.sheetTitle)
-                                    .foregroundStyle(DRColor.dim)
-                                    .monospacedDigit()
-                                    .padding(.top, 6)
+                                let trimmedValue = detail.entitlement.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let trimmedTitle = detail.entitlement.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmedValue.isEmpty && trimmedValue != trimmedTitle {
+                                    Text(trimmedValue)
+                                        .font(trimmedValue.count > 18 ? DRFont.callout : DRFont.sheetTitle)
+                                        .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
+                                        .padding(.top, 6)
+                                }
                             }
 
                             if detail.entitlement.family == .allowancePool, detail.remainingBalance?.minorUnits == 0 {

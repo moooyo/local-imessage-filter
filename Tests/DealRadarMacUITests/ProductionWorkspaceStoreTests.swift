@@ -320,5 +320,15 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let walletGroups = store.walletCardGroups()
         XCTAssertTrue(walletGroups.contains(where: { $0.id == "auto:wechatpay" && $0.title == "微信支付" && $0.rows.count == 1 }))
         XCTAssertTrue(walletGroups.contains(where: { $0.id == "auto:cmbc" && $0.title == "中国民生银行" && $0.rows.count == 1 }))
+
+        // Past-expiry entitlements automatically project as `.expired` (hidden from `.current`, shown in `.expired`).
+        let expiredEnt = try store.createManualEntitlement(
+            issuer: "中国农业银行", title: "10月待领2倍积分", valueDisplay: "完整活动规则说明超长文本不应撑爆右侧数值列",
+            family: .recurringClaimRight, holdingId: nil, expiresAt: "2026-10-31", credentialCode: nil, initialPoints: nil
+        )
+        let currentRows = store.walletCardGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows)
+        XCTAssertFalse(currentRows.contains(where: { $0.entitlement.id == expiredEnt.id }))
+        let expiredRows = store.walletCardGroups(statusFilter: .expired, institutionKey: nil).flatMap(\.rows)
+        XCTAssertEqual(expiredRows.first(where: { $0.entitlement.id == expiredEnt.id })?.entitlement.state, .expired)
     }
 }

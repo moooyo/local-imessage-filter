@@ -1082,11 +1082,28 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
+    private func effectiveWalletEntitlement(_ item: EntitlementRecord) -> EntitlementRecord {
+        guard item.state == .available || item.state == .claimable || item.state == .promised,
+              let rawExpiry = item.expiresAt,
+              let parsed = CalendarPlanner.parseDeadline(rawExpiry) else {
+            return item
+        }
+        let expiryDay: CivilDate
+        switch parsed {
+        case .dateOnly(let d): expiryDay = d
+        case .timed(let dt): expiryDay = CalendarPlanner.civilDate(of: dt, in: previewZone)
+        }
+        guard expiryDay < referenceDate else { return item }
+        var copy = item
+        copy.state = .expired
+        return copy
+    }
+
     public func walletCardGroups(
         statusFilter: WalletStatusFilter?,
         institutionKey: String?
     ) -> [WalletHoldingGroup] {
-        let filteredEntitlements = entitlements.filter { ent in
+        let filteredEntitlements = entitlements.map(effectiveWalletEntitlement).filter { ent in
             if let statusFilter, !statusFilter.matches(ent.state) { return false }
             if let instKey = institutionKey, !instKey.isEmpty,
                !matchesInstitution(ent.issuer, filterKey: instKey) {
@@ -1181,7 +1198,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         var rows: [WalletExpiryRow] = []
 
         // 1. Strictly dated non-airline entitlements matching status filter
-        for ent in entitlements where ent.family != .pointsMilesAccount {
+        for rawEnt in entitlements where rawEnt.family != .pointsMilesAccount {
+            let ent = effectiveWalletEntitlement(rawEnt)
             guard selectedWalletStatus.matches(ent.state) else { continue }
             if let instFilter, !instFilter.isEmpty, !matchesInstitution(ent.issuer, filterKey: instFilter) {
                 continue
@@ -1287,7 +1305,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func entitlementDetail(entitlementId: String, contextHoldingId: String?) -> EntitlementDetailProjection? {
-        guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else { return nil }
+        guard let raw = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else { return nil }
+        let item = effectiveWalletEntitlement(raw)
         return EntitlementDetailProjection(
             entitlement: item,
             contextHoldingId: contextHoldingId,
