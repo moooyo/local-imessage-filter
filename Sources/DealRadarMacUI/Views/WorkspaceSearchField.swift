@@ -1,10 +1,35 @@
 import AppKit
 import SwiftUI
 
+/// Adds pointer feedback without replacing the native search bezel or keyboard focus ring.
+struct WorkspaceToolbarSearch: View {
+    @Binding var query: String?
+    let focusRequest: Int
+    let onActivate: () -> Void
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        WorkspaceSearchField(query: $query, focusRequest: focusRequest, onActivate: onActivate)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: 236)
+            .overlay {
+                Capsule()
+                    .strokeBorder(DRColor.ink.opacity(isHovered && query == nil ? 0.24 : 0), lineWidth: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered && query == nil)
+            }
+            .onHover { isHovered = $0 }
+            .frame(height: 36)
+    }
+}
+
 /// The AppKit field supplies the bezel, field editor and Clear button. `nil` ends the search session.
 struct WorkspaceSearchField: NSViewRepresentable {
     @Binding var query: String?
     let focusRequest: Int
+    var onActivate: () -> Void = {}
 
     func makeNSView(context: Context) -> SearchField {
         let field = SearchField()
@@ -16,13 +41,14 @@ struct WorkspaceSearchField: NSViewRepresentable {
         field.delegate = context.coordinator
         field.target = context.coordinator
         field.action = #selector(Coordinator.updateQuery(_:))
-        field.onActivate = { [weak coordinator = context.coordinator] in coordinator?.beginSearch() }
+        field.onActivate = { [weak coordinator = context.coordinator] in coordinator?.activateSearch() }
         return field
     }
 
     func updateNSView(_ field: SearchField, context: Context) {
         let coordinator = context.coordinator
         coordinator.query = $query
+        coordinator.onActivate = onActivate
         if query == nil, field.currentEditor() != nil {
             field.window?.makeFirstResponder(nil)
         }
@@ -51,22 +77,24 @@ struct WorkspaceSearchField: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
-            onActivate?()
             super.mouseDown(with: event)
+            if currentEditor() != nil { onActivate?() }
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var query: Binding<String?>
+        var onActivate: () -> Void = {}
         var lastFocusRequest = 0
 
         init(query: Binding<String?>) {
             self.query = query
         }
 
-        func beginSearch() {
+        func activateSearch() {
             if query.wrappedValue == nil { query.wrappedValue = "" }
+            onActivate()
         }
 
         @objc func updateQuery(_ field: NSSearchField) {

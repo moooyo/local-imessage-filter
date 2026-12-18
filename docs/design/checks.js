@@ -30,11 +30,22 @@ function key(k, opts = {}) {
 }
 const text = (selector = ".sheet") => find(selector)?.textContent || "";
 const noMotion = document.createElement("style");
-noMotion.textContent = "*{transition:none!important;animation:none!important}";
-document.head.append(noMotion);
+noMotion.textContent = "*,.macbar .toolbarPanelButton::before{transition:none!important;animation:none!important}";
 
 layout = 0;
 reset();
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+for (const [control, pseudo] of [[find(".searchField"), null], [target("pending"), "::before"], [target("add"), "::before"]]) {
+  const { transitionProperty, transitionDuration } = getComputedStyle(control, pseudo);
+  assert(
+    reduceMotion
+      ? transitionProperty === "none"
+      : transitionProperty.split(", ").every((property) => property.endsWith("-color")) &&
+        transitionDuration.split(", ").every((duration) => duration === "0.12s"),
+    "toolbar feedback uses short color transitions unless reduced motion is enabled",
+  );
+}
+document.head.append(noMotion);
 assert(!$("#phone"), "no iPhone viewport in single-Mac prototype");
 assert(toolbarIsFocused(), "standard toolbar offers Search, Pending and New without More");
 assert(pending().some((r) => r[0] === 0 && r[4] === "bind"), "Mac receipt confirmation included");
@@ -140,13 +151,57 @@ assert(find(".sidefoot .health.warn"), "model offline uses warn class");
 reset("empty");
 assert(find(".sidefoot .health.idle"), "empty scenario uses idle class");
 
-// Pointer click sheet open focuses dialog container instead of close button / datetime-local
+// Toolbar feedback does not change hit targets, focus, or click-only activation.
 reset();
-document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
-m("pending");
-assert(document.activeElement === find(".sheet"), "pointer open focuses dialog container without button ring");
-m("close");
-assert(document.activeElement.dataset.action === "pending", "restore focus on close");
+{
+  const search = find(".searchField");
+  const originalFocus = find(".offer");
+  originalFocus.focus();
+  for (const control of [search, find("#inlineSearch"), target("pending"), target("add")]) {
+    control.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    control.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+  }
+  assert(document.activeElement === originalFocus && !mac.search && !find(".overlay"), "hover alone neither moves focus nor starts search or a popover");
+  search.click();
+  assert(document.activeElement === find("#inlineSearch") && mac.search, "clicking the search bezel still focuses global search");
+  key("Escape");
+  assert(!mac.search, "Escape ends search from the toolbar");
+
+  const buttons = [target("pending"), target("add")];
+  const [pendingTrigger, addTrigger] = buttons;
+  const expanded = () => buttons.filter((button) => button.getAttribute("aria-expanded") === "true").map((button) => button.dataset.action).join();
+  const hits = (el) => {
+    const r = el.getBoundingClientRect();
+    return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  };
+  const geometry = () => [pendingTrigger, $("svg", pendingTrigger), $(".counter", pendingTrigger)].map((el) => {
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return [x, y, width, height];
+  }).flat().join();
+  const initialGeometry = geometry();
+  const fills = () => buttons.map((button) => getComputedStyle(button, "::before").backgroundColor);
+  const closedFills = fills();
+  pendingTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  assert(!expanded() && !find(".overlay"), "pointer press without click does not open Pending");
+  pendingTrigger.click();
+  assert(document.activeElement === find(".sheet"), "pointer open focuses dialog container without button ring");
+  assert(expanded() === "pending" && find(".sheet.pending") && fills()[0] !== closedFills[0], "only Pending has open feedback when its popover is visible");
+  assert(geometry() === initialGeometry, "Pending button, icon and count badge keep their geometry when open");
+  assert(addTrigger.contains(hits(addTrigger)) && hits(find(".searchField")) === find(".overlay"), "only popover triggers remain clickable through the click-away layer");
+
+  addTrigger.click();
+  assert(expanded() === "add" && find(".sheet.add") && !find(".sheet.pending") && !mac.panels.length && fills()[1] !== closedFills[1], "clicking Plus replaces Pending instead of stacking it");
+  key("Escape");
+  assert(!find(".overlay") && !expanded() && document.activeElement === addTrigger, "Escape closes Plus without reopening Pending and restores focus to Plus");
+  addTrigger.click();
+  pendingTrigger.click();
+  assert(expanded() === "pending" && find(".sheet.pending") && !find(".sheet.add") && !mac.panels.length, "clicking Pending likewise replaces Plus");
+  pendingTrigger.click();
+  assert(!find(".overlay") && !expanded() && document.activeElement === pendingTrigger, "clicking the open trigger toggles it closed and restores focus");
+  pendingTrigger.click();
+  m("close");
+  assert(!expanded() && document.activeElement === pendingTrigger, "closing with the toolbar popover's close button clears feedback and restores focus");
+}
 
 // Multi-pool debit receipt resolution & undo
 reset();

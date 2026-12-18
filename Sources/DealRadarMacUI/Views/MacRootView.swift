@@ -9,7 +9,8 @@ import SwiftUI
 public final class PreviewUIActions {
     var settingsTab: SettingsTab = .operations
     public var showAIRecognize = false
-    public var showAddPopover = false
+    enum ToolbarPanel { case pending, add }
+    var toolbarPanel: ToolbarPanel?
     public var manualCreateKind: ManualCreateKind? = nil
     public var showReprocessSheet = false
     public var showWalletManageSheet = false
@@ -18,9 +19,17 @@ public final class PreviewUIActions {
 
     public init() {}
 
+    func setToolbarPanel(_ panel: ToolbarPanel, presented: Bool) {
+        if presented {
+            toolbarPanel = panel
+        } else if toolbarPanel == panel {
+            toolbarPanel = nil
+        }
+    }
+
     public func closeAllModals() {
         showAIRecognize = false
-        showAddPopover = false
+        toolbarPanel = nil
         manualCreateKind = nil
         showReprocessSheet = false
         showWalletManageSheet = false
@@ -33,8 +42,8 @@ public struct MacRootView: View {
     @Bindable var store: WorkspaceStore
     @Bindable var ui: PreviewUIActions
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var showPendingPopover = false
     @State private var showAirlinePopover = false
     @State private var airlinePopoverAccountId: String?
     @State private var airlinePopoverFocus: AirlineEventIdentity?
@@ -75,6 +84,10 @@ public struct MacRootView: View {
         .navigationTitle("")
         .toolbar { workspaceToolbar }
         .onKeyPress(.escape) {
+            if ui.toolbarPanel != nil {
+                ui.toolbarPanel = nil
+                return .handled
+            }
             if store.isGlobalSearch {
                 store.endGlobalSearch()
                 return .handled
@@ -177,16 +190,16 @@ public struct MacRootView: View {
         .sharedBackgroundVisibility(.hidden)
 
         ToolbarItem(placement: .automatic) {
-            workspaceToolbarControls(pendingIsPresented: $showPendingPopover)
+            workspaceToolbarControls
                 .padding(.trailing, 14)
         }
         .sharedBackgroundVisibility(.hidden)
     }
 
-    func workspaceToolbarControls(pendingIsPresented: Binding<Bool>) -> some View {
+    var workspaceToolbarControls: some View {
         HStack(spacing: 12) {
             inlineSearchToolbarControl
-            toolbarActions(pendingIsPresented: pendingIsPresented)
+            toolbarActions
         }
     }
 
@@ -220,58 +233,73 @@ public struct MacRootView: View {
         }
     }
 
-    func toolbarActions(pendingIsPresented: Binding<Bool>) -> some View {
-        HStack(spacing: 2) {
-            pendingToolbarButton(isPresented: pendingIsPresented)
+    private func toolbarPanelBinding(_ panel: PreviewUIActions.ToolbarPanel) -> Binding<Bool> {
+        Binding(
+            get: { ui.toolbarPanel == panel },
+            set: { ui.setToolbarPanel(panel, presented: $0) }
+        )
+    }
 
-            // Unified `+` New Popover (`AI 识别` + 5 manual entry types)
+    private var toolbarActions: some View {
+        let pending = toolbarPanelBinding(.pending)
+        let add = toolbarPanelBinding(.add)
+        return HStack(spacing: 2) {
+            pendingToolbarButton(isPresented: pending)
+
             Button {
-                ui.showAddPopover.toggle()
+                add.wrappedValue.toggle()
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 32, height: 32)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WorkspaceToolbarButtonStyle(isOpen: add.wrappedValue))
+            .accessibilityLabel("新建")
+            .accessibilityIdentifier("workspace.add")
+            .accessibilityAddTraits(add.wrappedValue ? .isSelected : [])
             .help("新建或 AI 识别 (⌘N / ⌘I)")
-            .popover(isPresented: $ui.showAddPopover, arrowEdge: .bottom) {
+            .popover(isPresented: add, arrowEdge: .bottom) {
                 addNewPopoverContent
             }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
         .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(DRColor.line, lineWidth: 1))
+        .overlay(Capsule().strokeBorder(DRColor.line, lineWidth: 1).allowsHitTesting(false))
     }
 
     private func pendingToolbarButton(isPresented: Binding<Bool>) -> some View {
-        // Pending Actions popover trigger (checklist + floating counter badge)
-        Button {
+        let count = store.pendingBadgeCount
+        return Button {
             isPresented.wrappedValue.toggle()
         } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: "checklist")
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(DRColor.ink)
-                    .frame(width: 30, height: 30)
-                if store.pendingBadgeCount > 0 {
-                    Text("\(store.pendingBadgeCount)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .monospacedDigit()
-                        .padding(.horizontal, 4)
-                        .frame(minWidth: 16, minHeight: 16)
-                        .background(DRColor.solid, in: Capsule())
-                        .overlay(Capsule().strokeBorder(DRColor.paper, lineWidth: 1))
-                        .offset(x: 4, y: -2)
+            Image(systemName: "checklist")
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(DRColor.ink)
+                .frame(width: 32, height: 32)
+                .overlay(alignment: .topTrailing) {
+                    if count > 0 {
+                        Text("\(count)")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .monospacedDigit()
+                            .padding(.horizontal, 4)
+                            .frame(minWidth: 16, minHeight: 16)
+                            .background(DRColor.solid, in: Capsule())
+                            .overlay(Capsule().strokeBorder(DRColor.paper, lineWidth: 1))
+                            .offset(x: 2, y: -1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
                 }
-            }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(WorkspaceToolbarButtonStyle(isOpen: isPresented.wrappedValue))
         .help("待办汇总（未来 7 天）")
         .accessibilityLabel("待办汇总")
+        .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")
         .accessibilityIdentifier("workspace.pending")
+        .accessibilityAddTraits(isPresented.wrappedValue ? .isSelected : [])
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
             PendingPanelView(
                 store: store,
@@ -384,9 +412,9 @@ public struct MacRootView: View {
     // MARK: - Global Search
 
     var inlineSearchToolbarControl: some View {
-        WorkspaceSearchField(query: $store.globalSearchQuery, focusRequest: ui.focusSearchTrigger)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(width: 236, height: 36)
+        WorkspaceToolbarSearch(query: $store.globalSearchQuery, focusRequest: ui.focusSearchTrigger) {
+            ui.toolbarPanel = nil
+        }
     }
 
     // MARK: - Unified `+` New Popover
@@ -394,7 +422,7 @@ public struct MacRootView: View {
     var addNewPopoverContent: some View {
         VStack(alignment: .leading, spacing: 3) {
             Button {
-                ui.showAddPopover = false
+                ui.toolbarPanel = nil
                 ui.showAIRecognize = true
             } label: {
                 HStack(spacing: 10) {
@@ -426,7 +454,7 @@ public struct MacRootView: View {
 
             ForEach(ManualCreateKind.allCases) { kind in
                 AddMenuRow(title: kind.shortMenuTitle, systemImage: kind.systemImage) {
-                    ui.showAddPopover = false
+                    ui.toolbarPanel = nil
                     ui.manualCreateKind = kind
                 }
             }
@@ -668,13 +696,18 @@ public struct MacRootView: View {
         .allowsHitTesting(!store.isGlobalSearch)
         .accessibilityHidden(store.isGlobalSearch)
         .overlay {
-            if store.isGlobalSearch {
-                GlobalSearchResultsView(store: store) { holding in
-                    editingHolding = IdentifiableHolding(holding: holding)
+            ZStack {
+                if store.isGlobalSearch {
+                    GlobalSearchResultsView(store: store) { holding in
+                        editingHolding = IdentifiableHolding(holding: holding)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(DRColor.listBackground)
+                    .transition(.opacity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(DRColor.listBackground)
             }
+            .allowsHitTesting(store.isGlobalSearch)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: store.isGlobalSearch)
         }
     }
 
@@ -709,7 +742,7 @@ public struct MacRootView: View {
                             title: "\(prefix)暂无相关优惠",
                             message: "有新记录时会显示在这里。",
                             actionTitle: "新建",
-                            action: { ui.showAddPopover = true }
+                            action: { ui.toolbarPanel = .add }
                         )
                     }
                 } else {

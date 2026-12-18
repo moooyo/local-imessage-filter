@@ -58,14 +58,8 @@ function backLabel(d) {
   if (d.org) return "返回 " + spaces[d.space];
   return "返回 发现";
 }
-function taskButton() {
-  const n = badgeCount();
-  return button(
-    "pending",
-    icon("todo", 19) + (n ? `<span class="counter">${n}</span>` : ""),
-    "icon task",
-    `待办汇总，${n} 项`,
-  );
+function toolbarPanelButton(action, symbol, label, badge = 0) {
+  return `<button data-action="${action}" class="icon toolbarPanelButton" aria-label="${label}" title="${label}" aria-haspopup="dialog" aria-expanded="false">${icon(symbol, 19)}${badge ? `<span class="counter" aria-hidden="true">${badge}</span>` : ""}</button>`;
 }
 function sidebar(d) {
   const healthState =
@@ -86,7 +80,8 @@ function sidebar(d) {
 function macbar(d) {
   const noSide = !d.showSide || layout === 1;
   const query = d.search?.query || "";
-  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${!d.search && (d.org || d.last || (narrow() && d.detail)) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div><div class="searchField"><label for="inlineSearch" title="搜索 (⌘K)">${icon("search", 15)}</label><input id="inlineSearch" type="search" value="${esc(query)}" placeholder="搜索全部空间…" aria-label="搜索" aria-keyshortcuts="Meta+K" autocomplete="off">${query ? button("clearSearch", icon("close", 12), "searchClear", "清除搜索") : ""}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "新建")}</div></div>`;
+  const pendingCount = badgeCount();
+  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${!d.search && (d.org || d.last || (narrow() && d.detail)) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div><div class="searchField${d.search ? " searchActive" : ""}"><label for="inlineSearch" title="搜索 (⌘K)">${icon("search", 15)}</label><input id="inlineSearch" type="search" value="${esc(query)}" placeholder="搜索全部空间…" aria-label="搜索" aria-keyshortcuts="Meta+K" autocomplete="off">${query ? button("clearSearch", icon("close", 12), "searchClear", "清除搜索") : ""}</div><div class="glass cluster">${toolbarPanelButton("pending", "todo", `待办汇总，${pendingCount} 项`, pendingCount)}${toolbarPanelButton("add", "plus", "新建")}</div></div>`;
 }
 function banner(d) {
   if (!d.warning) return "";

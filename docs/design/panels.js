@@ -1065,6 +1065,14 @@ function sheetData(d) {
   }
 }
 
+const isToolbarPopover = (sheet) => sheet === "pending" || sheet === "add";
+
+function updateToolbarPopovers(root, openSheet) {
+  for (const button of $$(".macbar .toolbarPanelButton", root)) {
+    button.setAttribute("aria-expanded", String(button.dataset.action === openSheet));
+  }
+}
+
 function positionPopover(d, root, overlay, panel) {
   if (!overlay || !panel || d.sheet === "menubar") return;
   const rootRect = root.getBoundingClientRect();
@@ -1152,6 +1160,7 @@ function showSheet(d) {
   const root = $("#mac");
   const prior = $(".overlay", root);
   const retained = !!prior;
+  updateToolbarPopovers(root, d.sheet);
   if (!d.sheet) {
     prior?.remove();
     return;
@@ -1176,6 +1185,7 @@ function showSheet(d) {
   root.insertAdjacentHTML("beforeend", markup);
   const overlay = $(".overlay", root);
   overlay.dataset.target = d.target;
+  if (isToolbarPopover(d.sheet)) overlay.classList.add("toolbarPopover");
   if (pop) positionPopover(d, root, overlay, $(".sheet", overlay));
   focusPanel(d, retained);
   if (d.sheet === "use") previewDebit(d);
