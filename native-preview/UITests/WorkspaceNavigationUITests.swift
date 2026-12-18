@@ -36,15 +36,17 @@ final class WorkspaceNavigationUITests: XCTestCase {
 
         app.typeKey("k", modifierFlags: .command)
         let resultsHeader = window.staticTexts["workspace.search.results"]
-        XCTAssertTrue(resultsHeader.waitForExistence(timeout: 5))
-        assertWorkspaceTitle("全局搜索", in: window)
-        XCTAssertEqual(app.windows.count, initialWindowCount, "Global search should open in the current window")
+        assertWorkspaceTitle("跟踪", in: window)
+        XCTAssertFalse(resultsHeader.exists, "Focusing an empty search must not replace the workspace")
 
         let search = window.descendants(matching: .any)["workspace.search.field"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         // Typing without a click verifies that the shortcut focused the field.
         app.typeText("5392")
+        XCTAssertTrue(resultsHeader.waitForExistence(timeout: 5))
         XCTAssertEqual(search.value as? String, "5392")
+        assertWorkspaceTitle("全局搜索", in: window)
+        XCTAssertEqual(app.windows.count, initialWindowCount, "Global search should open in the current window")
         let seededCard = window.descendants(matching: .any)
             .matching(NSPredicate(format: "label CONTAINS %@", "工银金卡 · 5392")).firstMatch
         XCTAssertTrue(seededCard.waitForExistence(timeout: 5))
@@ -54,7 +56,7 @@ final class WorkspaceNavigationUITests: XCTestCase {
         assertWorkspaceTitle("跟踪", in: window)
     }
 
-    func testNativeSearchClickOpensGlobalAndExitReturnsToDiscovery() {
+    func testSearchClickAndWhitespaceKeepWorkspaceUntilTypingAKeyword() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
@@ -66,14 +68,31 @@ final class WorkspaceNavigationUITests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.click()
         let resultsHeader = window.staticTexts["workspace.search.results"]
-        XCTAssertTrue(resultsHeader.waitForExistence(timeout: 5))
+        XCTAssertFalse(resultsHeader.exists)
+        assertWorkspaceTitle("发现", in: window)
+        app.typeText("  ")
+        XCTAssertFalse(resultsHeader.exists)
+        app.typeKey("a", modifierFlags: .command)
         app.typeText("5392")
+        XCTAssertTrue(resultsHeader.waitForExistence(timeout: 5))
         XCTAssertEqual(search.value as? String, "5392")
 
+        let title = window.staticTexts["workspace.toolbar.title"]
+        title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).click()
+        app.typeKey("x", modifierFlags: [])
+        XCTAssertTrue(resultsHeader.exists)
+        XCTAssertEqual(search.value as? String, "5392", "A click outside the field should end editing")
+
+        search.click()
+        app.typeKey("a", modifierFlags: .command)
+        app.typeKey(XCUIKeyboardKey.delete.rawValue, modifierFlags: [])
+        XCTAssertTrue(resultsHeader.waitForNonExistence(timeout: 5))
+        assertWorkspaceTitle("发现", in: window)
+        app.typeText("5392")
+        XCTAssertTrue(resultsHeader.waitForExistence(timeout: 5), "Clearing should leave the editor ready to type")
         window.buttons["workspace.search.exit"].click()
         XCTAssertTrue(resultsHeader.waitForNonExistence(timeout: 5))
         XCTAssertEqual(search.value as? String, "")
-        assertWorkspaceTitle("发现", in: window)
     }
 
     func testOpeningAToolbarPanelSuspendsSearchEditingWithoutClearingResults() {
@@ -87,8 +106,9 @@ final class WorkspaceNavigationUITests: XCTestCase {
         let search = window.descendants(matching: .any)["workspace.search.field"]
         let results = window.staticTexts["workspace.search.results"]
         app.typeKey("k", modifierFlags: .command)
-        XCTAssertTrue(results.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
         app.typeText("5392")
+        XCTAssertTrue(results.waitForExistence(timeout: 5))
         XCTAssertEqual(search.value as? String, "5392")
 
         for (buttonID, panel) in [("workspace.pending", app.staticTexts["待办汇总"]),

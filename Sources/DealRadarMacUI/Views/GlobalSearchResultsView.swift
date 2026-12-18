@@ -18,7 +18,6 @@ public struct GlobalSearchResultsView: View {
 
     public var body: some View {
         let results = store.globalSearchResults
-        let hasQuery = !(store.globalSearchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -26,12 +25,10 @@ public struct GlobalSearchResultsView: View {
                     .accessibilityIdentifier("workspace.search.results")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
-                if hasQuery {
-                    Text("\(results.totalCount) 条")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DRColor.dim)
-                        .monospacedDigit()
-                }
+                Text("\(results.totalCount) 条")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
                 Spacer()
                 Button(action: store.endGlobalSearch) {
                     Label("退出搜索", systemImage: "xmark")
@@ -51,10 +48,10 @@ public struct GlobalSearchResultsView: View {
                 .fill(DRColor.line)
                 .frame(height: 1)
 
-            if !hasQuery || results.isEmpty {
+            if results.isEmpty {
                 WorkspaceEmptyStateView(
-                    title: hasQuery ? "没有匹配结果" : "输入关键词开始搜索",
-                    message: hasQuery ? "试试其他关键词。" : "可搜索活动、跟踪记录、卡片和权益。",
+                    title: "没有匹配结果",
+                    message: "试试其他关键词。",
                     systemImage: "magnifyingglass"
                 )
             } else {

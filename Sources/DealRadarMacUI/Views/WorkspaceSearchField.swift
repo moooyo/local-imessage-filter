@@ -45,6 +45,13 @@ struct WorkspaceSearchField: NSViewRepresentable {
         field.target = context.coordinator
         field.action = #selector(Coordinator.updateQuery(_:))
         field.onActivate = { [weak coordinator = context.coordinator] in coordinator?.activateSearch() }
+        // Blank workspace areas don't take first responder on click. Observe the click without consuming it.
+        context.coordinator.clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak field] event in
+            if let window = event.window {
+                field?.endEditingForClick(in: window, at: event.locationInWindow)
+            }
+            return event
+        }
         return field
     }
 
@@ -62,11 +69,14 @@ struct WorkspaceSearchField: NSViewRepresentable {
         if coordinator.lastFocusRequest != focusRequest {
             coordinator.lastFocusRequest = focusRequest
             DispatchQueue.main.async { [weak field, weak coordinator] in
-                guard let field, let coordinator, coordinator.query.wrappedValue != nil,
-                      !coordinator.isToolbarPanelPresented else { return }
+                guard let field, let coordinator, !coordinator.isToolbarPanelPresented else { return }
                 field.window?.makeFirstResponder(field)
             }
         }
+    }
+
+    static func dismantleNSView(_ field: SearchField, coordinator: Coordinator) {
+        if let monitor = coordinator.clickMonitor { NSEvent.removeMonitor(monitor) }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(query: $query) }
@@ -86,6 +96,11 @@ struct WorkspaceSearchField: NSViewRepresentable {
             if currentEditor() != nil { onActivate?() }
         }
 
+        func endEditingForClick(in window: NSWindow, at location: NSPoint) {
+            guard window === self.window, !bounds.contains(convert(location, from: nil)) else { return }
+            endKeyboardEditing()
+        }
+
         /// Dismiss the field editor without changing the query or taking focus from another control.
         func endKeyboardEditing() {
             guard let window, currentEditor() != nil || window.firstResponder === self else { return }
@@ -99,6 +114,7 @@ struct WorkspaceSearchField: NSViewRepresentable {
         var onActivate: () -> Void = {}
         var isToolbarPanelPresented = false
         var lastFocusRequest = 0
+        var clickMonitor: Any?
 
         init(query: Binding<String?>) {
             self.query = query
