@@ -260,6 +260,34 @@ public enum IssuerRegistry {
         return nil
     }
 
+    /// Classifies both registered issuers and open-world newly discovered institutions
+    /// (banks, payment platforms, airlines) without requiring manual catalog setup.
+    public static func inferDomain(for rawIssuer: String) -> IssuerDomain? {
+        let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let known = matchKnownIssuer(rawIssuer: trimmed) {
+            return known.domain
+        }
+        // Skip composite co-brand strings (e.g. "京东/平安银行", "中国银行 × 海南航空") from spawning duplicate categories.
+        if trimmed.contains("/") || trimmed.contains("×") || trimmed.contains("+") || trimmed.contains("、") {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if trimmed.contains("银行") || trimmed.contains("农商行") || trimmed.contains("农信")
+            || trimmed.contains("信用社") || lower.contains("bank") {
+            return .bank
+        }
+        if trimmed.contains("支付") || trimmed.contains("闪付") || trimmed.contains("钱包")
+            || lower.hasSuffix("pay") || lower.contains(" pay") || lower == "paypal" {
+            return .payment
+        }
+        if trimmed.contains("航空") || trimmed.contains("航司")
+            || lower.contains("airlines") || lower.contains("airways") {
+            return .airline
+        }
+        return nil
+    }
+
     public static func canonicalName(for rawIssuer: String) -> String {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }

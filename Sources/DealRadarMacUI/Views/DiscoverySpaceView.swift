@@ -350,11 +350,22 @@ public struct DiscoveryFilterSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var institutionOptions: [(key: String, name: String)] {
-        let institutions = IssuerRegistry.allIssuers.filter { issuer in
+        let base = IssuerRegistry.allIssuers.filter { issuer in
             issuer.domain == .bank || issuer.domain == .airline || WorkspacePaymentGrouping.sidebarPaymentKeys.contains(issuer.key)
         }
-        return institutions.map { ($0.key, $0.canonicalName) }
-            + [(WorkspacePaymentGrouping.otherPaymentPlatformKey, "其他支付平台")]
+        var seen = Set(base.map(\.key))
+        var options = base.map { ($0.key, $0.canonicalName) }
+        if !store.isSyntheticPreview {
+            for group in store.institutionGroups() {
+                for item in group.items where item.key != WorkspacePaymentGrouping.otherPaymentPlatformKey {
+                    if seen.insert(item.key).inserted {
+                        options.append((item.key, item.name))
+                    }
+                }
+            }
+        }
+        options.append((WorkspacePaymentGrouping.otherPaymentPlatformKey, "其他支付平台"))
+        return options
     }
 
     public init(store: WorkspaceStore) {

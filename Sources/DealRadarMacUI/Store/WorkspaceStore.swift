@@ -278,7 +278,29 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if key == WorkspacePaymentGrouping.otherPaymentPlatformKey {
             return "其他支付平台"
         }
-        return IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+        if let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) {
+            return known.canonicalName
+        }
+        return displayNameForDynamicInstitutionKey(key) ?? key
+    }
+
+    private func displayNameForDynamicInstitutionKey(_ key: String) -> String? {
+        for h in holdings where h.active {
+            if IssuerRegistry.canonicalKey(for: h.institution) == key {
+                return IssuerRegistry.canonicalName(for: h.institution)
+            }
+        }
+        for o in offers where o.deletedAt == nil {
+            if IssuerRegistry.canonicalKey(for: o.issuer) == key {
+                return IssuerRegistry.canonicalName(for: o.issuer)
+            }
+        }
+        for e in entitlements where e.deletedAt == nil {
+            if IssuerRegistry.canonicalKey(for: e.issuer) == key {
+                return IssuerRegistry.canonicalName(for: e.issuer)
+            }
+        }
+        return nil
     }
 
     public func matchesInstitution(_ rawIssuer: String, filterKey: String) -> Bool {
@@ -459,6 +481,36 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func institutionGroups() -> [InstitutionSidebarGroup] {
         let ignored = Set(userProfile.ignoredSeriesKeys)
+        let visibleOffers = offers.filter {
+            OfferVisibility.includes(
+                $0,
+                scope: .discovery,
+                holdings: holdings,
+                catalogInitialized: userProfile.catalogInitialized,
+                ignoredSeriesKeys: ignored,
+                now: previewInstant
+            )
+        }
+        var offerCountsByKey: [String: Int] = [:]
+        var dynamicMetaByKey: [String: (name: String, domain: IssuerDomain)] = [:]
+
+        func recordDynamicMeta(rawIssuer: String) {
+            let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = IssuerRegistry.canonicalKey(for: trimmed)
+            guard dynamicMetaByKey[key] == nil,
+                  let domain = IssuerRegistry.inferDomain(for: trimmed) else { return }
+            dynamicMetaByKey[key] = (IssuerRegistry.canonicalName(for: trimmed), domain)
+        }
+
+        for h in holdings where h.active { recordDynamicMeta(rawIssuer: h.institution) }
+        for e in entitlements where e.deletedAt == nil { recordDynamicMeta(rawIssuer: e.issuer) }
+        for o in offers where o.deletedAt == nil && !o.isDismissed { recordDynamicMeta(rawIssuer: o.issuer) }
+        for o in visibleOffers {
+            let key = IssuerRegistry.canonicalKey(for: o.issuer)
+            offerCountsByKey[key, default: 0] += 1
+        }
+
         func items(_ keys: [String]) -> [InstitutionSidebarItem] {
             keys.compactMap { key in
                 let isOtherPay = key == WorkspacePaymentGrouping.otherPaymentPlatformKey
@@ -467,64 +519,86 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 if isOtherPay {
                     displayName = "其他支付平台"
                     domain = .payment
-                } else {
-                    guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return nil }
+                } else if let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) {
                     displayName = known.canonicalName
                     domain = known.domain
+                } else if let dyn = dynamicMetaByKey[key] {
+                    displayName = dyn.name
+                    domain = dyn.domain
+                } else {
+                    return nil
                 }
-                let count = offers.filter {
-                    OfferVisibility.includes(
-                        $0,
-                        scope: .discovery,
-                        holdings: holdings,
-                        catalogInitialized: userProfile.catalogInitialized,
-                        ignoredSeriesKeys: ignored,
-                        now: previewInstant
-                    ) && matchesInstitution($0.issuer, filterKey: key)
-                }.count
+                let count: Int
+                if isOtherPay {
+                    count = visibleOffers.filter { matchesInstitution($0.issuer, filterKey: key) }.count
+                } else {
+                    count = offerCountsByKey[key] ?? 0
+                }
                 return InstitutionSidebarItem(key: key, name: displayName, domain: domain, offerCount: count)
             }
         }
 
-        let bankKeys: [String] = sidebarBankKeysOverride ?? {
+        func autoCollectKeys(for targetDomain: IssuerDomain, includePointsMilesOnly: Bool = false) -> [String] {
             var seen = Set<String>()
-            var ordered: [String] = []
+            var heldOrdered: [String] = []
             for h in holdings where h.active {
                 let key = IssuerRegistry.canonicalKey(for: h.institution)
-                guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }),
-                      known.domain == .bank,
+                guard IssuerRegistry.inferDomain(for: h.institution) == targetDomain,
                       seen.insert(key).inserted else { continue }
-                ordered.append(key)
+                heldOrdered.append(key)
+            }
+            var discoveredKeys: [String] = []
+            for e in entitlements where e.deletedAt == nil {
+                if includePointsMilesOnly && e.family != .pointsMilesAccount && IssuerRegistry.inferDomain(for: e.issuer) != targetDomain {
+                    continue
+                }
+                let key = IssuerRegistry.canonicalKey(for: e.issuer)
+                guard IssuerRegistry.inferDomain(for: e.issuer) == targetDomain,
+                      seen.insert(key).inserted else { continue }
+                discoveredKeys.append(key)
+            }
+            for o in offers where o.deletedAt == nil && !o.isDismissed {
+                let key = IssuerRegistry.canonicalKey(for: o.issuer)
+                guard IssuerRegistry.inferDomain(for: o.issuer) == targetDomain,
+                      seen.insert(key).inserted else { continue }
+                discoveredKeys.append(key)
+            }
+            discoveredKeys.sort { lhs, rhs in
+                let lc = offerCountsByKey[lhs] ?? 0
+                let rc = offerCountsByKey[rhs] ?? 0
+                if lc != rc { return lc > rc }
+                return lhs < rhs
+            }
+            return heldOrdered + discoveredKeys
+        }
+
+        let bankKeys: [String] = sidebarBankKeysOverride ?? autoCollectKeys(for: .bank)
+
+        let paymentKeys: [String] = {
+            if isSyntheticPreview {
+                return WorkspacePaymentGrouping.sidebarPaymentKeys
+            }
+            let primary = ["wechatpay", "alipay", "cloudquickpass"]
+            var seen = Set(primary)
+            var ordered = primary
+            let discovered = autoCollectKeys(for: .payment).filter { seen.insert($0).inserted }
+            ordered.append(contentsOf: discovered)
+            // Keep "其他支付平台" when empty (baseline sidebar) or when other payment keys still exist unpromoted.
+            let remainingOther = WorkspacePaymentGrouping.otherPaymentPlatformKeys.subtracting(seen)
+            if discovered.isEmpty || visibleOffers.contains(where: { remainingOther.contains(IssuerRegistry.canonicalKey(for: $0.issuer)) }) {
+                ordered.append(WorkspacePaymentGrouping.otherPaymentPlatformKey)
             }
             return ordered
         }()
 
-        let airlineKeys: [String] = sidebarAirlineKeysOverride ?? {
-            var seen = Set<String>()
-            var ordered: [String] = []
-            for h in holdings where h.active {
-                let key = IssuerRegistry.canonicalKey(for: h.institution)
-                guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }),
-                      known.domain == .airline,
-                      seen.insert(key).inserted else { continue }
-                ordered.append(key)
-            }
-            for e in entitlements where e.deletedAt == nil && e.family == .pointsMilesAccount {
-                let key = IssuerRegistry.canonicalKey(for: e.issuer)
-                guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }),
-                      known.domain == .airline,
-                      seen.insert(key).inserted else { continue }
-                ordered.append(key)
-            }
-            return ordered
-        }()
+        let airlineKeys: [String] = sidebarAirlineKeysOverride ?? autoCollectKeys(for: .airline)
 
         var result: [InstitutionSidebarGroup] = []
         let bankItems = items(bankKeys)
         if !bankItems.isEmpty {
             result.append(InstitutionSidebarGroup(id: "banks", title: "我的银行", items: bankItems))
         }
-        result.append(InstitutionSidebarGroup(id: "payments", title: "支付平台", items: items(WorkspacePaymentGrouping.sidebarPaymentKeys)))
+        result.append(InstitutionSidebarGroup(id: "payments", title: "支付平台", items: items(paymentKeys)))
         let airlineItems = items(airlineKeys)
         if !airlineItems.isEmpty {
             result.append(InstitutionSidebarGroup(id: "airlines", title: "我的航司", items: airlineItems))
@@ -1056,13 +1130,59 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         let independent = filteredEntitlements.filter { $0.linkedHoldingIds.isEmpty }
         if !independent.isEmpty {
-            groups.append(WalletHoldingGroup(
-                id: "independent",
-                holding: nil,
-                title: "独立权益",
-                subtitle: "未绑定特定卡片或账户",
-                rows: independent.map { makeWalletRow(for: $0, contextHoldingId: nil) }
-            ))
+            if isSyntheticPreview {
+                groups.append(WalletHoldingGroup(
+                    id: "independent",
+                    holding: nil,
+                    title: "独立权益",
+                    subtitle: "未绑定特定卡片或账户",
+                    rows: independent.map { makeWalletRow(for: $0, contextHoldingId: nil) }
+                ))
+            } else {
+                var autoOrder: [String] = []
+                var autoBuckets: [String: [EntitlementRecord]] = [:]
+                var unattributed: [EntitlementRecord] = []
+
+                for ent in independent {
+                    let trimmed = ent.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        unattributed.append(ent)
+                        continue
+                    }
+                    let key = IssuerRegistry.canonicalKey(for: trimmed)
+                    if autoBuckets[key] == nil { autoOrder.append(key) }
+                    autoBuckets[key, default: []].append(ent)
+                }
+
+                for key in autoOrder {
+                    guard let items = autoBuckets[key], let sample = items.first else { continue }
+                    let displayName = IssuerRegistry.canonicalName(for: sample.issuer)
+                    let domainLabel: String = switch IssuerRegistry.inferDomain(for: sample.issuer) {
+                    case .bank: "自动识别 · 银行"
+                    case .payment: "自动识别 · 支付平台"
+                    case .airline: "自动识别 · 航司"
+                    case .cardNetwork: "自动识别 · 卡组织"
+                    case .merchant, .none: "自动识别 · 机构"
+                    }
+                    groups.append(WalletHoldingGroup(
+                        id: "auto:\(key)",
+                        holding: nil,
+                        title: displayName,
+                        subtitle: domainLabel,
+                        rows: items.map { makeWalletRow(for: $0, contextHoldingId: nil) }
+                    ))
+                }
+
+                if !unattributed.isEmpty {
+                    groups.append(WalletHoldingGroup(
+                        id: "independent",
+                        holding: nil,
+                        title: "独立权益",
+                        subtitle: "未绑定特定卡片或账户",
+                        rows: unattributed.map { makeWalletRow(for: $0, contextHoldingId: nil) }
+                    ))
+                }
+            }
         }
         return groups
     }

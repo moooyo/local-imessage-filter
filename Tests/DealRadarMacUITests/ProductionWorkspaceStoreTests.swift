@@ -269,4 +269,38 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
             .appPassphrase
         )
     }
+
+    func testSidebarAndWalletAutoGroupDiscoveredBanksPaymentPlatformsAndAirlinesWithoutManualHoldings() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let store = WorkspaceStore(container: container)
+        XCTAssertTrue(store.holdings.isEmpty)
+
+        // Discovered offers for known bank, open-world new bank, known extra payment platform,
+        // open-world new payment platform, and airline — with ZERO manual holdings created!
+        _ = try store.createManualOffer(issuer: "招商银行", title: "周五满100减20", benefit: "满100减20", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
+        _ = try store.createManualOffer(issuer: "江苏银行", title: "苏银满50减10", benefit: "满50减10", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
+        _ = try store.createManualOffer(issuer: "京东支付", title: "周末立减", benefit: "满20减5", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
+        _ = try store.createManualOffer(issuer: "华为支付", title: "首绑立减", benefit: "立减8元", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
+        _ = try store.createManualOffer(issuer: "中国国航", title: "冬日加赠里程", benefit: "加赠500里程", category: .pointsBonus, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
+
+        let groups = store.institutionGroups()
+        let bankItems = groups.first(where: { $0.id == "banks" })?.items ?? []
+        XCTAssertTrue(bankItems.contains(where: { $0.key == "cmb" && $0.name == "招商银行" }))
+        XCTAssertTrue(bankItems.contains(where: { $0.name == "江苏银行" }))
+
+        let paymentItems = groups.first(where: { $0.id == "payments" })?.items ?? []
+        XCTAssertTrue(paymentItems.contains(where: { $0.key == "jdpay" && $0.name == "京东支付" }))
+        XCTAssertTrue(paymentItems.contains(where: { $0.name == "华为支付" }))
+
+        let airlineItems = groups.first(where: { $0.id == "airlines" })?.items ?? []
+        XCTAssertTrue(airlineItems.contains(where: { $0.key == "airchina" && $0.name == "中国国航" }))
+
+        // Unlinked entitlements in Wallet also auto-group by canonical bank / payment platform instead of dumping into one bucket.
+        _ = try store.createManualEntitlement(issuer: "微信支付", title: "商超立减金", valueDisplay: "10元", family: .voucherInstance, holdingId: nil, expiresAt: nil, credentialCode: nil, initialPoints: nil)
+        _ = try store.createManualEntitlement(issuer: "中国民生银行", title: "还款金券包", valueDisplay: "6元", family: .voucherInstance, holdingId: nil, expiresAt: nil, credentialCode: nil, initialPoints: nil)
+
+        let walletGroups = store.walletCardGroups()
+        XCTAssertTrue(walletGroups.contains(where: { $0.id == "auto:wechatpay" && $0.title == "微信支付" && $0.rows.count == 1 }))
+        XCTAssertTrue(walletGroups.contains(where: { $0.id == "auto:cmbc" && $0.title == "中国民生银行" && $0.rows.count == 1 }))
+    }
 }
