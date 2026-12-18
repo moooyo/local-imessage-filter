@@ -1047,7 +1047,7 @@ public struct ManualCreateSheetView: View {
                             .textFieldStyle(.roundedBorder)
                     }
                     formRow("面额 / 次数") {
-                        TextField("面额或次数", text: $valueDisplay, prompt: Text("如：¥15 / 1 张"))
+                        TextField("面额或次数", text: $valueDisplay, prompt: Text(entitlementValuePlaceholder))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                     }
@@ -1071,9 +1071,13 @@ public struct ManualCreateSheetView: View {
                     }
                     if family == .allowancePool || family == .pointsMilesAccount {
                         formRow(family == .pointsMilesAccount ? "初始里程" : "初始点数") {
-                            TextField("初始余额", text: $initialBalance, prompt: Text("如：6"))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
+                            TextField(
+                                "初始余额",
+                                text: $initialBalance,
+                                prompt: Text(family == .pointsMilesAccount ? "如：32500" : "如：6")
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
                         }
                     }
                     if family == .voucherInstance {
@@ -1145,7 +1149,12 @@ public struct ManualCreateSheetView: View {
                 }
             }
             .padding(14)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            )
 
             if let errorMessage {
                 Text(errorMessage)
@@ -1164,13 +1173,27 @@ public struct ManualCreateSheetView: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 450)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
         .onAppear {
             if let key = store.selectedInstitutionKey,
                let known = selectableIssuers.first(where: { $0.key == key }) {
                 issuer = known.canonicalName
             }
+        }
+    }
+
+    private var entitlementValuePlaceholder: String {
+        switch family {
+        case .voucherInstance:
+            "如：¥15 / 1 张"
+        case .allowancePool:
+            "如：6 次 / 2 点"
+        case .pointsMilesAccount, .membershipStatus:
+            "如：金卡 / 32,500 里程"
+        case .recurringClaimRight, .standingPrivilege:
+            "如：1 次/月"
         }
     }
 

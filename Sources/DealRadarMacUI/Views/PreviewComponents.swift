@@ -517,7 +517,7 @@ public struct EntrySplitActionControl: View {
                 }
             }
             .foregroundStyle(prominent ? Color.white : DRColor.accent)
-            .background(prominent ? DRColor.solid : DRColor.paper, in: Capsule())
+            .background(prominent ? DRColor.solid : DRColor.popoverCard, in: Capsule())
             .overlay {
                 if !prominent {
                     Capsule()
@@ -618,8 +618,7 @@ struct EntryPosterCodeContent: View {
 
             if let onOpenPoster {
                 Button("查看完整海报", action: onOpenPoster)
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .buttonStyle(.drCompactNeutral)
             }
         }
         .padding(12)
@@ -666,7 +665,12 @@ public struct EntryLinkSheet: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(DRColor.line, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
 
                 SheetFooterBar {
                     Button("关闭") { dismiss() }
@@ -694,8 +698,9 @@ public struct EntryLinkSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 380)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 

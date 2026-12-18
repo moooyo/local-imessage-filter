@@ -1110,13 +1110,18 @@ public struct TrackingDetailView: View {
     let focusedOccurrence: OccurrenceIdentity?
     let onOpenOfferInDiscovery: ((String) -> Void)?
     let ui: PreviewUIActions?
-    @Environment(\.isCompactDetail) private var isCompact
+    @Environment(\.isCompactDetail) private var envCompact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var measuredCompact = false
     @State private var errorMessage: String?
     @State private var showProgressSheet = false
     @State private var showReminderSheet = false
     @State private var showProgressLogs = false
+
+    private var isCompact: Bool {
+        envCompact || measuredCompact
+    }
 
     public init(
         store: WorkspaceStore,
@@ -1179,6 +1184,8 @@ public struct TrackingDetailView: View {
                 }
             }
         }
+        .environment(\.isCompactDetail, isCompact)
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { measuredCompact = $0 }
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -1284,12 +1291,13 @@ public struct TrackingDetailView: View {
                         }
 
                         VStack(spacing: 0) {
-                            HStack {
+                            HStack(alignment: .center, spacing: 10) {
                                 Text("规则提醒 · \(ruleReminderDescription(for: row.offer))")
                                     .font(DRFont.body)
                                     .foregroundStyle(DRColor.ink)
-                                    .lineLimit(1)
-                                Spacer()
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
                                 Toggle("", isOn: Binding(
                                     get: { row.currentParticipation.reminderLevel != .off },
                                     set: { on in
@@ -1303,24 +1311,25 @@ public struct TrackingDetailView: View {
                                 .tint(DRColor.good)
                                 .controlSize(.small)
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, isCompact ? 12 : 16)
                             .padding(.vertical, 10)
 
                             if personalReminders.isEmpty {
                                 Rectangle().fill(DRColor.line).frame(height: 1)
 
-                                HStack {
+                                HStack(spacing: 10) {
                                     Text("个人提醒 · 未设置")
                                         .font(DRFont.body)
                                         .foregroundStyle(DRColor.dim)
                                         .lineLimit(1)
-                                    Spacer()
+                                    Spacer(minLength: 8)
                                     Button("添加") {
                                         showReminderSheet = true
                                     }
                                     .buttonStyle(.drFlatChip)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 }
-                                .padding(.horizontal, 16)
+                                .padding(.horizontal, isCompact ? 12 : 16)
                                 .padding(.vertical, 10)
                             } else {
                                 ForEach(personalReminders, id: \.id) { pr in
@@ -1331,8 +1340,9 @@ public struct TrackingDetailView: View {
                                             .font(DRFont.body)
                                             .foregroundStyle(pr.isActive ? DRColor.ink : DRColor.dim)
                                             .monospacedDigit()
-                                            .lineLimit(1)
-                                        Spacer()
+                                            .lineLimit(2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 8)
                                         Toggle("", isOn: Binding(
                                             get: { pr.isActive },
                                             set: { enabled in
@@ -1346,7 +1356,7 @@ public struct TrackingDetailView: View {
                                         .tint(DRColor.good)
                                         .controlSize(.small)
                                     }
-                                    .padding(.horizontal, 16)
+                                    .padding(.horizontal, isCompact ? 12 : 16)
                                     .padding(.vertical, 10)
                                 }
                             }
@@ -1637,34 +1647,86 @@ public struct TrackingDetailView: View {
     }
 
     private func syntheticDeadlineSlotView(_ item: SyntheticDeadlineRow) -> some View {
-        HStack(spacing: 12) {
-            Circle()
-                .strokeBorder(DRColor.dim, lineWidth: 1.5)
-                .frame(width: 20, height: 20)
+        Group {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .strokeBorder(DRColor.dim, lineWidth: 1.5)
+                            .frame(width: 20, height: 20)
 
-            Text("\(item.date.month)月\(item.date.day)日")
-                .font(DRFont.body)
-                .foregroundStyle(DRColor.dim)
-                .monospacedDigit()
-                .lineLimit(1)
-                .frame(minWidth: 58, alignment: .leading)
+                        Text("\(item.date.month)月\(item.date.day)日")
+                            .font(DRFont.body)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
-            Text(item.timing)
-                .font(DRFont.body)
-                .foregroundStyle(DRColor.ink)
-                .monospacedDigit()
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                        Spacer(minLength: 4)
 
-            Text(item.statusText)
-                .font(DRFont.footnoteStrong)
-                .foregroundStyle(item.statusColor)
-                .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                        Text(item.statusText)
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(item.statusColor)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Text(item.timing)
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 28)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Circle()
+                        .strokeBorder(DRColor.dim, lineWidth: 1.5)
+                        .frame(width: 20, height: 20)
+
+                    Text("\(item.date.month)月\(item.date.day)日")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 58, alignment: .leading)
+
+                    Text(item.timing)
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text(item.statusText)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(item.statusColor)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, isCompact ? 12 : 16)
         .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func slotStatusIcon(isDone: Bool, isPending: Bool) -> some View {
+        if isDone {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(DRColor.good)
+                .frame(width: 20, height: 20)
+                .background(DRColor.mint, in: Circle())
+        } else {
+            Circle()
+                .strokeBorder(isPending ? DRColor.accent : DRColor.dim, lineWidth: 1.5)
+                .frame(width: 20, height: 20)
+        }
     }
 
     private func scheduleSlotRow(_ slot: TrackingSlotDetail, row: TrackedCampaignRow) -> some View {
@@ -1684,42 +1746,64 @@ public struct TrackingDetailView: View {
         }
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                if isDone {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(DRColor.good)
-                        .frame(width: 20, height: 20)
-                        .background(DRColor.mint, in: Circle())
-                } else {
-                    Circle()
-                        .strokeBorder(slot.state == .pending ? DRColor.accent : DRColor.dim, lineWidth: 1.5)
-                        .frame(width: 20, height: 20)
+            if isCompact {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        slotStatusIcon(isDone: isDone, isPending: slot.state == .pending)
+
+                        Text("\(slotDate.month)月\(slotDate.day)日")
+                            .font(DRFont.body)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Spacer(minLength: 4)
+
+                        Text(statusText.0)
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(statusText.1)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Text(slotTiming(slot.occurrence, offer: row.offer))
+                        .font(DRFont.body)
+                        .foregroundStyle(slot.state == .skipped ? DRColor.dim : DRColor.ink)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 28)
                 }
+            } else {
+                HStack(spacing: 12) {
+                    slotStatusIcon(isDone: isDone, isPending: slot.state == .pending)
 
-                Text("\(slotDate.month)月\(slotDate.day)日")
-                    .font(DRFont.body)
-                    .foregroundStyle(DRColor.dim)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .frame(minWidth: 58, alignment: .leading)
+                    Text("\(slotDate.month)月\(slotDate.day)日")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 58, alignment: .leading)
 
-                Text(slotTiming(slot.occurrence, offer: row.offer))
-                    .font(DRFont.body)
-                    .foregroundStyle(slot.state == .skipped ? DRColor.dim : DRColor.ink)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(slotTiming(slot.occurrence, offer: row.offer))
+                        .font(DRFont.body)
+                        .foregroundStyle(slot.state == .skipped ? DRColor.dim : DRColor.ink)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                Text(statusText.0)
-                    .font(DRFont.footnoteStrong)
-                    .foregroundStyle(statusText.1)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    Text(statusText.0)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(statusText.1)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
 
             if slot.state == .pending || slot.state == .needsVerification || slot.canSkip || slot.canRestore {
-                let actions = Group {
+                DetailActionGroup(alignment: .leading) {
                     if slot.state == .pending && isEnrollment {
                         entry(for: row, prominent: false)
                         Button("我已报名") { writeSlot { _ = try store.confirmOpenOccurrence(identity: slot.id) } }
@@ -1742,15 +1826,10 @@ public struct TrackingDetailView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { actions }
-                    VStack(alignment: .leading, spacing: 6) { actions }
-                }
-                .padding(.leading, 32)
+                .padding(.leading, isCompact ? 0 : 32)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, isCompact ? 12 : 16)
         .padding(.vertical, 10)
         .opacity(slot.state == .skipped ? 0.72 : 1.0)
         .background(focusedOccurrence == slot.id && slot.state != .skipped ? DRColor.tint : .clear)
@@ -2353,163 +2432,180 @@ public struct TrackingReminderSheet: View {
         let detail = store.offerDetail(offerId: offerId)
         let personalReminders = detail?.personalReminders ?? []
 
-        VStack(alignment: .leading, spacing: 14) {
-            Text("提醒设置")
-                .font(DRFont.sheetTitle)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("提醒设置")
+                    .font(DRFont.sheetTitle)
+                    .foregroundStyle(DRColor.ink)
+
+                if let detail {
+                    Text("\(IssuerRegistry.canonicalName(for: detail.offer.issuer)) · \(detail.offer.title)")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             if let detail {
-                Text("\(IssuerRegistry.canonicalName(for: detail.offer.issuer)) · \(detail.offer.title)")
-                    .font(DRFont.footnote)
-                    .foregroundStyle(DRColor.dim)
-
-                if detail.fitStatus == .pending {
-                    HStack(spacing: 8) {
-                        Image(systemName: "questionmark.circle.fill")
-                            .foregroundStyle(DRColor.gold)
-                        Text("当前资格为「待定」，参与前请核实适用条件。")
-                            .font(DRFont.footnote)
-                            .foregroundStyle(DRColor.gold)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-
-                if detail.offer.deadline != nil || detail.offer.planningRules?.enrollmentDeadline != nil
-                    || detail.offer.planningRules?.additionalEnrollmentDeadlines?.isEmpty == false
-                    || detail.offer.planningRules?.dropSchedule != nil {
-                    let ruleTiming = ruleReminderDescription(for: detail.offer)
-                    VStack(alignment: .leading, spacing: 8) {
-                        let allowsMustGrab = detail.fitStatus == .eligible && detail.offer.planningRules?.dropSchedule != nil
-                        if allowsMustGrab {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("规则提醒")
-                                    .font(DRFont.calloutStrong)
-                                    .foregroundStyle(DRColor.ink)
-                                Text(ruleTiming)
-                                    .font(DRFont.caption)
-                                    .foregroundStyle(DRColor.dim)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if detail.fitStatus == .pending {
+                            HStack(spacing: 8) {
+                                Image(systemName: "questionmark.circle.fill")
+                                    .foregroundStyle(DRColor.gold)
+                                Text("当前资格为「待定」，参与前请核实适用条件。")
+                                    .font(DRFont.footnote)
+                                    .foregroundStyle(DRColor.gold)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Picker("规则提醒", selection: Binding(
-                                get: { detail.reminderLevel },
-                                set: { level in updateReminder { try store.setReminderLevel(offerId: offerId, level: level) } }
-                            )) {
-                                Text("关").tag(ReminderLevel.off)
-                                Text("开").tag(ReminderLevel.normal)
-                                Text("必抢").tag(ReminderLevel.mustGrab)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(maxWidth: .infinity)
-                            .accessibilityLabel("规则提醒")
-                        } else {
-                            HStack(alignment: .center) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("规则提醒")
-                                        .font(DRFont.calloutStrong)
-                                        .foregroundStyle(DRColor.ink)
-                                    Text(ruleTiming)
-                                        .font(DRFont.caption)
-                                        .foregroundStyle(DRColor.dim)
-                                }
-                                Spacer()
-                                Toggle("规则提醒", isOn: Binding(
-                                    get: { detail.reminderLevel != .off },
-                                    set: { on in updateReminder { try store.setReminderLevel(offerId: offerId, level: on ? .normal : .off) } }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .tint(DRColor.good)
-                                .accessibilityLabel("规则提醒")
-                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                            showPersonalPicker.toggle()
-                        }
-                    } label: {
-                        HStack {
-                            Text("个人提醒（\(personalReminders.count)）")
-                                .font(DRFont.calloutStrong)
-                                .foregroundStyle(DRColor.ink)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(DRFont.captionStrong)
-                                .foregroundStyle(DRColor.dim)
-                                .rotationEffect(.degrees(showPersonalPicker ? 90 : 0))
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if showPersonalPicker {
-                        if !personalReminders.isEmpty {
-                            VStack(spacing: 8) {
-                                ForEach(personalReminders, id: \.id) { pr in
-                                    HStack(spacing: 10) {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(pr.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? pr.label! : "个人提醒")
+                        if detail.offer.deadline != nil || detail.offer.planningRules?.enrollmentDeadline != nil
+                            || detail.offer.planningRules?.additionalEnrollmentDeadlines?.isEmpty == false
+                            || detail.offer.planningRules?.dropSchedule != nil {
+                            let ruleTiming = ruleReminderDescription(for: detail.offer)
+                            VStack(alignment: .leading, spacing: 6) {
+                                let allowsMustGrab = detail.fitStatus == .eligible && detail.offer.planningRules?.dropSchedule != nil
+                                if allowsMustGrab {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("规则提醒")
+                                            .font(DRFont.calloutStrong)
+                                            .foregroundStyle(DRColor.ink)
+                                        Text(ruleTiming)
+                                            .font(DRFont.caption)
+                                            .foregroundStyle(DRColor.dim)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Picker("规则提醒", selection: Binding(
+                                        get: { detail.reminderLevel },
+                                        set: { level in updateReminder { try store.setReminderLevel(offerId: offerId, level: level) } }
+                                    )) {
+                                        Text("关").tag(ReminderLevel.off)
+                                        Text("开").tag(ReminderLevel.normal)
+                                        Text("必抢").tag(ReminderLevel.mustGrab)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
+                                    .frame(maxWidth: .infinity)
+                                    .accessibilityLabel("规则提醒")
+                                } else {
+                                    HStack(alignment: .center, spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("规则提醒")
                                                 .font(DRFont.calloutStrong)
-                                                .foregroundStyle(pr.isActive ? DRColor.ink : DRColor.dim)
-                                            Text(formatPersonalReminderTimeOnly(pr))
+                                                .foregroundStyle(DRColor.ink)
+                                            Text(ruleTiming)
                                                 .font(DRFont.caption)
                                                 .foregroundStyle(DRColor.dim)
-                                                .monospacedDigit()
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
-                                        Spacer()
-                                        Toggle("", isOn: Binding(
-                                            get: { pr.isActive },
-                                            set: { enabled in
-                                                updateReminder { try store.togglePersonalReminder(offerId: offerId, id: pr.id, enabled: enabled) }
-                                            }
+                                        Spacer(minLength: 8)
+                                        Toggle("规则提醒", isOn: Binding(
+                                            get: { detail.reminderLevel != .off },
+                                            set: { on in updateReminder { try store.setReminderLevel(offerId: offerId, level: on ? .normal : .off) } }
                                         ))
                                         .labelsHidden()
                                         .toggleStyle(.switch)
                                         .tint(DRColor.good)
-                                        .controlSize(.small)
-                                        Button(role: .destructive) {
-                                            updateReminder { try store.deletePersonalReminder(offerId: offerId, id: pr.id) }
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(DRFont.footnote)
-                                                .foregroundStyle(DRColor.danger)
-                                        }
-                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel("规则提醒")
                                     }
                                 }
                             }
-                            Rectangle().fill(DRColor.line).frame(height: 1)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
 
-                        DatePicker("提醒时间", selection: $personalFireDate, displayedComponents: [.date, .hourAndMinute])
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("备注")
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.dim)
-                            TextField("备注", text: $personalLabel, prompt: Text("选填，如「记得领券」"))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                    showPersonalPicker.toggle()
+                                }
+                            } label: {
+                                HStack {
+                                    Text("个人提醒（\(personalReminders.count)）")
+                                        .font(DRFont.calloutStrong)
+                                        .foregroundStyle(DRColor.ink)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(DRFont.captionStrong)
+                                        .foregroundStyle(DRColor.dim)
+                                        .rotationEffect(.degrees(showPersonalPicker ? 90 : 0))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
 
-                        Button("添加个人提醒") {
-                            updateReminder {
-                                try store.savePersonalReminder(offerId: offerId, fireAt: personalFireDate, label: personalLabel)
-                                personalLabel = ""
+                            if showPersonalPicker {
+                                if !personalReminders.isEmpty {
+                                    VStack(spacing: 8) {
+                                        ForEach(personalReminders, id: \.id) { pr in
+                                            HStack(spacing: 10) {
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(pr.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? pr.label! : "个人提醒")
+                                                        .font(DRFont.calloutStrong)
+                                                        .foregroundStyle(pr.isActive ? DRColor.ink : DRColor.dim)
+                                                    Text(formatPersonalReminderTimeOnly(pr))
+                                                        .font(DRFont.caption)
+                                                        .foregroundStyle(DRColor.dim)
+                                                        .monospacedDigit()
+                                                }
+                                                Spacer()
+                                                Toggle("", isOn: Binding(
+                                                    get: { pr.isActive },
+                                                    set: { enabled in
+                                                        updateReminder { try store.togglePersonalReminder(offerId: offerId, id: pr.id, enabled: enabled) }
+                                                    }
+                                                ))
+                                                .labelsHidden()
+                                                .toggleStyle(.switch)
+                                                .tint(DRColor.good)
+                                                .controlSize(.small)
+                                                Button(role: .destructive) {
+                                                    updateReminder { try store.deletePersonalReminder(offerId: offerId, id: pr.id) }
+                                                } label: {
+                                                    Image(systemName: "trash")
+                                                        .font(DRFont.footnote)
+                                                        .foregroundStyle(DRColor.danger)
+                                                }
+                                                .buttonStyle(.borderless)
+                                            }
+                                        }
+                                    }
+                                    Rectangle().fill(DRColor.line).frame(height: 1)
+                                }
+
+                                DatePicker("提醒时间", selection: $personalFireDate, displayedComponents: [.date, .hourAndMinute])
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("备注")
+                                        .font(DRFont.footnote)
+                                        .foregroundStyle(DRColor.dim)
+                                    TextField("备注", text: $personalLabel, prompt: Text("选填，如「记得领券」"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                }
+
+                                Button("添加个人提醒") {
+                                    updateReminder {
+                                        try store.savePersonalReminder(offerId: offerId, fireAt: personalFireDate, label: personalLabel)
+                                        personalLabel = ""
+                                    }
+                                }
+                                .buttonStyle(.drCompactNeutral)
                             }
                         }
-                        .buttonStyle(.drCompactNeutral)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
 
             if let errorMessage {
@@ -2524,9 +2620,11 @@ public struct TrackingReminderSheet: View {
                     .keyboardShortcut(.cancelAction)
             }
         }
-        .padding(22)
-        .drOpaqueSheetSurface()
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
         .frame(width: 450)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 
     private func updateReminder(_ update: () throws -> Void) {

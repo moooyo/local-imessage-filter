@@ -464,8 +464,7 @@ public struct PendingPanelView: View {
             Button("忽略这条回执") {
                 confirm(receiptId: receipt.id, choice: .ignore)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.drCompactNeutral)
             .padding(.top, 4)
         }
     }
@@ -609,8 +608,7 @@ public struct PendingPanelView: View {
             Button(item.conflictsWithSelection ? "保留原选择，忽略冲突" : "忽略这条回执") {
                 confirm(receiptId: receipt.id, choice: .ignore)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.drCompactNeutral)
             .padding(.top, 4)
         }
     }

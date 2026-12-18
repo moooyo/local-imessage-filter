@@ -419,12 +419,12 @@ private struct DROutlinedCardModifier: ViewModifier {
 }
 
 private struct AdaptiveDetailLayout: ViewModifier {
-    @State private var isCompact = false
-
     func body(content: Content) -> some View {
-        content
-            .environment(\.isCompactDetail, isCompact)
-            .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { isCompact = $0 }
+        GeometryReader { proxy in
+            content
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .environment(\.isCompactDetail, proxy.size.width < 360)
+        }
     }
 }
 
@@ -497,6 +497,7 @@ public struct WorkspaceEmptyStateView: View {
             Text(title)
                 .font(DRFont.sheetTitle)
                 .foregroundStyle(DRColor.ink)
+                .multilineTextAlignment(.center)
             Text(message)
                 .font(DRFont.callout)
                 .foregroundStyle(DRColor.dim)
@@ -504,8 +505,7 @@ public struct WorkspaceEmptyStateView: View {
                 .frame(maxWidth: 260)
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(.drNeutral)
                     .padding(.top, 4)
             }
         }

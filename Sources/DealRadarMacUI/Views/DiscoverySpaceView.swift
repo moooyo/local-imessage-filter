@@ -17,14 +17,34 @@ public struct InstitutionSpaceSwitcherView: View {
             ? [.discovery, .tracking]
             : [.discovery, .tracking, .wallet]
 
-        Picker("机构子空间", selection: $store.institutionSpace) {
+        HStack(spacing: 2) {
             ForEach(spaces, id: \.self) { space in
-                Text(space.institutionTabTitle).tag(space)
+                let isSelected = store.institutionSpace == space
+                Button {
+                    store.institutionSpace = space
+                } label: {
+                    Text(space.institutionTabTitle)
+                        .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                        .foregroundStyle(isSelected ? DRColor.ink : DRColor.dim)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(DRColor.chipSurface)
+                                    .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
+        .padding(3)
+        .background(DRColor.hover, in: Capsule())
         .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("机构子空间")
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -670,13 +690,13 @@ public struct DiscoveryFilterSheetView: View {
                     store.discoveryScope = .discovery
                     store.resetDiscoveryFilters()
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.drNeutral)
                 .disabled(!store.hasActiveDiscoveryFilters && store.discoveryScope == .discovery)
             }) {
                 Button("查看 \(store.filteredDiscoveryOffers().count) 项") {
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 22)
@@ -686,27 +706,25 @@ public struct DiscoveryFilterSheetView: View {
             dismiss()
             return .handled
         }
-        .drOpaqueSheetSurface()
         .frame(width: 460, height: 540)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 
-    @ViewBuilder
     private func filterPill(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        let btn = Button(action: action) {
+        Button(action: action) {
             Text(title)
+                .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                .foregroundStyle(isSelected ? Color.white : DRColor.ink)
                 .lineLimit(1)
                 .minimumScaleFactor(0.9)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 26)
+                .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
+                .contentShape(Capsule())
         }
-        .buttonBorderShape(.capsule)
-        .controlSize(.small)
+        .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-        if isSelected {
-            btn.buttonStyle(.borderedProminent)
-        } else {
-            btn.buttonStyle(.bordered)
-        }
     }
 }
 
@@ -716,9 +734,10 @@ public struct OfferDetailView: View {
     let store: WorkspaceStore
     let offerId: String
     let ui: PreviewUIActions?
-    @Environment(\.isCompactDetail) private var isCompact
+    @Environment(\.isCompactDetail) private var envIsCompact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var measuredCompact = false
     @State private var showFullEvidence = false
     @State private var showAutoFitReason = false
     @State private var highlightedFact: OfferRuleFact?
@@ -743,42 +762,49 @@ public struct OfferDetailView: View {
         self.ui = ui
     }
 
+    private var isCompact: Bool {
+        envIsCompact || measuredCompact
+    }
+
     public var body: some View {
-        Group {
-            if let detail = store.offerDetail(offerId: offerId) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            recordHeader(detail)
+        GeometryReader { outerGeo in
+            let compact = envIsCompact || outerGeo.size.width < 360
+            Group {
+                if let detail = store.offerDetail(offerId: offerId) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                recordHeader(detail)
 
-                            offerHeadlines(detail)
+                                offerHeadlines(detail)
 
-                            statusAndNextStepRow(detail)
+                                statusAndNextStepRow(detail, compact: compact)
 
-                            metadataFactsStrip(detail)
+                                metadataFactsStrip(detail, compact: compact)
 
-                            participationConditionsSection(detail)
+                                participationConditionsSection(detail)
 
-                            officialEvidenceSection(detail)
-                                .id("official-evidence")
+                                officialEvidenceSection(detail)
+                                    .id("official-evidence")
 
-                            if let latestChange = detail.changeHistory.last {
-                                changeNoticeBanner(latestChange, detail: detail, proxy: proxy)
+                                if let latestChange = detail.changeHistory.last {
+                                    changeNoticeBanner(latestChange, detail: detail, proxy: proxy)
+                                }
+
+                                if let posterURL = store.posterImageURL(for: detail.offer) {
+                                    realPosterPreviewRow(detail: detail, posterURL: posterURL)
+                                }
+
+                                bottomUtilityRow(detail)
                             }
-
-                            if let posterURL = store.posterImageURL(for: detail.offer) {
-                                realPosterPreviewRow(detail: detail, posterURL: posterURL)
-                            }
-
-                            bottomUtilityRow(detail)
+                            .padding(.horizontal, compact ? 16 : 36)
+                            .padding(.top, 18)
+                            .padding(.bottom, 28)
+                            .frame(width: outerGeo.size.width, alignment: .leading)
                         }
-                        .padding(.horizontal, isCompact ? 16 : 36)
-                        .padding(.top, 18)
-                        .padding(.bottom, 28)
-                    }
-                    .scrollEdgeEffectStyle(.soft, for: .top)
-                    .scrollEdgeEffectStyle(.soft, for: .bottom)
-                    .sheet(item: $displayedSummary, onDismiss: {
+                        .scrollEdgeEffectStyle(.soft, for: .top)
+                        .scrollEdgeEffectStyle(.soft, for: .bottom)
+                        .sheet(item: $displayedSummary, onDismiss: {
                         if inspectOriginalAfterSummary {
                             inspectOriginalAfterSummary = false
                             inspectOriginal(proxy)
@@ -791,6 +817,8 @@ public struct OfferDetailView: View {
                     }
                 }
                 .background(DRColor.paper)
+                .environment(\.isCompactDetail, isCompact)
+                .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { measuredCompact = $0 }
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
                     guard let action = ui?.pendingDetailAction else { return }
                     switch action {
@@ -854,6 +882,8 @@ public struct OfferDetailView: View {
                     Text("\(detail.offer.title) · 将保留 30 天，可在回收站恢复。")
                 }
             }
+            }
+            .environment(\.isCompactDetail, compact)
         }
         .sheet(isPresented: Binding(
             get: { entryPreviewSheet != nil },
@@ -954,7 +984,8 @@ public struct OfferDetailView: View {
 
     // MARK: - 3. Two-Column Status + Next Step Cards
 
-    private func statusAndNextStepRow(_ detail: OfferDetailProjection) -> some View {
+    @ViewBuilder
+    private func statusAndNextStepRow(_ detail: OfferDetailProjection, compact: Bool) -> some View {
         let primaryEntry = detail.offer.entries.first(where: { entry in
             EntryPresentationMode.classify(entry) != .posterSunCode || store.posterImageURL(for: detail.offer) != nil
         })
@@ -962,23 +993,25 @@ public struct OfferDetailView: View {
             || detail.offer.planningRules?.enrollmentDeadline != nil
             || detail.openOccurrence != nil
 
-        let layout = (isCompact || !hasNextStep)
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
-
-        return layout {
-            applicabilityCard(detail)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-
-            if hasNextStep {
-                nextStepCard(detail, primaryEntry: primaryEntry)
+        if compact || !hasNextStep {
+            VStack(alignment: .leading, spacing: 12) {
+                applicabilityCard(detail, compact: compact)
+                if hasNextStep {
+                    nextStepCard(detail, primaryEntry: primaryEntry, compact: compact)
+                }
+            }
+        } else {
+            HStack(alignment: .top, spacing: 12) {
+                applicabilityCard(detail, compact: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                nextStepCard(detail, primaryEntry: primaryEntry, compact: false)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func applicabilityCard(_ detail: OfferDetailProjection) -> some View {
+    private func applicabilityCard(_ detail: OfferDetailProjection, compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 FitStatusBadge(status: detail.fitStatus)
@@ -1022,11 +1055,11 @@ public struct OfferDetailView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: compact ? nil : .infinity, alignment: .topLeading)
         .drElevatedCard(cornerRadius: 14)
     }
 
-    private func nextStepCard(_ detail: OfferDetailProjection, primaryEntry: OfferEntry?) -> some View {
+    private func nextStepCard(_ detail: OfferDetailProjection, primaryEntry: OfferEntry?, compact: Bool) -> some View {
         let deadlineRaw = detail.offer.planningRules?.enrollmentDeadline ?? detail.offer.deadline
         let deadlineText: String = {
             if let enroll = detail.offer.planningRules?.enrollmentDeadline {
@@ -1040,7 +1073,7 @@ public struct OfferDetailView: View {
         let remaining = deadlineRaw.flatMap { remainingDaysText(for: $0, from: store.referenceDate) }
 
         return VStack(alignment: .leading, spacing: 10) {
-            if isCompact {
+            if compact {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text("下一步")
@@ -1106,7 +1139,7 @@ public struct OfferDetailView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: compact ? nil : .infinity, alignment: .topLeading)
         .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
@@ -1116,7 +1149,7 @@ public struct OfferDetailView: View {
 
     // MARK: - 4. Adaptive Facts Strip (3-Column Default, 4-Column for Airline Offers with Travel/Cabin Facts)
 
-    private func metadataFactsStrip(_ detail: OfferDetailProjection) -> some View {
+    private func metadataFactsStrip(_ detail: OfferDetailProjection, compact: Bool) -> some View {
         let timeValue = formatOfferActivityTimeRange(detail) ?? "长期有效"
         var facts: [(label: String, value: String)] = [
             ("活动时间", timeValue),
@@ -1128,7 +1161,7 @@ public struct OfferDetailView: View {
         }
 
         return Group {
-            if isCompact {
+            if compact {
                 VStack(spacing: 0) {
                     ForEach(Array(facts.enumerated()), id: \.offset) { idx, item in
                         VStack(alignment: .leading, spacing: 3) {
@@ -1630,43 +1663,92 @@ public struct OfferDetailView: View {
     }
 
     private func bottomUtilityRow(_ detail: OfferDetailProjection) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                showNotesSheet = true
-            } label: {
-                Label(detail.userNotes == nil ? "我的笔记" : "我的笔记 · 已记", systemImage: "pencil")
-            }
-            .buttonStyle(.drFlatChip)
+        let hasSummary = store.runtime != nil || detail.offer.aiSummaryMarkdown != nil
 
-            if store.runtime != nil || detail.offer.aiSummaryMarkdown != nil {
-                Button {
-                    openSummary(for: detail.offer)
-                } label: {
-                    Label(isGeneratingSummary ? "正在总结…" : "AI 总结", systemImage: "sparkles")
+        let notesButton = Button {
+            showNotesSheet = true
+        } label: {
+            Label(detail.userNotes == nil ? "我的笔记" : "我的笔记 · 已记", systemImage: "pencil")
+        }
+        .buttonStyle(.drFlatChip)
+        .fixedSize(horizontal: true, vertical: false)
+
+        let summaryButton = Button {
+            openSummary(for: detail.offer)
+        } label: {
+            Label(isGeneratingSummary ? "正在总结…" : "AI 总结", systemImage: "sparkles")
+        }
+        .buttonStyle(.drFlatChip)
+        .disabled(isGeneratingSummary)
+        .fixedSize(horizontal: true, vertical: false)
+
+        let reanalyzeButton = Button {
+            store.requeueOfferSources(offerId: detail.id)
+        } label: {
+            Label("重新分析", systemImage: "arrow.clockwise")
+        }
+        .buttonStyle(.drFlatChip)
+        .fixedSize(horizontal: true, vertical: false)
+
+        let viewTrackingButton = Button {
+            store.openTrackedOffer(id: detail.id, fromTitle: "发现")
+        } label: {
+            Label("查看跟踪", systemImage: "checklist")
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .tint(DRColor.accent)
+        .fixedSize(horizontal: true, vertical: false)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                notesButton
+                if hasSummary {
+                    summaryButton
                 }
-                .buttonStyle(.drFlatChip)
-                .disabled(isGeneratingSummary)
-            }
-
-            Button {
-                store.requeueOfferSources(offerId: detail.id)
-            } label: {
-                Label("重新分析", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.drFlatChip)
-
-            if detail.isTracked {
-                Spacer(minLength: 4)
-                Button {
-                    store.openTrackedOffer(id: detail.id, fromTitle: "发现")
-                } label: {
-                    Label("查看跟踪", systemImage: "checklist")
+                reanalyzeButton
+                if detail.isTracked {
+                    Spacer(minLength: 4)
+                    viewTrackingButton
                 }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                .tint(DRColor.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    notesButton
+                    if hasSummary {
+                        summaryButton
+                    } else {
+                        reanalyzeButton
+                    }
+                }
+                if hasSummary || detail.isTracked {
+                    HStack(spacing: 8) {
+                        if hasSummary {
+                            reanalyzeButton
+                        }
+                        if detail.isTracked {
+                            if hasSummary {
+                                Spacer(minLength: 4)
+                            }
+                            viewTrackingButton
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                notesButton
+                if hasSummary {
+                    summaryButton
+                }
+                reanalyzeButton
+                if detail.isTracked {
+                    viewTrackingButton
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func inspectOriginal(_ proxy: ScrollViewProxy) {
@@ -1927,8 +2009,9 @@ struct OfferFitSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 360)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 
     private func choice(_ label: String, value: FitOverride?) -> some View {
@@ -1949,7 +2032,12 @@ struct OfferFitSheet: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(selected ? DRColor.tint : DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(selected ? DRColor.tint : DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? DRColor.accent.opacity(0.25) : DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2006,7 +2094,12 @@ public struct OfferEditWithLockSheet: View {
                 }
             }
             .padding(14)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             if !lockedKeys.isEmpty {
                 HStack(spacing: 6) {
@@ -2072,8 +2165,9 @@ public struct OfferEditWithLockSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 460)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 
     private func editRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
@@ -2111,7 +2205,12 @@ struct OfferNotesSheet: View {
                 .frame(height: 120)
                 .padding(8)
                 .scrollContentBackground(.hidden)
-                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
 
             if let errorMessage {
                 Text(errorMessage).font(DRFont.caption).foregroundStyle(DRColor.danger)
@@ -2119,7 +2218,7 @@ struct OfferNotesSheet: View {
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("保存笔记") {
                     do {
@@ -2129,13 +2228,14 @@ struct OfferNotesSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.return, modifiers: .command)
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 420)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 
@@ -2155,7 +2255,12 @@ struct OfferAISummarySheet: View {
                 .foregroundStyle(DRColor.ink)
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .textSelection(.enabled)
 
             SheetFooterBar {
@@ -2169,8 +2274,9 @@ struct OfferAISummarySheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 430)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 
@@ -2221,7 +2327,12 @@ struct OfferMergeSplitSheet: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("从当前活动拆分部分来源")
@@ -2277,7 +2388,12 @@ struct OfferMergeSplitSheet: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
@@ -2292,8 +2408,9 @@ struct OfferMergeSplitSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 470)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 
     private func sourceDisplayLabel(for evidence: OfferEvidence?) -> String {

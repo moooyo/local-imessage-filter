@@ -29,7 +29,9 @@ public struct GlobalSearchResultsView: View {
                 WorkspaceEmptyStateView(
                     title: activeKeyword.isEmpty ? "没有匹配结果" : "未找到「\(activeKeyword)」",
                     message: "试试其他关键词。",
-                    systemImage: "magnifyingglass"
+                    systemImage: "magnifyingglass",
+                    actionTitle: "清除搜索",
+                    action: { store.endGlobalSearch() }
                 )
             } else {
                 ScrollView {

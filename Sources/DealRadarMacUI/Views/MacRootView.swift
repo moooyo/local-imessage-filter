@@ -499,13 +499,22 @@ public struct MacRootView: View {
                     }
 
                     ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            _ = store.toggleTracking(offerId: detail.id)
-                        } label: {
-                            Label(detail.isTracked ? "已跟踪" : "跟踪", systemImage: "checklist")
-                                .labelStyle(.titleAndIcon)
+                        if detail.isTracked {
+                            Button {
+                                _ = store.toggleTracking(offerId: detail.id)
+                            } label: {
+                                Label("已跟踪", systemImage: "checklist")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                        } else {
+                            Button {
+                                _ = store.toggleTracking(offerId: detail.id)
+                            } label: {
+                                Label("跟踪", systemImage: "checklist")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                            .buttonStyle(.glassProminent)
                         }
-                        .buttonStyle(.glassProminent)
                     }
                 }
 
@@ -744,7 +753,7 @@ public struct MacRootView: View {
                 && IssuerRegistry.canonicalKey(for: holding.institution) == store.selectedInstitutionKey
         }
         if accounts.isEmpty && !profiles.isEmpty {
-            Menu {
+            let menu = Menu {
                 ForEach(profiles, id: \.id) { holding in
                     Button(holding.name) { editingHolding = IdentifiableHolding(holding: holding) }
                 }
@@ -753,6 +762,19 @@ public struct MacRootView: View {
             } label: {
                 Label("会员账户", systemImage: "person")
                     .labelStyle(.titleAndIcon)
+            }
+            if inToolbar {
+                menu
+            } else {
+                menu
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.ink)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 26)
+                    .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.vertical, 6)
             }
         } else if accounts.isEmpty {
             let btn = Button {
@@ -764,7 +786,10 @@ public struct MacRootView: View {
             if inToolbar {
                 btn
             } else {
-                btn.buttonStyle(.bordered).controlSize(.small)
+                btn
+                    .buttonStyle(.drFlatChip)
+                    .fixedSize()
+                    .padding(.vertical, 6)
             }
         } else {
             let btn = Button {
@@ -774,7 +799,7 @@ public struct MacRootView: View {
             } label: {
                 Label("会员账户", systemImage: "person")
                     .labelStyle(.titleAndIcon)
-                    .foregroundStyle(inToolbar && showAirlinePopover ? DRColor.accent : DRColor.ink)
+                    .foregroundStyle(showAirlinePopover ? DRColor.accent : DRColor.ink)
                     .padding(.horizontal, inToolbar && showAirlinePopover ? 7 : 0)
                     .padding(.vertical, inToolbar && showAirlinePopover ? 3 : 0)
                     .background(inToolbar && showAirlinePopover ? DRColor.tint : .clear, in: Capsule())
@@ -802,8 +827,16 @@ public struct MacRootView: View {
             }
             if inToolbar {
                 btn
+            } else if showAirlinePopover {
+                btn
+                    .buttonStyle(.drFlatChipAccent)
+                    .fixedSize()
+                    .padding(.vertical, 6)
             } else {
-                btn.buttonStyle(.bordered).controlSize(.small)
+                btn
+                    .buttonStyle(.drFlatChip)
+                    .fixedSize()
+                    .padding(.vertical, 6)
             }
         }
     }
@@ -1163,26 +1196,54 @@ public struct MacRootView: View {
             discoveryWarningBanner
 
             if isCompactWorkspace && store.selectedInstitutionKey != nil {
+                let spaces: [PrimarySpace] = store.isSelectedInstitutionAirline
+                    ? [.discovery, .tracking]
+                    : [.discovery, .tracking, .wallet]
                 HStack(spacing: 8) {
-                    InstitutionSpaceSwitcherView(store: store)
+                    CompactCapsuleSegmentedControl(
+                        accessibilityLabel: "机构子空间",
+                        options: spaces,
+                        selection: $store.institutionSpace,
+                        title: \.institutionTabTitle
+                    )
                     if store.isSelectedInstitutionAirline {
                         airlineAccountButton(inToolbar: false)
-                            .padding(.trailing, 14)
-                            .padding(.top, 6)
                     }
                 }
-            } else if isCompactWorkspace && store.activeSpace == .wallet && store.selectedInstitutionKey == nil {
-                Picker("卡包视图", selection: $store.walletDisplayMode) {
-                    ForEach(WalletDisplayMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .accessibilityLabel("卡包视图")
                 .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 2)
+                .padding(.vertical, store.isSelectedInstitutionAirline ? 0 : 6)
+            } else if isCompactWorkspace && store.selectedInstitutionKey == nil {
+                switch store.activeSpace {
+                case .discovery:
+                    CompactCapsuleSegmentedControl(
+                        accessibilityLabel: "发现范围",
+                        options: DiscoveryScope.allCases,
+                        selection: $store.discoveryScope,
+                        title: \.title
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                case .tracking:
+                    CompactCapsuleSegmentedControl(
+                        accessibilityLabel: "跟踪视图",
+                        options: TrackingDisplayMode.allCases,
+                        selection: $store.trackingDisplayMode,
+                        title: \.title
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                case .wallet:
+                    CompactCapsuleSegmentedControl(
+                        accessibilityLabel: "卡包视图",
+                        options: WalletDisplayMode.allCases,
+                        selection: $store.walletDisplayMode,
+                        title: \.title
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                case .cardApply:
+                    EmptyView()
+                }
             }
 
             switch store.activeSpace {
@@ -1748,6 +1809,51 @@ public struct MacRootView: View {
 
 // MARK: - Private Shell Helper Views
 
+private struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
+    let accessibilityLabel: String
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let isSelected = selection == option
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                        selection = option
+                    }
+                } label: {
+                    Text(title(option))
+                        .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                        .foregroundStyle(isSelected ? DRColor.ink : DRColor.dim)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                        .padding(.horizontal, 10)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(DRColor.chipSurface)
+                                    .shadow(color: Color.black.opacity(0.08), radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(DRColor.hover, in: Capsule())
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
 private struct IdentifiableHolding: Identifiable {
     let holding: HoldingRecord
     var id: String { holding.id }
@@ -1867,7 +1973,12 @@ public struct ReprocessDateRangeSheet: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
@@ -1894,8 +2005,9 @@ public struct ReprocessDateRangeSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 400)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 
@@ -1922,7 +2034,12 @@ public struct WalletManageSheet: View {
             .font(DRFont.callout)
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             VStack(spacing: 2) {
                 AddMenuRow(title: "AI 识别银行卡 / 权益截图", systemImage: "sparkles") { onOpenAI() }
@@ -1939,8 +2056,9 @@ public struct WalletManageSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 400)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 

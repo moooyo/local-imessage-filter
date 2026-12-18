@@ -34,6 +34,7 @@ public struct SettingsSplitView: View {
     // Export F5 state
     @State private var exportFormat: ExportFormat = .markdown
     @State private var showExportPreview = false
+    @State private var cachedExportPreviewText: String = ""
 
     // Trash multi-select & confirmation state
     @State private var selectedTrashOfferIds: Set<String> = []
@@ -131,6 +132,9 @@ public struct SettingsSplitView: View {
         case .exportPreview(let format):
             _exportFormat = State(initialValue: format)
             _showExportPreview = State(initialValue: true)
+            _cachedExportPreviewText = State(
+                initialValue: format == .markdown ? store.exportLibraryMarkdown() : store.exportLibraryJSON()
+            )
         case .remoteBackfill(let preferences):
             _aiPrefs = State(initialValue: preferences)
         }
@@ -215,6 +219,9 @@ public struct SettingsSplitView: View {
                         await runtime.loadWxDBRooms()
                     }
                 }
+            }
+            if showExportPreview && cachedExportPreviewText.isEmpty {
+                refreshExportPreview()
             }
             DispatchQueue.main.async {
                 hasLoadedNotificationPrefs = true
@@ -398,11 +405,11 @@ public struct SettingsSplitView: View {
             Text(label)
                 .font(DRFont.bodyStrong)
                 .foregroundStyle(DRColor.ink)
-                .frame(width: 170, alignment: .leading)
+                .frame(width: 184, alignment: .leading)
             field()
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1261,21 +1268,63 @@ public struct SettingsSplitView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
+    private func jsonlScopeLabel(_ scope: ConsumedSourceChannel?) -> String {
+        switch scope {
+        case .none: return "全部渠道"
+        case .sms: return "仅短信"
+        case .wechat: return "仅微信"
+        case .manualImport: return "仅手动导入"
+        }
+    }
+
     private var jsonlPreviewCard: some View {
         let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("错例 JSONL 预览")
                     .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
                 Spacer()
-                Picker("范围", selection: $jsonlExportScope) {
-                    Text("全部渠道").tag(ConsumedSourceChannel?.none)
-                    Text("仅短信").tag(ConsumedSourceChannel.sms)
-                    Text("仅微信").tag(ConsumedSourceChannel.wechat)
+
+                Menu {
+                    Button {
+                        jsonlExportScope = nil
+                    } label: {
+                        if jsonlExportScope == nil {
+                            Label("全部渠道", systemImage: "checkmark")
+                        } else {
+                            Text("全部渠道")
+                        }
+                    }
+                    Button {
+                        jsonlExportScope = .sms
+                    } label: {
+                        if jsonlExportScope == .sms {
+                            Label("仅短信", systemImage: "checkmark")
+                        } else {
+                            Text("仅短信")
+                        }
+                    }
+                    Button {
+                        jsonlExportScope = .wechat
+                    } label: {
+                        if jsonlExportScope == .wechat {
+                            Label("仅微信", systemImage: "checkmark")
+                        } else {
+                            Text("仅微信")
+                        }
+                    }
+                } label: {
+                    Text("\(jsonlScopeLabel(jsonlExportScope)) ▾")
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
                 }
-                .labelsHidden()
-                .controlSize(.small)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
+                .padding(.horizontal, 12)
+                .frame(minHeight: 28)
+                .background(DRColor.hover, in: Capsule())
 
                 if store.runtime != nil {
                     Button("保存文件…") {
@@ -1291,33 +1340,24 @@ public struct SettingsSplitView: View {
                 }
                 .buttonStyle(.drCompactPrimary)
                 .disabled(payload.isEmpty)
-
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                        showJSONLPreview = false
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("关闭预览")
             }
 
             ScrollView {
                 Text(payload.isEmpty ? "当前范围内暂无已标记错例。" : payload)
                     .font(DRFont.monoFootnote)
+                    .foregroundStyle(DRColor.ink)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
             }
             .frame(height: 130)
-            .padding(10)
             .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(DRColor.line, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .padding(14)
         .drElevatedCard(cornerRadius: 14)
@@ -1456,10 +1496,15 @@ public struct SettingsSplitView: View {
                     }
 
                     settingsCardDivider
-                    settingsRow("并发提取数") {
-                        Stepper("\(aiPrefs.remoteConcurrency)", value: $aiPrefs.remoteConcurrency, in: 1...16)
-                            .monospacedDigit()
-                            .fixedSize()
+                    settingsFieldRow("并发提取数") {
+                        HStack(spacing: 8) {
+                            Text("\(aiPrefs.remoteConcurrency)")
+                                .font(DRFont.body)
+                                .foregroundStyle(DRColor.ink)
+                                .monospacedDigit()
+                            Stepper("并发提取数", value: $aiPrefs.remoteConcurrency, in: 1...16)
+                                .fixedSize()
+                        }
                     }
 
                     settingsCardDivider
@@ -2093,7 +2138,10 @@ public struct SettingsSplitView: View {
                     }
 
                     Button {
-                        copyTextToPasteboard(exportedLibraryText())
+                        if !showExportPreview || cachedExportPreviewText.isEmpty {
+                            refreshExportPreview()
+                        }
+                        copyTextToPasteboard(cachedExportPreviewText)
                         store.showToast("已复制 \(exportFormat.rawValue) 到剪贴板")
                     } label: {
                         Label("复制 \(exportFormat.rawValue)", systemImage: "doc.on.doc")
@@ -2102,6 +2150,9 @@ public struct SettingsSplitView: View {
 
                     Button(showExportPreview ? "收起预览" : "生成预览") {
                         showExportPreview.toggle()
+                        if showExportPreview {
+                            refreshExportPreview()
+                        }
                     }
                     .buttonStyle(.drCompactNeutral)
 
@@ -2114,21 +2165,15 @@ public struct SettingsSplitView: View {
             if showExportPreview {
                 settingsSection("\(exportFormat.rawValue) 预览") {
                     ScrollView(showsIndicators: true) {
-                        Text(exportedLibraryText())
+                        Text(cachedExportPreviewText)
                             .font(DRFont.monoFootnote)
                             .foregroundStyle(DRColor.ink)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
                     }
                     .frame(height: 180)
-                    .padding(12)
-                    .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(DRColor.line, lineWidth: 0.5)
-                            .allowsHitTesting(false)
-                    }
-                    .padding(14)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             }
         }
@@ -2139,6 +2184,11 @@ public struct SettingsSplitView: View {
         return Button {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
                 exportFormat = format
+                if showExportPreview {
+                    refreshExportPreview(for: format)
+                } else {
+                    cachedExportPreviewText = ""
+                }
             }
         } label: {
             Text(format.rawValue)
@@ -2159,8 +2209,11 @@ public struct SettingsSplitView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func exportedLibraryText() -> String {
-        exportFormat == .markdown ? store.exportLibraryMarkdown() : store.exportLibraryJSON()
+    private func refreshExportPreview(for format: ExportFormat? = nil) {
+        let targetFormat = format ?? exportFormat
+        cachedExportPreviewText = targetFormat == .markdown
+            ? store.exportLibraryMarkdown()
+            : store.exportLibraryJSON()
     }
 
     // MARK: - Tab 6: Hidden, Ignored Series & Full 30-Day Trash

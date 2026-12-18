@@ -35,23 +35,21 @@ public struct WalletHeaderControlsView: View {
         }
     }
 
-    @ViewBuilder
     private func walletFilterPill(filter: WalletStatusFilter, isSelected: Bool) -> some View {
-        let btn = Button {
+        Button {
             store.selectedWalletStatus = filter
         } label: {
             Text(filter.title)
+                .font(DRFont.captionStrong)
+                .foregroundStyle(isSelected ? Color.white : DRColor.ink)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
+                .contentShape(Capsule())
                 .fixedSize()
         }
-        .buttonBorderShape(.capsule)
-        .controlSize(.small)
+        .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-
-        if isSelected {
-            btn.buttonStyle(.borderedProminent)
-        } else {
-            btn.buttonStyle(.bordered)
-        }
     }
 }
 
@@ -493,8 +491,11 @@ public struct WalletDetailView: View {
     let onEditHolding: ((HoldingRecord) -> Void)?
     let onOpenAirlineMember: ((String) -> Void)?
     let ui: PreviewUIActions?
-    @Environment(\.isCompactDetail) private var isCompact
+    @Environment(\.isCompactDetail) private var envIsCompact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var measuredCompact = false
+
+    private var isCompact: Bool { envIsCompact || measuredCompact }
 
     @State private var showDeductionSheet = false
     @State private var showCalibrationSheet = false
@@ -524,35 +525,38 @@ public struct WalletDetailView: View {
     }
 
     public var body: some View {
-        Group {
-            if let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: contextHoldingId) {
-                let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
-                    && detail.entitlement.airlineMetadata.sessionNeedsReauth
+        GeometryReader { outerGeo in
+            let compact = envIsCompact || outerGeo.size.width < 360
+            Group {
+                if let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: contextHoldingId) {
+                    let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
+                        && detail.entitlement.airlineMetadata.sessionNeedsReauth
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        detailHeader(detail, isStaleAirline: isStaleAirline)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            detailHeader(detail, isStaleAirline: isStaleAirline)
 
-                        heroValueBlock(detail, isStaleAirline: isStaleAirline)
+                            heroValueBlock(detail, isStaleAirline: isStaleAirline)
 
-                        if detail.entitlement.family == .allowancePool {
-                            sharedPoolBody(detail)
-                        } else if detail.entitlement.family == .voucherInstance {
-                            voucherBody(detail)
-                        } else if detail.entitlement.family == .pointsMilesAccount {
-                            airlineBody(detail)
-                        } else {
-                            genericEntitlementBody(detail)
+                            if detail.entitlement.family == .allowancePool {
+                                sharedPoolBody(detail, compact: compact)
+                            } else if detail.entitlement.family == .voucherInstance {
+                                voucherBody(detail)
+                            } else if detail.entitlement.family == .pointsMilesAccount {
+                                airlineBody(detail)
+                            } else {
+                                genericEntitlementBody(detail)
+                            }
+
+                            if canToggleWalletMute(detail.entitlement) {
+                                expiryReminderRow(detail.entitlement)
+                            }
                         }
-
-                        if canToggleWalletMute(detail.entitlement) {
-                            expiryReminderRow(detail.entitlement)
-                        }
+                        .padding(.horizontal, compact ? 16 : 36)
+                        .padding(.top, 18)
+                        .padding(.bottom, 28)
+                        .frame(width: outerGeo.size.width, alignment: .leading)
                     }
-                    .padding(.horizontal, isCompact ? 16 : 36)
-                    .padding(.top, 18)
-                    .padding(.bottom, 28)
-                }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .background(DRColor.paper)
@@ -625,6 +629,8 @@ public struct WalletDetailView: View {
                     Text("\(detail.entitlement.title) · 将保留 30 天，可在回收站恢复。")
                 }
             }
+            }
+            .environment(\.isCompactDetail, compact)
         }
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
@@ -742,7 +748,7 @@ public struct WalletDetailView: View {
     // MARK: - Shared Allowance Pool Body (Wallet.dc.html)
 
     @ViewBuilder
-    private func sharedPoolBody(_ detail: EntitlementDetailProjection) -> some View {
+    private func sharedPoolBody(_ detail: EntitlementDetailProjection, compact: Bool) -> some View {
         if !detail.linkedHoldings.isEmpty {
             VStack(spacing: 0) {
                 HStack {
@@ -762,10 +768,12 @@ public struct WalletDetailView: View {
                             .font(DRFont.body)
                             .foregroundStyle(DRColor.ink)
                             .monospacedDigit()
-                        Spacer()
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
                         Text(idx == 0 ? "主卡" : "共享")
                             .font(DRFont.footnote)
                             .foregroundStyle(DRColor.dim)
+                            .fixedSize()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(DRColor.dim)
@@ -805,61 +813,99 @@ public struct WalletDetailView: View {
                 }
 
                 if showLedgerInline {
-                    let colSpacing: CGFloat = isCompact ? 8 : 16
-                    let dateWidth: CGFloat = isCompact ? 56 : 80
-                    let deltaWidth: CGFloat = isCompact ? 40 : 60
-                    let balanceWidth: CGFloat = isCompact ? 44 : 64
-                    let basisLeadingPadding: CGFloat = isCompact ? 4 : 8
-
-                    VStack(spacing: 0) {
-                        // Header row
-                        HStack(spacing: colSpacing) {
-                            Text("日期")
-                                .frame(width: dateWidth, alignment: .leading)
-                            Text("变动")
-                                .frame(width: deltaWidth, alignment: .trailing)
-                            Text("余额")
-                                .frame(width: balanceWidth, alignment: .trailing)
-                            Text("依据")
-                                .padding(.leading, basisLeadingPadding)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                    if compact {
+                        VStack(spacing: 0) {
+                            ForEach(Array(ledgerRows.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 {
+                                    Rectangle().fill(DRColor.line).frame(height: 1)
+                                }
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(shortLedgerDate(item.entry.effectiveAt))
+                                            .font(DRFont.footnote)
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text(item.deltaText)
+                                            .font(DRFont.bodyStrong)
+                                            .foregroundStyle(item.isPositive ? DRColor.good : DRColor.ink)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                        Text("余 \(item.runningBalanceText)")
+                                            .font(DRFont.footnote)
+                                            .foregroundStyle(DRColor.ink)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                    }
+                                    Text(logKindTitle(item.entry))
+                                        .font(DRFont.footnote)
+                                        .foregroundStyle(DRColor.dim)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                            }
                         }
-                        .font(DRFont.captionStrong)
-                        .foregroundStyle(DRColor.dim)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
+                        .drElevatedCard(cornerRadius: 14)
+                    } else {
+                        let colSpacing: CGFloat = 16
+                        let dateWidth: CGFloat = 80
+                        let deltaWidth: CGFloat = 60
+                        let balanceWidth: CGFloat = 64
+                        let basisLeadingPadding: CGFloat = 8
 
-                        ForEach(Array(ledgerRows.enumerated()), id: \.element.id) { _, item in
-                            Rectangle().fill(DRColor.line).frame(height: 1)
+                        VStack(spacing: 0) {
+                            // Header row
                             HStack(spacing: colSpacing) {
-                                Text(shortLedgerDate(item.entry.effectiveAt))
-                                    .foregroundStyle(DRColor.ink)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
+                                Text("日期")
                                     .frame(width: dateWidth, alignment: .leading)
-                                Text(item.deltaText)
-                                    .font(DRFont.bodyStrong)
-                                    .foregroundStyle(item.isPositive ? DRColor.good : DRColor.ink)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
+                                Text("变动")
                                     .frame(width: deltaWidth, alignment: .trailing)
-                                Text(item.runningBalanceText)
-                                    .foregroundStyle(DRColor.ink)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
+                                Text("余额")
                                     .frame(width: balanceWidth, alignment: .trailing)
-                                Text(logKindTitle(item.entry))
-                                    .foregroundStyle(DRColor.dim)
-                                    .lineLimit(1)
+                                Text("依据")
                                     .padding(.leading, basisLeadingPadding)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .font(DRFont.body)
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.dim)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
+
+                            ForEach(Array(ledgerRows.enumerated()), id: \.element.id) { _, item in
+                                Rectangle().fill(DRColor.line).frame(height: 1)
+                                HStack(spacing: colSpacing) {
+                                    Text(shortLedgerDate(item.entry.effectiveAt))
+                                        .foregroundStyle(DRColor.ink)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .frame(width: dateWidth, alignment: .leading)
+                                    Text(item.deltaText)
+                                        .font(DRFont.bodyStrong)
+                                        .foregroundStyle(item.isPositive ? DRColor.good : DRColor.ink)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .frame(width: deltaWidth, alignment: .trailing)
+                                    Text(item.runningBalanceText)
+                                        .foregroundStyle(DRColor.ink)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .frame(width: balanceWidth, alignment: .trailing)
+                                    Text(logKindTitle(item.entry))
+                                        .foregroundStyle(DRColor.dim)
+                                        .lineLimit(1)
+                                        .padding(.leading, basisLeadingPadding)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .font(DRFont.body)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                            }
                         }
+                        .drElevatedCard(cornerRadius: 14)
                     }
-                    .drElevatedCard(cornerRadius: 14)
                 }
             }
         }
@@ -979,19 +1025,17 @@ public struct WalletDetailView: View {
 
         // Masked Voucher Code Card matching WalletExpiry.dc.html
         if let code = ent.credentialCode, !code.isEmpty {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("券码")
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                    Text(revealVoucherCode ? code : maskVoucherCode(code))
-                        .font(DRFont.code)
-                        .tracking(1.0)
-                        .foregroundStyle(DRColor.ink)
-                        .textSelection(.enabled)
-                }
-                Spacer(minLength: 4)
-
+            let codeBlock = VStack(alignment: .leading, spacing: 4) {
+                Text("券码")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                Text(revealVoucherCode ? code : maskVoucherCode(code))
+                    .font(DRFont.code)
+                    .tracking(1.0)
+                    .foregroundStyle(DRColor.ink)
+                    .textSelection(.enabled)
+            }
+            let codeActions = HStack(spacing: 8) {
                 Button(revealVoucherCode ? "隐藏" : "显示") {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
                         revealVoucherCode.toggle()
@@ -1006,6 +1050,22 @@ public struct WalletDetailView: View {
                     Label("复制券码", systemImage: "doc.on.doc")
                 }
                 .buttonStyle(DRElevatedAccentCapsuleButtonStyle())
+            }
+
+            Group {
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 10) {
+                        codeBlock
+                        codeActions
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 12) {
+                        codeBlock
+                        Spacer(minLength: 4)
+                        codeActions
+                    }
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -1500,8 +1560,9 @@ struct PoolDeductionSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 390)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 
     private func unitSuffix(_ unit: MeasureUnit) -> String {
@@ -1593,8 +1654,9 @@ struct BalanceCalibrationSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 380)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 
@@ -1644,8 +1706,9 @@ struct PoolLedgerSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 420)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 
@@ -1747,8 +1810,9 @@ struct VoucherCredentialSheet: View {
         .padding(.top, 22)
         .padding(.horizontal, 24)
         .padding(.bottom, 18)
-        .drOpaqueSheetSurface()
         .frame(width: 400)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
         .confirmationDialog("确认将此券标记为已使用？", isPresented: $confirmMarkUsed, titleVisibility: .visible) {
             Button("确认已使用", role: .destructive) {
                 do {
@@ -1794,7 +1858,12 @@ struct ManualDeliverySheet: View {
                     .textFieldStyle(.roundedBorder)
             }
             .padding(14)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
@@ -1819,8 +1888,9 @@ struct ManualDeliverySheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 380)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
     }
 }
 
@@ -1882,7 +1952,12 @@ public struct HoldingProfileEditorSheet: View {
                 }
             }
             .padding(14)
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
 
             Button(isCard ? "查看换卡或停用影响 ›" : "查看停用或变更账户影响 ›") {
                 showImpactAlert = true
@@ -1931,8 +2006,9 @@ public struct HoldingProfileEditorSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 420)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
         .alert(isCard ? "换卡或停用影响" : "停用或变更账户影响", isPresented: $showImpactAlert) {
             Button("知道了", role: .cancel) {}
         } message: {
