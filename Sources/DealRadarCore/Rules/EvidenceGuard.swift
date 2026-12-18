@@ -461,6 +461,9 @@ public enum EvidenceGuard {
             if (item.category == .awardDelivered || item.category == .claimUnlocked) && item.polarity != .confirmed {
                 return .rejected(reason: "\(item.category.rawValue)_requires_confirmed_polarity")
             }
+            if item.category == .claimUnlocked && isNonRewardClaimMarketing(blockText: blockText, summary: item.summary) {
+                return .rejected(reason: "non_reward_upgrade_or_giftcard_binding_notice")
+            }
             let code = fact.code
             if item.rewardKind == .cashCredit && code != nil {
                 return .rejected(reason: "ambiguous_cash_credit_with_credential_code")
@@ -907,6 +910,18 @@ public enum EvidenceGuard {
 
     private static func hasConfirmedUsageEvidence(in text: String) -> Bool {
         !confirmedUsageClauseSpans(in: text).isEmpty
+    }
+
+    private static func isNonRewardClaimMarketing(blockText: String, summary: String) -> Bool {
+        let combined = "\(blockText) \(summary)"
+        if (combined.contains("白金卡升级资格") || combined.contains("升级白金卡") || combined.contains("卡升级资格"))
+            && (combined.contains("可提额度") || combined.contains("查看额度") || combined.contains("畅享高端权益")) {
+            return true
+        }
+        if combined.contains("成功绑定") && combined.contains("礼品卡") {
+            return true
+        }
+        return false
     }
 
     private static func normalizeMatchText(_ raw: String) -> String {

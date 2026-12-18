@@ -121,9 +121,9 @@ public final class PipelineOrchestrator: Sendable {
         var discoveredIDs: [String] = []
         var mergedIDs: [String] = []
 
-        // Fast zero-AI bypass for trivial WeChat group chit-chat or routine bank transaction/bill SMS.
+        // Fast zero-AI bypass for trivial WeChat group chit-chat, routine SMS alerts, or official transaction notices.
         if (source.discoverStatus == .pending || source.factStatus == .pending),
-           TrivialGroupNoiseFilter.shouldSkip(source) || TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(source) {
+           TrivialGroupNoiseFilter.shouldSkipZeroAI(source) {
             try Task.checkCancellation()
             try sourceRepo.markSourceLaneStatus(
                 sourceId: source.id,
@@ -275,7 +275,13 @@ public final class PipelineOrchestrator: Sendable {
                             mode: .offerDedup
                         )
                         var match: OfferRecord?
-                        if !candidates.isEmpty {
+                        if let fastMatch = HardCandidateFilter.deterministicOfferMatch(
+                            for: target,
+                            benefit: created.benefit,
+                            from: candidates
+                        ) {
+                            match = fastMatch
+                        } else if !candidates.isEmpty {
                             let matchCandidates = candidates.map {
                                 MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
                             }
@@ -342,6 +348,8 @@ public final class PipelineOrchestrator: Sendable {
                 let hasFact: Bool
                 if source.kind == .wxGroup || !hasTextMaterial {
                     hasFact = false
+                } else if TrivialGroupNoiseFilter.shouldForceFactGatePass(source) {
+                    hasFact = true
                 } else if let gate = jointGate {
                     hasFact = gate.hasFact
                 } else {

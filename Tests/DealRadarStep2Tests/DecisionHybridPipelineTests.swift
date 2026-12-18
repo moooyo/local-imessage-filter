@@ -80,10 +80,10 @@ struct DecisionHybridPipelineTests {
                 id: "src-noise-1",
                 kind: .messages,
                 streamKey: "messages",
-                upstreamId: "noise-otp-1",
+                upstreamId: "noise-promo-1",
                 senderId: "95500",
-                rawText: "【北银信用卡】您的短信验证码为000012，5分钟内有效。",
-                blocks: [SourceBlock(id: "B1", author: "95500", text: "【北银信用卡】您的短信验证码为000012，5分钟内有效。")]
+                rawText: "【某餐厅】周末新品上市，欢迎到店品尝招牌菜，回T退订。",
+                blocks: [SourceBlock(id: "B1", author: "95500", text: "【某餐厅】周末新品上市，欢迎到店品尝招牌菜，回T退订。")]
             )
         )
 
@@ -604,7 +604,7 @@ struct DecisionHybridPipelineTests {
             streamKey: "messages:chat",
             upstreamId: "dyn-1",
             receivedAt: "2026-12-17T10:00:00Z",
-            rawText: "【测试】您的验证码是123456"
+            rawText: "【某门店】新品到店欢迎品鉴，详询门店前台。"
         ))
 
         let outcome = try await orchestrator.processSource(src, priority: .backfill)

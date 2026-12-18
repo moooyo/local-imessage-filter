@@ -19,6 +19,8 @@ public enum MatchCodec {
     private static let labels = ["A", "B", "C", "D", "E", "F", "G", "H"]
     public static let defaultDecisionMinProbability: Double = 0.50
 
+    /// Strict attribution prompt for personal receipt facts: MUST abstain (`NONE`) whenever >=2 candidates
+    /// could match so a receipt is never misattributed to the wrong campaign.
     public static let decisionInstructions = """
     判断「目标项」是否明确且唯一地属于下方某一个候选记录。\
     必须逐项核对：机构/银行、卡种与级别（借记卡 vs 信用卡、白金卡 vs 金卡）、分行地区（如上海 vs 深圳）、\
@@ -26,6 +28,18 @@ public enum MatchCodec {
     独立报名窗口（第一期 vs 第二期）以及奖励类型（里程 vs 机票券）。\
     若目标是新月份/新一期活动、卡种/地区/奖励类型不一致、无匹配项、\
     或有两个及以上候选都可能匹配（存在歧义无法唯一确定），必须选择 NONE 弃权。
+    """
+
+    /// Offer deduplication prompt (`targetKind == "discover_offer"`): prevents duplicate-snowballing where
+    /// having >=2 historical duplicate records would otherwise force `NONE` forever.
+    public static let offerDedupDecisionInstructions = """
+    判断「新发现的活动」是否与下方某一个已有活动记录实质上是同一个活动（重复转发、换说法或不同截图）。\
+    必须逐项核对：机构/银行、卡种（借记卡 vs 信用卡）、分行地区（如上海 vs 深圳）、\
+    明确不同的活动期次/月份（如“11月期”vs“12月期”，但若双方都未写截止日或只是不同日期转发同一长期/循环活动，仍属于同一活动）、\
+    以及核心优惠门槛与奖励类型。\
+    重要：如果下方候选列表里本身已经存在两个及以上高度相似的同一活动历史副本，\
+    绝对不要因此弃权 NONE，而应直接选择信息最完整或发布日期最新的那个候选字母进行合并！\
+    仅当目标确实是全新活动、不同期次/月份、或卡种/地区/核心规则明显不同时，才选择 NONE。
     """
 
     public static let systemPrompt = """
@@ -40,6 +54,20 @@ public enum MatchCodec {
        - 有两个及以上候选都可能匹配（例如同一银行 12 月有两场均送 2 张 25 元券的待发奖活动，而目标通知未写明活动名）——存在歧义必须弃权；
        - 没有任何候选明确匹配。
     绝不要因为选项相似或排在第一位就勉强猜测。仅输出 JSON 对象 {"match": "<字母或NONE>"}。
+    """
+
+    public static let offerDedupSystemPrompt = """
+    你负责对「新发现的活动」执行去重合并：判断它与下方带字母编号的某个已有活动是否实质上是同一个优惠活动（包括不同群友转述、略微不同标题、或不同日期重复转发同一循环/常驻活动）。
+
+    严格规则：
+    1. 逐项核对机构/银行、卡种（借记卡 vs 信用卡）、明确地区限制、明确活动期次/截止日期、以及核心门槛与奖励。
+    2. 若目标与候选中的某个活动实质相同，输出该候选字母（如 {"match": "A"}）。
+    3. 如果候选列表中已经存在两个及以上实质相同的历史重复副本，**不要因此弃权 NONE**，请选择描述最完整或发布日期最新的那一条字母返回，以便归并收拢。
+    4. 以下情况才输出 {"match": "NONE"}：
+       - 目标与候选是明确不同的期次/独立报名月份（如 2026-11 期 vs 2026-12 期）；
+       - 卡种（借记卡 vs 信用卡）、明确分行地区或核心奖励规则明显不同；
+       - 没有任何候选是同一个活动。
+    仅输出 JSON 对象 {"match": "<字母或NONE>"}。
     """
 
     /// Returns the matched candidate ID, or `nil` when abstaining (`"NONE"` or below calibrated probability gate).
@@ -68,11 +96,16 @@ public enum MatchCodec {
             decisionChoices.append(AIDecisionChoiceOption(value: lbl, description: cand.summary))
         }
 
+        let isOfferDedup = targetKind == "discover_offer"
+
         if let decisionTransport {
+            let noneDesc = isOfferDedup
+                ? "无匹配：目标是全新活动，或期次/月份、卡种、地区、核心奖励规则与所有候选明显不同"
+                : "弃权：无明确唯一匹配（例如不同月份/期次、不同卡种/地区/奖励类型，或存在两个及以上同样可能匹配导致歧义）"
             decisionChoices.append(
                 AIDecisionChoiceOption(
                     value: "NONE",
-                    description: "弃权：无明确唯一匹配（例如不同月份/期次、不同卡种/地区/奖励类型，或存在两个及以上同样可能匹配导致歧义）"
+                    description: noneDesc
                 )
             )
             let inputText = """
@@ -82,7 +115,11 @@ public enum MatchCodec {
             let req = AIDecisionRequest(
                 input: inputText,
                 questions: [
-                    .choice(name: "match", instructions: decisionInstructions, choices: decisionChoices),
+                    .choice(
+                        name: "match",
+                        instructions: isOfferDedup ? offerDedupDecisionInstructions : decisionInstructions,
+                        choices: decisionChoices
+                    ),
                 ]
             )
             let resp = try await decisionTransport.decide(req)
@@ -130,7 +167,7 @@ public enum MatchCodec {
         let schemaData = try JSONSerialization.data(withJSONObject: schemaObj)
 
         let req = AIChatRequest(
-            systemPrompt: systemPrompt,
+            systemPrompt: isOfferDedup ? offerDedupSystemPrompt : systemPrompt,
             userContent: .text(userPrompt),
             jsonSchema: schemaData,
             schemaName: "match_enum",

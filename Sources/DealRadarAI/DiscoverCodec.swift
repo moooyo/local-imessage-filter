@@ -15,13 +15,14 @@ public enum DiscoverCodec {
        - 绝对不要把文章总标题、或文末统一适用的报名/上限总则单独输出成数组元素；应将适用的公共前提/上限融入对应活动的描述中。
        - 银行或支付平台活动页展示的多个合作商户代金券列表（如交通银行「最红星期五」、招商银行「周三五折」、广发「超级广发日」、或某行白金卡/权益领券页下展示的名创优品/奈雪/必胜客/海底捞/肯德基/霸王茶姬等合作品牌列表），`issuer` 必须填写主办银行或支付平台（如“交通银行”“招商银行”），合并为一条活动并保留适用范围，绝不能把每个合作商家拆成独立条目或把商家名写成 `issuer`。
     4. 明确正收益边界：
-       - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品的活动（区分新户/老户/不限）属于有效优惠。
-       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、以及仍需支付息费的账单/现金分期手续费打折，不属于优惠（返回 {"offers": []}）。
-       - 普通电商商品打折、生鲜水果特价、餐饮团购/自助餐付费兑换券、运营商（移动/联通/电信）普通话费预缴或流量包套餐、音乐 App 免费听歌体验卡（酷我/酷狗等）、1～2 元极低面额电商凑单小券等**无银行/支付平台/卡组织额外补贴**的信息，均不属于本应用范围（返回 {"offers": []}）。
-       - 基金/理财体验金（如“基金体验券”）、以及必须先付费购买保险/延误保障才返券的搭售活动，不属于优惠（返回 {"offers": []}）。
+       - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay/翼支付等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品、限时免首年年费、以及银行存款/资产提升达标送明确立减金/卡券的活动属于有效优惠。
+       - 必须明确识别出具体主办机构；若截图/正文无法确认具体银行、卡组织、支付平台、航司或酒店品牌，直接返回 {"offers": []}，绝不要填“银行”“未知”“未明确”“信用卡”或活动名充当 `issuer`。
+       - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、纯卡片常驻年费/盗失险介绍（非限时新活动）、仍需支付息费的账单/现金分期或取现/透支手续费打折、以及**无额外满减/立减/返现的纯免息分期**（如纯 12/24 期 0 息），均不属于本应用范围（返回 {"offers": []}）。
+       - **无保底纯概率抽奖/盲盒/开运签/瓜分**（如“至高抽88元”“瓜分万份好礼”“1分钱抽奖赢会员”且无明确保底金额）一律返回 {"offers": []}；若明确写有 **>=5 元保底金额**（如“抽5-20元微信立减金”“保底得10元”）则属于有效优惠。
+       - 普通电商商品打折、商场自身团购/开业券（如万象天地/皇庭广场无银行补贴）、外卖/餐饮平台自身补贴（如京东外卖/美团无银行补贴）、非银行会员卡（如小红书小红卡、京东PLUS联名会员）、运营商普通话费/流量包、听歌体验卡、1～2 元极低面额凑单小券，均返回 {"offers": []}。
+       - 基金/理财体验金、付费买保险才返券的搭售活动、以及 **POS 机/电签/码牌/刷卡机售卖或费率推广**（含押金/流量费/万25码牌等灰产广告），返回 {"offers": []}。
        - 正文或海报明确标注“已售罄”“已抢完”“已结束”“名额已满”且无周期补货说明的失效信息，返回 {"offers": []}。
-       - 微信「摇优惠 / 摇一摇」随机摇出的立减金或红包（例如页面顶部出现“摇优惠”、定位城市或随机摇奖领取结果），不属于特定银行的通用活动，无需提示，直接返回 {"offers": []}。
-       - 拼多多砍一刀/拉人助力、群友个人二手出收/代拍代订信息、闲鱼/转转商品截图（含“卖家代订”“收取服务费代订酒店/权益”等第三方代订交易），直接返回 {"offers": []}。
+       - 微信「摇优惠 / 摇一摇」随机摇出的立减金或红包、拼多多砍一刀/拉人助力、群友个人二手出收/代拍代订、卡商代充（如“过期不管”“其他渠道报这里”）、闲鱼/转转商品截图，直接返回 {"offers": []}。
     5. 回执、晒单、已得奖励规则与模糊图片硬隔离：
        - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/入账/账单/扣款截屏、群友“领取成功 / 已存入微信账号”等个人晒单截图、提问与闲聊，本身绝不是新优惠。
        - 仅展示“已发放/已到手”奖励的余额或核销使用规则（例如“我的刷卡金 / 总刷卡金 / 可用余额 / 刷卡金规则 / 立减金使用说明 / 消费满X元可抵扣已得刷卡金”）的截图或文本，**除非上下文明确说明了当前可参与获取该奖励的具体活动规则与入口**，否则一律返回 {"offers": []}。
@@ -29,14 +30,20 @@ public enum DiscoverCodec {
        - 若附带海报图片模糊、分辨率过低或无法清晰辨认具体机构与金额规则，严禁猜测或编造活动内容，必须直接返回 {"offers": []}。
     6. 群聊多发言人隔离：
        - 若输入包含不同 author 的群聊消息或他人 [QUOTED] 引用，绝对禁止把不同发言人的片段拼凑成一条优惠。
+    7. 分类互斥优先级（按以下顺序择一归类，避免同一活动摇摆）：
+       - `card_apply`：**严格仅限信用卡**新办卡/核卡首刷礼/推荐办卡礼/明确限时免首年年费活动；借记卡或银行存款开户礼、老户升级返现归 `task_campaign`，纯支付工具首绑归 `direct_discount`，常驻年费/权益介绍不提取。
+       - `points_bonus`：只要核心收益是多倍积分、积分加赠、积分抵现、积分兑换权益/还款金或里程加赠兑换（无论是否需先报名或领券），一律归 `points_bonus`。
+       - `timed_drop`：核心动作是在固定时间点（如每日0点/10点、每周五）蹲点抢券/抢限量名额。
+       - `task_campaign`：需先报名，或累计消费/笔数/资产提升达标后返现/领奖（含银行存款/借记卡开户达标礼、老户升级达标礼）。
+       - `direct_discount`：无需复杂累计达标或定时蹲抢，直接付款满减/立减/首绑立减/即享折扣。
     输出 JSON 对象 {"offers": [...]}，其中每个元素为包含 8 个字段的 JSON 对象（无有效新优惠时返回 {"offers": []}）：
-    - issuer: 机构或品牌名
+    - issuer: 具体机构或品牌名（严禁填“银行”“未知”“未明确”）
     - title: 简短中文标题（6-16字）
-    - benefit: 核心正向收益与门槛（保留“最高/抽/首月免费/第二杯半价/共享上限”等限定词）
-    - category: task_campaign(达标挑战) | timed_drop(定时开抢/限量领券) | direct_discount(直接满减/即享) | card_apply(办卡首刷礼) | points_bonus(积分里程加赠兑换)
+    - benefit: 核心正向收益与门槛（保留“最高/保底/首月免费/第二杯半价/共享上限”等限定词）
+    - category: card_apply | points_bonus | timed_drop | task_campaign | direct_discount
     - audience: all | new_customer(新户) | existing_customer(老户) | invited(受邀) | unknown
     - cadence: 简短周期/限次/刷新规则（如“限1次”“每周五”“每月2次·周五至日”），原文未提填 null
-    - deadline: 截止日期（如“2026-12-31”或“长期”），原文未提填 null
+    - deadline: 仅限标准 ISO 日期 “YYYY-MM-DD” 或 “长期”，原文未写明具体日期填 null（严禁输出“2026-12月”“当月底”“剩余X天”等非标准文本）
     - path: 一句话参与方式（如“先在App报名”“BoC Pay扫码”），原文未提填 null
     绝对不要为了填满字段而编造原文未写明的信息；仅输出 JSON 对象。
     """
@@ -101,7 +108,7 @@ public enum DiscoverCodec {
                 maxTokens: 2048
             )
             let resp = try await transport.send(req)
-            return try decodeValidatedCards(from: resp)
+            return try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
         }
 
         // Deliver every attached poster image to the extractor so pure-image, delayed-attachment,
@@ -127,7 +134,7 @@ public enum DiscoverCodec {
                 maxTokens: 2048
             )
             let resp = try await transport.send(req)
-            let cards = try decodeValidatedCards(from: resp)
+            let cards = try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
             for card in cards where seen.insert(card).inserted {
                 merged.append(card)
             }
@@ -146,24 +153,277 @@ public enum DiscoverCodec {
     ]
     private static let proxyBookingOrSecondhandMarkers = [
         "卖家代订", "代订", "代拍", "闲鱼", "咸鱼", "转转", "拍前联系", "联系卖家", "私聊卖家",
+        "过期不管", "其他渠道报这里",
     ]
+    private static let exactVagueIssuers: Set<String> = [
+        "银行", "未知", "未明确", "未知银行", "未明确银行", "信用卡", "借记卡", "积分礼遇", "活动", "暂无", "无", "商户", "商家",
+    ]
+    private static let vagueIssuerSubstrings = [
+        "未明确", "未知银行", "具体名称未", "海报未显示", "疑为", "合资格信用卡", "合資格信用卡", "信用卡皇冠会员",
+    ]
+    private static let vagueBenefitSubstrings = [
+        "具体权益金额未详", "具体金额未详", "具体礼品/金额未在图中列明", "具体权益未在图中列明",
+        "具体奖品未在图中列明", "因图片模糊", "待确认",
+    ]
+    private static let posHardwareSpamRegex = try! NSRegularExpression(
+        pattern: #"(?:盛付通|星驿付|拉卡拉|合利宝|电签|刷卡机|码牌|买断版|循环送|无流量费|押金\d+元/台|费率0\.\d|万\d+手续费|银联Pay神机)"#
+    )
+    private static let lotteryGimmickMarkers = [
+        "抽奖", "有机会抽", "抽最高", "至高抽", "盲盒", "开运签", "瓜分", "锦鲤", "转盘", "砸金蛋",
+    ]
+    private static let guaranteedMarkers = [
+        "保底", "必得", "至少", "最低可得", "100%中奖",
+    ]
+    private static let minFloorRangeRegex = try! NSRegularExpression(
+        pattern: #"(?:(\d+(?:\.\d+)?)\s*[-~～至到]\s*\d+(?:\.\d+)?\s*元|最低\s*(\d+(?:\.\d+)?)\s*元)"#
+    )
+    private static let concreteDealAlongsideLotteryRegex = try! NSRegularExpression(
+        pattern: #"(?:满\d+(?:\.\d+)?元?(?:立减|减|返现?|送|得|赠)\d+|\d+倍积分|多倍积分|双倍积分|超值\d+(?:\.\d+)?元(?:微信|支付宝)?(?:立减金|刷卡金|代金券))"#
+    )
+    private static let paidInstallmentOrCashAdvanceMarkers = [
+        "取现手续费", "透支转账", "账单分期", "现金分期", "分期利率", "年化利率",
+    ]
+    private static let pureZeroInterestMarkers = [
+        "分期免息", "免息分期", "0利息", "0分期利息", "零利息",
+    ]
+    private static let extraCashBenefitMarkers = [
+        "立减", "满减", "返现", "立返", "刷卡金", "立减金", "代金券", "红包",
+    ]
+    private static let nonFinancialMerchantIssuerMarkers = [
+        "万象天地", "万象城", "皇庭广场", "万达广场", "吾悦", "大悦城", "壹方城", "购物中心", "百货",
+        "京东外卖", "美团", "饿了么", "京东", "淘宝", "天猫", "拼多多", "小红书", "大众点评",
+        "银河权益", "workbuddy", "凯撒旅游", "乐惠苏州", "南山区", "66生活", "国家电网",
+        "海底捞", "肯德基", "麦当劳", "星巴克", "瑞幸", "特价奶站", "奶站",
+        "中国移动", "中国联通", "中国电信", "运营商",
+    ]
+    private static let pointsBonusCueRegex = try! NSRegularExpression(
+        pattern: #"(?:\d+倍积分|多倍积分|双倍积分|三倍积分|五倍积分|积分加赠|积分抵现|积分抵扣|积分兑|积分换|积点兑|里程加赠|里程兑)"#
+    )
+    private static let debitOrDepositOpeningMarkers = [
+        "一类户", "二类户", "二类账户", "储蓄卡", "借记卡", "开户礼", "定存", "资产达标",
+    ]
+    private static let creditCardApplyMarkers = [
+        "信用卡", "白金卡", "金卡", "黑金卡", "贷记卡", "首刷", "核卡", "办卡", "申卡", "下卡",
+    ]
+    private static let paymentFirstBindMarkers = [
+        "首绑", "首次绑定", "首次成功绑定",
+    ]
+    private static let activeApplyIncentiveMarkers = [
+        "首刷", "开卡礼", "新户", "新客", "核卡", "办卡", "申卡", "推荐办", "邀友",
+        "限时", "首年免年费", "免首年", "首年免费", "减免首年", "返年费", "首年年费减半",
+        "激活", "立减金", "刷卡金", "返现", "赠", "送", "红包", "券包", "礼遇",
+    ]
+    private static let yearMonthDeadlineRegex = try! NSRegularExpression(
+        pattern: #"^(\d{4})[-/.年](\d{1,2})月?$"#
+    )
+    private static let monthDayDeadlineRegex = try! NSRegularExpression(
+        pattern: #"^(\d{1,2})[-/.月](\d{1,2})[日号]?$"#
+    )
 
-    private static func shouldDropExtractedCard(_ card: DiscoverCard) -> Bool {
-        let combined = "\(card.title) \(card.benefit) \(card.path ?? "")"
+    /// Post-extraction deterministic gate & normalization (D3/D4/D5):
+    /// drops vague/unknown issuers, POS hardware spam, unguaranteed lottery gimmicks, pure zero-interest
+    /// installments, non-financial merchant ads, and standing annual-fee descriptions; corrects category
+    /// boundaries (`card_apply`, `points_bonus`) and normalizes non-ISO deadlines.
+    public static func normalizeAndFilterCard(
+        _ card: DiscoverCard,
+        receivedAt: String? = nil
+    ) -> DiscoverCard? {
+        let issuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let benefit = card.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = "\(title) \(benefit) \(card.path ?? "")"
+
+        // 1. Vague / unknown issuer or blurry unverified benefit
+        if issuer.isEmpty
+            || exactVagueIssuers.contains(issuer)
+            || vagueIssuerSubstrings.contains(where: { issuer.contains($0) })
+            || vagueBenefitSubstrings.contains(where: { benefit.contains($0) }) {
+            return nil
+        }
+
+        // 2. Shake deals, proxy-booking/resellers, terminal sold-out
         if shakeDealMarkers.contains(where: { combined.contains($0) }) {
-            return true
+            return nil
         }
         if proxyBookingOrSecondhandMarkers.contains(where: { combined.contains($0) }) {
-            return true
+            return nil
         }
         if terminalSoldOutMarkers.contains(where: { combined.contains($0) }) {
-            let cadenceText = "\(card.cadence ?? "") \(card.title) \(card.benefit)"
-            return !recurringCadenceMarkers.contains(where: { cadenceText.contains($0) })
+            let cadenceText = "\(card.cadence ?? "") \(title) \(benefit)"
+            if !recurringCadenceMarkers.contains(where: { cadenceText.contains($0) }) {
+                return nil
+            }
+        }
+
+        // 3. POS / payment-terminal hardware grey-market spam
+        let combinedRange = NSRange(combined.startIndex..<combined.endIndex, in: combined)
+        if posHardwareSpamRegex.firstMatch(in: combined, range: combinedRange) != nil {
+            return nil
+        }
+
+        // 4. Paid installment / cash-advance / overdraft promos and pure zero-interest installments (D4-A)
+        if paidInstallmentOrCashAdvanceMarkers.contains(where: { combined.contains($0) }) {
+            return nil
+        }
+        if pureZeroInterestMarkers.contains(where: { combined.contains($0) }),
+           !extraCashBenefitMarkers.contains(where: { combined.contains($0) }) {
+            return nil
+        }
+
+        // 5. Unguaranteed lottery / blind-box / prize-pool gimmicks (D4-A: keep only >=5 CNY floor or concrete main deal)
+        if lotteryGimmickMarkers.contains(where: { combined.contains($0) }),
+           !hasGuaranteedFloorAtLeast5CNY(in: combined),
+           concreteDealAlongsideLotteryRegex.firstMatch(in: combined, range: combinedRange) == nil {
+            return nil
+        }
+
+        // 6. Non-financial mall / food-delivery / retail / reseller / non-bank membership spam (D5-A)
+        if isPureNonFinancialMerchantAd(issuer: issuer, text: combined) {
+            return nil
+        }
+
+        // 7. Standing card annual-fee / theft-insurance description with no campaign incentive
+        if combined.contains("盗失险") && !extraCashBenefitMarkers.contains(where: { combined.contains($0) }) && !combined.contains("积分") {
+            return nil
+        }
+
+        // 8. Category reconciliation (D3-A + points_bonus precedence)
+        var resolvedCategory = card.category
+        let titleBenefit = "\(title) \(benefit)"
+        let tbRange = NSRange(titleBenefit.startIndex..<titleBenefit.endIndex, in: titleBenefit)
+
+        if resolvedCategory == .cardApply {
+            let isDebitOrDeposit = debitOrDepositOpeningMarkers.contains(where: { titleBenefit.contains($0) })
+                && !creditCardApplyMarkers.contains(where: { titleBenefit.contains($0) })
+            let isExistingUpgrade = (titleBenefit.contains("升级白金卡") || titleBenefit.contains("升级为白金卡"))
+                && !titleBenefit.contains("新户") && !titleBenefit.contains("新客") && !titleBenefit.contains("首次办卡")
+            let isPaymentFirstBind = paymentFirstBindMarkers.contains(where: { titleBenefit.contains($0) })
+                && !["新办", "办理", "申请", "申卡", "核卡", "开卡", "首刷"].contains(where: { titleBenefit.contains($0) })
+
+            if isDebitOrDeposit || isExistingUpgrade {
+                resolvedCategory = .taskCampaign
+            } else if isPaymentFirstBind {
+                resolvedCategory = .directDiscount
+            } else if titleBenefit.contains("有效期内免年费") && !titleBenefit.contains("返现") && !titleBenefit.contains("立减") {
+                return nil
+            } else if titleBenefit.contains("刷免首年年费") && card.audience != .newCustomer && !titleBenefit.contains("新户") && !titleBenefit.contains("限时") {
+                return nil
+            } else if !activeApplyIncentiveMarkers.contains(where: { titleBenefit.contains($0) }) {
+                return nil
+            }
+        } else if pointsBonusCueRegex.firstMatch(in: titleBenefit, range: tbRange) != nil {
+            resolvedCategory = .pointsBonus
+        }
+
+        // 9. Normalize deadline strictly to YYYY-MM-DD, "长期", or nil
+        let normalizedDeadline = normalizeDeadline(card.deadline, receivedAt: receivedAt)
+
+        return DiscoverCard(
+            issuer: issuer,
+            title: title,
+            benefit: benefit,
+            category: resolvedCategory,
+            audience: card.audience,
+            cadence: card.cadence,
+            deadline: normalizedDeadline,
+            path: card.path
+        )
+    }
+
+    private static func hasGuaranteedFloorAtLeast5CNY(in text: String) -> Bool {
+        if guaranteedMarkers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in minFloorRangeRegex.matches(in: text, range: range) {
+            for group in [1, 2] {
+                let nsRange = match.range(at: group)
+                if nsRange.location != NSNotFound,
+                   let r = Range(nsRange, in: text),
+                   let floor = Double(text[r]),
+                   floor >= 5.0 {
+                    return true
+                }
+            }
         }
         return false
     }
 
-    private static func decodeValidatedCards(from resp: AIChatResponse) throws -> [DiscoverCard] {
+    private static func isPureNonFinancialMerchantAd(issuer: String, text: String) -> Bool {
+        // Core financial/loyalty issuers (banks, card networks, payment platforms, airlines) are always allowed.
+        if let domain = IssuerRegistry.inferDomain(for: issuer),
+           [.bank, .cardNetwork, .payment, .airline].contains(domain) {
+            return false
+        }
+        let lowerIssuer = issuer.lowercased()
+        let isKnownNonFinancialIssuer = nonFinancialMerchantIssuerMarkers.contains(where: { lowerIssuer.contains($0) })
+            || issuer.hasSuffix("广场") || issuer.hasSuffix("天地") || issuer.hasSuffix("商城") || issuer.hasSuffix("超市")
+        guard isKnownNonFinancialIssuer else {
+            return false
+        }
+        // Keep co-branded offers when a real bank / card network / payment platform sponsors the subsidy.
+        let extractedKeys = IssuerRegistry.extractEntityKeys(issuer: issuer, title: "", text: text)
+        let hasCoreSponsor = extractedKeys.contains { key in
+            guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return false }
+            return [.bank, .cardNetwork, .payment, .airline].contains(known.domain)
+        }
+        if hasCoreSponsor {
+            return false
+        }
+        return !["银行", "信用卡", "借记卡", "储蓄卡", "银联", "云闪付", "刷卡金", "微信立减金", "支付宝立减金"]
+            .contains(where: { text.contains($0) })
+    }
+
+    public static func normalizeDeadline(_ raw: String?, receivedAt: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if CalendarPlanner.isLongTermDeadline(trimmed) {
+            return "长期"
+        }
+        if let civil = CivilDate(isoString: trimmed) {
+            return civil.isoString
+        }
+        if ISO8601Timestamp.date(from: trimmed) != nil {
+            return trimmed
+        }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if let m = yearMonthDeadlineRegex.firstMatch(in: trimmed, range: range),
+           let ry = Range(m.range(at: 1), in: trimmed),
+           let rm = Range(m.range(at: 2), in: trimmed),
+           let y = Int(trimmed[ry]), let mo = Int(trimmed[rm]), (1...12).contains(mo) {
+            return endOfMonthISO(year: y, month: mo)
+        }
+        let refDate = receivedAt.flatMap { ISO8601Timestamp.civilDate(from: $0) }
+        if ["当月底", "本月末", "本月底"].contains(trimmed), let refDate {
+            return endOfMonthISO(year: refDate.year, month: refDate.month)
+        }
+        if let m = monthDayDeadlineRegex.firstMatch(in: trimmed, range: range),
+           let refDate,
+           let rm = Range(m.range(at: 1), in: trimmed),
+           let rd = Range(m.range(at: 2), in: trimmed),
+           let mo = Int(trimmed[rm]), let d = Int(trimmed[rd]),
+           (1...12).contains(mo), (1...31).contains(d) {
+            let year = (refDate.month >= 11 && mo <= 2) ? refDate.year + 1 : refDate.year
+            return CivilDate(year: year, month: mo, day: d).isoString
+        }
+        return nil
+    }
+
+    private static func endOfMonthISO(year: Int, month: Int) -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let start = cal.date(from: DateComponents(year: year, month: month, day: 1)),
+              let dayRange = cal.range(of: .day, in: .month, for: start) else {
+            return CivilDate(year: year, month: month, day: 28).isoString
+        }
+        return CivilDate(year: year, month: month, day: dayRange.count).isoString
+    }
+
+    private static func decodeValidatedCards(
+        from resp: AIChatResponse,
+        receivedAt: String? = nil
+    ) throws -> [DiscoverCard] {
         let decoded = try OMLXClient.decodeJSONResponse(OffersEnvelope.self, from: resp).offers
         // Validate non-blank required fields before publication.
         for card in decoded {
@@ -173,6 +433,6 @@ public enum DiscoverCodec {
                 throw OMLXClientError.decodeFailed("blank_required_discover_field")
             }
         }
-        return decoded.filter { !shouldDropExtractedCard($0) }
+        return decoded.compactMap { normalizeAndFilterCard($0, receivedAt: receivedAt) }
     }
 }

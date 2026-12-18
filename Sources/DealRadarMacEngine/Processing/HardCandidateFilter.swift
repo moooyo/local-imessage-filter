@@ -207,6 +207,68 @@ public enum HardCandidateFilter {
         return parts.joined(separator: " · ")
     }
 
+    /// Deterministic pre-Match fast path for offer deduplication.
+    /// When `candidates` (already vetted by Stage-1 issuer/card-type/region/split/window guards) contains an offer
+    /// with the exact same canonical issuer and normalized title, compatible deadline, and aligned numeric/benefit
+    /// fingerprint, return the newest matching record directly so duplicate snowballs never require AI disambiguation.
+    public static func deterministicOfferMatch(
+        for target: CandidateTarget,
+        benefit: String,
+        from candidates: [OfferRecord]
+    ) -> OfferRecord? {
+        guard !candidates.isEmpty else { return nil }
+        let targetIssuerKey = IssuerRegistry.canonicalKey(for: target.issuer)
+        let normTargetTitle = normalizeTitleForDedup(target.title)
+        guard !targetIssuerKey.isEmpty, normTargetTitle.count >= 4 else { return nil }
+
+        let targetNums = extractNumericFingerprints("\(target.title) \(benefit)")
+        let targetGrams = extractCJK2GramsAndTokens("\(target.title) \(benefit)")
+
+        let matching = candidates.filter { cand in
+            guard IssuerRegistry.canonicalKey(for: cand.issuer) == targetIssuerKey else { return false }
+            guard normalizeTitleForDedup(cand.title) == normTargetTitle else { return false }
+            guard deadlinesCompatibleForDedup(target.deadline, cand.deadline) else { return false }
+
+            let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit)")
+            if !targetNums.isEmpty && !candNums.isEmpty {
+                if targetNums == candNums { return true }
+                // Distinct numeric thresholds on the exact same title (e.g. 满3000减9 vs 满1000减2) stay separate.
+                if targetNums.isDisjoint(with: candNums) { return false }
+            }
+            let candGrams = extractCJK2GramsAndTokens("\(cand.title) \(cand.benefit)")
+            guard !targetGrams.isEmpty, !candGrams.isEmpty else { return true }
+            let union = targetGrams.union(candGrams).count
+            guard union > 0 else { return true }
+            let jaccard = Double(targetGrams.intersection(candGrams).count) / Double(union)
+            return jaccard >= 0.45
+        }
+
+        guard !matching.isEmpty else { return nil }
+        // Prefer the offer with the richest benefit description, breaking ties by newest publishedAt.
+        return matching.max { lhs, rhs in
+            if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt < rhs.publishedAt }
+            return lhs.benefit.count < rhs.benefit.count
+        }
+    }
+
+    public static func normalizeTitleForDedup(_ title: String) -> String {
+        let stripped = title.lowercased().unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.punctuationCharacters.contains(scalar)
+                && !CharacterSet.symbols.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(stripped))
+    }
+
+    private static func deadlinesCompatibleForDedup(_ lhs: String?, _ rhs: String?) -> Bool {
+        let a = lhs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let b = rhs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if a.isEmpty || b.isEmpty || a == b { return true }
+        if CalendarPlanner.isLongTermDeadline(a) && CalendarPlanner.isLongTermDeadline(b) { return true }
+        // Distinct explicit calendar dates (e.g. 2026-10-25 vs 2026-11-01) indicate separate campaign periods.
+        return false
+    }
+
     // MARK: - Signal & Hard-Exclusion Helpers
 
     private static let numberRegex = try! NSRegularExpression(pattern: #"\d+(?:\.\d+)?%?"#)

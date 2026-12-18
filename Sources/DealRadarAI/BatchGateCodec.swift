@@ -2,18 +2,18 @@ import DealRadarCore
 import Foundation
 
 /// High-throughput batch pre-gate codec for the one-time remote backfill path (e.g. LAN 4090).
-/// Screens up to 20 text-only `SourceRecord`s in a single `strict json_schema` object-root
+/// Screens up to 8 text-only `SourceRecord`s in a single `strict json_schema` object-root
 /// `/v1/chat/completions` call, returning per-source `JointGateDecision` values with strict
 /// fail-open semantics (any missing ID or transport/decode error falls back to per-source processing).
 public enum BatchGateCodec {
-    public static let defaultBatchSize = 20
-    public static let maxBatchCharacters = 10_000
+    public static let defaultBatchSize = 8
+    public static let maxBatchCharacters = 5_000
     public static let maxSnippetCharacters = 600
 
     public static let systemPrompt = """
     你是高召回批量前置初筛闸门。请对输入中编号 0..N-1 的每一条消息分别判断：
-    - hasOffer: 是否包含至少一个明确的、与银行/信用卡/借记卡/卡组织/支付平台/航司/酒店常旅客相关的正向收益新优惠机会（如确定满减、立减金>=5元、报名返现、定时抢券、多倍积分/里程加赠、办卡首刷礼）。普通刷卡动账/转账扣款/信用卡账单/应还款/自动还款/临额调整/普通退款/月度里程账单/付费分期手续费折扣或查分期资格/纯理财年化收益率广告/验证码/快递、纯个人回执、仅讨论已得刷卡金/卡券余额或使用门槛（未说明如何参与获取）的内容、纯概率抽奖/盲盒/开运签/几毛至3元蝇头小券等极度耍猴噱头、微信「摇优惠/摇一摇」随机立减金晒单、运营商普通话费流量套餐、基金体验券/付费保险搭售、免费听歌卡、拼多多砍一刀助力、群友二手出收代拍、纯电商/餐厅门店商品广告、已售罄失效信息、群聊闲聊提问填 false；混合消息后半段附带真实新活动填 true。
-    - hasFact: 仅对本人短信/官方个人通知判断是否包含与银行/信用卡/支付平台/卡组织/航司/酒店常旅客相关的「个人活动报名/达标/进度/发券/核销/余额事实」（宁可误放复核，绝不漏判；普通消费动账/转账扣款/账单应还款/还款成功/临额调整/普通商户退款/分期还款营销/月度里程账单/验证码/快递/纯公开广告、普通餐饮零售门店如海底捞自身的会员赠菜/优惠券提醒、以及移动/联通/电信运营商自身的宽带营销/话费积分/附赠视频会员通知填 false）。凡是标记为 (wx_group · ...) 的微信群聊一律填 false（群聊不产出个人回执）。
+    - hasOffer: 是否包含至少一个明确的、与银行/信用卡/借记卡/卡组织/支付平台/航司/酒店常旅客相关的正向收益新优惠机会（如确定满减、立减金>=5元、0.01/1分购>=5元立减金、保底>=5元的抽奖、报名返现、定时抢券、多倍积分/里程加赠、积分抵现、银行存款/资产提升达标送立减金、办卡首刷礼）。普通刷卡动账/转账扣款/信用卡账单/应还款/自动还款/临额调整/普通退款/月度里程账单/付费分期手续费折扣/无额外立减的纯免息分期/信用卡取现或透支手续费/纯理财年化收益率广告/POS机或码牌推广/验证码/快递、纯个人回执、仅讨论已得刷卡金/卡券余额或使用门槛的内容、无保底纯概率抽奖/盲盒/开运签/几毛至3元蝇头小券、微信「摇优惠/摇一摇」、运营商普通话费流量套餐、基金体验券/付费保险搭售、免费听歌卡、拼多多砍一刀助力、群友二手出收代拍卡商、纯电商/商场/餐厅门店商品广告、已售罄失效信息、群聊闲聊提问填 false；混合消息后半段附带真实新活动填 true。
+    - hasFact: 仅对本人短信/官方个人通知判断是否包含与银行/信用卡/支付平台/卡组织/航司/酒店常旅客相关的「个人活动报名/达标/进度/发券/刷卡金转入或返还/核销/余额事实」（宁可误放复核，绝不漏判；特别是「刷卡金转入」「您已达标」「消费可获得返现」「报名成功」「立减金券码」必须填 true！普通消费动账/转账扣款/账单应还款/还款成功/临额调整/普通商户退款/分期或借款贷款营销/白金卡升级提额资格邀请/电商礼品卡绑定通知/月度里程账单/验证码/快递/纯公开广告、普通餐饮零售门店如海底捞自身的会员赠菜/优惠券提醒、以及移动/联通/电信运营商自身的宽带营销/话费积分/附赠视频会员通知填 false）。凡是标记为 (wx_group · ...) 的微信群聊一律填 false（群聊不产出个人回执）。
     严格按编号输出全部消息的 JSON 对象 {"results": [{"id": 0, "hasOffer": false, "hasFact": false}, ...]}，绝不遗漏任何编号。
     """
 

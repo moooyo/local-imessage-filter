@@ -157,9 +157,13 @@ public struct URLSessionWxDBTransport: WxDBHTTPTransport, Sendable {
 public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     public static let liveRewindSeconds: Int64 = 300
     public static let pendingArticleTTLSeconds: Int64 = 7 * 24 * 3600
-    public static let maxPendingArticleChecksPerPoll = 8
+    public static let maxPendingArticleChecksPerPoll = 16
     private static let maxArticlePlainTextChars = 16_000
     private static let maxPendingArticleAttempts = 12
+    private static let offerArticleTitleKeywords: [String] = [
+        "立减金", "返现", "满减", "刷卡金", "优惠", "活动", "合集",
+        "权益", "开卡", "首刷", "新客", "新户", "达标", "积分", "里程", "领券", "福利",
+    ]
 
     public let streamKey: String = "wxdb:selected"
 
@@ -417,6 +421,9 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             }
         }
 
+        let refreshedArticles = (try? await refreshPendingArticles(config: cfg, sourceRepo: sourceRepo)) ?? []
+        captured.append(contentsOf: refreshedArticles)
+
         return SourcePageResult(capturedSources: captured, rawRowCount: totalRaw, reachedEnd: allRoomsReachedEnd)
     }
 
@@ -493,8 +500,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
 
         // Hydrate linked official-account articles (consumes `partial` or `complete` offline HTML immediately;
-        // tracks `pending` articles with exponential backoff + TTL).
-        var pendingArticleIDs: [Int64] = []
+        // tracks `pending` articles with exponential backoff + TTL, prioritizing promo/offer titles).
+        var pendingArticles: [(id: Int64, priority: Int)] = []
         let articles = row.articles ?? []
         for artRef in articles.sorted(by: { $0.itemIndex < $1.itemIndex }) {
             let pub = artRef.publisherName ?? room.title
@@ -510,7 +517,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             } else {
                 appendBlock(author: pub, quoted: false, text: "\(artRef.title)\n\(artRef.canonicalUrl)")
                 if artRef.captureState == "pending" {
-                    pendingArticleIDs.append(artRef.articleId)
+                    let prio = Self.offerArticleTitleKeywords.contains(where: { artRef.title.contains($0) }) ? 1 : 0
+                    pendingArticles.append((artRef.articleId, prio))
                 }
             }
         }
@@ -544,17 +552,18 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
         let saved = try sourceRepo.captureSource(record, now: nowISO)
 
-        if !pendingArticleIDs.isEmpty {
+        if !pendingArticles.isEmpty {
             let nowTs = Int64(nowDate.timeIntervalSince1970)
             var trackers = (try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey)) ?? []
-            for articleID in pendingArticleIDs {
-                if !trackers.contains(where: { $0.sourceId == saved.id && $0.articleId == articleID }) {
+            for entry in pendingArticles {
+                if !trackers.contains(where: { $0.sourceId == saved.id && $0.articleId == entry.id }) {
                     trackers.append(PendingArticleTracker(
                         sourceId: saved.id,
-                        articleId: articleID,
+                        articleId: entry.id,
                         firstSeenTs: nowTs,
                         lastCheckedTs: nowTs,
-                        attempts: 0
+                        attempts: 0,
+                        priority: entry.priority
                     ))
                 }
             }
@@ -583,7 +592,15 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         var remaining: [PendingArticleTracker] = []
         var checksPerformed = 0
 
-        for var item in trackers {
+        // Check offer-titled articles before routine news so bank promo roundups never starve behind news feeds.
+        let orderedTrackers = trackers.sorted { lhs, rhs in
+            let lp = lhs.priority ?? 0
+            let rp = rhs.priority ?? 0
+            if lp != rp { return lp > rp }
+            return lhs.firstSeenTs > rhs.firstSeenTs
+        }
+
+        for var item in orderedTrackers {
             // Drop expired or exhausted trackers (e.g. ~2% unsigned long URLs skipped by wx-db scheduler).
             if nowTs - item.firstSeenTs >= Self.pendingArticleTTLSeconds || item.attempts >= Self.maxPendingArticleAttempts {
                 continue
@@ -883,6 +900,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         let firstSeenTs: Int64
         var lastCheckedTs: Int64
         var attempts: Int
+        var priority: Int?
     }
 
     private struct StatusResponse: Decodable {

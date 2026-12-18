@@ -1,12 +1,12 @@
 import DealRadarCore
 import Foundation
 
-/// Zero-cost conservative pre-filter for high-volume WeChat group chat (`wx_group`) sources.
-/// Skips pure emoji/placeholder messages (e.g. `[表情]`, `[动画表情]`) and ultra-short chit-chat
-/// (`<= 15` characters) containing zero digits, URLs, attachments, or offer/benefit/issuer signals
-/// before invoking local `d3-flash-oQ4e` or remote extraction models.
+/// Zero-cost conservative pre-filter across WeChat group chats (`wx_group`), personal SMS (`messages`),
+/// and official account notices (`wx_official`), plus high-precision personal-receipt gate bypasses.
 public enum TrivialGroupNoiseFilter {
     public static let maxShortChitChatCharacters = 15
+    public static let maxQuotedTrivialReplyCharacters = 20
+    public static let maxNumberlessChitChatCharacters = 60
 
     private static let placeholderTokenRegex = try! NSRegularExpression(
         pattern: #"\[[^\[\]\r\n]{1,10}\]"#,
@@ -31,6 +31,18 @@ public enum TrivialGroupNoiseFilter {
         "翻车", "实测", "肉测", "亲测", "已领", "已到", "已撸",
         "上车", "下车", "bug", "毛", "水",
     ]
+
+    private static let quotedNewOfferKeywords: [String] = [
+        "http://", "https://", "www.",
+        "满", "减", "返", "送", "折", "元", "块",
+        "立减", "刷卡金", "券", "积分", "里程", "报名",
+        "开卡", "首刷", "新户", "达标", "抢",
+    ]
+
+    private static let numberOrConcreteDealRegex = try! NSRegularExpression(
+        pattern: #"[0-9一二两三四五六七八九十百千万]|https?://|www\.|无门槛|半价|免单|免费|立减|满减|返现|多倍积分|双倍积分|首刷|开卡礼|新户礼|免年费|贵宾厅"#,
+        options: [.caseInsensitive]
+    )
 
     private static let systemNoticeMarkers: [String] = [
         "拍了拍", "加入了群聊", "邀请你加入群聊", "撤回了一条消息",
@@ -63,6 +75,36 @@ public enum TrivialGroupNoiseFilter {
         "临额调整", "临时额度", "发起退款", "退款人民币",
         "分期还款", "账单分期", "现金分期",
         "里程账单已出炉", "防骚扰服务提醒", "外卖已放",
+        "到期还款日", "账单人民币应还款额", "当期本息金额", "归还本金",
+    ]
+
+    private static let cloudOpsAlertMarkers: [String] = [
+        "CM alarm", "Tencent Cloud", "【腾讯云】", "【Tencent】", "【Trovo】",
+    ]
+
+    private static let otpSMSRegex = try! NSRegularExpression(
+        pattern: #"验证码|动态码|校验码|动态密码|确认码|授权码|OTP|PIN is:|verification code"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let parcelSMSRegex = try! NSRegularExpression(
+        pattern: #"取件码|菜鸟驿站|多多驿站|丰巢|快递已|包裹已|已放入.{0,8}柜|凭.{1,16}取.{0,8}包裹"#
+    )
+
+    private static let extendedRoutineBankSMSRegex = try! NSRegularExpression(
+        pattern: #"消费\d+(?:\.\d+)?元|支出\d+(?:\.\d+)?元|存入\d+(?:\.\d+)?元|支付了(?:CNY|HKD|USD)|当前可用额度|可用额度\d|已开通.{0,12}快捷支付"#
+    )
+
+    private static let investmentFundSMSRegex = try! NSRegularExpression(
+        pattern: #"【中信证券】|【蚂蚁基金】|分红方式|基金.{0,8}净值|申购确认|赎回确认|国债逆回购|投资有风险"#
+    )
+
+    private static let carrierNoticeSMSRegex = try! NSRegularExpression(
+        pattern: #"【公益短信】|流量提醒|降速提醒|话费余额|套餐余量|国际漫游|反诈宣传"#
+    )
+
+    private static let financialContextKeywords: [String] = [
+        "银行", "信用卡", "借记卡", "储蓄卡", "银联", "云闪付", "立减金", "刷卡金", "运通",
     ]
 
     private static let smsBenefitGuardKeywords: [String] = [
@@ -72,16 +114,86 @@ public enum TrivialGroupNoiseFilter {
         "抽奖", "免息券", "加赠", "首刷", "开卡礼", "新户礼", "新客礼",
     ]
 
-    /// Conservative zero-AI bypass for routine SMS bank transaction alerts, monthly statements,
-    /// repayments, temporary credit-limit notices, ordinary refunds, and paid installment promos
-    /// that contain zero reward/offer/milestone signals.
+    private static let deterministicFactPassRegex = try! NSRegularExpression(
+        pattern: #"刷卡金转入|刷卡金返还|您已达标|您本月已达标|已满足.{0,24}达标条件|已报名成功|报名成功|立减金.{0,16}券码|券码为[A-Za-z0-9]{6,}|可获得.{0,8}返现"#
+    )
+
+    private static let deterministicFactExclusionMarkers: [String] = [
+        "现金借款", "闪电贷", "圆梦金", "白金卡升级资格", "升级白金卡", "可提额度", "账单分期", "现金分期",
+    ]
+
+    /// Unified zero-AI pre-filter entry across WeChat groups, SMS, and official accounts.
+    public static func shouldSkipZeroAI(_ source: SourceRecord) -> Bool {
+        shouldSkip(source) || shouldSkipRoutineBankSMS(source) || shouldSkipRoutineOfficialNotice(source)
+    }
+
+    /// High-precision deterministic bypass for personal bank receipt SMS (e.g. ABC `刷卡金转入`,
+    /// explicit enrollment/milestone confirmations) so batch-gate attention drops never miss personal receipts.
+    public static func shouldForceFactGatePass(_ source: SourceRecord) -> Bool {
+        guard source.kind == .messages else { return false }
+        let text = source.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard financialContextKeywords.contains(where: { text.contains($0) }) else { return false }
+        guard !deterministicFactExclusionMarkers.contains(where: { text.contains($0) }) else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return deterministicFactPassRegex.firstMatch(in: text, range: range) != nil
+    }
+
+    /// Conservative zero-AI bypass for routine official-account bank transaction notifications
+    /// (e.g. CCB `[链接] 交易结果通知`) containing zero reward/offer/milestone signals.
+    public static func shouldSkipRoutineOfficialNotice(_ source: SourceRecord) -> Bool {
+        guard source.kind == .wxOfficial else { return false }
+        guard source.assetHashes.isEmpty, source.attachmentRetryAttempts == 0 else { return false }
+        let text = source.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        let isTxnNotice = text.contains("交易结果通知")
+            || (text.contains("交易金额：") && text.contains("可用额度："))
+        guard isTxnNotice else { return false }
+        return !smsBenefitGuardKeywords.contains(where: { text.contains($0) })
+    }
+
+    /// Conservative zero-AI bypass for cloud ops alerts, OTPs, parcel pickup codes, routine bank transaction/bill
+    /// alerts, brokerage/fund notices, and carrier alerts containing zero reward/offer/milestone signals.
     public static func shouldSkipRoutineBankSMS(_ source: SourceRecord) -> Bool {
         guard source.kind == .messages else { return false }
         guard source.assetHashes.isEmpty, source.attachmentRetryAttempts == 0 else { return false }
         let text = source.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
-        guard routineBankSMSMarkers.contains(where: { text.contains($0) }) else { return false }
-        return !smsBenefitGuardKeywords.contains(where: { text.contains($0) })
+
+        // Cloud infrastructure / server ops alerts never contain personal card rewards.
+        if cloudOpsAlertMarkers.contains(where: { text.contains($0) }) {
+            return true
+        }
+
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        // Carrier notices without any bank/payment/card-reward context.
+        if carrierNoticeSMSRegex.firstMatch(in: text, range: range) != nil,
+           !financialContextKeywords.contains(where: { text.contains($0) }) {
+            return true
+        }
+
+        let hasBenefitGuard = smsBenefitGuardKeywords.contains(where: { text.contains($0) })
+        if hasBenefitGuard {
+            return false
+        }
+
+        if routineBankSMSMarkers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        if otpSMSRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        if parcelSMSRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        if extendedRoutineBankSMSRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        if investmentFundSMSRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        return false
     }
 
     public static func shouldSkip(_ source: SourceRecord) -> Bool {
@@ -89,6 +201,27 @@ public enum TrivialGroupNoiseFilter {
         guard source.kind == .wxGroup else { return false }
         // Never skip messages carrying poster/image attachments or pending delayed attachments.
         guard source.assetHashes.isEmpty, source.attachmentRetryAttempts == 0 else { return false }
+
+        // Rule H: Quoted reply whose own new reply text is trivial (<= 20 chars, zero digits/URLs/new-offer signals).
+        // The quoted parent message is already captured and scanned as its own source in the group stream.
+        if source.evidenceBlocks.contains(where: \.quoted) {
+            let replyText = source.evidenceBlocks
+                .filter { !$0.quoted }
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if replyText.isEmpty || isPlaceholderOrEmojiOnly(replyText) {
+                return true
+            }
+            if replyText.count <= maxQuotedTrivialReplyCharacters,
+               !replyText.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) {
+                let loweredReply = replyText.lowercased()
+                if !quotedNewOfferKeywords.contains(where: { loweredReply.contains($0) }) {
+                    return true
+                }
+            }
+        }
 
         let combined: String = {
             var parts: [String] = []
@@ -138,12 +271,26 @@ public enum TrivialGroupNoiseFilter {
             return true
         }
 
-        // Rule B: ultra-short chit-chat (`<= 15` characters) with zero digits, URLs, or offer/benefit signals.
-        guard combined.count <= maxShortChitChatCharacters else { return false }
-        if containsDigitOrSignal(combined) {
-            return false
+        let combinedRange = NSRange(combined.startIndex..<combined.endIndex, in: combined)
+        let hasNumberOrConcreteDeal = numberOrConcreteDealRegex.firstMatch(in: combined, range: combinedRange) != nil
+
+        // Rule I: Pure WeChat Channels (`[视频号]`) shares with no numeric or concrete deal signals.
+        if combined.hasPrefix("[视频号]"), !hasNumberOrConcreteDeal {
+            return true
         }
-        return true
+
+        // Rule B1: ultra-short chit-chat (`<= 15` characters) with zero digits, URLs, or offer/benefit signals.
+        if combined.count <= maxShortChitChatCharacters {
+            return !containsDigitOrSignal(combined)
+        }
+
+        // Rule B2: medium chit-chat (`16...60` characters) containing zero Arabic/Chinese numerals, URLs,
+        // or concrete deal markers.
+        if combined.count <= maxNumberlessChitChatCharacters, !hasNumberOrConcreteDeal {
+            return true
+        }
+
+        return false
     }
 
     private static func isPlaceholderOrEmojiOnly(_ text: String) -> Bool {

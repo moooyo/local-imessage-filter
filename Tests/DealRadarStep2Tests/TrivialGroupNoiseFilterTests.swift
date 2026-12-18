@@ -66,11 +66,231 @@ struct TrivialGroupNoiseFilterTests {
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "招行到账了")) == false)
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "这个活动已黄")) == false)
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "https://a.cn")) == false)
-        // Longer chat (>15 chars) always goes to AI decision gate.
-        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "大家觉得今天下午的咖啡厅排队的人多不多呀")) == false)
+        // Longer numberless chit-chat (16...60 chars) is pre-skipped; messages >60 chars or with numbers/deal words pass.
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "大家觉得今天下午的咖啡厅排队的人多不多呀")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "中行绑定ApplePay，充值八达通五折，有需要的自测")) == false)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: String(repeating: "今天下午大家聊了一下最近信用卡权益变化以及各家银行的活动规则", count: 2))) == false)
         // SMS and official accounts are never pre-skipped by wx_group rule.
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(kind: .messages, text: "已退订")) == false)
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(kind: .wxOfficial, text: "[表情]")) == false)
+    }
+
+    @Test("skips quoted trivial replies, extended SMS noise, and official transaction notices while force-passing bank receipt SMS")
+    func extendedPreFiltersAndDeterministicFactPass() {
+        // Quoted short reply should be skipped even though the quoted parent carries an offer.
+        let quotedReply = SourceRecord(
+            id: UUID().uuidString,
+            kind: .wxGroup,
+            streamKey: "wxdb:room:grp1",
+            upstreamId: UUID().uuidString,
+            receivedAt: "2026-12-18T00:00:00Z",
+            rawText: "兴业中石油300-20，每天凌晨\n\n收到",
+            blocks: [
+                SourceBlock(id: "B1", author: "群友A", quoted: true, text: "兴业中石油300-20，每天凌晨"),
+                SourceBlock(id: "B2", author: "群友B", quoted: false, text: "收到"),
+            ]
+        )
+        #expect(TrivialGroupNoiseFilter.shouldSkip(quotedReply) == true)
+
+        // Quoted reply introducing a new concrete offer with digits must NOT be skipped.
+        let quotedWithNewDeal = SourceRecord(
+            id: UUID().uuidString,
+            kind: .wxGroup,
+            streamKey: "wxdb:room:grp1",
+            upstreamId: UUID().uuidString,
+            receivedAt: "2026-12-18T00:00:00Z",
+            rawText: "兴业中石油300-20\n\n顺便还有满500减30",
+            blocks: [
+                SourceBlock(id: "B1", author: "群友A", quoted: true, text: "兴业中石油300-20"),
+                SourceBlock(id: "B2", author: "群友B", quoted: false, text: "顺便还有满500减30"),
+            ]
+        )
+        #expect(TrivialGroupNoiseFilter.shouldSkip(quotedWithNewDeal) == false)
+
+        // Pure [视频号] share without deal cues
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "[视频号] 搞笑宠物日常分享")) == true)
+
+        // Extended SMS zero-AI rules: ops alerts, OTP, parcel, extended bank txn, carrier
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages, text: "【Tencent】Dear user, a CM alarm under your account has been triggered."
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages, text: "【京东】您的验证码是：048342，五分钟内有效。"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages, text: "【建设银行】您尾号9043的龙卡信用卡12月17日10:47消费3.50元，当前可用额度69756.14元。"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages, text: "【滙豐銀行】您在01/08/2024透過結尾號碼8781的扣賬卡支付了CNY22.6。"
+        )) == true)
+
+        // Official account routine transaction notice skipped; promo article kept
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineOfficialNotice(makeSource(
+            kind: .wxOfficial, text: "[链接] 交易结果通知 — 交易类型：尾号9043信用卡人民币消费\n交易金额：136.12元\n可用额度：69620.02元"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineOfficialNotice(makeSource(
+            kind: .wxOfficial, text: "[链接] 12月支付立减金来啦\nhttps://mp.weixin.qq.com/s?__biz=123"
+        )) == false)
+
+        // Deterministic FactGate bypass for ABC 刷卡金转入 and explicit milestone confirmations
+        #expect(TrivialGroupNoiseFilter.shouldForceFactGatePass(makeSource(
+            kind: .messages, text: "【中国农业银行】您6688的信用卡11月21日11:13刷卡金转入50.00元，可用余额1987.87元。"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldForceFactGatePass(makeSource(
+            kind: .messages, text: "【中国银行】您本月已达标，戳https://e.boc.cn报名后，次月可抽5-1988元微信立减金"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldForceFactGatePass(makeSource(
+            kind: .messages, text: "【中信银行信用卡】您有白金卡升级资格，一键查看可提额度"
+        )) == false)
+    }
+
+    @Test("DiscoverCodec post-filter drops vague issuers, POS spam, unguaranteed lotteries, pure zero-interest installments, and reconciles categories/deadlines")
+    func discoverPostFilterAndNormalization() {
+        // Vague issuer dropped
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "未明确银行", title: "10月刷卡大挑战", benefit: "消费排名领100元立减金",
+            category: .taskCampaign, audience: .all
+        )) == nil)
+        // POS hardware spam dropped, normal POS payment channel kept
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "星驿付", title: "买断版电签神机", benefit: "无流量费189/台包邮",
+            category: .directDiscount, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行", title: "万事达线下刷卡返30", benefit: "POS刷卡单笔满3000元领30元支付宝立减金",
+            category: .taskCampaign, audience: .all
+        )) != nil)
+        // Unguaranteed lottery dropped; >=5 CNY guaranteed floor kept
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中信银行", title: "基金专区抽红包", benefit: "至高抽5元红包",
+            category: .taskCampaign, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国建设银行", title: "受邀体验抽立减金", benefit: "0.01元报名抽5-20元微信立减金",
+            category: .taskCampaign, audience: .invited
+        )) != nil)
+        // Pure zero-interest installment dropped; installment + cash discount kept
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行", title: "苹果官网分期免息", benefit: "享至高24期0利息",
+            category: .directDiscount, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行", title: "淘宝分期免息及满减", benefit: "享24期0分期利息，叠加满1500元立减60元",
+            category: .directDiscount, audience: .all
+        )) != nil)
+        // Non-financial mall ad dropped; bank-sponsored mall ad kept
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "武汉光谷万象天地", title: "开业服装代金券", benefit: "75元购100元服装代金券",
+            category: .timedDrop, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国工商银行", title: "万象天地工行满减", benefit: "满750元减100元",
+            category: .directDiscount, audience: .all
+        )) != nil)
+        // Category reconciliation: points_bonus precedence + card_apply strict scope + non-ISO deadline normalization
+        let pts = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行", title: "京东周三双倍积分", benefit: "报名后每周三京东支付享2倍积分，上限1万分",
+            category: .taskCampaign, audience: .all, deadline: "2026-12月"
+        ), receivedAt: "2026-12-10T00:00:00Z")
+        #expect(pts?.category == .pointsBonus)
+        #expect(pts?.deadline == "2026-12-31")
+
+        let depositOpen = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "东亚银行", title: "新户50万定存开户礼", benefit: "新开一类户资产达标50万送立减金",
+            category: .cardApply, audience: .newCustomer, deadline: "当月底"
+        ), receivedAt: "2026-12-10T00:00:00Z")
+        #expect(depositOpen?.category == .taskCampaign)
+        #expect(depositOpen?.deadline == "2026-12-31")
+
+        let firstBind = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国银联", title: "云闪付首绑立减券包", benefit: "首次绑定云闪付即得15元立减券包",
+            category: .cardApply, audience: .newCustomer
+        ))
+        #expect(firstBind?.category == .directDiscount)
+    }
+
+    @Test("HardCandidateFilter deterministicOfferMatch merges exact duplicate titles even when >=2 copies exist")
+    func deterministicOfferDedupStopsSnowball() {
+        let existing1 = OfferRecord(
+            id: "o1", issuer: "兴业银行", title: "中石油充值满300减20",
+            benefit: "中油好客e站充值300元满300减20", category: .directDiscount,
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        let existing2 = OfferRecord(
+            id: "o2", issuer: "兴业银行", title: "中石油充值满300减20",
+            benefit: "中油好客e站充值满300元，云闪付满300减20", category: .directDiscount,
+            publishedAt: "2026-12-09T00:00:00Z"
+        )
+        let target = CandidateTarget(
+            issuer: "兴业银行", title: "中石油充值满300减20",
+            text: "中油好客e站充值300元满300减20", receivedAt: "2026-12-12T00:00:00Z"
+        )
+        let matched = HardCandidateFilter.deterministicOfferMatch(
+            for: target,
+            benefit: "中油好客e站充值300元满300减20",
+            from: [existing1, existing2]
+        )
+        #expect(matched?.id == "o2")
+
+        // Distinct numeric tiers under same title stay separate (e.g. 满1000减2 vs 满3000减9)
+        let distinctTier = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(issuer: "兴业银行", title: "中石油充值满300减20", text: "满1000减50"),
+            benefit: "满1000元立减50元",
+            from: [existing1]
+        )
+        #expect(distinctTier == nil)
+    }
+
+    @Test("LibraryMaintenanceService soft-deletes noise, normalizes categories/deadlines, merges duplicates, and cleans upgrade spam entitlements")
+    func libraryMaintenanceServiceEndToEnd() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+
+        // 1. Noise offer (vague issuer) -> soft-deleted
+        let noise = try offerRepo.insertOffer(OfferRecord(
+            issuer: "未明确银行", title: "刷卡挑战", benefit: "领50元立减金", category: .taskCampaign
+        ))
+        // 2. Duplicate offers -> merged into newest
+        let dupOld = try offerRepo.insertOffer(OfferRecord(
+            issuer: "兴业银行", title: "中石油充值满300减20", benefit: "云闪付充值300元满300减20",
+            category: .directDiscount, publishedAt: "2026-12-01T00:00:00Z"
+        ))
+        let dupNew = try offerRepo.insertOffer(OfferRecord(
+            issuer: "兴业银行", title: "中石油充值满300减20", benefit: "中油好客e站充值满300元满300减20",
+            category: .directDiscount, publishedAt: "2026-12-10T00:00:00Z"
+        ))
+        // 3. Miscategorized points offer + non-ISO deadline -> normalized
+        let pts = try offerRepo.insertOffer(OfferRecord(
+            issuer: "农行", title: "京东周三双倍积分", benefit: "每周三京东支付享2倍积分",
+            category: .taskCampaign, deadline: "2026-12月", publishedAt: "2026-12-05T00:00:00Z"
+        ))
+        // 4. False claimable entitlement (upgrade marketing) -> soft-deleted
+        let walletRepo = WalletRepository(container: db)
+        let spamEnt = try #require(try walletRepo.grantEntitlements([EntitlementRecord(
+            originKey: "test:upgrade-spam",
+            family: .recurringClaimRight,
+            issuer: "中信银行",
+            title: "中信银行通知持卡人拥有白金卡升级资格，可查看可提额度",
+            valueDisplay: "可提额度",
+            state: .claimable
+        )]).first)
+
+        let report = try LibraryMaintenanceService.cleanupExistingLibrary(container: db)
+        #expect(report.initialActiveOffers == 4)
+        #expect(report.softDeletedNoiseOffers == 1)
+        #expect(report.normalizedCategories == 1)
+        #expect(report.normalizedDeadlines == 1)
+        #expect(report.mergedDuplicateOffers == 1)
+        #expect(report.softDeletedFalseClaimEntitlements == 1)
+        #expect(report.finalActiveOffers == 2)
+
+        #expect(try offerRepo.fetchOffer(id: noise.id)?.deletedAt != nil)
+        #expect(try offerRepo.fetchOffer(id: dupOld.id) == nil)
+        #expect(try offerRepo.fetchOffer(id: dupNew.id) != nil)
+        let fixedPts = try #require(try offerRepo.fetchOffer(id: pts.id))
+        #expect(fixedPts.category == .pointsBonus)
+        #expect(fixedPts.deadline == "2026-12-31")
+        #expect(try walletRepo.fetchActiveEntitlements().contains(where: { $0.id == spamEnt.id }) == false)
     }
 
     @Test("skips routine bank transaction, bill, limit, refund, and paid installment SMS while preserving reward signals")
