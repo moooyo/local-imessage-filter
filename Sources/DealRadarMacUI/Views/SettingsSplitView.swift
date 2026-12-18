@@ -41,6 +41,11 @@ public struct SettingsSplitView: View {
     @State private var aiPrefs: AIRuntimePreferences = .defaultLocal
     @State private var remoteAPIKeyInput: String = ""
 
+    // wx-db WeChat pull API config & room selection state
+    @State private var wxDBPrefs: WxDBRuntimePreferences = .defaultUnconfigured
+    @State private var wxDBTokenInput: String = ""
+    @State private var wxDBRoomSearch: String = ""
+
     @State private var errorMessage: String?
 
     public enum ExportFormat: String, CaseIterable, Identifiable {
@@ -168,6 +173,7 @@ public struct SettingsSplitView: View {
             daytimeReminderHour = store.userProfile.daytimeReminderHour
             if let runtime = store.runtime {
                 aiPrefs = runtime.aiPreferences
+                wxDBPrefs = runtime.wxDBPreferences
                 Task { await runtime.refreshDiagnostics() }
             }
         }
@@ -348,6 +354,14 @@ public struct SettingsSplitView: View {
         }
         .buttonStyle(.bordered)
         .disabled(runtime.isRunningBackfill)
+
+        if runtime.wxDBPreferences.enabled {
+            Button(runtime.isSyncingWxDB ? "同步中…" : "同步微信") {
+                Task { await store.triggerWxDBLiveSync() }
+            }
+            .buttonStyle(.bordered)
+            .disabled(runtime.isSyncingWxDB)
+        }
 
         Button("重新检测") {
             Task { await runtime.refreshDiagnostics() }
@@ -646,14 +660,18 @@ public struct SettingsSplitView: View {
                 }
 
                 LabeledContent {
-                    if store.runtime != nil {
-                        SemanticTag("待接入外部 API", tone: .neutral)
+                    if let runtime = store.runtime {
+                        wxDBStatusTag(runtime.wxDBStatus)
                     } else {
                         SemanticTag("API 拉取 · 预览", tone: .accent)
                     }
                 } label: {
                     Text("wx-db（微信数据源）")
                     Text("仅通过 API 拉取所选群聊与公众号，不读取微信数据库")
+                }
+
+                if let runtime = store.runtime {
+                    wxDBConfigControls(runtime)
                 }
             }
 
@@ -732,6 +750,166 @@ public struct SettingsSplitView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func wxDBStatusTag(_ status: WxDBAvailability) -> some View {
+        switch status {
+        case .available(_, let messages, let articles):
+            SemanticTag("已连接 · \(messages) 消息 / \(articles) 文章", tone: .positive)
+        case .unauthorized:
+            SemanticTag("Token 无效", tone: .warning)
+        case .unconfigured:
+            SemanticTag("未启用", tone: .neutral)
+        case .unavailable:
+            SemanticTag("未连接", tone: .warning)
+        }
+    }
+
+    @ViewBuilder
+    private func wxDBConfigControls(_ runtime: MacEngineRuntime) -> some View {
+        Toggle("启用 wx-db 微信数据源", isOn: $wxDBPrefs.enabled)
+            .toggleStyle(.switch)
+
+        if wxDBPrefs.enabled {
+            TextField("wx-db 服务地址", text: $wxDBPrefs.baseURLString, prompt: Text("http://127.0.0.1:8787"))
+
+            SecureField(
+                "API Token",
+                text: $wxDBTokenInput,
+                prompt: Text(runtime.hasStoredWxDBToken ? "已存入钥匙串（留空保持不变）" : "WX_DB_API_TOKEN（留空则无鉴权）")
+            )
+
+            HStack(spacing: 8) {
+                Button("保存并测试连接") {
+                    let nextToken = wxDBTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        await runtime.saveWxDBPreferences(
+                            wxDBPrefs,
+                            newAPIToken: nextToken.isEmpty ? nil : nextToken
+                        )
+                        wxDBTokenInput = ""
+                        store.showToast(runtime.lastRuntimeNote)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button(runtime.isLoadingWxDBRooms ? "加载中…" : "加载群聊与公众号") {
+                    let nextToken = wxDBTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        await runtime.saveWxDBPreferences(
+                            wxDBPrefs,
+                            newAPIToken: nextToken.isEmpty ? nil : nextToken
+                        )
+                        wxDBTokenInput = ""
+                        await runtime.loadWxDBRooms()
+                        store.showToast(runtime.lastRuntimeNote)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(runtime.isLoadingWxDBRooms)
+
+                if runtime.hasStoredWxDBToken {
+                    Button("清除 Token", role: .destructive) {
+                        Task { await runtime.clearWxDBToken() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if !wxDBPrefs.selectedRooms.isEmpty {
+                LabeledContent("已选采集会话") {
+                    Text("\(wxDBPrefs.selectedRooms.count) 个")
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                HStack(spacing: 8) {
+                    Button(runtime.isSyncingWxDB ? "同步中…" : "立即同步微信") {
+                        Task { await store.triggerWxDBLiveSync() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(runtime.isSyncingWxDB)
+
+                    Button(runtime.isRunningWxDBBackfill ? "回扫中…" : "回扫历史微信") {
+                        Task { await store.triggerWxDBBackfillStep() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(runtime.isRunningWxDBBackfill)
+                }
+            }
+
+            if !runtime.availableWxDBRooms.isEmpty {
+                let query = wxDBRoomSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let filtered = runtime.availableWxDBRooms.filter { room in
+                    query.isEmpty
+                        || room.title.lowercased().contains(query)
+                        || room.roomId.lowercased().contains(query)
+                }
+
+                DisclosureGroup("选择要采集的群聊与公众号（\(wxDBPrefs.selectedRooms.count) / \(runtime.availableWxDBRooms.count)）") {
+                    TextField("搜索群聊或公众号名称…", text: $wxDBRoomSearch)
+                        .textFieldStyle(.roundedBorder)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(filtered.prefix(120)) { room in
+                                if let roomKind = room.roomKind {
+                                    let isSelected = wxDBPrefs.selectedRooms.contains(where: { $0.roomId == room.roomId })
+                                    Toggle(isOn: Binding(
+                                        get: { isSelected },
+                                        set: { checked in
+                                            if checked {
+                                                if !wxDBPrefs.selectedRooms.contains(where: { $0.roomId == room.roomId }) {
+                                                    wxDBPrefs.selectedRooms.append(WxDBRoomSelection(
+                                                        roomId: room.roomId,
+                                                        title: room.title,
+                                                        kind: roomKind
+                                                    ))
+                                                }
+                                            } else {
+                                                wxDBPrefs.selectedRooms.removeAll(where: { $0.roomId == room.roomId })
+                                            }
+                                            Task {
+                                                await runtime.saveWxDBPreferences(wxDBPrefs, newAPIToken: nil)
+                                            }
+                                        }
+                                    )) {
+                                        HStack(spacing: 6) {
+                                            Text(room.title.isEmpty ? room.roomId : room.title)
+                                                .font(.footnote.weight(.medium))
+                                                .lineLimit(1)
+                                            SemanticTag(roomKind.displayTitle, tone: roomKind == .biz ? .accent : .neutral)
+                                            Spacer()
+                                            Text("\(room.messageCount) 条")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+                                        }
+                                    }
+                                    .toggleStyle(.checkbox)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .frame(maxHeight: 200)
+                }
+            }
+        } else if runtime.wxDBPreferences.enabled {
+            Button("保存关闭状态") {
+                Task {
+                    await runtime.saveWxDBPreferences(wxDBPrefs, newAPIToken: nil)
+                    store.showToast(runtime.lastRuntimeNote)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
     }
 

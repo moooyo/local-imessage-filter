@@ -104,6 +104,62 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    public func readKV<T: Codable>(_ type: T.Type, key: String) throws -> T? {
+        try db.read { db in
+            try LocalKVStore.readCodable(type, key: key, in: db)
+        }
+    }
+
+    public func writeKV<T: Codable>(_ value: T, key: String, now: String = ISO8601Timestamp.string()) throws {
+        try db.write { db in
+            try LocalKVStore.writeCodable(value, key: key, in: db, now: now)
+        }
+    }
+
+    /// Updates a source's text/blocks/attachments when delayed upstream material (e.g. a wx-db official-account
+    /// article body) arrives, incrementing `revision` and re-queuing discovery without duplicating the source row.
+    @discardableResult
+    public func updateSourceMaterial(
+        sourceId: String,
+        rawText: String,
+        blocks: [SourceBlock],
+        assetHashes: [String]? = nil,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> SourceRecord {
+        try db.write { db in
+            guard var src = try SourceRecord.fetchOne(db, key: sourceId) else {
+                throw SourceRepositoryError.sourceNotFound(sourceId)
+            }
+            var changed = false
+            if src.rawText != rawText {
+                src.rawText = rawText
+                changed = true
+            }
+            if src.blocks != blocks {
+                src.blocks = blocks
+                changed = true
+            }
+            if let assetHashes {
+                var merged = src.assetHashes
+                for hash in assetHashes where !hash.isEmpty && !merged.contains(hash) {
+                    merged.append(hash)
+                }
+                if merged != src.assetHashes {
+                    src.assetHashes = merged
+                    changed = true
+                }
+            }
+            if changed {
+                src.revision += 1
+                src.discoverStatus = .pending
+                src.failureReason = nil
+                src.updatedAt = now
+                try src.update(db)
+            }
+            return src
+        }
+    }
+
     /// Atomically initializes a stream's live and backfill cursors inside a single write transaction.
     /// If an interrupted prior state left only one cursor behind, repairs the missing cursor without discarding history.
     @discardableResult

@@ -2165,6 +2165,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
     }
 
+    public func triggerWxDBLiveSync() async {
+        guard let runtime else { return }
+        await runtime.pollWxDBAndProcessPending()
+        reload()
+        activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
+    }
+
+    public func triggerWxDBBackfillStep() async {
+        guard let runtime else { return }
+        _ = await runtime.stepWxDBBackfill(pageSize: 100)
+        reload()
+        activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
+    }
+
     public func recognizeManualInputWithAI(
         text: String,
         imageData: Data?,

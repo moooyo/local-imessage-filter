@@ -1,0 +1,276 @@
+import DealRadarCore
+import DealRadarMacEngine
+import Foundation
+import os
+import Testing
+
+@Suite("wx-db HTTP Pull Adapter")
+struct WxDBAdapterTests {
+    private final class MockWxDBTransport: WxDBHTTPTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var recordedRequests: [URLRequest] = []
+        private let handler: @Sendable (URLRequest) throws -> (Int, Data, [String: String])
+
+        init(handler: @escaping @Sendable (URLRequest) throws -> (Int, Data, [String: String])) {
+            self.handler = handler
+        }
+
+        var requests: [URLRequest] { lock.withLock { recordedRequests } }
+
+        func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            lock.withLock { recordedRequests.append(request) }
+            let (status, data, headers) = try handler(request)
+            let url = request.url ?? URL(string: "http://127.0.0.1:8787")!
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+            return (data, response)
+        }
+    }
+
+    private func makeFixtureEnv() throws -> (DatabaseContainer, SourceRepository, AttachmentStore, URL) {
+        let container = try DatabaseContainer(inMemory: true)
+        let repo = SourceRepository(container: container)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("wxdb-test-\(UUID().uuidString)")
+        let store = try AttachmentStore(libraryRoot: tempDir)
+        return (container, repo, store, tempDir)
+    }
+
+    @Test("probeStatus verifies Bearer token and maps 200 vs 401 cleanly")
+    func probeStatusAuthAndSuccess() async throws {
+        let transport = MockWxDBTransport { req in
+            if req.value(forHTTPHeaderField: "Authorization") != "Bearer secret-token" {
+                return (401, Data("unauthorized".utf8), [:])
+            }
+            let json = #"{"archive_uid":"uid-1","messages":12500,"articles_total":180}"#
+            return (200, Data(json.utf8), ["Content-Type": "application/json"])
+        }
+
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "wrong"),
+            transport: transport
+        )
+        #expect(await adapter.probeStatus() == .unauthorized)
+
+        adapter.config = WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "secret-token")
+        #expect(await adapter.probeStatus() == .available(archiveUID: "uid-1", messageCount: 12500, articleCount: 180))
+    }
+
+    @Test("listSelectableRooms fetches group and biz rooms sorted pinned-first then recency")
+    func listSelectableRoomsSorting() async throws {
+        let transport = MockWxDBTransport { req in
+            let kind = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "kind" })?.value
+            if kind == "group" {
+                let json = #"{"total":1,"items":[{"room_id":"100@chatroom","title":"信用卡羊毛群","kind":"group","message_count":320,"last_ts":1700001000,"pinned_ts":null}]}"#
+                return (200, Data(json.utf8), [:])
+            }
+            let json = #"{"total":1,"items":[{"room_id":"gh_cmb","title":"招商银行信用卡","kind":"biz","message_count":45,"last_ts":1700000500,"pinned_ts":1700000900}]}"#
+            return (200, Data(json.utf8), [:])
+        }
+
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok"),
+            transport: transport
+        )
+        let rooms = try await adapter.listSelectableRooms()
+        #expect(rooms.count == 2)
+        // Pinned official account ranks ahead of unpinned group even with earlier last_ts.
+        #expect(rooms[0].roomId == "gh_cmb")
+        #expect(rooms[1].roomId == "100@chatroom")
+    }
+
+    @Test("pollLive uses 5-minute rewind with all 3 keyset params, deduplicates msg_key, separates quotes, and downloads posters")
+    func pollLiveRewindQuotesAndBlobs() async throws {
+        let (_, repo, attachments, tempDir) = try makeFixtureEnv()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let samplePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let callCounter = OSAllocatedUnfairLock(initialState: 0)
+
+        let transport = MockWxDBTransport { req in
+            let path = req.url?.path ?? ""
+            if path.hasPrefix("/blob/") {
+                return (200, samplePNG, ["Content-Type": "image/png"])
+            }
+            let count: Int = callCounter.withLock { value in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                let json = """
+                [
+                  {
+                    "id": 101,
+                    "msg_key": "srv:grp:101",
+                    "room_id": "100@chatroom",
+                    "sender": "wxid_alice",
+                    "sender_name": "Alice",
+                    "sent_ts": 1700001000,
+                    "sort_seq": 2,
+                    "recalled": false,
+                    "text": "实测招行周五满 100 减 20 还有名额",
+                    "reply_preview": {"sender_name": "Bob", "text": "这个活动名额还在吗？"},
+                    "attachments": [
+                      {"slot": "main", "role": "image", "blob_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "filename": "poster.png", "mime": "image/png", "ocr_text": "周五满100减20"}
+                    ]
+                  }
+                ]
+                """
+                return (200, Data(json.utf8), [:])
+            } else {
+                // Second poll returns the old message (within 5-min rewind) PLUS a delayed out-of-order message!
+                let json = """
+                [
+                  {
+                    "id": 101,
+                    "msg_key": "srv:grp:101",
+                    "room_id": "100@chatroom",
+                    "sender": "wxid_alice",
+                    "sender_name": "Alice",
+                    "sent_ts": 1700001000,
+                    "sort_seq": 2,
+                    "recalled": false,
+                    "text": "实测招行周五满 100 减 20 还有名额",
+                    "attachments": []
+                  },
+                  {
+                    "id": 105,
+                    "msg_key": "srv:grp:105",
+                    "room_id": "100@chatroom",
+                    "sender": "wxid_carol",
+                    "sender_name": "Carol",
+                    "sent_ts": 1700000900,
+                    "sort_seq": 1,
+                    "recalled": false,
+                    "text": "补传消息：交行最红星期五已开放报名",
+                    "attachments": []
+                  }
+                ]
+                """
+                return (200, Data(json.utf8), [:])
+            }
+        }
+
+        let room = WxDBRoomSelection(roomId: "100@chatroom", title: "卡友群", kind: .group)
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok", selectedRooms: [room]),
+            sourceRepository: repo,
+            attachmentStore: attachments,
+            transport: transport
+        )
+
+        let first = try await adapter.pollLive(limit: 50)
+        #expect(first.capturedSources.count == 1)
+        let src1 = first.capturedSources[0]
+        #expect(src1.kind == .wxGroup)
+        #expect(src1.upstreamId == "srv:grp:101")
+        #expect(src1.assetHashes.count == 1)
+        #expect(src1.evidenceBlocks.first?.quoted == true)
+        #expect(src1.evidenceBlocks.first?.author == "Bob")
+        #expect(src1.evidenceBlocks.contains { !$0.quoted && $0.text.contains("招行周五满 100 减 20") })
+        #expect(src1.evidenceBlocks.contains { $0.text == "周五满100减20" })
+
+        let second = try await adapter.pollLive(limit: 50)
+        // Old msg_key deduplicated; delayed out-of-order msg 105 captured via 5-minute rewind!
+        #expect(second.capturedSources.count == 1)
+        #expect(second.capturedSources[0].upstreamId == "srv:grp:105")
+
+        // Verify ALL THREE keyset cursor parameters were passed on the second poll.
+        let secondMsgReq = transport.requests.last { $0.url?.path.contains("/messages") == true }!
+        let q = Dictionary(
+            uniqueKeysWithValues: (URLComponents(url: secondMsgReq.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                .map { ($0.name, $0.value ?? "") }
+        )
+        #expect(q["after_ts"] == String(1700001000 - WxDBAdapter.liveRewindSeconds))
+        #expect(q["after_seq"] == "0")
+        #expect(q["after_id"] == "0")
+    }
+
+    @Test("pending articles upgrade source revision when wx-db reaches partial/complete and respect backoff")
+    func pendingArticleUpgradeAndBackfillCursor() async throws {
+        let (_, repo, attachments, tempDir) = try makeFixtureEnv()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clockState = OSAllocatedUnfairLock(initialState: (
+            now: Date(timeIntervalSince1970: 1_700_000_000),
+            articleState: "pending"
+        ))
+
+        let transport = MockWxDBTransport { req in
+            let path = req.url?.path ?? ""
+            if path.contains("/api/articles/55") {
+                let state = clockState.withLock { $0.articleState }
+                let html = state == "partial"
+                    ? "<article><h1>12月餐饮立减</h1><p>每周五单笔满100元立减20元&amp;限2次。</p></article>"
+                    : ""
+                let json = """
+                {"id":55,"canonical_url":"https://mp.weixin.qq.com/s/abc","publisher_name":"招行信用卡","title":"12月餐饮立减","capture_state":"\(state)","safe_html":"\(html)"}
+                """
+                return (200, Data(json.utf8), [:])
+            }
+            // Messages endpoint: return empty on follow-up after_ts poll, 1 message on initial poll.
+            if req.url?.query?.contains("after_ts=") == true {
+                return (200, Data("[]".utf8), [:])
+            }
+            let json = """
+            [
+              {
+                "id": 201,
+                "msg_key": "srv:biz:201",
+                "room_id": "gh_cmb",
+                "sender": "gh_cmb",
+                "sender_name": "招行信用卡",
+                "sent_ts": 1700000000,
+                "sort_seq": 1,
+                "recalled": false,
+                "text": "",
+                "attachments": [],
+                "articles": [
+                  {"article_id": 55, "item_index": 0, "title": "12月餐饮立减", "publisher_name": "招行信用卡", "canonical_url": "https://mp.weixin.qq.com/s/abc", "capture_state": "pending"}
+                ]
+              }
+            ]
+            """
+            return (200, Data(json.utf8), [:])
+        }
+
+        let room = WxDBRoomSelection(roomId: "gh_cmb", title: "招行信用卡", kind: .biz)
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok", selectedRooms: [room]),
+            sourceRepository: repo,
+            attachmentStore: attachments,
+            transport: transport,
+            nowProvider: { clockState.withLock { $0.now } }
+        )
+
+        let p1 = try await adapter.pollLive(limit: 50)
+        #expect(p1.capturedSources.count == 1)
+        let initial = p1.capturedSources[0]
+        #expect(initial.kind == .wxOfficial)
+        #expect(initial.revision == 1)
+
+        // Advance past 2-minute initial backoff and flip wx-db article to `partial` (body already archived!).
+        clockState.withLock { state in
+            state.now = state.now.addingTimeInterval(180)
+            state.articleState = "partial"
+        }
+        let p2 = try await adapter.pollLive(limit: 50)
+        #expect(p2.capturedSources.count == 1)
+        let upgraded = p2.capturedSources[0]
+        #expect(upgraded.id == initial.id)
+        #expect(upgraded.revision == 2)
+        #expect(upgraded.rawText.contains("每周五单笔满100元立减20元&限2次。"))
+
+        // Backfill passes all 3 before_* params cleanly and marks reachedEnd when < pageSize.
+        let bf = try await adapter.stepBackfill(pageSize: 50)
+        #expect(bf.reachedEnd == true)
+        let bfReq = transport.requests.last { $0.url?.query?.contains("before_ts=") == true }
+        #expect(bfReq != nil)
+        let q = Dictionary(
+            uniqueKeysWithValues: (URLComponents(url: bfReq!.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                .map { ($0.name, $0.value ?? "") }
+        )
+        #expect(q["before_ts"] == "1700000000")
+        #expect(q["before_seq"] == "1")
+        #expect(q["before_id"] == "201")
+    }
+}
