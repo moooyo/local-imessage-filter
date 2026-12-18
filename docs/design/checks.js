@@ -203,6 +203,30 @@ reset();
   assert(!expanded() && document.activeElement === pendingTrigger, "closing with the toolbar popover's close button clears feedback and restores focus");
 }
 
+// Toolbar popovers suspend search editing without ending the search session.
+reset();
+{
+  const query = "门店名单";
+  find(".searchField").click();
+  enter("inlineSearch", query);
+  assert(document.activeElement === find("#inlineSearch") && target("direct:0:market"), "search has keyboard focus and a matching result before opening a popover");
+  for (const [action, resumeSearch] of [
+    ["pending", () => find(".searchField").click()],
+    ["add", () => key("k", { metaKey: true })],
+  ]) {
+    const trigger = target(action);
+    trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    trigger.click();
+    assert(document.activeElement === find(`.sheet.${action}`) && !find(".searchField:focus-within"), `${action} moves focus out of the search field`);
+    assert(find("#inlineSearch").value === query && target("direct:0:market"), `${action} leaves the query and its results visible`);
+    key("Escape");
+    assert(!find(".overlay") && document.activeElement === trigger, `Escape dismisses ${action} without refocusing search`);
+    assert(mac.search?.query === query && find("#inlineSearch").value === query && target("direct:0:market"), `Escape preserves the query and results after ${action}`);
+    resumeSearch();
+    assert(document.activeElement === find("#inlineSearch") && find("#inlineSearch").value === query, `explicitly returning from ${action} refocuses the existing query`);
+  }
+}
+
 // Multi-pool debit receipt resolution & undo
 reset();
 m("pending", "bindDebit", "debitPool:pool");

@@ -76,6 +76,38 @@ final class WorkspaceNavigationUITests: XCTestCase {
         assertWorkspaceTitle("发现", in: window)
     }
 
+    func testOpeningAToolbarPanelSuspendsSearchEditingWithoutClearingResults() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        let search = window.descendants(matching: .any)["workspace.search.field"]
+        let results = window.staticTexts["workspace.search.results"]
+        app.typeKey("k", modifierFlags: .command)
+        XCTAssertTrue(results.waitForExistence(timeout: 5))
+        app.typeText("5392")
+        XCTAssertEqual(search.value as? String, "5392")
+
+        for (buttonID, panel) in [("workspace.pending", app.staticTexts["待办汇总"]),
+                                  ("workspace.add", app.buttons["workspace.create.ai"])] {
+            window.buttons[buttonID].click()
+            XCTAssertTrue(panel.waitForExistence(timeout: 5))
+            app.typeKey("x", modifierFlags: [])
+            XCTAssertEqual(search.value as? String, "5392", "A toolbar panel must not feed typing to the search field")
+            app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
+            XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(results.exists)
+            XCTAssertEqual(search.value as? String, "5392")
+            app.typeKey("k", modifierFlags: .command)
+        }
+        app.typeKey("a", modifierFlags: .command)
+        app.typeText("539")
+        XCTAssertEqual(search.value as? String, "539")
+    }
+
     private func assertWorkspaceTitle(_ title: String, in window: XCUIElement,
                                       file: StaticString = #filePath, line: UInt = #line) {
         let titleText = window.staticTexts["workspace.toolbar.title"]

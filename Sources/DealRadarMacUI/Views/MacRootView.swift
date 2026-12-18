@@ -412,7 +412,8 @@ public struct MacRootView: View {
     // MARK: - Global Search
 
     var inlineSearchToolbarControl: some View {
-        WorkspaceToolbarSearch(query: $store.globalSearchQuery, focusRequest: ui.focusSearchTrigger) {
+        WorkspaceToolbarSearch(query: $store.globalSearchQuery, focusRequest: ui.focusSearchTrigger,
+                               isToolbarPanelPresented: ui.toolbarPanel != nil) {
             ui.toolbarPanel = nil
         }
     }
