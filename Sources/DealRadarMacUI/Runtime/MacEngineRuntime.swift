@@ -101,6 +101,7 @@ public struct AIRuntimePreferences: Equatable, Sendable {
 
 public enum OneTimeBackfillPhase: String, Equatable, Sendable {
     case idle
+    case preparing
     case capturingSMS
     case capturingWeChat
     case processingAI
@@ -128,7 +129,7 @@ public struct OneTimeBackfillState: Equatable, Sendable {
     public init() {}
 
     public var isRunning: Bool {
-        phase == .capturingSMS || phase == .capturingWeChat || phase == .processingAI
+        phase == .preparing || phase == .capturingSMS || phase == .capturingWeChat || phase == .processingAI
     }
 
     public var progressFraction: Double {
@@ -706,7 +707,19 @@ public final class MacEngineRuntime {
             return oneTimeBackfill
         }
 
+        // Enter running state immediately so the UI reflects start feedback before network probes return.
+        var preparing = OneTimeBackfillState()
+        preparing.phase = .preparing
+        preparing.startedAt = Date()
+        oneTimeBackfill = preparing
+        lastRuntimeNote = "正在检查模型与数据源连接…"
+
         await refreshDiagnostics()
+        if Task.isCancelled {
+            oneTimeBackfill.phase = .cancelled
+            oneTimeBackfill.finishedAt = Date()
+            return oneTimeBackfill
+        }
         guard aiHealth.isReady else {
             var failed = OneTimeBackfillState()
             failed.phase = .failed

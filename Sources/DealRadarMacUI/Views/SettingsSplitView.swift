@@ -40,6 +40,7 @@ public struct SettingsSplitView: View {
     // AI endpoint & temporary remote backfill config state
     @State private var aiPrefs: AIRuntimePreferences = .defaultLocal
     @State private var remoteAPIKeyInput: String = ""
+    @State private var isStartingBackfill: Bool = false
 
     // wx-db WeChat pull API config & room selection state
     @State private var wxDBPrefs: WxDBRuntimePreferences = .defaultUnconfigured
@@ -847,9 +848,12 @@ public struct SettingsSplitView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             } else if runtime.oneTimeBackfillCompletedAt == nil {
-                Button(bf.phase == .cancelled ? "继续一次性全量回扫" : "开始一次性全量回扫") {
+                Button {
+                    guard !isStartingBackfill else { return }
+                    isStartingBackfill = true
                     let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
+                        defer { isStartingBackfill = false }
                         await runtime.saveAIPreferences(
                             aiPrefs,
                             newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
@@ -857,9 +861,20 @@ public struct SettingsSplitView: View {
                         remoteAPIKeyInput = ""
                         store.startOneTimeInitialBackfill()
                     }
+                } label: {
+                    if isStartingBackfill {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在启动回扫…")
+                        }
+                    } else {
+                        Text(bf.phase == .cancelled ? "继续一次性全量回扫" : "开始一次性全量回扫")
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(isStartingBackfill)
             }
         }
     }
@@ -867,6 +882,7 @@ public struct SettingsSplitView: View {
     private func oneTimeBackfillPhaseTitle(_ phase: OneTimeBackfillPhase) -> String {
         switch phase {
         case .idle: return "未开始"
+        case .preparing: return "正在检查模型与数据源连接…"
         case .capturingSMS: return "第 1/3 步：拉取全部历史短信…"
         case .capturingWeChat: return "第 2/3 步：拉取近 60 天群聊与近一年公众号…"
         case .processingAI: return "第 3/3 步：并发 AI 识别历史消息…"
