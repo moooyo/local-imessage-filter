@@ -15,7 +15,7 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         )
         XCTAssertFalse(
             defaultOffers.contains(where: { $0.id == SyntheticWorkspaceFixtures.OfferID.apply }),
-            "Ineligible offers should remain hidden unless explicitly filtered in."
+            "Card-apply / new-member offers must remain excluded from Discovery."
         )
 
         let withIneligible = store.discoveryOffers(
@@ -24,11 +24,24 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
             includeIneligible: true,
             searchQuery: ""
         )
-        XCTAssertTrue(
-            withIneligible.contains(where: {
-                $0.id == SyntheticWorkspaceFixtures.OfferID.apply && $0.fitStatus == .ineligible
-            })
+        XCTAssertFalse(
+            withIneligible.contains(where: { $0.id == SyntheticWorkspaceFixtures.OfferID.apply }),
+            "Card-apply offers belong exclusively in the dedicated 开卡礼 space even when showing ineligible Discovery offers."
         )
+
+        store.openSpace(.cardApply)
+        let cardApplyOffers = store.filteredDiscoveryOffers()
+        XCTAssertTrue(
+            cardApplyOffers.contains(where: {
+                $0.id == SyntheticWorkspaceFixtures.OfferID.apply && $0.fitStatus == .ineligible
+            }),
+            "The dedicated 开卡礼 space must surface card-apply offers including ineligible ones."
+        )
+        XCTAssertFalse(
+            cardApplyOffers.contains(where: { $0.id == SyntheticWorkspaceFixtures.OfferID.market }),
+            "Regular non-card-apply offers must not appear in 开卡礼."
+        )
+        store.openSpace(.discovery)
 
         let aliasHits = store.discoveryOffers(
             scope: .discovery,

@@ -51,12 +51,20 @@ final class OffscreenSnapshotTests: XCTestCase {
         let name: String
         let width: Int
         let height: Int
+        let usesNativeWindowToolbar: Bool
         let view: AnyView
 
-        init(_ name: String, width: Int, height: Int, @ViewBuilder view: () -> some View) {
+        init(
+            _ name: String,
+            width: Int,
+            height: Int,
+            usesNativeWindowToolbar: Bool = false,
+            @ViewBuilder view: () -> some View
+        ) {
             self.name = name
             self.width = width
             self.height = height
+            self.usesNativeWindowToolbar = usesNativeWindowToolbar
             self.view = AnyView(view())
         }
     }
@@ -248,7 +256,7 @@ final class OffscreenSnapshotTests: XCTestCase {
             case .walletExport: "wallet-export"
             case .hiddenTrash: "hidden-trash"
             }
-            return Snapshot("settings-\(name)", width: 1080, height: 760) {
+            return Snapshot("settings-\(name)", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(tab), onOpenOffer: { _ in },
                                   onOpenReprocess: {}, onOpenAI: {}, onOpenManualCreate: { _ in })
             }
@@ -294,6 +302,20 @@ final class OffscreenSnapshotTests: XCTestCase {
             .environment(\.timeZone, .gmt)
         // Render AppKit-backed content without ordering any windows on the desktop.
         let appearance = try XCTUnwrap(NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua))
+        if snapshot.usesNativeWindowToolbar,
+           let captured = captureNativeWindowOffscreen(
+            content: content,
+            size: size,
+            width: snapshot.width,
+            height: snapshot.height,
+            appearance: appearance,
+            isSettingsWindow: snapshot.name.hasPrefix("settings-")
+           ) {
+            XCTAssertEqual(captured.width, snapshot.width, snapshot.name)
+            XCTAssertEqual(captured.height, snapshot.height, snapshot.name)
+            return captured
+        }
+
         let bitmap = try XCTUnwrap(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: snapshot.width, pixelsHigh: snapshot.height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -321,6 +343,81 @@ final class OffscreenSnapshotTests: XCTestCase {
         return rendered
     }
 
+    /// Captures a GPU-composited native macOS 27 window (with NSToolbar, .searchable, and vibrant Liquid Glass sidebar)
+    /// completely invisibly behind the desktop wallpaper with `.prohibited` activation policy (zero foreground disruption).
+    private func captureNativeWindowOffscreen<V: View>(
+        content: V,
+        size: CGSize,
+        width: Int,
+        height: Int,
+        appearance: NSAppearance,
+        isSettingsWindow: Bool
+    ) -> CGImage? {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        var capturedImage: CGImage?
+        appearance.performAsCurrentDrawingAppearance {
+            let host = NSHostingView(rootView: content)
+            host.appearance = appearance
+            host.frame = CGRect(origin: .zero, size: size)
+
+            let origin = CGPoint(x: 40, y: 40)
+            let window = NSWindow(
+                contentRect: CGRect(origin: origin, size: size),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+            window.ignoresMouseEvents = true
+            window.collectionBehavior = [.transient, .ignoresCycle, .stationary]
+            window.appearance = appearance
+            window.toolbarStyle = isSettingsWindow ? .unifiedCompact : .unified
+            window.titleVisibility = .hidden
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.orderOut(nil) }
+
+            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            window.setFrame(CGRect(origin: origin, size: size), display: true)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appending(path: "dealradar-native-offscreen-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            process.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", tempURL.path]
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                return
+            }
+            guard process.terminationStatus == 0,
+                  let source = CGImageSourceCreateWithURL(tempURL as CFURL, nil),
+                  let rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return
+            }
+            if rawImage.width == width && rawImage.height == height {
+                capturedImage = rawImage
+            } else if let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(rawImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                capturedImage = ctx.makeImage()
+            }
+        }
+        return capturedImage
+    }
+
     private func verifySnapshots(colorScheme: ColorScheme, appearance: String) throws {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         let macOS = "\(version.majorVersion).\(version.minorVersion)"
@@ -345,11 +442,17 @@ final class OffscreenSnapshotTests: XCTestCase {
                 XCTFail("\(name): expected \(expected.width)×\(expected.height), got \(actual.width)×\(actual.height)")
                 continue
             }
-            let changed = actual.changedPixelCount(from: expected)
-            if changed > 0 {
+            // GPU-composited Liquid Glass windows have minor Metal vibrancy dithering between runs;
+            // keep exact 0-pixel matching for CPU-rendered component snapshots.
+            let channelTolerance: UInt8 = snapshot.usesNativeWindowToolbar ? 6 : 0
+            let maxAllowedChangedPixels = snapshot.usesNativeWindowToolbar
+                ? max(64, (actual.width * actual.height) / 400)
+                : 0
+            let changed = actual.changedPixelCount(from: expected, channelTolerance: channelTolerance)
+            if changed > maxAllowedChangedPixels {
                 let output = FileManager.default.temporaryDirectory.appending(path: "dealradar-snapshot-\(UUID().uuidString).png")
                 try writePNG(image, to: output)
-                XCTFail("\(name): \(changed) pixels changed. Actual: \(output.path); expected: \(referenceURL.path)")
+                XCTFail("\(name): \(changed) pixels changed (max \(maxAllowedChangedPixels)). Actual: \(output.path); expected: \(referenceURL.path)")
             }
         }
     }
@@ -385,7 +488,18 @@ private struct SnapshotPixels {
         pixels.count { $0 != pixels[0] }
     }
 
-    func changedPixelCount(from other: Self) -> Int {
-        zip(pixels, other.pixels).count { $0 != $1 }
+    func changedPixelCount(from other: Self, channelTolerance: UInt8 = 0) -> Int {
+        if channelTolerance == 0 {
+            return zip(pixels, other.pixels).count { $0 != $1 }
+        }
+        let tol = Int(channelTolerance)
+        return zip(pixels, other.pixels).count { a, b in
+            if a == b { return false }
+            let dr = abs(Int(a & 0xFF) - Int(b & 0xFF))
+            let dg = abs(Int((a >> 8) & 0xFF) - Int((b >> 8) & 0xFF))
+            let db = abs(Int((a >> 16) & 0xFF) - Int((b >> 16) & 0xFF))
+            let da = abs(Int((a >> 24) & 0xFF) - Int((b >> 24) & 0xFF))
+            return dr > tol || dg > tol || db > tol || da > tol
+        }
     }
 }

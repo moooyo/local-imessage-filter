@@ -62,23 +62,23 @@ extension OffscreenSnapshotTests {
                                  onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
                     .background(DRColor.sheetBackground)
             },
-            Snapshot("settings-consumed-jsonl", width: 1080, height: 760) {
+            Snapshot("settings-consumed-jsonl", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(.consumed), initialState: .flaggedJSONL,
                                   onOpenOffer: { _ in })
             },
-            Snapshot("settings-consumed-error-editor", width: 1080, height: 760) {
+            Snapshot("settings-consumed-error-editor", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(.consumed), initialState: .editingSourceError(flagged),
                                   onOpenOffer: { _ in })
             },
-            Snapshot("settings-export-markdown-preview", width: 1080, height: 760) {
+            Snapshot("settings-export-markdown-preview", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(.walletExport), initialState: .exportPreview(.markdown),
                                   onOpenOffer: { _ in }, onOpenAI: {}, onOpenManualCreate: { _ in })
             },
-            Snapshot("settings-export-json-preview", width: 1080, height: 760) {
+            Snapshot("settings-export-json-preview", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(.walletExport), initialState: .exportPreview(.json),
                                   onOpenOffer: { _ in }, onOpenAI: {}, onOpenManualCreate: { _ in })
             },
-            Snapshot("settings-sources-remote-backfill", width: 1080, height: 760) {
+            Snapshot("settings-sources-remote-backfill", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(.sources), initialState: .remoteBackfill(remotePreferences),
                                   onOpenOffer: { _ in })
             },

@@ -219,7 +219,7 @@ extension OffscreenSnapshotTests {
 
     private func workspaceSnapshot(_ name: String, store: WorkspaceStore, configure: (WorkspaceStore) -> Void = { _ in }) -> Snapshot {
         configure(store)
-        return Snapshot(name, width: 1392, height: 852) {
+        return Snapshot(name, width: 1392, height: 852, usesNativeWindowToolbar: true) {
             MacRootView(store: store, ui: PreviewUIActions())
         }
     }
