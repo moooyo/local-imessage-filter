@@ -712,6 +712,16 @@ public struct MacRootView: View {
         }
     }
 
+    private func listRowSeparator(leadingInset: CGFloat, isVisible: Bool) -> some View {
+        Rectangle()
+            .fill(DRColor.line)
+            .frame(height: 1)
+            .padding(.leading, leadingInset)
+            .padding(.trailing, 18)
+            .opacity(isVisible ? 1 : 0)
+            .allowsHitTesting(false)
+    }
+
     var discoveryListColumn: some View {
         let groups = store.groupedDiscoveryOffers()
         let hasFilters = store.hasActiveDiscoveryFilters
@@ -771,12 +781,8 @@ public struct MacRootView: View {
                                     )
                                     .padding(.horizontal, 8)
 
-                                    if idx < group.items.count - 1 && !isSelected && !nextSelected {
-                                        Rectangle()
-                                            .fill(DRColor.line)
-                                            .frame(height: 1)
-                                            .padding(.leading, 62)
-                                            .padding(.trailing, 18)
+                                    if idx < group.items.count - 1 {
+                                        listRowSeparator(leadingInset: 62, isVisible: !isSelected && !nextSelected)
                                     }
                                 }
                             }
@@ -900,12 +906,8 @@ public struct MacRootView: View {
                             )
                             .padding(.horizontal, 8)
 
-                            if idx < rows.count - 1 && !isSelected && !nextSelected {
-                                Rectangle()
-                                    .fill(DRColor.line)
-                                    .frame(height: 1)
-                                    .padding(.leading, 56)
-                                    .padding(.trailing, 18)
+                            if idx < rows.count - 1 {
+                                listRowSeparator(leadingInset: 56, isVisible: !isSelected && !nextSelected)
                             }
                         }
                     }

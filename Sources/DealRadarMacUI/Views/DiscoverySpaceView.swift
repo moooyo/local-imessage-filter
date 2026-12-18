@@ -153,6 +153,7 @@ public struct DiscoveryOfferRowView: View {
         .onHover { isHovered = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("discovery.offer.\(summary.id)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if let store {
                 Button {

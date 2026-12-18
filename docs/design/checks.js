@@ -97,6 +97,51 @@ m("space:1", "trackMode:1");
 assert(getComputedStyle(find(".listing")).paddingRight === "10px", "Tracking calendar keeps its existing margin");
 reset();
 
+// Selection changes highlighting, not separator space or any row geometry.
+for (const [space, rowClass, label] of [[0, "offer", "Discovery"], [1, "trackrow", "Tracking"]]) {
+  m(`space:${space}`);
+  const rows = () => $$(`.listing .${rowClass}`, $("#mac"));
+  const geometry = () => rows().map((row) => {
+    const { y, height } = row.getBoundingClientRect();
+    return [row.dataset.action, y, height];
+  });
+  const before = geometry();
+  assert(before.length > 1, `${label} has multiple rows to switch between`);
+  for (const [select] of before) {
+    m(select);
+    assert(find(`.${rowClass}.selected`)?.dataset.action === select, `${label} highlights ${select}`);
+    assert(JSON.stringify(geometry()) === JSON.stringify(before), `${label} row y/height unchanged after ${select}`);
+  }
+}
+{
+  const bounds = (selector, root) => $(selector, root).getBoundingClientRect();
+  find(".master").style.width = "320px";
+  for (const [id, action] of [["market", "confirm:market"], ["trip", "progress"], ["coffee", "direct:2:claim"]]) {
+    const row = find(`.trackrow[data-track="${id}"]`);
+    const copy = bounds(".trackCopy", row);
+    const badge = bounds(".trackActions .tag", row);
+    const quick = bounds(`.trackActions button[data-action="${action}"]`, row);
+    assert(
+      copy.right <= Math.min(badge.left, quick.left) && badge.bottom < quick.top && quick.right <= row.getBoundingClientRect().right,
+      `narrow Tracking keeps ${id} text clear of the stacked badge and action`,
+    );
+  }
+  const trip = find('.trackrow[data-track="trip"]');
+  const stripe = $('button[data-action="past"]', trip);
+  assert(
+    bounds(".trackMain", trip).bottom < stripe.getBoundingClientRect().top &&
+      bounds(".previousCopy > :first-child", stripe).bottom < bounds(".previousStatus", stripe).top &&
+      stripe.textContent.includes("预计 12/20") && $("svg", stripe),
+    "narrow Tracking keeps the award label and status/date below the main row with a chevron",
+  );
+  trip.focus({ preventScroll: true });
+  trip.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  assert(mac.selected === "trip" && document.activeElement === target("select:trip"), "Tracking row remains keyboard selectable and keeps focus");
+  m("past");
+  assert(mac.selected === "trip" && mac.part === "old" && find('[data-part="old"].focus'), "award stripe opens the prior period");
+}
+reset();
+
 // Visual / CSS bug fixes: actiondock non-occlusion (D3=A), sidebar/health scoping, 9 payment platforms
 {
   const artRect = find(".article").getBoundingClientRect();

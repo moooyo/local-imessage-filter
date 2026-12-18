@@ -1,7 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// Compact 2-line tracked campaign row matching `trackRow()` in `docs/design/tracking.js`.
+/// Tracked campaign row with distinct summary, action and prior-period areas.
 public struct TrackedCampaignRowView: View {
     let row: TrackedCampaignRow
     let store: WorkspaceStore?
@@ -32,69 +32,60 @@ public struct TrackedCampaignRowView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            IssuerMarkView(issuer: row.offer.issuer, size: 24)
-                .padding(.top, 1)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                IssuerMarkView(issuer: row.offer.issuer, size: 24)
+                    .padding(.top, 1)
 
-            VStack(alignment: .leading, spacing: 4) {
-                // Line 1: Title + Issuer + Phase Badge
-                HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(row.offer.title)
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
                         .lineLimit(1)
 
-                    Text(row.offer.issuer)
+                    Text(identityLine)
                         .font(.system(size: 12))
                         .foregroundStyle(DRColor.dim)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .lineLimit(1)
 
-                    Spacer(minLength: 4)
-
-                    SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
-                        .fixedSize()
+                    Text(row.statusText)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
+                        .lineLimit(1)
                 }
+                .monospacedDigit()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                // Line 2: Merged period + status + compact inline quick action
-                HStack(spacing: 8) {
-                    HStack(spacing: 4) {
-                        Text(row.statusText)
-                            .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
-                        if !row.periodLabel.isEmpty, row.periodLabel != row.statusText {
-                            Text("·")
-                                .foregroundStyle(DRColor.dim.opacity(0.6))
-                            Text(row.periodLabel)
-                                .foregroundStyle(DRColor.dim)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    .font(.system(size: 12.5))
-                    .monospacedDigit()
-                    .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
+                VStack(alignment: .trailing, spacing: 4) {
+                    SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
                     quickActionButton
                 }
+                .fixedSize(horizontal: true, vertical: false)
+            }
 
-                // Optional Line 3: Clickable plum prior-period unsettled award link
-                if let prior = row.priorPeriodNote, let onOpenPriorPeriod {
-                    Button(action: onOpenPriorPeriod) {
-                        HStack(spacing: 4) {
-                            Text("\(prior.label) · \(prior.statusText)")
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
+            if let prior = row.priorPeriodNote, let onOpenPriorPeriod {
+                Button(action: onOpenPriorPeriod) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(prior.label)
+                                .fontWeight(.semibold)
+                            Text(prior.statusText)
                         }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(DRColor.plum)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(DRColor.lav, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
                     }
-                    .buttonStyle(.plain)
-                    .padding(.top, 2)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(DRColor.plum)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(DRColor.lav, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .padding(.leading, 34)
             }
         }
         .padding(.horizontal, 14)
@@ -112,6 +103,9 @@ public struct TrackedCampaignRowView: View {
             onSelect?()
         }
         .onHover { isHovered = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tracking.row.\(row.id)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
             if let store {
                 if let occ = row.openOccurrence, occ.canConfirmNow {
@@ -161,6 +155,11 @@ public struct TrackedCampaignRowView: View {
                 }
             }
         }
+    }
+
+    private var identityLine: String {
+        if row.periodLabel.isEmpty || row.periodLabel == row.statusText { return row.offer.issuer }
+        return "\(row.offer.issuer) · \(row.periodLabel)"
     }
 
     @ViewBuilder
