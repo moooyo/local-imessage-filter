@@ -121,9 +121,9 @@ public final class PipelineOrchestrator: Sendable {
         var discoveredIDs: [String] = []
         var mergedIDs: [String] = []
 
-        // Fast zero-AI bypass for pure emoji/placeholder or ultra-short chit-chat in WeChat groups.
+        // Fast zero-AI bypass for trivial WeChat group chit-chat or routine bank transaction/bill SMS.
         if (source.discoverStatus == .pending || source.factStatus == .pending),
-           TrivialGroupNoiseFilter.shouldSkip(source) {
+           TrivialGroupNoiseFilter.shouldSkip(source) || TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(source) {
             try Task.checkCancellation()
             try sourceRepo.markSourceLaneStatus(
                 sourceId: source.id,

@@ -68,9 +68,48 @@ struct TrivialGroupNoiseFilterTests {
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "https://a.cn")) == false)
         // Longer chat (>15 chars) always goes to AI decision gate.
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "大家觉得今天下午的咖啡厅排队的人多不多呀")) == false)
-        // SMS and official accounts are never pre-skipped.
+        // SMS and official accounts are never pre-skipped by wx_group rule.
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(kind: .messages, text: "已退订")) == false)
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(kind: .wxOfficial, text: "[表情]")) == false)
+    }
+
+    @Test("skips routine bank transaction, bill, limit, refund, and paid installment SMS while preserving reward signals")
+    func skipsRoutineBankSMSOnlyWithoutBenefitSignals() {
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【广发银行】您尾号7641广发卡23日11:39消费人民币13.60元。快速查账"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【中国农业银行】截至2月1日，您尾号5312信用卡1月人民币账单剩余应还款1008.29元"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【招商银行】您个人信用卡账户临额调整成功，额度临时变更为165000元"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【招商银行】您本月办理分期还款可享限时2.5折优惠！"
+        )) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【南航】您的本月里程账单已出炉，戳 https://m.csair.com"
+        )) == true)
+
+        // Never skip if any reward, milestone, voucher, or benefit keyword appears.
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【广发银行】您尾号7641消费人民币100元，已在数字生活礼遇活动中达标并获赠20元立减金"
+        )) == false)
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .messages,
+            text: "【招商银行】2月28日前查分期还款资格，抽免息券！"
+        )) == false)
+        // Non-SMS channels never hit the SMS filter.
+        #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(
+            kind: .wxGroup,
+            text: "【广发银行】消费人民币13.60元"
+        )) == false)
     }
 
     @Test("PipelineOrchestrator marks trivial wx_group noise done with zero AI calls")

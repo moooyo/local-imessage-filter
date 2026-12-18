@@ -57,6 +57,33 @@ public enum TrivialGroupNoiseFilter {
         "https://www.zhihu.com", "https://zhihu.com",
     ]
 
+    private static let routineBankSMSMarkers: [String] = [
+        "消费人民币", "银联扣款", "转入人民币", "转出人民币",
+        "剩余应还款", "账单已出", "还款成功", "自动还款", "最后还款日",
+        "临额调整", "临时额度", "发起退款", "退款人民币",
+        "分期还款", "账单分期", "现金分期",
+        "里程账单已出炉", "防骚扰服务提醒", "外卖已放",
+    ]
+
+    private static let smsBenefitGuardKeywords: [String] = [
+        "达标", "立减", "返现", "奖励", "礼遇", "兑换", "优惠券",
+        "权益", "红包", "免单", "积分", "赠送", "中奖", "领取",
+        "报名", "核销", "代金券", "满减", "立返", "刷卡金", "返还",
+        "抽奖", "免息券", "加赠", "首刷", "开卡礼", "新户礼", "新客礼",
+    ]
+
+    /// Conservative zero-AI bypass for routine SMS bank transaction alerts, monthly statements,
+    /// repayments, temporary credit-limit notices, ordinary refunds, and paid installment promos
+    /// that contain zero reward/offer/milestone signals.
+    public static func shouldSkipRoutineBankSMS(_ source: SourceRecord) -> Bool {
+        guard source.kind == .messages else { return false }
+        guard source.assetHashes.isEmpty, source.attachmentRetryAttempts == 0 else { return false }
+        let text = source.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        guard routineBankSMSMarkers.contains(where: { text.contains($0) }) else { return false }
+        return !smsBenefitGuardKeywords.contains(where: { text.contains($0) })
+    }
+
     public static func shouldSkip(_ source: SourceRecord) -> Bool {
         // Strictly scope to WeChat group chat; never pre-skip SMS, official accounts, posters, or manual imports.
         guard source.kind == .wxGroup else { return false }

@@ -336,11 +336,12 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             let data = try await postJSON(to: endpoint, body: body, config: cfg)
             return try parseChatCompletion(data)
         } catch OMLXClientError.httpError(let code, let snippet)
-            where code == 502 && snippet.contains("structured_output_failed") && request.temperature == 0.0 {
-            // Greedy temperature=0 can deterministically repeat a grammar-constrained JSON error;
-            // one low-temperature retry resolves transient structured-output failures cleanly.
+            where code == 502 && snippet.contains("structured_output_failed") && body["response_format"] != nil {
+            // Some OpenAI-compatible servers (e.g. strata) fail strict json_schema guided decoding on
+            // certain CJK punctuation/quote patterns even across temperature retries. Fall back once to
+            // standard json_object mode while keeping strict Swift Decodable validation downstream.
             var retryBody = body
-            retryBody["temperature"] = 0.15
+            retryBody["response_format"] = ["type": "json_object"]
             let data = try await postJSON(to: endpoint, body: retryBody, config: cfg)
             return try parseChatCompletion(data)
         }

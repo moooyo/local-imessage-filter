@@ -854,7 +854,7 @@ public final class MacEngineRuntime {
                 var nonTrivial: [SourceRecord] = []
                 nonTrivial.reserveCapacity(batch.count)
                 for src in batch {
-                    if TrivialGroupNoiseFilter.shouldSkip(src) {
+                    if TrivialGroupNoiseFilter.shouldSkip(src) || TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(src) {
                         trivialTargets.append((src.id, src.revision))
                     } else {
                         nonTrivial.append(src)
@@ -1057,12 +1057,12 @@ public final class MacEngineRuntime {
             let orchestrator = self.orchestrator
             var processedCount = 0
 
-            // Step A: Zero-AI instant bypass for trivial WeChat group noise.
+            // Step A: Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
             var trivialTargets: [(id: String, expectedRevision: Int)] = []
             var nonTrivial: [SourceRecord] = []
             nonTrivial.reserveCapacity(pending.count)
             for src in pending {
-                if TrivialGroupNoiseFilter.shouldSkip(src) {
+                if TrivialGroupNoiseFilter.shouldSkip(src) || TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(src) {
                     trivialTargets.append((src.id, src.revision))
                 } else {
                     nonTrivial.append(src)
@@ -1070,6 +1070,7 @@ public final class MacEngineRuntime {
             }
             if !trivialTargets.isEmpty {
                 processedCount += try sourceRepo.markSourcesDoneBatch(trivialTargets)
+                onDataChanged?()
             }
 
             // Step B: When temporary remote backfill API is active, batch-20 screen text-only sources on the
@@ -1123,6 +1124,7 @@ public final class MacEngineRuntime {
                 }
                 if !gatedNoiseTargets.isEmpty {
                     processedCount += try sourceRepo.markSourcesDoneBatch(gatedNoiseTargets)
+                    onDataChanged?()
                 }
                 for src in withMedia {
                     workItems.append((src, nil))
@@ -1132,6 +1134,8 @@ public final class MacEngineRuntime {
             }
 
             if !workItems.isEmpty {
+                var lastUIRefresh = Date()
+                var completionsSinceRefresh = 0
                 await withTaskGroup(of: Void.self) { group in
                     var iterator = workItems.makeIterator()
                     var inFlight = 0
@@ -1148,6 +1152,13 @@ public final class MacEngineRuntime {
                     while await group.next() != nil {
                         inFlight -= 1
                         processedCount += 1
+                        completionsSinceRefresh += 1
+                        let now = Date()
+                        if completionsSinceRefresh >= 10 || now.timeIntervalSince(lastUIRefresh) >= 2.0 {
+                            completionsSinceRefresh = 0
+                            lastUIRefresh = now
+                            onDataChanged?()
+                        }
                         if !isPaused, !Task.isCancelled, let next = iterator.next() {
                             inFlight += 1
                             group.addTask {
