@@ -21,6 +21,8 @@ targets:
     platform: macOS
     sources:
       - path: App
+      - path: ../assets/AppIcon.icns
+        buildPhase: resources
     dependencies:
       - package: DealRadarPackage
         product: DealRadarCore
@@ -40,6 +42,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.rewardsfilter
         PRODUCT_NAME: Rewards Filter
         INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter
+        INFOPLIST_FILE: ../assets/AppIconInfo.plist
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.finance
         ENABLE_HARDENED_RUNTIME: "YES"
 
