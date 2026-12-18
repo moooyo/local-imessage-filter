@@ -336,4 +336,68 @@ struct WxDBAdapterTests {
         #expect(second.capturedSources.isEmpty)
         #expect(transport.requests.count == 1)
     }
+
+    @Test("resolveContextWebURL resolves exact around=id deep link by msg_key and falls back to room URL")
+    func resolveContextWebURLDeepLinkAndFallback() async throws {
+        let transport = MockWxDBTransport { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            if urlStr.contains("room_hit") {
+                let json = """
+                [
+                  {
+                    "id": 987654,
+                    "msg_key": "srv:room_hit@chatroom:555",
+                    "room_id": "room_hit@chatroom",
+                    "sender": "wxid_a",
+                    "sent_ts": 1766000000,
+                    "sort_seq": 1,
+                    "msg_type": 1,
+                    "text": "招行周五满减"
+                  }
+                ]
+                """
+                return (200, Data(json.utf8), ["Content-Type": "application/json"])
+            }
+            return (503, Data("offline".utf8), [:])
+        }
+
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "https://wxdb.bf16.dev/")!, apiToken: "tok"),
+            transport: transport
+        )
+        let received = ISO8601Timestamp.string(from: Date(timeIntervalSince1970: 1766000000))
+
+        let hitSource = SourceRecord(
+            id: "src-1",
+            kind: .wxGroup,
+            streamKey: "wxdb:room_hit@chatroom",
+            upstreamId: "srv:room_hit@chatroom:555",
+            receivedAt: received,
+            rawText: "招行周五满减"
+        )
+        let exactURL = await adapter.resolveContextWebURL(for: hitSource)
+        #expect(exactURL?.absoluteString == "https://wxdb.bf16.dev/chat/room_hit%40chatroom?around=987654")
+
+        let missSource = SourceRecord(
+            id: "src-2",
+            kind: .wxGroup,
+            streamKey: "wxdb:room_offline@chatroom",
+            upstreamId: "srv:room_offline@chatroom:999",
+            receivedAt: received,
+            rawText: "离线回退"
+        )
+        let fallbackURL = await adapter.resolveContextWebURL(for: missSource)
+        #expect(fallbackURL?.absoluteString == "https://wxdb.bf16.dev/chat/room_offline%40chatroom")
+
+        // Non-wxdb sources return nil.
+        let smsSource = SourceRecord(
+            id: "src-3",
+            kind: .messages,
+            streamKey: "messages:default",
+            upstreamId: "123",
+            receivedAt: received,
+            rawText: "短信"
+        )
+        #expect(await adapter.resolveContextWebURL(for: smsSource) == nil)
+    }
 }

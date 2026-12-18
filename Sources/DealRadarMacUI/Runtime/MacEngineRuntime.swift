@@ -557,6 +557,10 @@ public final class MacEngineRuntime {
         }
     }
 
+    public func resolveWxDBContextURL(for source: SourceRecord) async -> URL? {
+        await wxDBAdapter.resolveContextWebURL(for: source)
+    }
+
     private func startWxDBPollingIfEnabled() {
         wxDBPollTask?.cancel()
         wxDBPollTask = nil

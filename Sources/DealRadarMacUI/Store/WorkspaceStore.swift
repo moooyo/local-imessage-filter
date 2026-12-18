@@ -3,6 +3,9 @@ import DealRadarCore
 import DealRadarMacEngine
 import Foundation
 import Observation
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// Production `@Observable` workspace store implementing `RewardsWorkspaceContract` on top of real
 /// `DealRadarCore` GRDB SQLite repositories and `MacEngineRuntime` (`DealRadarMacEngine` + `DealRadarAI`).
@@ -2415,6 +2418,29 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             beforeCount: beforeCount,
             afterCount: afterCount
         )
+    }
+
+    public func isWxDBSource(id sourceId: String) -> Bool {
+        guard !sourceId.isEmpty,
+              let runtime,
+              runtime.wxDBPreferences.resolvedConfig(apiToken: nil) != nil,
+              let source = try? sourceRepo.fetchSource(id: sourceId) else {
+            return false
+        }
+        return WxDBAdapter.roomId(fromStreamKey: source.streamKey) != nil
+    }
+
+    public func openWxDBContextInBrowser(sourceId: String) async {
+        guard !sourceId.isEmpty,
+              let runtime,
+              let source = try? sourceRepo.fetchSource(id: sourceId),
+              let url = await runtime.resolveWxDBContextURL(for: source) else {
+            showToast("无法打开 wx-db 原上下文链接，请检查 wx-db 服务配置")
+            return
+        }
+        #if canImport(AppKit)
+        NSWorkspace.shared.open(url)
+        #endif
     }
 
     public func exportFlaggedErrorsToFile(channel: ConsumedSourceChannel? = nil) {

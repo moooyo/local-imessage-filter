@@ -540,6 +540,7 @@ public struct OfferDetailView: View {
     @State private var confirmDeleteOffer = false
     @State private var entryPreviewSheet: OfferEntry?
     @State private var contextSheetTarget: SourceContextSheetTarget?
+    @State private var openingWxDBSourceId: String?
     @State private var errorMessage: String?
 
     private struct SourceContextSheetTarget: Identifiable {
@@ -822,18 +823,11 @@ public struct OfferDetailView: View {
                                     .foregroundStyle(DRColor.dim)
                                 Spacer()
                                 if store.hasSourceRecord(id: item.sourceId) {
-                                    Button {
-                                        contextSheetTarget = SourceContextSheetTarget(
-                                            id: item.dedupKey,
-                                            sourceId: item.sourceId,
-                                            evidenceNote: item.note
-                                        )
-                                    } label: {
-                                        Label("查看原上下文", systemImage: "bubble.left.and.bubble.right")
-                                            .font(DRFont.caption)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .foregroundStyle(DRColor.accent)
+                                    sourceContextActionButton(
+                                        dedupKey: item.dedupKey,
+                                        sourceId: item.sourceId,
+                                        note: item.note
+                                    )
                                 }
                             }
                             Text(item.note)
@@ -876,18 +870,11 @@ public struct OfferDetailView: View {
                                     }
                                     Spacer()
                                     if store.hasSourceRecord(id: item.sourceId) {
-                                        Button {
-                                            contextSheetTarget = SourceContextSheetTarget(
-                                                id: item.dedupKey,
-                                                sourceId: item.sourceId,
-                                                evidenceNote: item.note
-                                            )
-                                        } label: {
-                                            Label("查看原上下文", systemImage: "bubble.left.and.bubble.right")
-                                                .font(DRFont.caption)
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .foregroundStyle(DRColor.accent)
+                                        sourceContextActionButton(
+                                            dedupKey: item.dedupKey,
+                                            sourceId: item.sourceId,
+                                            note: item.note
+                                        )
                                     }
                                 }
                             }
@@ -1185,6 +1172,49 @@ public struct OfferDetailView: View {
 
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { errorMessage = error.localizedDescription }
+    }
+
+    @ViewBuilder
+    private func sourceContextActionButton(dedupKey: String, sourceId: String, note: String) -> some View {
+        if store.isWxDBSource(id: sourceId) {
+            let isLoading = (openingWxDBSourceId == sourceId)
+            Button {
+                guard openingWxDBSourceId == nil else { return }
+                openingWxDBSourceId = sourceId
+                Task {
+                    defer { openingWxDBSourceId = nil }
+                    await store.openWxDBContextInBrowser(sourceId: sourceId)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.up.right.square")
+                    }
+                    Text("在 wx-db 中打开")
+                }
+                .font(DRFont.caption)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(DRColor.accent)
+            .disabled(isLoading)
+            .accessibilityLabel("在 wx-db 中打开原上下文")
+        } else {
+            Button {
+                contextSheetTarget = SourceContextSheetTarget(
+                    id: dedupKey,
+                    sourceId: sourceId,
+                    evidenceNote: note
+                )
+            } label: {
+                Label("查看原上下文", systemImage: "bubble.left.and.bubble.right")
+                    .font(DRFont.caption)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(DRColor.accent)
+        }
     }
 
     private struct DisplayedSummary: Identifiable {

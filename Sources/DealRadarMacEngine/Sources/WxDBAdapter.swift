@@ -726,6 +726,69 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     // MARK: - Static Utilities
 
     public static func roomStreamKey(_ roomId: String) -> String { "wxdb:\(roomId)" }
+
+    public static func roomId(fromStreamKey streamKey: String) -> String? {
+        guard streamKey.hasPrefix("wxdb:") else { return nil }
+        let raw = String(streamKey.dropFirst("wxdb:".count))
+        guard !raw.isEmpty, raw != "selected" else { return nil }
+        return raw
+    }
+
+    /// Resolves a direct `wx-db` Web UI deep link for a `wxdb:` source:
+    /// `{baseURL}/chat/{room_id}?around={message_id}` when the numeric `message_id` can be resolved
+    /// from `(room_id, msg_key, sent_ts)`, falling back to `{baseURL}/chat/{room_id}` if offline or missing.
+    public func resolveContextWebURL(for source: SourceRecord) async -> URL? {
+        guard let cfg = config, let roomId = Self.roomId(fromStreamKey: source.streamKey) else {
+            return nil
+        }
+        let segmentAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedRoom = roomId.addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? roomId
+        let chatPath = "/chat/\(encodedRoom)"
+        let fallbackURL = buildURL(path: chatPath, queryItems: [], config: cfg)
+
+        guard let msgKey = source.upstreamId, !msgKey.isEmpty,
+              let receivedDate = ISO8601Timestamp.date(from: source.receivedAt) else {
+            return fallbackURL
+        }
+
+        let sentTs = Int64(receivedDate.timeIntervalSince1970)
+        let queryItems = [
+            URLQueryItem(name: "after_ts", value: String(max(0, sentTs - 2))),
+            URLQueryItem(name: "after_seq", value: "0"),
+            URLQueryItem(name: "after_id", value: "0"),
+            URLQueryItem(name: "limit", value: "50"),
+        ]
+        struct MessageIDRow: Decodable {
+            let id: Int64
+            let msgKey: String
+            enum CodingKeys: String, CodingKey {
+                case id
+                case msgKey = "msg_key"
+            }
+        }
+
+        do {
+            let apiRoom = roomId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? roomId
+            let data = try await getJSON(
+                path: "/api/rooms/\(apiRoom)/messages",
+                queryItems: queryItems,
+                config: cfg,
+                timeout: 4
+            )
+            let rows = try JSONDecoder().decode([MessageIDRow].self, from: data)
+            if let match = rows.first(where: { $0.msgKey == msgKey }) {
+                return buildURL(
+                    path: chatPath,
+                    queryItems: [URLQueryItem(name: "around", value: String(match.id))],
+                    config: cfg
+                ) ?? fallbackURL
+            }
+        } catch {
+            // Fall back cleanly to the room view URL.
+        }
+        return fallbackURL
+    }
+
     private static func liveCursorKey(roomId: String) -> String { "wxdb:\(roomId):live_cursor" }
     private static func backfillCursorKey(roomId: String) -> String { "wxdb:\(roomId):backfill_cursor" }
     private static func backfillDoneKey(roomId: String) -> String { "wxdb:\(roomId):backfill_done" }
