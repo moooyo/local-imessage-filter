@@ -85,7 +85,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // In-place global search and independent workspace filters.
     public var globalSearchQuery: String?
-    public var isGlobalSearch: Bool { globalSearchQuery != nil }
+    public var isGlobalSearch: Bool { !searchTerm.isEmpty }
+    private var searchTerm: String {
+        (globalSearchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     public var sortOrder: DiscoverySortOrder = .byTime
     public var selectedIssuerFilters: Set<String> = []
     public var selectedCategoryFilters: Set<OfferCategory> = []
@@ -316,10 +319,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public var globalSearchResults: WorkspaceSearchResults {
         _ = revision
-        let trimmed = (globalSearchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return WorkspaceSearchResults() }
+        let term = searchTerm
+        guard !term.isEmpty else { return WorkspaceSearchResults() }
         return searchEngine.searchWorkspace(
-            query: trimmed,
+            query: term,
             scope: .global,
             catalogInitialized: userProfile.catalogInitialized,
             includeIneligible: true,
@@ -440,10 +443,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
         selectedWalletRowId = "independent::\(id)"
-    }
-
-    public func beginGlobalSearch() {
-        if globalSearchQuery == nil { globalSearchQuery = "" }
     }
 
     public func endGlobalSearch() {

@@ -1,11 +1,12 @@
 import AppKit
+import DealRadarCore
 @testable import DealRadarMacUI
 import SwiftUI
 import XCTest
 
 @MainActor
 final class WorkspaceSearchFieldTests: XCTestCase {
-    func testNativeSearchStartsUpdatesAndClearsWithoutExiting() {
+    func testNativeSearchActivationAndTextChanges() {
         var query: String?
         let coordinator = WorkspaceSearchField(
             query: Binding(get: { query }, set: { query = $0 }), focusRequest: 0
@@ -24,6 +25,28 @@ final class WorkspaceSearchFieldTests: XCTestCase {
         field.stringValue = ""
         coordinator.updateQuery(field)
         XCTAssertEqual(query, "")
+    }
+
+    func testSearchViewOnlyAppearsForNonWhitespaceInput() throws {
+        let store = WorkspaceStore(container: try DatabaseContainer(inMemory: true))
+        let coordinator = WorkspaceSearchField(
+            query: Binding(get: { store.globalSearchQuery }, set: { store.globalSearchQuery = $0 }), focusRequest: 0
+        ).makeCoordinator()
+        coordinator.activateSearch()
+        XCTAssertFalse(store.isGlobalSearch)
+        XCTAssertEqual(store.currentNavigationTitle(), "发现")
+
+        let field = NSSearchField()
+        field.stringValue = "  "
+        coordinator.updateQuery(field)
+        XCTAssertFalse(store.isGlobalSearch)
+        field.stringValue = "5392"
+        coordinator.updateQuery(field)
+        XCTAssertTrue(store.isGlobalSearch)
+        field.stringValue = ""
+        coordinator.updateQuery(field)
+        XCTAssertFalse(store.isGlobalSearch)
+        XCTAssertEqual(store.globalSearchQuery, "", "Clearing results must not end the editing session")
     }
 
     func testSearchActivationClosesToolbarPanelWithoutChangingTheQuery() {
@@ -52,7 +75,9 @@ final class WorkspaceSearchFieldTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(search))
         let searchEditor = try XCTUnwrap(search.currentEditor())
         XCTAssertTrue(window.firstResponder === searchEditor)
-        search.endKeyboardEditing()
+        search.endEditingForClick(in: window, at: NSPoint(x: 20, y: 62))
+        XCTAssertTrue(window.firstResponder === searchEditor, "A click inside the field leaves its editor active")
+        search.endEditingForClick(in: window, at: NSPoint(x: 280, y: 92))
         XCTAssertNil(search.currentEditor())
         XCTAssertEqual(search.stringValue, "5392")
 

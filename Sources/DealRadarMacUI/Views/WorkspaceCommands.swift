@@ -69,7 +69,6 @@ public struct WorkspaceCommands: Commands {
 
             Button("全局搜索") {
                 ui.closeAllModals()
-                store.beginGlobalSearch()
                 ui.focusSearchTrigger += 1
             }
             .keyboardShortcut("k", modifiers: .command)

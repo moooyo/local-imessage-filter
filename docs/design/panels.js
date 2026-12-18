@@ -38,7 +38,6 @@ const saveBar = (a, t = "保存") =>
 const navAdd = ["优惠", "跟踪", "权益", "卡片", "账户 / 会籍"];
 
 function searchResults(q) {
-  if (!q.trim()) return { count: null, html: blank("输入关键词开始搜索", "可搜索活动、跟踪记录、卡片和权益。") };
   const result = (space, id, label, desc, k) =>
     menu("direct:" + space + ":" + id, logo(k), esc(label), esc(desc));
   const hits = db.order.filter((id) => !hidden(id) && !seriesIgnored(id) && matches(matchText(offers[id]), q));

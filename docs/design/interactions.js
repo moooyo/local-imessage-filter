@@ -21,10 +21,15 @@ function focusSearch() {
   input.focus({ preventScroll: true });
   input.setSelectionRange(input.value.length, input.value.length);
 }
-function startSearch(d, query = "") {
-  if (d.search) return;
-  remember();
-  d.search = { query, scroll: 0 };
+function setSearchQuery(d, query) {
+  if (!query.trim()) {
+    if (!d.search) return;
+    d.search = null;
+  } else {
+    if (d.search?.query === query) return;
+    if (!d.search) remember();
+    d.search = { query, scroll: 0 };
+  }
   render();
 }
 function go(d, n, id = "", org = "", part = "") {
@@ -604,7 +609,7 @@ function jump(j) {
   if (j === 5) mac.sheet = "pending";
   if (j === 6) go(mac, 0, "", "cmb");
   if (j === 7) {
-    startSearch(mac, "招行");
+    setSearchQuery(mac, "招行");
     return focusSearch();
   }
   if (j === 8) mac.sheet = "aiRecognize";
@@ -1503,10 +1508,10 @@ function perform(d, command) {
       d.fit = 0;
       break;
     case "clearSearch":
-      d.search = { query: "", scroll: 0 };
-      render();
+      setSearchQuery(d, "");
       return focusSearch();
     case "exitSearch":
+      $("#inlineSearch", root).blur();
       d.search = null;
       break;
     case "undo":
@@ -1632,15 +1637,14 @@ document.addEventListener("contextmenu", (e) => {
   }
 });
 
-document.addEventListener("focusin", (e) => {
-  if (e.target.id === "inlineSearch" && !mac.sheet) startSearch(mac);
-});
-
 document.addEventListener("click", (e) => {
+  const searchField = e.target.closest(".searchField");
+  const active = document.activeElement;
+  if (!searchField && active?.id === "inlineSearch") active.blur();
   if (e.target.matches(".overlay")) return perform(mac, "close");
   const b = e.target.closest("[data-action]");
   if (!b) {
-    if (!mac.sheet && e.target.closest(".searchField") && (!mac.search || e.target.id !== "inlineSearch")) focusSearch();
+    if (!mac.sheet && searchField && e.target.id !== "inlineSearch") focusSearch();
     return;
   }
   const cmd = b.dataset.action;
@@ -1704,12 +1708,7 @@ document.addEventListener("change", (e) => {
 
 function updateSearchField(e) {
   if (e.isComposing || mac.sheet) return;
-  const query = e.target.value;
-  if (!mac.search) return startSearch(mac, query);
-  if (mac.search.query !== query) {
-    mac.search = { query, scroll: 0 };
-    render();
-  }
+  setSearchQuery(mac, e.target.value);
 }
 
 document.addEventListener("compositionend", (e) => {
@@ -1788,10 +1787,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (d.sheet === "validity" && d.airFromPeek) perform(d, "backToAccount");
     else if (d.sheet) perform(d, "panelBack");
-    else if (d.search) {
+    else if (d.search || document.activeElement?.id === "inlineSearch") {
       if (e.isComposing) return;
       e.preventDefault();
-      perform(d, "exitSearch");
+      if (d.search) perform(d, "exitSearch");
+      else document.activeElement.blur();
     } else if (d.detail || d.org || d.last) perform(d, "back");
     return;
   }
@@ -1808,7 +1808,6 @@ document.addEventListener("keydown", (e) => {
   if (mod && keyLower === "k") {
     e.preventDefault();
     if (d.sheet) close(d, true);
-    startSearch(d);
     return focusSearch();
   }
   if (mod && ["1", "2", "3"].includes(e.key)) {

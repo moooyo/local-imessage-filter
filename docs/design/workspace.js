@@ -344,7 +344,7 @@ function renderDevice(d) {
   }
   if (toast && !stale) root.insertBefore(toast, $(".overlay", root));
   if (stale) notify(d, "记录已更新，原操作已失效");
-  if (inlineFocused && d.search) {
+  if (inlineFocused && !d.sheet) {
     const inp = $("#inlineSearch", root);
     if (inp) {
       inp.focus({ preventScroll: true });
