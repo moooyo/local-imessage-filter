@@ -275,8 +275,27 @@ public enum IssuerRegistry {
                 if let entry = aliasLookup[code] { return entry }
             }
         }
+
+        // Collapse bank-branded campaign labels like "建设银行社保卡福利日" into their sponsoring bank
+        // while keeping multi-issuer co-brands ("京东/平安银行", "中国银行 × 海南航空") untouched.
+        if !trimmed.contains("/") && !trimmed.contains("×") && !trimmed.contains("+") && !trimmed.contains("、") {
+            for bank in bankPrefixCandidates where appStripped.hasPrefix(bank.prefix) {
+                return bank.issuer
+            }
+        }
         return nil
     }
+
+    private static let bankPrefixCandidates: [(prefix: String, issuer: CanonicalIssuer)] = {
+        var pairs: [(String, CanonicalIssuer)] = []
+        for issuer in allIssuers where issuer.domain == .bank {
+            let names = [issuer.canonicalName] + issuer.aliases.filter { $0.contains("银行") && $0.count >= 4 }
+            for name in Set(names) {
+                pairs.append((name, issuer))
+            }
+        }
+        return pairs.sorted { $0.0.count > $1.0.count }
+    }()
 
     private static let parentheticalRegex = try! NSRegularExpression(
         pattern: #"[（(][^）)]+[）)]"#,

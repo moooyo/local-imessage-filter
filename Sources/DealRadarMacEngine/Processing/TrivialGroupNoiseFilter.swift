@@ -32,6 +32,31 @@ public enum TrivialGroupNoiseFilter {
         "上车", "下车", "bug", "毛", "水",
     ]
 
+    private static let systemNoticeMarkers: [String] = [
+        "拍了拍", "加入了群聊", "邀请你加入群聊", "撤回了一条消息",
+        "修改群名为", "移出了群聊", "开启了群聊邀请确认", "收到红包，请在手机上查看",
+    ]
+
+    private static let shakeDealMarkers: [String] = [
+        "摇一摇", "摇优惠",
+    ]
+
+    private static let referralSpamMarkers: [String] = [
+        "砍一刀", "帮我点", "助力一下", "拼多多助力", "求助力", "互助一下",
+    ]
+
+    private static let secondhandTradeMarkers: [String] = [
+        "低价出", "出个", "收个", "代拍", "代订", "闲鱼",
+    ]
+
+    private static let nonFinancialURLHosts: [String] = [
+        "https://github.com", "http://github.com",
+        "https://x.com", "https://twitter.com",
+        "https://bilibili.com", "https://www.bilibili.com", "https://b23.tv",
+        "https://youtube.com", "https://www.youtube.com", "https://youtu.be",
+        "https://www.zhihu.com", "https://zhihu.com",
+    ]
+
     public static func shouldSkip(_ source: SourceRecord) -> Bool {
         // Strictly scope to WeChat group chat; never pre-skip SMS, official accounts, posters, or manual imports.
         guard source.kind == .wxGroup else { return false }
@@ -53,6 +78,36 @@ public enum TrivialGroupNoiseFilter {
 
         // Rule A: empty text or solely WeChat bracket placeholders (`[表情]`, `[语音]`, ...), emoji, whitespace & punctuation.
         if combined.isEmpty || isPlaceholderOrEmojiOnly(combined) {
+            return true
+        }
+
+        let lowered = combined.lowercased()
+
+        // Rule C: WeChat system notices (join/poke/recall/group rename).
+        if combined.count <= 120, systemNoticeMarkers.contains(where: { combined.contains($0) }) {
+            return true
+        }
+
+        // Rule D: WeChat Shake-for-Deals (摇优惠 / 摇一摇) text chatter.
+        if shakeDealMarkers.contains(where: { combined.contains($0) }) {
+            return true
+        }
+
+        // Rule E: Pinduoduo / mutual-help referral spam.
+        if referralSpamMarkers.contains(where: { combined.contains($0) }) {
+            return true
+        }
+
+        // Rule F: Short personal secondhand / proxy-buy trading messages (not official bank campaign rules).
+        if combined.count <= 80,
+           secondhandTradeMarkers.contains(where: { combined.contains($0) }),
+           !combined.contains("报名"), !combined.contains("达标"), !combined.contains("官方") {
+            return true
+        }
+
+        // Rule G: Bare non-financial social/dev URLs with no accompanying promo text.
+        if !lowered.contains(where: { $0.isWhitespace }),
+           nonFinancialURLHosts.contains(where: { lowered.hasPrefix($0) }) {
             return true
         }
 

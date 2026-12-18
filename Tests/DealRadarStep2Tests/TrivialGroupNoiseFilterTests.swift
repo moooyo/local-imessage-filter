@@ -50,6 +50,11 @@ struct TrivialGroupNoiseFilterTests {
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "哈哈哈哈太真实了")) == true)
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "收到谢谢大佬")) == true)
         #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "张三 拍了拍 李四 的肩膀")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "今天微信摇优惠摇到一个20元立减金")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "拼多多助力一下，帮我点一下砍一刀")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "低价出一个闲鱼电影票代拍")) == true)
+        #expect(TrivialGroupNoiseFilter.shouldSkip(makeSource(text: "https://github.com/example/repo")) == true)
     }
 
     @Test("never skips messages with posters, digits, URLs, deal signals, longer text, or non-group channels")
@@ -103,6 +108,8 @@ struct TrivialGroupNoiseFilterTests {
         #expect(IssuerRegistry.canonicalName(for: "最红星期五") == "交通银行")
         #expect(IssuerRegistry.canonicalKey(for: "邮政信用卡") == "psbc")
         #expect(IssuerRegistry.canonicalName(for: "邮政信用卡") == "中国邮政储蓄银行")
+        #expect(IssuerRegistry.canonicalKey(for: "建设银行社保卡福利日") == "ccb")
+        #expect(IssuerRegistry.canonicalName(for: "建设银行社保卡福利日") == "中国建设银行")
         #expect(IssuerRegistry.canonicalKey(for: "Cathay Pacific (国泰航空)") == "cathaypacific")
         #expect(IssuerRegistry.canonicalName(for: "Cathay Pacific (国泰航空)") == "国泰航空")
         #expect(IssuerRegistry.canonicalKey(for: "CX (国泰航空)") == "cathaypacific")
