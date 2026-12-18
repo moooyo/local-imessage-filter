@@ -128,7 +128,7 @@ final class WorkspaceNavigationUITests: XCTestCase {
         XCTAssertEqual(search.value as? String, "539")
     }
 
-    func testTrackingRowFramesStayStableWhenSelectionMoves() {
+    func testTrackingRowsHaveEqualHeightAndStayStableWhenSelectionMoves() {
         let app = XCUIApplication()
         app.launch()
         defer { app.terminate() }
@@ -139,6 +139,12 @@ final class WorkspaceNavigationUITests: XCTestCase {
 
         let rows = ["offer-bocom-market", "offer-cmb-trip", "offer-ccb-coffee"].map { id in
             window.descendants(matching: .any)["tracking.row.\(id)"].firstMatch
+        }
+        XCTAssertTrue(rows[2].waitForExistence(timeout: 5))
+        XCTAssertTrue(rows[1].buttons["tracking.prior-period"].exists)
+        XCTAssertFalse(rows[0].buttons["tracking.prior-period"].exists)
+        for row in rows.dropFirst() {
+            XCTAssertEqual(row.frame.height, rows[0].frame.height, accuracy: 0.1)
         }
         assertRowFramesStayStable(rows)
     }

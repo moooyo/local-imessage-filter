@@ -1,7 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// Tracked campaign row with distinct summary, action and prior-period areas.
+/// Tracking rows share a fixed height; the prior-period action lives in the metadata line.
 public struct TrackedCampaignRowView: View {
     let row: TrackedCampaignRow
     let store: WorkspaceStore?
@@ -32,64 +32,48 @@ public struct TrackedCampaignRowView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
-                IssuerMarkView(issuer: row.offer.issuer, size: 24)
-                    .padding(.top, 1)
+        HStack(alignment: .top, spacing: 10) {
+            IssuerMarkView(issuer: row.offer.issuer, size: 24)
+                .padding(.top, 1)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(row.offer.title)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.offer.title)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
+                    .lineLimit(1, reservesSpace: true)
+
+                HStack(spacing: 4) {
+                    Text(row.offer.issuer)
                         .lineLimit(1)
-
-                    Text(identityLine)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
-
-                    Text(row.statusText)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
-                        .lineLimit(1)
-                }
-                .monospacedDigit()
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .trailing, spacing: 4) {
-                    SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
-                    quickActionButton
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-
-            if let prior = row.priorPeriodNote, let onOpenPriorPeriod {
-                Button(action: onOpenPriorPeriod) {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(prior.label)
-                                .fontWeight(.semibold)
-                            Text(prior.statusText)
-                        }
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                    if let period = periodCaption {
+                        Text("· \(period)")
+                            .lineLimit(1)
+                            .layoutPriority(1)
                     }
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(DRColor.plum)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(DRColor.lav, in: RoundedRectangle(cornerRadius: 7))
-                    .contentShape(Rectangle())
+                    if let prior = row.priorPeriodNote, let onOpenPriorPeriod {
+                        priorPeriodButton(prior, action: onOpenPriorPeriod)
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(.leading, 34)
+                .font(.system(size: 12))
+                .foregroundStyle(DRColor.dim)
+                .frame(height: 18)
+
+                Text(row.statusText)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
+                    .lineLimit(1, reservesSpace: true)
             }
+            .monospacedDigit()
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
+                quickActionButton
+            }
+            .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .frame(height: 76)
         .background(
             isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -157,9 +141,33 @@ public struct TrackedCampaignRowView: View {
         }
     }
 
-    private var identityLine: String {
-        if row.periodLabel.isEmpty || row.periodLabel == row.statusText { return row.offer.issuer }
-        return "\(row.offer.issuer) · \(row.periodLabel)"
+    private func priorPeriodButton(_ prior: PriorPeriodInlineNote, action: @escaping () -> Void) -> some View {
+        let caption = "\(prior.label) · \(prior.statusText)"
+        return Button(action: action) {
+            HStack(spacing: 3) {
+                Text("上期未结")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(DRColor.plum)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(DRColor.lav, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(caption)
+        .accessibilityLabel("查看上期未结奖励")
+        .accessibilityHint(caption)
+        .accessibilityIdentifier("tracking.prior-period")
+    }
+
+    private var periodCaption: String? {
+        let period = row.periodLabel
+        guard !period.isEmpty, period != row.statusText else { return nil }
+        return period
     }
 
     @ViewBuilder

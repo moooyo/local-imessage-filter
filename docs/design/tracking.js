@@ -205,7 +205,7 @@ function trackRow(d, id) {
   const p = primaryPhase(d, id);
   let info = "";
   let detail = x.when;
-  let extra = "";
+  let prior = "";
   let quick = "";
   let badges = "";
 
@@ -223,11 +223,8 @@ function trackRow(d, id) {
     }
     if (pastPhase !== 4 || (d.filter || []).includes(4) || stopped) {
       const pastStatus = tripPastSummary() + (!db.paid ? " · 预计 12/20" : "");
-      extra = button(
-        "past",
-        `<span class="previousCopy"><span>11 月 · 2 次接送机资格</span><span class="previousStatus">${pastStatus}</span></span>${icon("right", 12)}`,
-        "previous",
-      );
+      const label = pastPhase === 4 ? "上期记录" : "上期未结";
+      prior = button("past", label, "trackPrior", esc(`${label}：11 月 · 2 次接送机资格 · ${pastStatus}`));
     }
   } else if (id === "market") {
     const skipNow = db.skipped.includes("now");
@@ -299,12 +296,13 @@ function trackRow(d, id) {
     .filter(Boolean)
     .join('<span class="trackSep"> · </span>');
   return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">
-    ${logo(x.bank)}<div class="grow">
-      <div class="trackMain">
-        <div class="trackCopy"><div class="trackTitle">${esc(x.name)}</div><div class="trackMeta">${issuer} · ${x.period}</div><div class="trackLine">${summary}</div></div>
-        <div class="trackActions">${badges}${quick}</div>
+    ${logo(x.bank)}<div class="trackMain grow">
+      <div class="trackCopy">
+        <div class="trackTitle">${esc(x.name)}</div>
+        <div class="trackMeta"><span>${esc(`${issuer} · ${x.period}`)}</span>${prior}</div>
+        <div class="trackLine">${summary}</div>
       </div>
-      ${extra}
+      <div class="trackActions"><div class="trackPhases">${badges}</div>${quick}</div>
     </div>
   </div>`;
 }
