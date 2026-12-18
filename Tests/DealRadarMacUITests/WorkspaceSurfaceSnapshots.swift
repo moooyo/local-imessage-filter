@@ -93,6 +93,10 @@ extension OffscreenSnapshotTests {
         func emptyWorkspace() -> WorkspaceStore { WorkspaceStore(container: emptyDB, fixedReferenceDate: fixtures.day) }
         let emptyStore = emptyWorkspace()
         let root = MacRootView(store: fixtures.store, ui: PreviewUIActions())
+        let pendingUI = PreviewUIActions()
+        pendingUI.toolbarPanel = .pending
+        let addUI = PreviewUIActions()
+        addUI.toolbarPanel = .add
         let trackingStore = fixtures.makeStore()
         trackingStore.openSpace(.tracking)
         let trackingRoot = MacRootView(store: trackingStore, ui: PreviewUIActions())
@@ -140,6 +144,12 @@ extension OffscreenSnapshotTests {
         let panels = [
             Snapshot("toolbar-controls", width: 580, height: 80) {
                 ToolbarContentSnapshot(root: root, showsActions: true)
+            },
+            Snapshot("toolbar-pending-open", width: 580, height: 80) {
+                ToolbarContentSnapshot(root: MacRootView(store: fixtures.store, ui: pendingUI), showsActions: true)
+            },
+            Snapshot("toolbar-add-open", width: 580, height: 80) {
+                ToolbarContentSnapshot(root: MacRootView(store: fixtures.store, ui: addUI), showsActions: true)
             },
             Snapshot("toolbar-tracking", width: 580, height: 80) {
                 ToolbarContentSnapshot(root: trackingRoot, showsActions: true)

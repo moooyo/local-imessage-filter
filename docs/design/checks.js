@@ -167,6 +167,7 @@ reset();
   find(".macbar h2").click();
   assert(document.activeElement !== find("#inlineSearch") && !mac.search, "clicking outside the empty search field relinquishes focus");
 
+  const cluster = find(".macbar .cluster");
   const buttons = [target("pending"), target("add")];
   const [pendingTrigger, addTrigger] = buttons;
   const expanded = () => buttons.filter((button) => button.getAttribute("aria-expanded") === "true").map((button) => button.dataset.action).join();
@@ -174,23 +175,44 @@ reset();
     const r = el.getBoundingClientRect();
     return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
   };
-  const geometry = () => [pendingTrigger, $("svg", pendingTrigger), $(".counter", pendingTrigger)].map((el) => {
+  assert(cluster.offsetWidth === 75 && cluster.offsetHeight === 40, "toolbar capsule retains its footprint");
+  const capsule = cluster.getBoundingClientRect();
+  const [pendingRect, addRect] = buttons.map((button) => button.getBoundingClientRect());
+  const aligned = (a, b) => Math.abs(a - b) < 0.1;
+  assert(
+    aligned(pendingRect.left, capsule.left) && aligned(pendingRect.right, addRect.left) &&
+      aligned(addRect.right, capsule.right) && aligned(pendingRect.width, addRect.width) &&
+      [pendingRect, addRect].every((rect) => aligned(rect.top, capsule.top) && aligned(rect.bottom, capsule.bottom)),
+    "Pending and Add tile the capsule in contiguous equal-width, full-height segments",
+  );
+  const { borderRadius, overflow } = getComputedStyle(cluster);
+  assert(
+    parseFloat(borderRadius) >= cluster.offsetHeight / 2 && ["clip", "hidden"].includes(overflow),
+    "the outer capsule alone clips the state fills at its rounded edge",
+  );
+  for (const button of buttons) {
+    const fill = getComputedStyle(button, "::before");
+    assert(fill.inset === "0px" && fill.borderRadius === "0px", `${button.dataset.action} paints a full rectangular segment without a rim`);
+  }
+  const geometry = () => [cluster, ...buttons, $("svg", pendingTrigger), $(".counter", pendingTrigger)].map((el) => {
     const { x, y, width, height } = el.getBoundingClientRect();
     return [x, y, width, height];
   }).flat().join();
   const initialGeometry = geometry();
   const fills = () => buttons.map((button) => getComputedStyle(button, "::before").backgroundColor);
   const closedFills = fills();
+  const onlyFilled = (index) => fills().every((fill, i) => (fill !== closedFills[i]) === (i === index));
   pendingTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   assert(!expanded() && !find(".overlay"), "pointer press without click does not open Pending");
   pendingTrigger.click();
   assert(document.activeElement === find(".sheet"), "pointer open focuses dialog container without button ring");
-  assert(expanded() === "pending" && find(".sheet.pending") && fills()[0] !== closedFills[0], "only Pending has open feedback when its popover is visible");
-  assert(geometry() === initialGeometry, "Pending button, icon and count badge keep their geometry when open");
+  assert(expanded() === "pending" && find(".sheet.pending") && onlyFilled(0), "only Pending has open feedback when its popover is visible");
+  assert(geometry() === initialGeometry, "opening Pending leaves the capsule, buttons, icon and count badge in place");
   assert(addTrigger.contains(hits(addTrigger)) && hits(find(".searchField")) === find(".overlay"), "only popover triggers remain clickable through the click-away layer");
 
   addTrigger.click();
-  assert(expanded() === "add" && find(".sheet.add") && !find(".sheet.pending") && !mac.panels.length && fills()[1] !== closedFills[1], "clicking Plus replaces Pending instead of stacking it");
+  assert(expanded() === "add" && find(".sheet.add") && !find(".sheet.pending") && !mac.panels.length && onlyFilled(1), "clicking Plus replaces Pending and moves the open fill to Add only");
+  assert(geometry() === initialGeometry, "opening Add leaves the capsule, buttons, icon and count badge in place");
   key("Escape");
   assert(!find(".overlay") && !expanded() && document.activeElement === addTrigger, "Escape closes Plus without reopening Pending and restores focus to Plus");
   addTrigger.click();
