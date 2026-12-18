@@ -128,8 +128,46 @@ extension OffscreenSnapshotTests {
             secondaryAction: .openReminder(offerId: fixtures.offer.id)
         )
 
+        let cardApplyDB = try DatabaseContainer(inMemory: true)
+        let cardApplyOffers = OfferRepository(container: cardApplyDB)
+        let cardApplyWallet = WalletRepository(container: cardApplyDB)
+        _ = try cardApplyWallet.saveHolding(HoldingRecord(
+            id: "snapshot-card-apply-card", kind: .card, institution: "中国工商银行", name: "工银金卡",
+            network: .unionpay, cardType: .credit, last4: "5392", createdAt: fixtures.timestamp, updatedAt: fixtures.timestamp
+        ), now: fixtures.timestamp)
+        try cardApplyWallet.updateUserProfile(catalogInitialized: true, now: fixtures.timestamp)
+        let cardApplyPrimary = try cardApplyOffers.insertOffer(OfferRecord(
+            id: "snapshot-card-apply-primary", issuer: "中国银行", title: "数字白金卡新户首刷礼",
+            benefit: "核卡 30 天内任意消费 1 笔赠 ¥120 立减金", category: .cardApply, audience: .newCustomer,
+            deadline: "2026-12-31", path: "中国银行 App → 信用卡新户专区",
+            entries: [OfferEntry(label: "打开办卡活动页", kind: .url, value: "https://example.invalid/card-apply", purpose: .enrollment)],
+            evidence: [OfferEvidence(sourceId: "snapshot-card-apply-official", kind: .official,
+                                     note: "首次办理中国银行信用卡并核卡 30 天内任意消费 1 笔，即可领取 120 元微信立减金。", observedAt: fixtures.timestamp)],
+            publishedAt: fixtures.timestamp, createdAt: fixtures.timestamp, isManual: true
+        ))
+        _ = try cardApplyOffers.insertOffer(OfferRecord(
+            id: "snapshot-card-apply-secondary", issuer: "中国工商银行", title: "新户首刷话费礼",
+            benefit: "首刷满 ¥99 可领 ¥80 话费券", category: .cardApply, audience: .newCustomer,
+            deadline: "2026-12-31", path: "工银 e 生活 → 新户礼遇",
+            fitPredicate: FitPredicate(
+                clauses: [SingleCardClause(bank: "中国工商银行", audience: .newCustomer)]
+            ),
+            fitOverride: .ineligible,
+            evidence: [OfferEvidence(sourceId: "snapshot-card-apply-icbc", kind: .official,
+                                     note: "仅限从未持有工行信用卡的新户，核卡后首刷满 99 元可领 80 元话费券。", observedAt: "2026-12-17T02:00:00Z")],
+            publishedAt: "2026-12-17T02:00:00Z", createdAt: fixtures.timestamp
+        ))
+        let cardApplyStore = WorkspaceStore(
+            container: cardApplyDB,
+            fixedReferenceDate: fixtures.day,
+            initialSelection: (cardApplyPrimary.id, nil, nil)
+        )
+        cardApplyStore.openSpace(.cardApply)
+        XCTAssertEqual(cardApplyStore.filteredDiscoveryOffers().count, 2)
+
         let roots = [
             workspaceSnapshot("workspace-discovery", store: fixtures.makeStore()),
+            workspaceSnapshot("workspace-card-apply", store: cardApplyStore),
             workspaceSnapshot("workspace-favorites", store: fixtures.makeStore()) { $0.discoveryScope = .favorites },
             workspaceSnapshot("workspace-institution", store: fixtures.makeStore()) { $0.openInstitution("cmb") },
             workspaceSnapshot("workspace-tracking", store: fixtures.makeStore()) { $0.openSpace(.tracking) },
