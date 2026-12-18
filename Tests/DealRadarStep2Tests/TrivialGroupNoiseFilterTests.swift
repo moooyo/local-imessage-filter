@@ -1,9 +1,12 @@
+import CoreGraphics
 import DealRadarAI
 import DealRadarCore
 import DealRadarMacEngine
 import Foundation
+import ImageIO
 import os
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("Trivial WeChat Group Noise Filter")
 struct TrivialGroupNoiseFilterTests {
@@ -87,6 +90,58 @@ struct TrivialGroupNoiseFilterTests {
         let outcome = try await orchestrator.processSource(saved, priority: .backfill)
         #expect(outcome.discoveredOfferIds.isEmpty)
         #expect(outcome.factsApplied == 0)
+        #expect(mock.calls.withLock { $0 } == 0)
+
+        let reloaded = try sourceRepo.fetchSource(id: saved.id)
+        #expect(reloaded?.discoverStatus == .done)
+        #expect(reloaded?.factStatus == .done)
+    }
+
+    @Test("IssuerRegistry normalizes 最红星期五 and bilingual parenthetical airline names")
+    func issuerAliasesAndBilingualAirlines() {
+        #expect(IssuerRegistry.canonicalKey(for: "最红星期五") == "bocom")
+        #expect(IssuerRegistry.canonicalName(for: "最红星期五") == "交通银行")
+        #expect(IssuerRegistry.canonicalKey(for: "Cathay Pacific (国泰航空)") == "cathaypacific")
+        #expect(IssuerRegistry.canonicalName(for: "Cathay Pacific (国泰航空)") == "国泰航空")
+        #expect(IssuerRegistry.canonicalKey(for: "CX (国泰航空)") == "cathaypacific")
+    }
+
+    @Test("PipelineOrchestrator skips unreadable tiny WeChat thumbnails without invoking VLM")
+    func skipsUnreadableWeChatThumbnails() async throws {
+        // Build a real 84x180 PNG simulating an un-downloaded WeChat preview thumbnail.
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: 84, height: 180, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try #require(ctx.makeImage())
+        let out = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        let thumbData = out as Data
+        #expect(VisionPosterAnalyzer.isUnreadableThumbnail(thumbData) == true)
+
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("thumb-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let attachments = try AttachmentStore(libraryRoot: tempDir)
+        let ref = try attachments.store(data: thumbData, ext: "png", role: .poster)
+        let mock = CountingTransport()
+
+        let orchestrator = PipelineOrchestrator(
+            offerRepository: offerRepo,
+            sourceRepository: sourceRepo,
+            attachmentStore: attachments,
+            transport: mock,
+            decisionTransport: mock
+        )
+
+        let saved = try sourceRepo.captureSource(makeSource(text: "", assets: [ref.filename]))
+        let outcome = try await orchestrator.processSource(saved, priority: .backfill)
+        #expect(outcome.discoveredOfferIds.isEmpty)
         #expect(mock.calls.withLock { $0 } == 0)
 
         let reloaded = try sourceRepo.fetchSource(id: saved.id)

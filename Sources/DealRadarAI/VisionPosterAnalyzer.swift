@@ -108,6 +108,29 @@ public enum VisionPosterAnalyzer {
         return VisionCodeRegion.merging([], with: rawRegions)
     }
 
+    /// Minimum readable pixel edge (`max(width, height)`) for a poster image to be fed to VLM extraction.
+    /// WeChat un-downloaded preview thumbnails (`quality == "thumb"`) are typically 80–210 px and cause VLM hallucinations.
+    public static let minimumReadablePosterLongEdge = 260
+
+    /// Reads decoded pixel dimensions from image headers without decompressing pixels.
+    public static func pixelDimensions(of rawData: Data) -> (width: Int, height: Int)? {
+        guard !rawData.isEmpty,
+              let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
+            return nil
+        }
+        return (width, height)
+    }
+
+    /// Returns `true` when `rawData` decodes as a real image whose longest edge is below `minimumReadablePosterLongEdge`.
+    public static func isUnreadableThumbnail(_ rawData: Data) -> Bool {
+        guard let dims = pixelDimensions(of: rawData) else { return false }
+        return max(dims.width, dims.height) < minimumReadablePosterLongEdge
+    }
+
     public static func isPNGData(_ data: Data) -> Bool {
         let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         return data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)

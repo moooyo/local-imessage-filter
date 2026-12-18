@@ -171,9 +171,10 @@ public final class PipelineOrchestrator: Sendable {
                     }
                 }
 
-                // Pure-text noise gated out by JointGate bypasses 4B Discover completely;
-                // sources with poster attachments always enter Discover so visual offers are never dropped.
-                if loadedPosters.isEmpty, let gate = jointGate, !gate.hasOffer {
+                // Pure-text noise gated out by JointGate bypasses Discover completely, and WeChat sources whose
+                // only images were unreadable tiny preview thumbnails (no readable text or posters) skip Discover
+                // cleanly rather than hallucinating offers from blurry pixels.
+                if loadedPosters.isEmpty, (!hasTextMaterial || (jointGate?.hasOffer == false)) {
                     try Task.checkCancellation()
                     (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
                         [], source: source, entries: [], attachments: posterAttachments
@@ -305,7 +306,9 @@ public final class PipelineOrchestrator: Sendable {
         if source.factStatus == .pending {
             do {
                 let hasFact: Bool
-                if let gate = jointGate {
+                if !hasTextMaterial {
+                    hasFact = false
+                } else if let gate = jointGate {
                     hasFact = gate.hasFact
                 } else {
                     hasFact = try await queue.enqueue(priority: priority) { [transport] in
@@ -395,8 +398,13 @@ public final class PipelineOrchestrator: Sendable {
                 role: .poster,
                 sourceId: source.id
             )
-            attachments.append(ref)
             if let imgData = try? attachmentStore.readData(for: ref), !imgData.isEmpty {
+                let isWxDBMedia = (source.kind == .wxGroup || source.kind == .wxOfficial)
+                    && source.streamKey.hasPrefix("wxdb:")
+                if isWxDBMedia && VisionPosterAnalyzer.isUnreadableThumbnail(imgData) {
+                    continue
+                }
+                attachments.append(ref)
                 loadedPosters.append(
                     PosterImageMaterial(
                         assetHash: ref.sha256,
@@ -405,6 +413,7 @@ public final class PipelineOrchestrator: Sendable {
                     )
                 )
             } else {
+                attachments.append(ref)
                 missingNames.append(ref.filename)
             }
         }

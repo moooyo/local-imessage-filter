@@ -1,3 +1,4 @@
+import DealRadarAI
 import DealRadarCore
 import Foundation
 
@@ -478,6 +479,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 appendBlock(author: row.senderName.isEmpty ? room.title : row.senderName, quoted: false, text: transcript)
             }
             guard att.role == "image",
+                  att.slot != "thumb",
+                  att.quality != "thumb",
                   let sha = att.blobSha256,
                   !sha.isEmpty,
                   let attachmentStore else { continue }
@@ -670,7 +673,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
         guard let (data, http) = try? await transport.perform(req),
               (200..<300).contains(http.statusCode),
-              !data.isEmpty else {
+              !data.isEmpty,
+              !VisionPosterAnalyzer.isUnreadableThumbnail(data) else {
             return nil
         }
         let ext = Self.fileExtension(mime: http.value(forHTTPHeaderField: "Content-Type") ?? mime, filename: filename)
@@ -838,6 +842,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     private struct AttachmentRow: Decodable {
         let slot: String
         let role: String
+        let quality: String?
         let blobSha256: String?
         let filename: String?
         let mime: String?
@@ -847,6 +852,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         enum CodingKeys: String, CodingKey {
             case slot
             case role
+            case quality
             case blobSha256 = "blob_sha256"
             case filename
             case mime

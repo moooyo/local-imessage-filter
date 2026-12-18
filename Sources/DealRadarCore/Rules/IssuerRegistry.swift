@@ -52,7 +52,7 @@ public enum IssuerRegistry {
                         aliases: ["中行", "中银", "中行信用卡", "中国银行信用卡", "缤纷生活", "boc", "boc pay", "bocpay"],
                         smsShortcodes: ["95566"]),
         CanonicalIssuer(key: "bocom", canonicalName: "交通银行", domain: .bank,
-                        aliases: ["交行", "交银", "交行信用卡", "买单吧", "bankcomm", "bocom"],
+                        aliases: ["交行", "交银", "交行信用卡", "买单吧", "最红星期五", "bankcomm", "bocom"],
                         smsShortcodes: ["95559"]),
         CanonicalIssuer(key: "cib", canonicalName: "兴业银行", domain: .bank,
                         aliases: ["兴业", "兴业信用卡", "兴业生活", "cib"],
@@ -239,10 +239,16 @@ public enum IssuerRegistry {
         let key = normalizeKey(trimmed)
         if let exact = aliasLookup[key] { return exact }
 
-        // Strip trailing parenthetical annotations like "中信银行（动卡空间）" or "招商银行(信用卡)".
+        // Strip trailing parenthetical annotations like "中信银行（动卡空间）" or "Cathay Pacific (国泰航空)".
         let parenStripped = stripParentheticalAnnotations(trimmed)
         if parenStripped != trimmed, let matched = aliasLookup[normalizeKey(parenStripped)] {
             return matched
+        }
+        // Also check inner parenthetical text (e.g. "Airline Co (国泰航空)") when outer label wasn't matched.
+        for inner in extractParentheticalContents(trimmed) {
+            if let matched = aliasLookup[normalizeKey(inner)] {
+                return matched
+            }
         }
 
         // Strip bank app / channel suffixes like "农业银行掌银" or "广发银行发现精彩".
@@ -291,6 +297,15 @@ public enum IssuerRegistry {
             withTemplate: ""
         )
         return stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func extractParentheticalContents(_ raw: String) -> [String] {
+        let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return parentheticalRegex.matches(in: raw, range: nsRange).compactMap { match in
+            guard let range = Range(match.range, in: raw) else { return nil }
+            let token = String(raw[range]).dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+            return token.isEmpty ? nil : token
+        }
     }
 
     private static func stripChannelSuffixes(_ raw: String) -> String {
