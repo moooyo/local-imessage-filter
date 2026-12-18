@@ -116,20 +116,16 @@ public struct SettingsSplitView: View {
     public var body: some View {
         let flaggedCount = store.flaggedErrorCounts().total
 
-        HSplitView {
-            List(selection: sidebarSelection) {
-                Section("设置") {
-                    ForEach(SettingsTab.allCases) { tab in
-                        Label(tab.title, systemImage: tab.systemImage)
-                            .badge(tab == .consumed ? flaggedCount : 0)
-                            .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
-                            .tag(tab)
-                    }
-                }
+        NavigationSplitView {
+            List(SettingsTab.allCases, selection: sidebarSelection) { tab in
+                Label(tab.title, systemImage: tab.systemImage)
+                    .badge(tab == .consumed ? flaggedCount : 0)
+                    .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                    .tag(tab)
             }
-            .listStyle(.inset)
-            .frame(minWidth: 168, idealWidth: 188, maxWidth: 200)
-
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 168, ideal: 198, max: 240)
+        } detail: {
             Form {
                 switch activeTab {
                 case .operations:
@@ -149,7 +145,18 @@ public struct SettingsSplitView: View {
             .formStyle(.grouped)
             .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                Text(activeTab.title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("settings.pane.title")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(.background)
+            }
         }
+        .navigationTitle("")
         .frame(width: 760, height: 630)
         .onAppear {
             quietStartHour = store.userProfile.quietStartHour

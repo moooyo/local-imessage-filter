@@ -41,11 +41,20 @@ final class WorkspacePanelsUITests: XCTestCase {
         app.typeKey(",", modifierFlags: .command)
         XCTAssertTrue(settings.waitForExistence(timeout: timeout))
         XCTAssertTrue(workspace.exists)
+        assertSettingsPaneTitle("运行与状态", in: settings)
         XCTAssertTrue(settings.buttons["暂停本机识别"].exists)
         for tab in ["operations", "consumed", "sources", "notifications", "walletExport", "hiddenTrash"] {
             XCTAssertTrue(settings.descendants(matching: .any)["settings.tab.\(tab)"].exists)
         }
+        XCTAssertFalse(settings.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", "设置", "设置"))
+            .firstMatch.exists, "The sidebar should not repeat the settings window label")
+
+        settings.descendants(matching: .any)["settings.tab.consumed"].click()
+        assertSettingsPaneTitle("已消费信息", in: settings)
+        XCTAssertTrue(settings.buttons["预览 JSONL"].waitForExistence(timeout: timeout))
+
         settings.descendants(matching: .any)["settings.tab.notifications"].click()
+        assertSettingsPaneTitle("提醒与免打扰", in: settings)
         XCTAssertTrue(settings.staticTexts["默认提醒"].waitForExistence(timeout: timeout))
         settings.buttons[XCUIIdentifierCloseWindow].click()
         XCTAssertTrue(settings.waitForNonExistence(timeout: timeout))
@@ -167,6 +176,14 @@ final class WorkspacePanelsUITests: XCTestCase {
         app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
         XCTAssertTrue(code.waitForNonExistence(timeout: timeout))
         XCTAssertTrue(trigger.exists)
+    }
+
+    private func assertSettingsPaneTitle(_ expected: String, in settings: XCUIElement,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        let title = settings.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND (label == %@ OR value == %@)", "settings.pane.title", expected, expected
+        )).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: timeout), "Expected settings title: \(expected)", file: file, line: line)
     }
 
     private func launchPreview() -> XCUIApplication {
