@@ -1953,6 +1953,7 @@ struct OfferPosterZoomSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(DRColor.sheetBackground)
         }
+        .presentationBackground(DRColor.sheetBackground)
         .frame(width: 1060, height: 732)
     }
 

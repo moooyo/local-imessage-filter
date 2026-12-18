@@ -159,6 +159,7 @@ private struct GlobalResultRow: View {
     let isHovered: Bool
     let onHover: (Bool) -> Void
     let action: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Button(action: action) {
@@ -185,6 +186,13 @@ private struct GlobalResultRow: View {
                 isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
+            .overlay {
+                if contrast == .increased && isSelected {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

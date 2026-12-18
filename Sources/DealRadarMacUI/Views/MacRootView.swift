@@ -1752,11 +1752,7 @@ public struct OnboardingSetupSheet: View {
             // Left stepper sidebar
             VStack(alignment: .leading, spacing: 0) {
                 VStack(spacing: 8) {
-                    Image(systemName: "ticket.fill")
-                        .font(.system(size: 34, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 64, height: 64)
-                        .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    AppIconMarkView(size: 76)
                     Text("设置 Rewards Filter")
                         .font(DRFont.toolbarTitle)
                         .foregroundStyle(DRColor.ink)
@@ -1988,6 +1984,7 @@ public struct OnboardingSetupSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .background(DRColor.paper)
+        .presentationBackground(DRColor.paper)
         .frame(width: 960, height: 640)
     }
 }
@@ -2034,11 +2031,7 @@ public struct MenuBarCompanionContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             // 1. App Status Header (no explanatory copy per Handoff §6)
             HStack(spacing: 10) {
-                Image(systemName: "ticket.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                AppIconMarkView(size: 38)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Rewards Filter")
@@ -2180,7 +2173,6 @@ public struct MenuBarCompanionContentView: View {
             }
         }
         .padding(14)
-        .background(DRColor.sheetBackground)
     }
 
     private func menuBarPendingRow(dot: Color, title: String, trailing: String, trailingColor: Color, action: @escaping () -> Void) -> some View {

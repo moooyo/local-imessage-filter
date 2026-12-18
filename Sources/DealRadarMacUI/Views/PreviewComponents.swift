@@ -240,6 +240,61 @@ public struct IssuerMarkView: View {
     #endif
 }
 
+/// Renders the real Rewards Filter app icon (`AppIcon.png` from `DealRadarMacUI` bundle, falling back to `NSApp.applicationIconImage`).
+public struct AppIconMarkView: View {
+    let size: CGFloat
+
+    public init(size: CGFloat = 38) {
+        self.size = size
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.224, style: .continuous)
+        Group {
+            #if canImport(AppKit)
+            if let nsImage = Self.loadedIconImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .overlay {
+                        shape
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: Color.black.opacity(0.12), radius: max(2, size * 0.06), y: max(1, size * 0.03))
+            } else {
+                fallbackIcon(shape: shape)
+            }
+            #else
+            fallbackIcon(shape: shape)
+            #endif
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func fallbackIcon<S: Shape>(shape: S) -> some View {
+        Image(systemName: "ticket.fill")
+            .font(.system(size: size * 0.48, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(DRColor.solid, in: shape)
+    }
+
+    #if canImport(AppKit)
+    @MainActor
+    private static let loadedIconImage: NSImage? = {
+        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return NSApplication.shared.applicationIconImage
+    }()
+    #endif
+}
+
 /// Quiet reading card surface for Chinese text, quantities, and source evidence.
 public struct QuietCard<Content: View>: View {
     let content: Content
@@ -531,11 +586,11 @@ public struct EntryLinkSheet: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .drElevatedCard(cornerRadius: 10)
+                    .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 SheetFooterBar {
                     Button("关闭") { dismiss() }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.drNeutral)
                         .keyboardShortcut(.cancelAction)
                     Button {
                         copyTextToPasteboard(entry.value)
@@ -543,7 +598,7 @@ public struct EntryLinkSheet: View {
                     } label: {
                         Label(copied ? "已复制" : copyTitle, systemImage: copied ? "checkmark" : "doc.on.doc")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.drPrimary)
                     .keyboardShortcut(.defaultAction)
                 }
             } else {
@@ -553,12 +608,13 @@ public struct EntryLinkSheet: View {
 
                 SheetFooterBar {
                     Button("关闭") { dismiss() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.drPrimary)
                         .keyboardShortcut(.cancelAction)
                 }
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 380)
     }
 }

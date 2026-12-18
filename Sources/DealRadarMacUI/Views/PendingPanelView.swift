@@ -249,7 +249,6 @@ public struct PendingPanelView: View {
                 .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
-        .background(DRColor.sheetBackground)
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }

@@ -199,6 +199,7 @@ extension OffscreenSnapshotTests {
             Snapshot("menu-bar-companion", width: 380, height: 420) {
                 MenuBarCompanionContentView(store: fixtures.store, onOpenAI: {}, onOpenSettings: { _ in },
                                             onSelectOffer: { _ in }, onSelectEntitlement: { _ in })
+                    .background(DRColor.sheetBackground)
             },
             Snapshot("toast-undo", width: 440, height: 100) {
                 TargetedUndoToastView(toast: toast, onUndo: { _ in }, onSecondaryAction: { _ in }, onDismiss: {})

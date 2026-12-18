@@ -55,10 +55,12 @@ extension OffscreenSnapshotTests {
         return [
             Snapshot("pending-empty", width: 420, height: 480) {
                 PendingPanelView(store: emptyStore, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
+                    .background(DRColor.sheetBackground)
             },
             Snapshot("pending-enrollment-receipt", width: 420, height: 520) {
                 PendingPanelView(store: store, initialReceiptID: receipt.id,
                                  onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
+                    .background(DRColor.sheetBackground)
             },
             Snapshot("settings-consumed-jsonl", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(.consumed), initialState: .flaggedJSONL,

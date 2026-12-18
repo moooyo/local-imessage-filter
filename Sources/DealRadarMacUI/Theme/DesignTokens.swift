@@ -357,9 +357,10 @@ extension View {
         modifier(DROutlinedCardModifier(cornerRadius: cornerRadius))
     }
 
-    /// Applies the opaque sheet surface background (`#F7F7F9` / `#26262A`).
+    /// Applies the opaque sheet surface background (`#F7F7F9` / `#26262A`) to both content and system sheet container.
     func drOpaqueSheetSurface() -> some View {
         background(DRColor.sheetBackground)
+            .presentationBackground(DRColor.sheetBackground)
     }
 }
 

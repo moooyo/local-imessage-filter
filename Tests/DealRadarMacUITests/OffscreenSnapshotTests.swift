@@ -232,10 +232,12 @@ final class OffscreenSnapshotTests: XCTestCase {
         return [
             Snapshot("pending-panel", width: 420, height: 560) {
                 PendingPanelView(store: store, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
+                    .background(DRColor.sheetBackground)
             },
             Snapshot("pending-receipt", width: 420, height: 520) {
                 PendingPanelView(store: store, initialReceiptID: receiptToReview.id,
                                  onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
+                    .background(DRColor.sheetBackground)
             },
         ] + SettingsTab.allCases.map { tab in
             let name: String = switch tab {

@@ -107,7 +107,6 @@ public struct AirlineMemberPopoverView: View {
                 )
             }
         }
-        .background(DRColor.sheetBackground)
     }
 
     private func headerBar(acc: AirlineAccountProjection, accounts: [AirlineAccountProjection]) -> some View {
