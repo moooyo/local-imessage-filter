@@ -39,6 +39,29 @@ final class WorkspaceSearchFieldTests: XCTestCase {
         XCTAssertEqual(query, "5392")
     }
 
+    func testEndingNativeEditingKeepsQueryAndDoesNotStealAnotherFieldsFocus() throws {
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 300, height: 100),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let root = try XCTUnwrap(window.contentView)
+        let search = WorkspaceSearchField.SearchField(frame: CGRect(x: 8, y: 52, width: 236, height: 30))
+        let otherField = NSTextField(frame: CGRect(x: 8, y: 8, width: 236, height: 30))
+        root.addSubview(search)
+        root.addSubview(otherField)
+        search.stringValue = "5392"
+
+        XCTAssertTrue(window.makeFirstResponder(search))
+        let searchEditor = try XCTUnwrap(search.currentEditor())
+        XCTAssertTrue(window.firstResponder === searchEditor)
+        search.endKeyboardEditing()
+        XCTAssertNil(search.currentEditor())
+        XCTAssertEqual(search.stringValue, "5392")
+
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        let otherEditor = try XCTUnwrap(otherField.currentEditor())
+        search.endKeyboardEditing()
+        XCTAssertTrue(window.firstResponder === otherEditor)
+    }
+
     func testToolbarPanelsAreExclusiveAndOldDismissalDoesNotCloseNewPanel() {
         let ui = PreviewUIActions()
         ui.setToolbarPanel(.pending, presented: true)

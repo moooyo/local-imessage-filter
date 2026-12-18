@@ -5,12 +5,14 @@ import SwiftUI
 struct WorkspaceToolbarSearch: View {
     @Binding var query: String?
     let focusRequest: Int
+    let isToolbarPanelPresented: Bool
     let onActivate: () -> Void
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        WorkspaceSearchField(query: $query, focusRequest: focusRequest, onActivate: onActivate)
+        WorkspaceSearchField(query: $query, focusRequest: focusRequest,
+                             isToolbarPanelPresented: isToolbarPanelPresented, onActivate: onActivate)
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: 236)
             .overlay {
@@ -29,6 +31,7 @@ struct WorkspaceToolbarSearch: View {
 struct WorkspaceSearchField: NSViewRepresentable {
     @Binding var query: String?
     let focusRequest: Int
+    var isToolbarPanelPresented = false
     var onActivate: () -> Void = {}
 
     func makeNSView(context: Context) -> SearchField {
@@ -49,8 +52,9 @@ struct WorkspaceSearchField: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.query = $query
         coordinator.onActivate = onActivate
-        if query == nil, field.currentEditor() != nil {
-            field.window?.makeFirstResponder(nil)
+        coordinator.isToolbarPanelPresented = isToolbarPanelPresented
+        if query == nil || isToolbarPanelPresented {
+            field.endKeyboardEditing()
         }
         let text = query ?? ""
         if field.stringValue != text { field.stringValue = text }
@@ -58,7 +62,8 @@ struct WorkspaceSearchField: NSViewRepresentable {
         if coordinator.lastFocusRequest != focusRequest {
             coordinator.lastFocusRequest = focusRequest
             DispatchQueue.main.async { [weak field, weak coordinator] in
-                guard let field, let coordinator, coordinator.query.wrappedValue != nil else { return }
+                guard let field, let coordinator, coordinator.query.wrappedValue != nil,
+                      !coordinator.isToolbarPanelPresented else { return }
                 field.window?.makeFirstResponder(field)
             }
         }
@@ -80,12 +85,19 @@ struct WorkspaceSearchField: NSViewRepresentable {
             super.mouseDown(with: event)
             if currentEditor() != nil { onActivate?() }
         }
+
+        /// Dismiss the field editor without changing the query or taking focus from another control.
+        func endKeyboardEditing() {
+            guard let window, currentEditor() != nil || window.firstResponder === self else { return }
+            window.makeFirstResponder(nil)
+        }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var query: Binding<String?>
         var onActivate: () -> Void = {}
+        var isToolbarPanelPresented = false
         var lastFocusRequest = 0
 
         init(query: Binding<String?>) {
