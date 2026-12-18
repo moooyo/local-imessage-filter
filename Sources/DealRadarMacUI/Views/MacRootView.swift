@@ -243,7 +243,7 @@ public struct MacRootView: View {
     private var toolbarActions: some View {
         let pending = toolbarPanelBinding(.pending)
         let add = toolbarPanelBinding(.add)
-        return HStack(spacing: 2) {
+        return HStack(spacing: 0) {
             pendingToolbarButton(isPresented: pending)
 
             Button {
@@ -252,7 +252,6 @@ public struct MacRootView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
-                    .frame(width: 32, height: 32)
             }
             .buttonStyle(WorkspaceToolbarButtonStyle(isOpen: add.wrappedValue))
             .accessibilityLabel("新建")
@@ -263,9 +262,8 @@ public struct MacRootView: View {
                 addNewPopoverContent
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 2)
-        .background(.regularMaterial, in: Capsule())
+        .background(.regularMaterial)
+        .clipShape(Capsule())
         .overlay(Capsule().strokeBorder(DRColor.line, lineWidth: 1).allowsHitTesting(false))
     }
 

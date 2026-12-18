@@ -8,7 +8,6 @@ struct WorkspaceToolbarButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10)
         let fill: Color = if !isEnabled {
             .clear
         } else if configuration.isPressed {
@@ -21,10 +20,9 @@ struct WorkspaceToolbarButtonStyle: ButtonStyle {
             .clear
         }
         configuration.label
+            .frame(width: 37, height: 36)
             .background {
-                shape.fill(fill)
-                    .padding(1)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: fill)
+                fill.animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: fill)
             }
             .contentShape(Rectangle())
             .onHover { isHovered = $0 }

@@ -276,9 +276,6 @@ small,
     0 7px 20px #13294906,
     inset 0 0 0 1px var(--line);
 }
-.cluster {
-  padding: 2px;
-}
 .segment {
   border-radius: 29px;
   background: var(--hover);
@@ -684,18 +681,39 @@ aside.sidebar .issuer {
   color: var(--dim);
   flex: none;
 }
+.macbar .cluster {
+  position: relative;
+  flex: none;
+  width: 75px;
+  height: 40px;
+  gap: 0;
+  border: 0;
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: 0 2px 6px var(--shadow), 0 7px 20px #13294906;
+}
+.macbar .cluster::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--line);
+  border-radius: inherit;
+  pointer-events: none;
+}
 .macbar .toolbarPanelButton {
   position: relative;
   isolation: isolate;
+  flex: 1;
+  height: 100%;
+  border-radius: 0;
   background: transparent;
   filter: none;
 }
 .macbar .toolbarPanelButton::before {
   content: "";
   position: absolute;
-  inset: 1px;
+  inset: 0;
   z-index: -1;
-  border-radius: 10px;
   pointer-events: none;
   transition: background-color 120ms ease-out;
 }
@@ -710,7 +728,6 @@ aside.sidebar .issuer {
 }
 /* Keep only these two triggers above their popover's click-away layer. */
 .mac:has(> .overlay.toolbarPopover) .macbar .cluster {
-  position: relative;
   z-index: 10;
   pointer-events: none;
 }
@@ -763,8 +780,8 @@ aside.sidebar .issuer {
   color: white;
   font-weight: 650;
   position: absolute;
-  right: -1px;
-  top: -1px;
+  inset-inline-end: 0.5px;
+  top: 4px;
   border: 1px solid var(--paper);
 }
 .content {
@@ -2616,11 +2633,6 @@ body.opaque .sheet.qrPopSheet {
   max-height: 84px;
   overflow: auto;
 }
-.mac .macbar .counter {
-  top: 1px;
-  right: 0;
-}
-
 /* Split-pane macOS Settings, Consumed Messages, Trash & Local Export */
 .settingsLayout {
   display: flex;
