@@ -92,7 +92,7 @@ struct DecisionHybridPipelineTests {
             return AIChatResponse(content: "[]")
         }
         let decision = RecordingDecisionTransport { req, _ in
-            #expect(req.questions.map(\.name) == ["hasOffer", "hasFact"])
+            #expect(req.questions.map(\.name) == ["hasOffer", "hasFact", "isSpam", "isGimmick"])
             return AIDecisionResponse(answers: [
                 "hasOffer": .predicate(name: "hasOffer", probability: 0.01),
                 "hasFact": .predicate(name: "hasFact", probability: 0.02),
@@ -137,6 +137,58 @@ struct DecisionHybridPipelineTests {
         #expect(gate.hasFact == true)
         #expect(gate.offerProbability == 1.0)
         #expect(gate.factProbability == 1.0)
+    }
+
+    @Test("JointGate suppresses high-confidence spam or gimmick (>=0.85) on offers while protecting personal facts")
+    func testJointGateSpamAndGimmickSuppression() async throws {
+        let source = SourceRecord(
+            kind: .messages,
+            streamKey: "messages",
+            receivedAt: "2026-12-18T10:00:00+08:00",
+            rawText: "您已达标，另可参与1分购盲盒抽至高8888元红包",
+            blocks: [SourceBlock(id: "B1", author: "95555", text: "您已达标，另可参与1分购盲盒抽至高8888元红包")]
+        )
+
+        // 1. Extreme gimmick (>= 0.85) blocks hasOffer, preserves hasFact!
+        let gimmickDecision = RecordingDecisionTransport { _, _ in
+            AIDecisionResponse(answers: [
+                "hasOffer": .predicate(name: "hasOffer", probability: 0.92),
+                "hasFact": .predicate(name: "hasFact", probability: 0.91),
+                "isSpam": .predicate(name: "isSpam", probability: 0.05),
+                "isGimmick": .predicate(name: "isGimmick", probability: 0.95),
+            ])
+        }
+        let g1 = try await JointGateCodec.evaluate(source: source, decisionTransport: gimmickDecision)
+        #expect(g1.isGimmick == true)
+        #expect(g1.hasOffer == false)
+        #expect(g1.hasFact == true)
+
+        // 2. Moderate gimmick (0.72 < 0.85 threshold) keeps hasOffer intact!
+        let moderateDecision = RecordingDecisionTransport { _, _ in
+            AIDecisionResponse(answers: [
+                "hasOffer": .predicate(name: "hasOffer", probability: 0.88),
+                "hasFact": .predicate(name: "hasFact", probability: 0.05),
+                "isSpam": .predicate(name: "isSpam", probability: 0.10),
+                "isGimmick": .predicate(name: "isGimmick", probability: 0.72),
+            ])
+        }
+        let g2 = try await JointGateCodec.evaluate(source: source, decisionTransport: moderateDecision)
+        #expect(g2.isGimmick == false)
+        #expect(g2.hasOffer == true)
+
+        // 3. High-confidence spam (>= 0.85) blocks hasOffer, preserves hasFact!
+        let spamDecision = RecordingDecisionTransport { _, _ in
+            AIDecisionResponse(answers: [
+                "hasOffer": .predicate(name: "hasOffer", probability: 0.80),
+                "hasFact": .predicate(name: "hasFact", probability: 0.85),
+                "isSpam": .predicate(name: "isSpam", probability: 0.93),
+                "isGimmick": .predicate(name: "isGimmick", probability: 0.10),
+            ])
+        }
+        let g3 = try await JointGateCodec.evaluate(source: source, decisionTransport: spamDecision)
+        #expect(g3.isSpam == true)
+        #expect(g3.hasOffer == false)
+        #expect(g3.hasFact == true)
     }
 
     @Test("JointGate never skips Discover when a source carries a poster attachment")

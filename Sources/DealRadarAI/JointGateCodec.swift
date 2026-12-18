@@ -1,32 +1,48 @@
 import DealRadarCore
 import Foundation
 
-/// Output of the single-forward joint pre-gate (`hasOffer` + `hasFact`) served via oMLX `/v1/decisions`.
+/// Output of the single-forward joint pre-gate (`hasOffer`, `hasFact`, `isSpam`, `isGimmick`)
+/// served via oMLX `/v1/decisions`.
 public struct JointGateDecision: Equatable, Sendable {
     public let hasOffer: Bool
     public let offerProbability: Double
     public let hasFact: Bool
     public let factProbability: Double
+    public let isSpam: Bool
+    public let spamProbability: Double
+    public let isGimmick: Bool
+    public let gimmickProbability: Double
 
     public init(
         hasOffer: Bool,
         offerProbability: Double,
         hasFact: Bool,
-        factProbability: Double
+        factProbability: Double,
+        isSpam: Bool = false,
+        spamProbability: Double = 0.0,
+        isGimmick: Bool = false,
+        gimmickProbability: Double = 0.0
     ) {
         self.hasOffer = hasOffer
         self.offerProbability = offerProbability
         self.hasFact = hasFact
         self.factProbability = factProbability
+        self.isSpam = isSpam
+        self.spamProbability = spamProbability
+        self.isGimmick = isGimmick
+        self.gimmickProbability = gimmickProbability
     }
 }
 
 /// High-recall joint pre-gate (`POST /v1/decisions` on `d3-flash-oQ4e`, Apache-2.0).
-/// Evaluates `hasOffer` (DiscoverGate) and `hasFact` (FactGate) via the Decision API (14/14 offer recall,
-/// 19/19 fact recall with 0/16 P0 FP, and 0/75 SMS noise FP) before invoking `Qwen3.5-4B-8bit` extraction.
+/// Evaluates `hasOffer`, `hasFact`, `isSpam`, and `isGimmick` in a single forward pass before
+/// invoking `Qwen3.5-4B-8bit` extraction. High-confidence spam (`>= 0.85`) or extreme gimmick/lottery
+/// offers (`>= 0.85`) suppress `hasOffer` while never suppressing personal receipt `hasFact`.
 public enum JointGateCodec {
     public static let defaultOfferThreshold: Double = 0.50
     public static let defaultFactThreshold: Double = 0.50
+    public static let defaultSpamThreshold: Double = 0.85
+    public static let defaultGimmickThreshold: Double = 0.85
 
     public static let hasOfferInstructions = """
     判断该消息是否包含至少一个明确的、具有正向收益的新优惠/活动机会（例如报名返现、消费满减/立减、定时抢券、积分/里程加赠兑换、或办卡首刷送明确立减金/赠品）。\
@@ -42,22 +58,40 @@ public enum JointGateCodec {
     奖励预计发放/次月入账、待手动领取资格或领取失败、券码/立减金/刷卡金/返现已发放或入账、\
     权益/贵宾厅已实际核销扣减或剩余次数快照、或微信群他人转发回执/晒单到账/规则避坑经验，均填 true。\
     普通刷卡消费/入账/退款/账单提醒、验证码、快递、12306出票、纯公开优惠宣传广告、\
-    贵宾厅单纯预约确认或评价邀请、微信群闲聊提问，填 false。
+    贵宾厅单纯预约确认或评价邀请、信用卡升级提额邀请、普通餐饮门店赠菜券、运营商宽带/流量推广、微信群闲聊提问，填 false。
     """
 
-    /// Evaluates both `hasOffer` and `hasFact` in a single `/v1/decisions` forward pass.
-    /// A `.refusal` on either predicate fails open (`true`, probability `1.0`) to preserve 100% recall.
+    public static let isSpamInstructions = """
+    判断该内容是否属于骚扰营销或与银行/支付/航司真实权益无关的推广：包括网贷/借钱/分期手续费推销、\
+    无明确高额返现的信用卡升级提额邀请、宽带话费/流量套餐推销、普通电商卖货/生鲜水果打折、餐厅门店普通广告、\
+    闲鱼代订、拉人助力或微信群无关广告。若是填 true，正规银行/支付/航司真实活动或个人回执填 false。
+    """
+
+    public static let isGimmickInstructions = """
+    判断该优惠是否属于「极度耍猴 / 低质噱头」活动：包括纯概率抽奖/盲盒/开运签（如“有机会抽8888元/抽黄金/瓜分奖金”且无明确保底金额）、\
+    无保底的几毛至3元随机立减、1-3元极低面额凑单券、免费听歌/体验会员卡、\
+    基金体验券、微信摇一摇随机券、或必须先付费买保险/高额息费才返券的套路。若属于这类耍猴噱头填 true；\
+    明确满减、确定返现/刷卡金/立减金（>=5元）、明确多倍积分/里程加赠、确定5折代金券或首刷礼填 false。
+    """
+
+    /// Evaluates `hasOffer`, `hasFact`, `isSpam`, and `isGimmick` in a single `/v1/decisions` forward pass.
+    /// A `.refusal` on `hasOffer`/`hasFact` fails open (`1.0`), while `.refusal` on `isSpam`/`isGimmick`
+    /// fails open (`0.0`) so refusals never silently drop real offers or personal receipts.
     public static func evaluate(
         source: SourceRecord,
         decisionTransport: any AIDecisionTransport,
         offerThreshold: Double = defaultOfferThreshold,
-        factThreshold: Double = defaultFactThreshold
+        factThreshold: Double = defaultFactThreshold,
+        spamThreshold: Double = defaultSpamThreshold,
+        gimmickThreshold: Double = defaultGimmickThreshold
     ) async throws -> JointGateDecision {
         let req = AIDecisionRequest(
             input: OMLXClient.formatSourceInput(source),
             questions: [
                 .predicate(name: "hasOffer", instructions: hasOfferInstructions),
                 .predicate(name: "hasFact", instructions: hasFactInstructions),
+                .predicate(name: "isSpam", instructions: isSpamInstructions),
+                .predicate(name: "isGimmick", instructions: isGimmickInstructions),
             ]
         )
         let resp = try await decisionTransport.decide(req)
@@ -82,11 +116,40 @@ public enum JointGateCodec {
             throw OMLXClientError.decodeFailed("missing_joint_gate_answer:hasFact")
         }
 
+        let spamProb: Double
+        switch resp.answers["isSpam"] {
+        case .predicate(_, let p):
+            spamProb = p
+        case .refusal, .none:
+            spamProb = 0.0
+        default:
+            spamProb = 0.0
+        }
+
+        let gimmickProb: Double
+        switch resp.answers["isGimmick"] {
+        case .predicate(_, let p):
+            gimmickProb = p
+        case .refusal, .none:
+            gimmickProb = 0.0
+        default:
+            gimmickProb = 0.0
+        }
+
+        let isSpam = spamProb >= spamThreshold
+        let isGimmick = gimmickProb >= gimmickThreshold
+        let hasFact = factProb >= factThreshold
+        let hasOffer = (offerProb >= offerThreshold) && !isSpam && !isGimmick
+
         return JointGateDecision(
-            hasOffer: offerProb >= offerThreshold,
+            hasOffer: hasOffer,
             offerProbability: offerProb,
-            hasFact: factProb >= factThreshold,
-            factProbability: factProb
+            hasFact: hasFact,
+            factProbability: factProb,
+            isSpam: isSpam,
+            spamProbability: spamProb,
+            isGimmick: isGimmick,
+            gimmickProbability: gimmickProb
         )
     }
 }
