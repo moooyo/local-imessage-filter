@@ -59,7 +59,7 @@ struct DealRadarApp: App {
         } defaultValue: {
             .main
         }
-        .defaultSize(width: 1172, height: 798)
+        .defaultSize(width: 1392, height: 852)
         .commands { WorkspaceCommands(store: store, ui: ui) }
 
         Settings {
@@ -70,7 +70,7 @@ struct DealRadarApp: App {
             WorkspaceMenuBarView(store: store, ui: ui)
         } label: {
             let count = store.pendingBadgeCount
-            Label(count > 0 ? "\(count)" : "", systemImage: "sparkles")
+            Label(count > 0 ? "\(count)" : "", systemImage: "ticket")
         }
         .menuBarExtraStyle(.window)
     }

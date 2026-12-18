@@ -12,9 +12,9 @@ struct WorkspaceToolbarSearch: View {
     var body: some View {
         WorkspaceSearchField(query: $query, focusRequest: focusRequest,
                              isToolbarPanelPresented: isToolbarPanelPresented,
-                             placeholder: isCompact ? "全局搜索…" : "搜索活动、跟踪和卡包…", onActivate: onActivate)
+                             placeholder: isCompact ? "搜索…" : "搜索活动、跟踪与卡包", onActivate: onActivate)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(width: isCompact ? 150 : 236)
+            .frame(width: isCompact ? 150 : 250)
             .frame(height: 36)
     }
 }
@@ -24,7 +24,7 @@ struct WorkspaceSearchField: NSViewRepresentable {
     @Binding var query: String?
     let focusRequest: Int
     var isToolbarPanelPresented = false
-    var placeholder = "搜索活动、跟踪和卡包…"
+    var placeholder = "搜索活动、跟踪与卡包"
     var onActivate: () -> Void = {}
 
     func makeNSView(context: Context) -> SearchField {

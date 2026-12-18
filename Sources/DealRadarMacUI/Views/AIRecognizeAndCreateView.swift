@@ -45,101 +45,51 @@ public struct AIRecognizeSheetView: View {
         _errorMessage = State(initialValue: errorMessage)
     }
 
+    private var isDoneSuccess: Bool {
+        if let realOutcome, !realOutcome.queuedOffline {
+            return true
+        }
+        return false
+    }
+
+    private var detectedURLs: [String] {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return []
+        }
+        let range = NSRange(draft.text.startIndex..<draft.text.endIndex, in: draft.text)
+        return detector.matches(in: draft.text, options: [], range: range).compactMap { match in
+            guard let url = match.url, let host = url.host else { return nil }
+            let path = url.path
+            let display = path.isEmpty || path == "/" ? host : "\(host)\(path.prefix(12))…"
+            return display
+        }
+    }
+
+    private var modelReadyState: (isReady: Bool, label: String) {
+        guard let runtime = store.runtime else {
+            return (true, "本机模型就绪")
+        }
+        switch runtime.aiHealth {
+        case .ready: return (true, "本机模型就绪")
+        case .modelMissing(let m, _): return (false, "缺少模型 \(m)")
+        case .offline: return (false, "本机模型离线")
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("AI 识别", systemImage: "sparkles")
-                .font(DRFont.sheetTitle)
-                .foregroundStyle(DRColor.ink)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    inputArea
-
-                    if isRunningRealAI {
-                        HStack(spacing: 10) {
-                            ProgressView().controlSize(.small)
-                            Text("正在识别…")
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.dim)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .drElevatedCard(cornerRadius: 11)
-                    }
-
-                    if let errorMessage {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(DRColor.danger)
-                            Text(errorMessage)
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.danger)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DRColor.dangerTint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder(DRColor.danger.opacity(0.28), lineWidth: 0.75)
-                        }
-                    }
-
-                    if let realOutcome {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Image(systemName: realOutcome.queuedOffline ? "clock.badge.exclamationmark" : "checkmark.circle.fill")
-                                    .foregroundStyle(realOutcome.queuedOffline ? DRColor.gold : DRColor.good)
-                                Text(realOutcome.statusMessage)
-                                    .font(DRFont.calloutStrong)
-                            }
-                            if realOutcome.queuedOffline {
-                                Button("检查本机 oMLX 设置…") {
-                                    dismiss()
-                                    onOpenSettingsTab(.sources)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            } else if let id = (realOutcome.discoveredOfferIds + realOutcome.mergedOfferIds).first {
-                                Button("查看活动") {
-                                    store.openOffer(id: id)
-                                    dismiss()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(realOutcome.queuedOffline ? DRColor.sand : DRColor.mint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder((realOutcome.queuedOffline ? DRColor.gold : DRColor.good).opacity(0.25), lineWidth: 0.75)
-                        }
-                    }
-
-                    if let result = Binding($draft.result) {
-                        pipelineBar(result.wrappedValue.steps)
-                        reviewCard(result)
-                    }
-                }
-            }
-            .scrollEdgeEffectStyle(.soft, for: .bottom)
-
-            SheetFooterBar {
-                Button(draft.result == nil ? "关闭" : "取消") { dismiss() }
-                    .buttonStyle(.bordered)
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("ai-recognize.close")
-
-                if let result = draft.result {
-                    commitActionButton(for: result)
-                }
+            if let realOutcome, !realOutcome.queuedOffline {
+                doneStateView(realOutcome)
+            } else {
+                inputStateView
             }
         }
-        .padding(20)
-        .frame(width: 560)
-        .frame(minHeight: 320, maxHeight: 560)
+        .padding(.top, 22)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 20)
+        .drOpaqueSheetSurface()
+        .frame(width: 640)
+        .frame(maxHeight: 580)
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.image]
@@ -159,15 +109,258 @@ public struct AIRecognizeSheetView: View {
         }
     }
 
+    private var inputStateView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Header matching AIRecognize.dc.html
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(DRColor.accent)
+                    .frame(width: 36, height: 36)
+                    .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AI 识别")
+                        .font(DRFont.sheetTitle)
+                        .foregroundStyle(DRColor.ink)
+                    Text("粘贴短信、链接或截图，本机识别后直接入库")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                Spacer()
+            }
+
+            Group {
+                if draft.result != nil {
+                    ScrollView {
+                        inputStackBody
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .bottom)
+                } else {
+                    inputStackBody
+                }
+            }
+
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.drNeutral)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("ai-recognize.close")
+
+                if let result = draft.result {
+                    commitActionButton(for: result)
+                } else {
+                    Button {
+                        triggerRecognition()
+                    } label: {
+                        Text(isRunningRealAI ? "识别中…" : "开始识别 ⌘↩")
+                    }
+                    .buttonStyle(.drPrimary)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!draft.hasInput || isRunningRealAI || realOutcome != nil)
+                }
+            }
+        }
+    }
+
+    private var inputStackBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            inputArea
+
+            if isRunningRealAI {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在识别…")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            if let errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DRColor.danger)
+                    Text(errorMessage)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.dangerTint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if let realOutcome, realOutcome.queuedOffline {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.badge.exclamationmark")
+                            .foregroundStyle(DRColor.gold)
+                        Text(realOutcome.statusMessage)
+                            .font(DRFont.calloutStrong)
+                            .foregroundStyle(DRColor.ink)
+                    }
+                    Button("检查本机 oMLX 设置…") {
+                        dismiss()
+                        onOpenSettingsTab(.sources)
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            if let result = Binding($draft.result) {
+                pipelineBar(result.wrappedValue.steps)
+                reviewCard(result)
+            }
+        }
+    }
+
+    /// Completed state matching `AIDone.dc.html`.
+    private func doneStateView(_ outcome: ManualAIRecognitionOutcome) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(DRColor.good)
+                    .frame(width: 36, height: 36)
+                    .background(DRColor.mint, in: Circle())
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已识别并入库")
+                        .font(DRFont.sheetTitle)
+                        .foregroundStyle(DRColor.ink)
+                    Text(outcome.statusMessage)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                Spacer()
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(outcome.discoveredOfferIds.enumerated()), id: \.element) { idx, offerId in
+                    if idx > 0 { Rectangle().fill(DRColor.line).frame(height: 1) }
+                    let offer = store.offerDetail(offerId: offerId)?.offer
+                    doneResultRow(
+                        badge: "新增",
+                        tone: .positive,
+                        text: offer.map { "\($0.issuer) · \($0.benefit)" } ?? offerId,
+                        onOpen: {
+                            store.openOffer(id: offerId)
+                            dismiss()
+                        }
+                    )
+                }
+                ForEach(Array(outcome.mergedOfferIds.enumerated()), id: \.element) { idx, offerId in
+                    if idx > 0 || !outcome.discoveredOfferIds.isEmpty {
+                        Rectangle().fill(DRColor.line).frame(height: 1)
+                    }
+                    let offer = store.offerDetail(offerId: offerId)?.offer
+                    doneResultRow(
+                        badge: "合并",
+                        tone: .accent,
+                        text: offer.map { "并入已有活动：\($0.issuer) \($0.title)" } ?? offerId,
+                        onOpen: {
+                            store.openOffer(id: offerId)
+                            dismiss()
+                        }
+                    )
+                }
+                if outcome.storedImageHash != nil {
+                    if !outcome.discoveredOfferIds.isEmpty || !outcome.mergedOfferIds.isEmpty {
+                        Rectangle().fill(DRColor.line).frame(height: 1)
+                    }
+                    doneResultRow(badge: "保存", tone: .neutral, text: "海报原图与识别区域", onOpen: nil)
+                }
+                if outcome.discoveredOfferIds.isEmpty && outcome.mergedOfferIds.isEmpty && outcome.storedImageHash == nil {
+                    doneResultRow(badge: "保存", tone: .neutral, text: outcome.statusMessage, onOpen: nil)
+                }
+            }
+            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+
+            SheetFooterBar {
+                Button("继续识别") {
+                    draft = AIRecognitionDraft()
+                    realOutcome = nil
+                    errorMessage = nil
+                }
+                .buttonStyle(.drNeutral)
+
+                Button("完成") { dismiss() }
+                    .buttonStyle(.drPrimary)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private func doneResultRow(badge: String, tone: SemanticTag.Tone, text: String, onOpen: (() -> Void)?) -> some View {
+        HStack(spacing: 10) {
+            SemanticTag(badge, tone: tone)
+            Text(text)
+                .font(DRFont.body)
+                .foregroundStyle(onOpen == nil ? DRColor.dim : DRColor.ink)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            if let onOpen {
+                Button("打开", action: onOpen)
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.accent)
+                    .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func triggerRecognition() {
+        errorMessage = nil
+        realOutcome = nil
+        if !store.isSyntheticPreview {
+            isRunningRealAI = true
+            let textInput = draft.text
+            let imgData = draft.imageData
+            let imageExtension = URL(filePath: draft.imageName ?? "").pathExtension.lowercased()
+            Task {
+                defer { isRunningRealAI = false }
+                do {
+                    realOutcome = try await store.recognizeManualInputWithAI(
+                        text: textInput,
+                        imageData: imgData,
+                        imageExtension: imageExtension.isEmpty ? "png" : imageExtension
+                    )
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        } else {
+            draft.result = store.runAIRecognition(
+                text: draft.text,
+                imageData: draft.imageData,
+                imageName: draft.imageName,
+                sampleKind: draft.sampleKind
+            )
+        }
+    }
+
     private var inputArea: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let modelStatus = modelReadyState
+        return VStack(alignment: .leading, spacing: 12) {
             ZStack(alignment: .topLeading) {
                 AIRecognitionPasteEditor(text: $draft.text, onPasteImage: attachPastedImage)
-                    .frame(minHeight: 78, maxHeight: 104)
+                    .frame(minHeight: 86, maxHeight: 120)
 
                 if draft.text.isEmpty {
                     Text("粘贴或输入活动文案、短信、链接，或用 ⌘V 粘贴截图 / 拖入图片…")
-                        .font(DRFont.callout)
+                        .font(DRFont.body)
                         .foregroundStyle(DRColor.dim)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 7)
@@ -176,43 +369,70 @@ public struct AIRecognizeSheetView: View {
                 }
             }
 
-            if let imageName = draft.imageName {
-                HStack(spacing: 10) {
-                    #if canImport(AppKit)
-                    if let data = draft.imageData, let nsImage = NSImage(data: data) {
-                        Image(nsImage: nsImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 56, height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    } else {
-                        Image(systemName: "photo")
-                            .frame(width: 56, height: 44)
-                            .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            if draft.imageName != nil || !detectedURLs.isEmpty {
+                HStack(spacing: 8) {
+                    if let imageName = draft.imageName {
+                        HStack(spacing: 8) {
+                            #if canImport(AppKit)
+                            if let data = draft.imageData, let nsImage = NSImage(data: data) {
+                                Image(nsImage: nsImage)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 36, height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            } else {
+                                Image(systemName: "photo")
+                                    .frame(width: 36, height: 48)
+                                    .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            }
+                            #endif
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(imageName)
+                                    .font(DRFont.footnoteStrong)
+                                    .foregroundStyle(DRColor.ink)
+                                    .lineLimit(1)
+                                Text("图片附件")
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                            Button {
+                                draft.imageData = nil
+                                draft.imageName = nil
+                                clearRecognitionResult()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(DRColor.dim)
+                                    .frame(width: 20, height: 20)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除图片")
+                        }
+                        .padding(.leading, 5)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 5)
+                        .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    #endif
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(imageName)
-                            .font(DRFont.footnote.weight(.medium))
-                            .lineLimit(1)
+
+                    ForEach(detectedURLs.prefix(2), id: \.self) { urlLabel in
+                        HStack(spacing: 6) {
+                            Image(systemName: "link")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(DRColor.accent)
+                            Text(urlLabel)
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.ink)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
-                    Spacer()
-                    Button {
-                        draft.imageData = nil
-                        draft.imageName = nil
-                        clearRecognitionResult()
-                    } label: {
-                        Label("移除图片", systemImage: "xmark")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
-            // Quick synthetic sample chips (preview mode only)
             if store.isSyntheticPreview {
                 HStack(spacing: 6) {
                     Text("示例：")
@@ -228,96 +448,55 @@ public struct AIRecognizeSheetView: View {
                                 sampleKind: kind
                             )
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(draft.sampleKind == kind ? DRColor.accent : nil)
+                        .buttonStyle(DRInlineRoundedButtonStyle(height: 26, cornerRadius: 7, horizontalPadding: 9))
                     }
                     Spacer()
                 }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    pasteImageFromPasteboard()
-                } label: {
-                    Label("粘贴图片", systemImage: "doc.on.clipboard")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Rectangle().fill(DRColor.line).frame(height: 1)
 
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Label("选择图片…", systemImage: "photo.badge.plus")
+            HStack(spacing: 8) {
+                Button("粘贴图片 ⌘V") {
+                    pasteImageFromPasteboard()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(DRInlineRoundedButtonStyle(height: 28, cornerRadius: 8, horizontalPadding: 10))
+
+                Button("选择图片…") {
+                    showFileImporter = true
+                }
+                .buttonStyle(DRInlineRoundedButtonStyle(height: 28, cornerRadius: 8, horizontalPadding: 10))
 
                 Spacer()
 
-                if draft.hasInput || realOutcome != nil {
-                    Button("清空") {
-                        draft = AIRecognitionDraft()
-                        realOutcome = nil
-                        errorMessage = nil
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(modelStatus.isReady ? DRColor.good : DRColor.gold)
+                        .frame(width: 7, height: 7)
+                    Text(modelStatus.label)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
                 }
-
-                Button {
-                    errorMessage = nil
-                    realOutcome = nil
-                    if !store.isSyntheticPreview {
-                        isRunningRealAI = true
-                        let textInput = draft.text
-                        let imgData = draft.imageData
-                        let imageExtension = URL(filePath: draft.imageName ?? "").pathExtension.lowercased()
-                        Task {
-                            defer { isRunningRealAI = false }
-                            do {
-                                realOutcome = try await store.recognizeManualInputWithAI(
-                                    text: textInput,
-                                    imageData: imgData,
-                                    imageExtension: imageExtension.isEmpty ? "png" : imageExtension
-                                )
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
-                        }
-                    } else {
-                        draft.result = store.runAIRecognition(
-                            text: draft.text,
-                            imageData: draft.imageData,
-                            imageName: draft.imageName,
-                            sampleKind: draft.sampleKind
-                        )
-                    }
-                } label: {
-                    Label(isRunningRealAI ? "识别中…" : "开始 AI 识别", systemImage: "sparkles")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .disabled(!draft.hasInput || realOutcome != nil)
             }
         }
-        .padding(12)
-        .background(isDropTargeted ? DRColor.tint.opacity(0.48) : DRColor.page,
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(isDropTargeted ? DRColor.tint : DRColor.paper,
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(DRColor.accent, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
                     .allowsHitTesting(false)
             } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(DRColor.cardBorder, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
         }
         .onPasteCommand(of: [.image]) { providers in
             guard !isRunningRealAI else { return }
-            _ = handleImageDrop(providers, imageName: "已粘贴图片.png")
+            _ = handleImageDrop(providers, imageName: "海报.png")
         }
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             guard !isRunningRealAI else { return false }
@@ -551,28 +730,28 @@ public enum ManualCreateKind: String, CaseIterable, Identifiable, Hashable, Send
 
     public var title: String {
         switch self {
-        case .offer: return "新建优惠"
+        case .offer: return "新建活动"
         case .tracking: return "新建跟踪"
         case .entitlement: return "新建权益"
-        case .card: return "新建卡片"
-        case .account: return "新建账户 / 会籍"
+        case .card: return "添加卡片"
+        case .account: return "添加账户 / 会籍"
         }
     }
 
     public var shortMenuTitle: String {
         switch self {
-        case .offer: return "优惠"
-        case .tracking: return "跟踪"
-        case .entitlement: return "权益"
-        case .card: return "卡片"
-        case .account: return "账户 / 会籍"
+        case .offer: return "新建活动…"
+        case .tracking: return "新建跟踪…"
+        case .entitlement: return "新建权益…"
+        case .card: return "添加卡片…"
+        case .account: return "添加账户 / 会籍…"
         }
     }
 
     public var systemImage: String {
         switch self {
         case .offer: return "safari"
-        case .tracking: return "calendar.badge.checkmark"
+        case .tracking: return "checklist"
         case .entitlement: return "wallet.bifold"
         case .card: return "creditcard"
         case .account: return "person.crop.circle"
@@ -840,7 +1019,7 @@ public struct ManualCreateSheetView: View {
                 }
             }
             .padding(14)
-            .drElevatedCard(cornerRadius: 12)
+            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             if let errorMessage {
                 Text(errorMessage)
@@ -850,15 +1029,16 @@ public struct ManualCreateSheetView: View {
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("保存") { submit() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.drPrimary)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 450)
         .onAppear {
             if let key = store.selectedInstitutionKey,

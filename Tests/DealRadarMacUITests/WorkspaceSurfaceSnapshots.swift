@@ -181,31 +181,31 @@ extension OffscreenSnapshotTests {
             Snapshot("search-empty", width: 440, height: 390) {
                 GlobalSearchResultsView(store: emptySearch, onEditHolding: { _ in })
             },
-            Snapshot("popover-create", width: 246, height: 286) {
+            Snapshot("popover-create", width: 252, height: 248) {
                 root.addNewPopoverContent
             },
             Snapshot("panel-reanalysis", width: 400, height: 270) {
                 ReprocessDateRangeSheet(store: fixtures.store, startDate: start, endDate: end)
             },
-            Snapshot("panel-wallet-manage", width: 390, height: 370) {
+            Snapshot("panel-wallet-manage", width: 400, height: 370) {
                 WalletManageSheet(store: fixtures.store, onOpenCreate: { _ in }, onOpenAI: {}, onOpenExport: {})
             },
-            Snapshot("onboarding-intro", width: 440, height: 184) {
-                OnboardingSetupSheet(store: emptyStore)
+            Snapshot("onboarding-intro", width: 960, height: 640) {
+                OnboardingSetupSheet(store: emptyStore, step: 1)
             },
-            Snapshot("onboarding-sources", width: 440, height: 306) {
+            Snapshot("onboarding-sources", width: 960, height: 640) {
                 OnboardingSetupSheet(store: emptyStore, step: 2)
             },
-            Snapshot("menu-bar-companion", width: 340, height: 300) {
+            Snapshot("menu-bar-companion", width: 380, height: 420) {
                 MenuBarCompanionContentView(store: fixtures.store, onOpenAI: {}, onOpenSettings: { _ in },
                                             onSelectOffer: { _ in }, onSelectEntitlement: { _ in })
             },
             Snapshot("toast-undo", width: 440, height: 100) {
                 TargetedUndoToastView(toast: toast, onUndo: { _ in }, onSecondaryAction: { _ in }, onDismiss: {})
             },
-            Snapshot("ai-recognize-attachment", width: 560, height: 540) {
+            Snapshot("ai-recognize-attachment", width: 640, height: 370) {
                 AIRecognizeSheetView(store: fixtures.store,
-                                     draft: AIRecognitionDraft(imageData: attachment, imageName: "活动海报.png"),
+                                     draft: AIRecognitionDraft(imageData: attachment, imageName: "海报.png"),
                                      onOpenSettingsTab: { _ in })
             },
         ]
@@ -218,7 +218,7 @@ extension OffscreenSnapshotTests {
 
     private func workspaceSnapshot(_ name: String, store: WorkspaceStore, configure: (WorkspaceStore) -> Void = { _ in }) -> Snapshot {
         configure(store)
-        return Snapshot(name, width: 1172, height: 798) {
+        return Snapshot(name, width: 1392, height: 852) {
             MacRootView(store: store, ui: PreviewUIActions())
         }
     }

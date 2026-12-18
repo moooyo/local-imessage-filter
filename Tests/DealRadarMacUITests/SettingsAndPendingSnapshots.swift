@@ -53,30 +53,30 @@ extension OffscreenSnapshotTests {
         let remotePreferences = preferences
 
         return [
-            Snapshot("pending-empty", width: 400, height: 520) {
+            Snapshot("pending-empty", width: 420, height: 480) {
                 PendingPanelView(store: emptyStore, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
             },
-            Snapshot("pending-enrollment-receipt", width: 400, height: 520) {
+            Snapshot("pending-enrollment-receipt", width: 420, height: 520) {
                 PendingPanelView(store: store, initialReceiptID: receipt.id,
                                  onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
             },
-            Snapshot("settings-consumed-jsonl", width: 760, height: 630) {
+            Snapshot("settings-consumed-jsonl", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(.consumed), initialState: .flaggedJSONL,
                                   onOpenOffer: { _ in })
             },
-            Snapshot("settings-consumed-error-editor", width: 760, height: 630) {
+            Snapshot("settings-consumed-error-editor", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(.consumed), initialState: .editingSourceError(flagged),
                                   onOpenOffer: { _ in })
             },
-            Snapshot("settings-export-markdown-preview", width: 760, height: 630) {
+            Snapshot("settings-export-markdown-preview", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(.walletExport), initialState: .exportPreview(.markdown),
                                   onOpenOffer: { _ in }, onOpenAI: {}, onOpenManualCreate: { _ in })
             },
-            Snapshot("settings-export-json-preview", width: 760, height: 630) {
+            Snapshot("settings-export-json-preview", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(.walletExport), initialState: .exportPreview(.json),
                                   onOpenOffer: { _ in }, onOpenAI: {}, onOpenManualCreate: { _ in })
             },
-            Snapshot("settings-sources-remote-backfill", width: 760, height: 630) {
+            Snapshot("settings-sources-remote-backfill", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(.sources), initialState: .remoteBackfill(remotePreferences),
                                   onOpenOffer: { _ in })
             },

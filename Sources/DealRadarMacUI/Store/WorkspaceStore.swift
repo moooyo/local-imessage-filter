@@ -97,6 +97,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var selectedCategoryFilters: Set<OfferCategory> = []
     public var discoveryFitMode: DiscoveryFitMode = .defaultRelevant
     public private(set) var pendingNewArrivalOfferId: String? = nil
+    public private(set) var pendingNewArrivalCount: Int = 0
 
     private var selectedFitFilter: FitStatus? {
         switch discoveryFitMode {
@@ -2266,12 +2267,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             reload()
             // Preserve current reading selection; surface non-jumping banner instead.
             pendingNewArrivalOfferId = inserted.id
+            pendingNewArrivalCount += 1
         }
     }
 
     public func acknowledgeNewArrival(jumpToOffer: Bool = true) {
         let target = pendingNewArrivalOfferId
         pendingNewArrivalOfferId = nil
+        pendingNewArrivalCount = 0
         if jumpToOffer, let target {
             selectedSpace = .discovery
             selectedInstitutionKey = nil
@@ -2421,6 +2424,52 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             beforeCount: beforeCount,
             afterCount: afterCount
         )
+    }
+
+    public func sourceRecord(id sourceId: String) -> SourceRecord? {
+        guard !sourceId.isEmpty else { return nil }
+        return try? sourceRepo.fetchSource(id: sourceId)
+    }
+
+    public func sidebarBadgeCount(for space: PrimarySpace) -> Int {
+        switch space {
+        case .discovery:
+            return discoveryOffers(
+                scope: .discovery, institutionKey: nil, includeIneligible: false, searchQuery: "",
+                issuerFilter: nil, categoryFilter: nil, favoriteOnly: false, fitFilter: nil,
+                sortOrder: .byTime, cardApplyOnly: false
+            ).count
+        case .cardApply:
+            return discoveryOffers(
+                scope: .discovery, institutionKey: nil, includeIneligible: true, searchQuery: "",
+                issuerFilter: nil, categoryFilter: nil, favoriteOnly: false, fitFilter: nil,
+                sortOrder: .byTime, cardApplyOnly: true
+            ).count
+        case .tracking:
+            return trackedCampaigns(filter: .all).filter { !$0.isStopped }.count
+        case .wallet:
+            return 0
+        }
+    }
+
+    public func sidebarCardCountBadge(forInstitutionKey key: String) -> String? {
+        if key == WorkspacePaymentGrouping.otherPaymentPlatformKey {
+            let count = discoveryOffers(scope: .discovery, institutionKey: key, includeIneligible: false, searchQuery: "").count
+            return count > 0 ? "\(count)" : nil
+        }
+        let cardCount = holdings.filter {
+            $0.kind == .card && IssuerRegistry.canonicalKey(for: $0.institution) == key
+        }.count
+        return cardCount > 0 ? "\(cardCount) 张" : nil
+    }
+
+    public func trackingPhaseCounts() -> [TrackingPhaseFilter: Int] {
+        let all = trackedCampaigns(filter: .all)
+        var counts: [TrackingPhaseFilter: Int] = [:]
+        for phase in TrackingPhaseFilter.allCases {
+            counts[phase] = all.filter { $0.phases.contains(phase) }.count
+        }
+        return counts
     }
 
     public func isWxDBSource(id sourceId: String) -> Bool {
@@ -3035,6 +3084,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         mutationSequence = 0
         newArrivalSequence = 0
         pendingNewArrivalOfferId = nil
+        pendingNewArrivalCount = 0
         isRecognitionPaused = false
         navigationBackStack = []
         selectedSpace = .discovery

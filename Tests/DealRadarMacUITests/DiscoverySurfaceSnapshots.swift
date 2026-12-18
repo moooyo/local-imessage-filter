@@ -89,11 +89,11 @@ extension OffscreenSnapshotTests {
                 OfferMergeSplitSheet(store: store, detail: detail, mergeTargetId: duplicate.id,
                                      selectedSplitSourceIds: ["community-update"])
             },
-            Snapshot("offer-poster-sheet", width: 540, height: 580) {
-                OfferPosterZoomSheet(detail: posterDetail, posterURL: fixtures.posterURL)
+            Snapshot("offer-poster-sheet", width: 1060, height: 732) {
+                OfferPosterZoomSheet(store: posterStore, detail: posterDetail, posterURL: fixtures.posterURL)
             },
-            Snapshot("offer-poster-zoomed", width: 540, height: 580) {
-                OfferPosterZoomSheet(detail: posterDetail, posterURL: fixtures.posterURL, isZoomed: true)
+            Snapshot("offer-poster-zoomed", width: 1060, height: 732) {
+                OfferPosterZoomSheet(store: posterStore, detail: posterDetail, posterURL: fixtures.posterURL, isZoomed: true)
             },
             Snapshot("entry-actions", width: 480, height: 220) {
                 VStack(alignment: .leading, spacing: 12) {

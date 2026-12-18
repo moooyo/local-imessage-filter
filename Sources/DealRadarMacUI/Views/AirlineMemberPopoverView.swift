@@ -70,31 +70,34 @@ public struct AirlineMemberPopoverView: View {
             if let acc = active {
                 headerBar(acc: acc, accounts: accounts)
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            if page == .summary {
-                                summaryBody(acc)
-                            } else {
+                if page == .summary {
+                    VStack(alignment: .leading, spacing: 12) {
+                        summaryBody(acc)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+
+                    summaryFooterBar(acc)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
                                 validityBody(acc)
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 4)
+                            .padding(.bottom, 16)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                        .padding(.bottom, 16)
-                    }
-                    .scrollEdgeEffectStyle(.soft, for: .top)
-                    .scrollEdgeEffectStyle(.soft, for: .bottom)
-                    .id(acc.id + (page == .summary ? ".summary" : ".validity"))
-                    .onAppear {
-                        if let focusedEvent, page == .validity {
-                            proxy.scrollTo(focusedEvent.localDate, anchor: .top)
+                        .scrollEdgeEffectStyle(.soft, for: .top)
+                        .scrollEdgeEffectStyle(.soft, for: .bottom)
+                        .id(acc.id + ".validity")
+                        .onAppear {
+                            if let focusedEvent {
+                                proxy.scrollTo(focusedEvent.localDate, anchor: .top)
+                            }
                         }
                     }
-                }
-
-                if page == .summary {
-                    summaryFooterBar(acc)
                 }
             } else {
                 WorkspaceEmptyStateView(
@@ -104,50 +107,63 @@ public struct AirlineMemberPopoverView: View {
                 )
             }
         }
+        .background(DRColor.sheetBackground)
     }
 
     private func headerBar(acc: AirlineAccountProjection, accounts: [AirlineAccountProjection]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 if page == .validity {
                     CircularIconButton(systemImage: "chevron.left", help: "返回账户速览", size: 28) {
                         focusedEvent = nil
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { page = .summary }
                     }
                 } else {
-                    IssuerMarkView(issuer: acc.entitlement.issuer, size: 34)
+                    IssuerMarkView(issuer: acc.entitlement.issuer, size: 40, circular: true)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(page == .validity ? "到期明细" : acc.entitlement.title)
-                        .font(DRFont.rowTitle)
-                        .foregroundStyle(DRColor.ink)
-                        .lineLimit(1)
-
                     let meta = acc.entitlement.airlineMetadata
                     if page == .validity {
+                        Text("到期明细")
+                            .font(DRFont.toolbarTitle)
+                            .foregroundStyle(DRColor.ink)
+                            .lineLimit(1)
                         Text(acc.entitlement.title)
-                            .font(DRFont.caption)
+                            .font(DRFont.footnote)
                             .foregroundStyle(DRColor.dim)
                             .lineLimit(1)
                     } else {
-                        let tier = meta.eliteTier ?? "会员"
-                        Text(meta.tierExpiresAt.map { "\(tier) · 有效至 \($0.isoString)" } ?? tier)
-                            .font(DRFont.caption)
-                            .foregroundStyle(DRColor.dim)
-                            .monospacedDigit()
+                        let program = meta.programName ?? acc.entitlement.title
+                        let heading = meta.eliteTier.map { "\(program) · \($0)" } ?? program
+                        Text(heading)
+                            .font(DRFont.toolbarTitle)
+                            .foregroundStyle(DRColor.ink)
                             .lineLimit(1)
-                    }
-                    if let caption = timeCaption(meta) {
-                        Text(caption)
-                            .font(DRFont.micro)
-                            .foregroundStyle(DRColor.dim)
-                            .monospacedDigit()
-                            .lineLimit(1)
+
+                        if let tierExpiry = meta.tierExpiresAt {
+                            Text("会籍有效至 \(String(tierExpiry.year))年\(tierExpiry.month)月\(tierExpiry.day)日")
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
+
+                if page == .summary, let caption = timeCaption(acc.entitlement.airlineMetadata) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(acc.entitlement.airlineMetadata.sessionNeedsReauth ? DRColor.gold : DRColor.good)
+                            .frame(width: 6, height: 6)
+                        Text(caption)
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(acc.entitlement.airlineMetadata.sessionNeedsReauth ? DRColor.gold : DRColor.good)
+                            .monospacedDigit()
+                    }
+                }
             }
 
             if accounts.count > 1 {
@@ -213,9 +229,13 @@ public struct AirlineMemberPopoverView: View {
         let today = accountToday(acc)
         let upcoming = acc.validityEvents.filter { $0.localDate >= today }
         let mileageBalance = acc.entitlement.logs.contains { $0.deletedAt == nil && $0.unit == .miles }
-            ? formattedGroupedQuantity(acc.redeemableBalance) : "未刷新"
-        let qualifyingMilesText = meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新"
-        let qualifyingSegmentsText = meta.qualifyingSegments.map(formattedSegments) ?? "未刷新"
+            ? acc.redeemableBalance.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2))) : "未刷新"
+        let qualifyingMilesText = meta.qualifyingMiles.map {
+            $0.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+        } ?? "未刷新"
+        let qualifyingSegmentsText = meta.qualifyingSegments.map {
+            $0.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+        } ?? "未刷新"
         VStack(spacing: 0) {
             metricSummaryRow(.redeemable, value: mileageBalance,
                              nextEvent: upcoming.first(where: UnitFilter.redeemable.includes), today: today)
@@ -224,7 +244,12 @@ public struct AirlineMemberPopoverView: View {
             metricSummaryRow(.qualifyingSegments, value: qualifyingSegmentsText,
                              nextEvent: upcoming.first(where: UnitFilter.qualifyingSegments.includes), today: today)
         }
-        .drElevatedCard(cornerRadius: 12)
+        .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(DRColor.line, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
 
         if showCalibration {
             VStack(alignment: .leading, spacing: 8) {
@@ -266,13 +291,13 @@ public struct AirlineMemberPopoverView: View {
                 Text("查看全部到期明细")
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(DRFont.captionStrong)
+                    .font(.system(size: 11, weight: .bold))
             }
-            .font(DRFont.calloutStrong)
+            .font(DRFont.bodyStrong)
             .foregroundStyle(DRColor.accent)
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .frame(height: 36)
+            .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -353,20 +378,17 @@ public struct AirlineMemberPopoverView: View {
         HStack(spacing: 8) {
             if let holding = acc.holding, let onEditHolding {
                 Button("账户资料") { onEditHolding(holding) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.drCompactNeutral)
             } else {
                 Button("在卡包打开") { onOpenInWallet(acc.entitlement.id) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.drCompactNeutral)
             }
 
-            Button("校准里程") {
+            Button("手动校准") {
                 calibrationInput = NSDecimalNumber(decimal: acc.redeemableBalance.decimalValue).stringValue
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { showCalibration.toggle() }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.drCompactNeutral)
 
             Spacer()
         }
@@ -527,12 +549,21 @@ public struct AirlineMemberPopoverView: View {
 
     private func timeCaption(_ meta: AirlineMetadata) -> String? {
         if meta.sessionNeedsReauth, let stamp = meta.lastRefreshedAt {
-            return "上次确认 · \(stamp.prefix(10))"
+            return "上次确认 \(shortStamp(stamp))"
         }
         if let stamp = meta.calibratedAt {
-            return "手动校准 · \(stamp.prefix(10))"
+            return "手动校准 \(shortStamp(stamp))"
         }
-        return meta.lastRefreshedAt.map { "官方刷新 · \($0.prefix(10))" }
+        return meta.lastRefreshedAt.map { "官方刷新 \(shortStamp($0))" }
+    }
+
+    private func shortStamp(_ iso: String) -> String {
+        if iso.count >= 16 {
+            let start = iso.index(iso.startIndex, offsetBy: 11)
+            let end = iso.index(iso.startIndex, offsetBy: 16)
+            return String(iso[start..<end])
+        }
+        return String(iso.prefix(10))
     }
 
     private func accountToday(_ account: AirlineAccountProjection) -> CivilDate {

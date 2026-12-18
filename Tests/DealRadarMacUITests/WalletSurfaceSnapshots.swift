@@ -141,21 +141,21 @@ extension OffscreenSnapshotTests {
             Snapshot("wallet-pool-ledger", width: 420, height: 240) {
                 PoolLedgerSheet(detail: poolDetail)
             },
-            Snapshot("wallet-voucher-credential", width: 340, height: 500) {
+            Snapshot("wallet-voucher-credential", width: 400, height: 540) {
                 VoucherCredentialSheet(store: store, entitlement: voucherDetail.entitlement, code: code)
             },
             Snapshot("wallet-manual-delivery", width: 380, height: 250) {
                 ManualDeliverySheet(store: store, entitlement: promisedDetail.entitlement)
             },
-            Snapshot("airline-member-summary", width: 404, height: 500) {
+            Snapshot("airline-member-summary", width: 380, height: 370) {
                 AirlineMemberPopoverView(store: store, institutionKey: airlineKey, accountId: miles.id,
                                          onOpenInWallet: { _ in }, onEditHolding: { _ in })
             },
-            Snapshot("airline-member-validity", width: 404, height: 500) {
+            Snapshot("airline-member-validity", width: 380, height: 480) {
                 AirlineMemberPopoverView(store: store, institutionKey: airlineKey, accountId: miles.id,
                                          initialFocus: qualification.identity, onOpenInWallet: { _ in })
             },
-            Snapshot("airline-member-stale", width: 404, height: 500) {
+            Snapshot("airline-member-stale", width: 380, height: 460) {
                 AirlineMemberPopoverView(store: store, institutionKey: staleAirlineKey, accountId: staleMiles.id,
                                          onOpenInWallet: { _ in })
             },

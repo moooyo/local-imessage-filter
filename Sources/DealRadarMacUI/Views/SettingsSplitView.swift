@@ -14,12 +14,14 @@ public struct SettingsSplitView: View {
     let onOpenAI: (() -> Void)?
     let onOpenManualCreate: ((ManualCreateKind) -> Void)?
 
-    // Consumed messages inline error flagging state
+    // Consumed messages inline error flagging & selection state
+    @State private var selectedConsumedSourceId: String?
     @State private var editingErrorSourceId: String?
     @State private var draftErrorCategory: SourceErrorCategory = .falseNegative
     @State private var draftErrorNote: String = ""
     @State private var showJSONLPreview = false
     @State private var jsonlExportScope: ConsumedSourceChannel? = nil
+    @State private var launchAtLogin: Bool = true
 
     // Export F5 state
     @State private var exportFormat: ExportFormat = .markdown
@@ -110,6 +112,7 @@ public struct SettingsSplitView: View {
         case .flaggedJSONL:
             _showJSONLPreview = State(initialValue: true)
         case .editingSourceError(let source):
+            _selectedConsumedSourceId = State(initialValue: source.id)
             _editingErrorSourceId = State(initialValue: source.id)
             _draftErrorCategory = State(initialValue: source.errorCategory ?? .falseNegative)
             _draftErrorNote = State(initialValue: source.errorNote ?? "")
@@ -123,52 +126,84 @@ public struct SettingsSplitView: View {
 
     public var body: some View {
         let flaggedCount = store.flaggedErrorCounts().total
+        let attentionCount = operationsAttentionCount
 
         NavigationSplitView {
             List(SettingsTab.allCases, selection: sidebarSelection) { tab in
-                Label(tab.title, systemImage: tab.systemImage)
-                    .badge(tab == .consumed ? flaggedCount : 0)
-                    .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
-                    .tag(tab)
+                HStack(spacing: 10) {
+                    Image(systemName: tab.systemImage)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(tabIconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Text(tab.title)
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                }
+                .badge(tab == .operations ? attentionCount : (tab == .consumed ? flaggedCount : 0))
+                .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                .tag(tab)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 168, ideal: 198, max: 240)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 260)
         } detail: {
-            Form {
-                switch activeTab {
-                case .operations:
-                    operationsPane
-                case .consumed:
-                    consumedMessagesPane
-                case .sources:
-                    sourcesPane
-                case .notifications:
-                    notificationsPane
-                case .walletExport:
-                    walletExportPane
-                case .hiddenTrash:
-                    hiddenAndTrashPane
+            Group {
+                if activeTab == .operations {
+                    ScrollView {
+                        operationsDashboardPane
+                            .padding(.top, 22)
+                            .padding(.horizontal, 32)
+                            .padding(.bottom, 24)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .background(DRColor.paper)
+                } else if activeTab == .consumed {
+                    ScrollView {
+                        consumedDashboardPane
+                            .padding(.top, 22)
+                            .padding(.horizontal, 30)
+                            .padding(.bottom, 24)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .background(DRColor.paper)
+                } else {
+                    Form {
+                        switch activeTab {
+                        case .sources:
+                            sourcesPane
+                        case .notifications:
+                            notificationsPane
+                        case .walletExport:
+                            walletExportPane
+                        case .hiddenTrash:
+                            hiddenAndTrashPane
+                        case .operations, .consumed:
+                            EmptyView()
+                        }
+                    }
+                    .formStyle(.grouped)
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .contentMargins(.top, 0, for: .scrollContent)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        Text(activeTab.title)
+                            .font(DRFont.metric)
+                            .foregroundStyle(DRColor.ink)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("settings.pane.title")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 26)
+                            .padding(.top, 16)
+                            .padding(.bottom, 8)
+                            .background(DRColor.paper)
+                    }
                 }
             }
-            .formStyle(.grouped)
-            .scrollEdgeEffectStyle(.soft, for: .top)
-            .contentMargins(.top, 0, for: .scrollContent)
             .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                Text(activeTab.title)
-                    .font(DRFont.sheetTitle)
-                    .accessibilityAddTraits(.isHeader)
-                    .accessibilityIdentifier("settings.pane.title")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 22)
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
-                    .background(.background)
-            }
         }
         .navigationTitle("")
-        .frame(width: 760, height: 630)
+        .frame(minWidth: 760, idealWidth: 1080, minHeight: 630, idealHeight: 760)
         .onAppear {
             quietStartHour = store.userProfile.quietStartHour
             quietEndHour = store.userProfile.quietEndHour
@@ -243,246 +278,635 @@ public struct SettingsSplitView: View {
         )
     }
 
-    // MARK: - Tab 1: Operations & Health
+    private func tabIconColor(_ tab: SettingsTab) -> Color {
+        switch tab {
+        case .operations: return Color(red: 0.557, green: 0.557, blue: 0.576)
+        case .consumed: return Color(red: 0.188, green: 0.643, blue: 0.424)
+        case .sources: return Color(red: 0.478, green: 0.353, blue: 0.973)
+        case .notifications: return Color(red: 0.898, green: 0.282, blue: 0.302)
+        case .walletExport: return Color(red: 0.910, green: 0.475, blue: 0.047)
+        case .hiddenTrash: return Color(red: 0.420, green: 0.447, blue: 0.502)
+        }
+    }
 
-    private var operationsPane: some View {
+    private var operationsAttentionCount: Int {
+        var count = 0
+        if store.runtime?.messagesPermission == .denied { count += 1 }
+        if store.sourceHealthStats.failedCount > 0 { count += 1 }
+        if store.sourceHealthStats.pendingAttachmentRetryCount > 0 { count += 1 }
+        let staleAirlines = store.airlineAccounts(forInstitutionKey: nil).filter { $0.entitlement.airlineMetadata.sessionNeedsReauth }
+        count += staleAirlines.count
+        return count
+    }
+
+    // MARK: - Tab 1: Operations & Health (Settings.dc.html)
+
+    private var operationsDashboardPane: some View {
         let stats = store.sourceHealthStats
-        let flags = store.flaggedErrorCounts()
-        return Group {
-            Section("运行状态") {
-                LabeledContent("短信权限") {
-                    if let runtime = store.runtime {
-                        switch runtime.messagesPermission {
-                        case .authorized:
-                            SemanticTag("已授权", tone: .positive)
-                        case .denied:
-                            HStack(spacing: 6) {
-                                SemanticTag("未授权", tone: .warning)
-                                Button("打开系统设置") {
-                                    runtime.openFullDiskAccessSettings()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        case .unavailable(let reason):
-                            SemanticTag(reason, tone: .neutral)
-                        }
-                    } else {
-                        SemanticTag("合成预览", tone: .neutral)
-                    }
+        let staleAirlines = store.airlineAccounts(forInstitutionKey: nil).filter { $0.entitlement.airlineMetadata.sessionNeedsReauth }
+
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 10) {
+                Text("运行与状态")
+                    .font(DRFont.metric)
+                    .foregroundStyle(DRColor.ink)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("settings.pane.title")
+                Spacer()
+                Button(store.isRecognitionPaused ? "继续全部识别" : "暂停全部识别") {
+                    store.toggleRecognitionPaused()
                 }
-                LabeledContent("本机识别管线") {
-                    if let runtime = store.runtime {
-                        if runtime.isPaused {
-                            SemanticTag("已暂停", tone: .warning)
-                        } else {
-                            switch runtime.aiHealth {
-                            case .ready(let models):
-                                SemanticTag("就绪 · \(models.count) 模型", tone: .positive)
-                            case .modelMissing(let expected, _):
-                                SemanticTag("缺少 \(expected)", tone: .warning)
-                            case .offline:
-                                SemanticTag("oMLX 未连接", tone: .warning)
-                            }
-                        }
-                    } else {
-                        SemanticTag(
-                            store.isRecognitionPaused ? "已暂停" : "合成预览",
-                            tone: store.isRecognitionPaused ? .warning : .neutral
-                        )
-                    }
-                }
-                LabeledContent("已采集来源总数", value: "\(stats.totalCount) 条")
-                    .monospacedDigit()
-                LabeledContent("Discover 队列", value: "完成 \(stats.discoverDone) · 待处理 \(stats.discoverPending) · 失败 \(stats.discoverFailed)")
-                    .monospacedDigit()
-                LabeledContent("Fact 回执队列", value: "完成 \(stats.factDone) · 待处理 \(stats.factPending) · 失败 \(stats.factFailed)")
-                    .monospacedDigit()
-                LabeledContent("待重试附件 (.icloud)", value: "\(stats.pendingAttachmentRetryCount) 条")
-                    .monospacedDigit()
-                LabeledContent("资料库位置", value: store.libraryRootURL?.path ?? "内存预览数据库")
+                .buttonStyle(.drCompactNeutral)
             }
 
-            Section("快捷操作") {
-                ViewThatFits(in: .horizontal) {
-                    HStack {
-                        recognitionButton
-                        if let runtime = store.runtime {
-                            runtimeScanButtons(runtime)
-                        }
-                    }
-                    VStack(alignment: .leading) {
-                        recognitionButton
-                        if let runtime = store.runtime {
-                            runtimeScanButtons(runtime)
-                        }
-                    }
-                }
+            // 1. 实时识别
+            VStack(alignment: .leading, spacing: 8) {
+                Text("实时识别")
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.dim)
+                    .padding(.leading, 4)
 
-                HStack(spacing: 8) {
-                    Button("检查数据源与本机模型") { activeTab = .sources }
-                        .buttonStyle(.bordered)
+                VStack(spacing: 0) {
+                    let smsOK = store.runtime == nil || store.runtime?.messagesPermission == .authorized
+                    statusRow(
+                        title: "短信与 iMessage",
+                        subtitle: smsOK ? "实时监听 · 已采集 \(store.consumedChannelCounts().sms) 条" : "需要“完全磁盘访问权限”",
+                        status: smsOK ? "正常" : "暂停",
+                        isHealthy: smsOK
+                    )
+                    Rectangle().fill(DRColor.line).frame(height: 1)
 
-                    Button("重试失败项目（\(stats.failedCount)）") {
-                        store.retryFailedSources()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(stats.failedCount == 0)
-                }
+                    let wxConnected = store.runtime?.wxDBStatus.isAvailable ?? true
+                    let wxRooms = store.runtime?.wxDBPreferences.selectedRooms.count ?? 0
+                    statusRow(
+                        title: "微信（wx-db）",
+                        subtitle: wxRooms > 0 ? "\(wxRooms) 个已选会话 · 已拉取 \(store.consumedChannelCounts().wechat) 条" : "经 wx-db API 拉取已选群聊与公众号",
+                        status: wxConnected ? "正常" : "未连接",
+                        isHealthy: wxConnected
+                    )
+                    Rectangle().fill(DRColor.line).frame(height: 1)
 
-                HStack(spacing: 8) {
-                    Button("查看已消费信息（错例 \(flags.total)）") {
-                        activeTab = .consumed
-                    }
-                    .buttonStyle(.bordered)
+                    let aiReady = store.runtime?.aiHealth.isReady ?? true
+                    statusRow(
+                        title: "本机推理 oMLX",
+                        subtitle: "d3-flash-oQ4e 判定 · Qwen3.5-4B-8bit 抽取与看图",
+                        status: aiReady ? "就绪" : "离线",
+                        isHealthy: aiReady
+                    )
+                    Rectangle().fill(DRColor.line).frame(height: 1)
 
-                    if let onOpenReprocess {
-                        Button("按日期重新分析…", action: onOpenReprocess)
-                            .buttonStyle(.bordered)
-                    }
-                }
-            }
-        }
-    }
-
-    private var recognitionButton: some View {
-        Button(store.isRecognitionPaused ? "继续本机识别" : "暂停本机识别") {
-            store.toggleRecognitionPaused()
-        }
-        .buttonStyle(.borderedProminent)
-    }
-
-    @ViewBuilder
-    private func runtimeScanButtons(_ runtime: MacEngineRuntime) -> some View {
-        Button(runtime.isScanningMessages ? "扫描中…" : "立即扫描短信") {
-            Task { await store.triggerLiveMessageScan() }
-        }
-        .buttonStyle(.bordered)
-        .disabled(runtime.isScanningMessages)
-
-        if runtime.wxDBPreferences.enabled {
-            Button(runtime.isSyncingWxDB ? "同步中…" : "同步微信") {
-                Task { await store.triggerWxDBLiveSync() }
-            }
-            .buttonStyle(.bordered)
-            .disabled(runtime.isSyncingWxDB)
-        }
-
-        if runtime.oneTimeBackfill.isRunning {
-            Button("停止一次性回扫", role: .destructive) {
-                store.cancelOneTimeInitialBackfill()
-            }
-            .buttonStyle(.bordered)
-        } else if runtime.oneTimeBackfillCompletedAt == nil {
-            Button("一次性全量回扫") {
-                store.startOneTimeInitialBackfill()
-            }
-            .buttonStyle(.bordered)
-        }
-
-        Button("重新检测") {
-            Task { await runtime.refreshDiagnostics() }
-        }
-        .buttonStyle(.bordered)
-    }
-
-    // MARK: - Tab 2: Consumed Messages (Strictly Separated SMS vs WeChat)
-
-    private var consumedMessagesPane: some View {
-        let counts = store.consumedChannelCounts()
-        let flagCounts = store.flaggedErrorCounts()
-        let channelFlagCount = store.consumedChannel == .sms ? flagCounts.sms : flagCounts.wechat
-        let items = store.consumedSources()
-
-        return Group {
-            Section("消息筛选") {
-                LabeledContent {
-                    Picker("消息渠道", selection: $store.consumedChannel) {
-                        Text("短信 · \(counts.sms)").tag(ConsumedSourceChannel.sms)
-                        Text("微信 · \(counts.wechat)").tag(ConsumedSourceChannel.wechat)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                } label: {
-                    Text("消息渠道")
-                    Text(
-                        store.consumedChannel == .sms
-                            ? "macOS 信息（SMS / iMessage）· 本地只读"
-                            : "wx-db API（已选微信群聊 / 公众号）"
+                    let pendingTotal = stats.discoverPending + stats.factPending
+                    statusRow(
+                        title: "AI 识别队列",
+                        subtitle: "\(pendingTotal) 项排队 · 已处理 \(stats.discoverDone + stats.factDone) 条",
+                        status: pendingTotal == 0 ? "空闲" : "处理中",
+                        isHealthy: true
                     )
                 }
-
-                Picker("识别结果", selection: consumedOutcomeSelection) {
-                    Text("全部").tag(SourceConsumptionOutcome?.none)
-                    Text("已入库").tag(SourceConsumptionOutcome.ingested)
-                    Text("已过滤忽略").tag(SourceConsumptionOutcome.filteredOut)
-                    Text("识别失败").tag(SourceConsumptionOutcome.failed)
-                }
-                .pickerStyle(.menu)
-
-                Toggle("仅显示已标错例（\(channelFlagCount)）", isOn: consumedFlaggedSelection)
-                    .toggleStyle(.switch)
+                .drElevatedCard(cornerRadius: 14)
             }
 
-            Section("错例导出") {
-                LabeledContent {
-                    HStack {
-                        if store.runtime != nil {
-                            Button {
-                                store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
-                            } label: {
-                                Label("保存 .jsonl…", systemImage: "square.and.arrow.down")
+            // 2. 历史回扫
+            VStack(alignment: .leading, spacing: 8) {
+                Text("历史回扫")
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.dim)
+                    .padding(.leading, 4)
+
+                VStack(spacing: 0) {
+                    let bf = store.runtime?.oneTimeBackfill
+                    let pct = bf.map { Int(($0.progressFraction * 100).rounded()) } ?? (store.runtime?.oneTimeBackfillCompletedAt != nil ? 100 : 0)
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("短信与 iMessage")
+                                    .font(DRFont.bodyStrong)
+                                    .foregroundStyle(DRColor.ink)
+                                Spacer()
+                                Text(bf?.isRunning == true
+                                     ? "\(bf!.processedCount) / \(max(bf!.totalPendingAtStart, bf!.processedCount)) 条 · \(pct)%"
+                                     : (store.runtime?.oneTimeBackfillCompletedAt != nil ? "已完成 · \(stats.totalCount) 条" : "待回扫"))
+                                    .font(DRFont.footnote)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(flagCounts.total == 0)
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(DRColor.line).frame(height: 6)
+                                    Capsule().fill(DRColor.solid).frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0), height: 6)
+                                }
+                            }
+                            .frame(height: 6)
                         }
-                        Button {
-                            jsonlExportScope = nil
-                            showJSONLPreview.toggle()
-                        } label: {
-                            Label(showJSONLPreview ? "收起 JSONL" : "预览 JSONL", systemImage: "doc.text")
+
+                        if let runtime = store.runtime {
+                            if runtime.oneTimeBackfill.isRunning {
+                                Button("暂停") { store.cancelOneTimeInitialBackfill() }
+                                    .buttonStyle(.drCompactNeutral)
+                            } else {
+                                Button("开始回扫") { store.startOneTimeInitialBackfill() }
+                                    .buttonStyle(.drCompactNeutral)
+                            }
+                        } else {
+                            Button("暂停") { store.toggleRecognitionPaused() }
+                                .buttonStyle(.drCompactNeutral)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(flagCounts.total == 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("微信（wx-db）")
+                                .font(DRFont.bodyStrong)
+                                .foregroundStyle(DRColor.ink)
+                            Text("共 \(store.consumedChannelCounts().wechat) 条已消费")
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
+                        }
+                        Spacer()
+                        if let onOpenReprocess {
+                            Button("按日期重新分析…", action: onOpenReprocess)
+                                .buttonStyle(.drCompactNeutral)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .drElevatedCard(cornerRadius: 14)
+            }
+
+            // 3. 需要处理
+            if operationsAttentionCount > 0 {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("需要处理 · \(operationsAttentionCount)")
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                        .padding(.leading, 4)
+
+                    VStack(spacing: 0) {
+                        let permissionDenied = store.runtime?.messagesPermission == .denied
+
+                        if let runtime = store.runtime, permissionDenied {
+                            attentionRow(
+                                icon: "exclamationmark.triangle",
+                                title: "短信来源已暂停",
+                                subtitle: "需要“完全磁盘访问权限”"
+                            ) {
+                                Button("打开系统设置…") { runtime.openFullDiskAccessSettings() }
+                                    .buttonStyle(.drCompactPrimary)
+                            }
+                        }
+
+                        ForEach(Array(staleAirlines.enumerated()), id: \.element.id) { idx, acc in
+                            if permissionDenied || idx > 0 { Rectangle().fill(DRColor.line).frame(height: 1) }
+                            attentionRow(
+                                icon: "exclamationmark.triangle",
+                                title: "\(acc.entitlement.issuer)需要重新登录",
+                                subtitle: acc.entitlement.airlineMetadata.lastRefreshedAt.map { "余额停在 \(String($0.prefix(10)))" } ?? "历史快照"
+                            ) {
+                                Button("重新登录…") { activeTab = .sources }
+                                    .buttonStyle(.drCompactPrimary)
+                            }
+                        }
+
+                        if stats.failedCount > 0 || stats.pendingAttachmentRetryCount > 0 {
+                            let failedWx = store.consumedSources(channel: .wechat).first(where: { $0.outcome == .failed })
+                            if !staleAirlines.isEmpty || permissionDenied {
+                                Rectangle().fill(DRColor.line).frame(height: 1)
+                            }
+                            attentionRow(
+                                icon: stats.pendingAttachmentRetryCount > 0 ? "photo" : "exclamationmark.triangle",
+                                title: stats.pendingAttachmentRetryCount > 0
+                                    ? "\(stats.pendingAttachmentRetryCount) 张附件待重试"
+                                    : "\(stats.failedCount) 条识别失败",
+                                subtitle: failedWx.map { "\($0.source.senderId ?? $0.source.streamKey) · 可重试或核对" } ?? "可在重试后自动恢复"
+                            ) {
+                                HStack(spacing: 8) {
+                                    if let wxSrc = failedWx, store.isWxDBSource(id: wxSrc.source.id) {
+                                        Button {
+                                            Task { await store.openWxDBContextInBrowser(sourceId: wxSrc.source.id) }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text("在 wx-db 中查看")
+                                                Image(systemName: "arrow.up.right")
+                                                    .font(.system(size: 10, weight: .bold))
+                                            }
+                                        }
+                                        .buttonStyle(.drCompactSecondary)
+                                        .help("在浏览器中打开 wx-db 查看上下文")
+                                    }
+                                    Button("重试") { store.retryFailedSources() }
+                                        .buttonStyle(.drCompactNeutral)
+                                }
+                            }
+                        }
+                    }
+                    .drElevatedCard(cornerRadius: 14)
+                }
+            }
+
+            // 4. 登录时启动
+            HStack(spacing: 12) {
+                Text("登录时启动")
+                    .font(DRFont.body)
+                    .foregroundStyle(DRColor.ink)
+                Spacer()
+                Toggle("", isOn: $launchAtLogin)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .drElevatedCard(cornerRadius: 14)
+        }
+    }
+
+    private func statusRow(title: String, subtitle: String, status: String, isHealthy: Bool) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Text(subtitle)
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+            }
+            Spacer()
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isHealthy ? DRColor.good : DRColor.gold)
+                    .frame(width: 7, height: 7)
+                Text(status)
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(isHealthy ? DRColor.good : DRColor.gold)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+
+    private func attentionRow<Action: View>(
+        icon: String, title: String, subtitle: String, @ViewBuilder action: () -> Action
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(DRColor.gold)
+                .frame(width: 28, height: 28)
+                .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Text(subtitle)
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+            }
+            Spacer(minLength: 8)
+            action()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - Tab 2: Consumed Messages (SettingsConsumed.dc.html)
+
+    private var consumedDashboardPane: some View {
+        let counts = store.consumedChannelCounts()
+        let flagCounts = store.flaggedErrorCounts()
+        let items = store.consumedSources()
+        let activeSelection = items.first(where: { $0.source.id == selectedConsumedSourceId }) ?? items.first
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // Header
+            HStack(spacing: 10) {
+                Text("已消费信息")
+                    .font(DRFont.metric)
+                    .foregroundStyle(DRColor.ink)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("settings.pane.title")
+                Spacer()
+                Button {
+                    if store.runtime != nil {
+                        store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
+                    } else {
+                        jsonlExportScope = nil
+                        showJSONLPreview.toggle()
                     }
                 } label: {
-                    Text("已标错例 \(flagCounts.total) 条")
-                    Text("短信 \(flagCounts.sms) · 微信 \(flagCounts.wechat)")
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("导出错例 JSONL · \(flagCounts.total)")
+                            .monospacedDigit()
+                    }
                 }
-                .monospacedDigit()
+                .buttonStyle(.drCompactNeutral)
+                .disabled(flagCounts.total == 0)
+            }
+
+            // Filter bar
+            HStack(spacing: 10) {
+                Picker("渠道", selection: $store.consumedChannel) {
+                    Text("短信 · \(counts.sms)").tag(ConsumedSourceChannel.sms)
+                    Text("微信 · \(counts.wechat)").tag(ConsumedSourceChannel.wechat)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+
+                Menu {
+                    Button("全部") { store.consumedOutcomeFilter = nil }
+                    Button("入库") { store.consumedOutcomeFilter = .ingested }
+                    Button("已过滤") { store.consumedOutcomeFilter = .filteredOut }
+                    Button("失败") { store.consumedOutcomeFilter = .failed }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("结果：\(consumedOutcomeLabel(store.consumedOutcomeFilter))")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.ink)
+                }
+                .menuStyle(.button)
+                .buttonStyle(DRInlineRoundedButtonStyle(height: 28, cornerRadius: 8, horizontalPadding: 10))
+                .menuIndicator(.hidden)
+                .fixedSize()
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Text("只看已标错例")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                    Toggle("", isOn: consumedFlaggedSelection)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
             }
 
             if showJSONLPreview {
-                jsonlPreviewSection
+                jsonlPreviewCard
             }
 
-            Section("消息") {
-                if items.isEmpty {
-                    ContentUnavailableView(
-                        "当前筛选下没有消息",
-                        systemImage: "tray",
-                        description: Text("请切换「短信 / 微信」渠道或调整结果筛选。")
-                    )
-                    .frame(minHeight: 140)
-                } else {
-                    ForEach(items, id: \.source.id) { summary in
-                        consumedMessageCard(summary)
+            // 4-Column Consumed Log Table (SettingsConsumed.dc.html)
+            if items.isEmpty {
+                WorkspaceEmptyStateView(
+                    title: "当前筛选下没有消息",
+                    message: "切换渠道或调整结果筛选。",
+                    systemImage: "tray"
+                )
+                .frame(minHeight: 160)
+                .drElevatedCard(cornerRadius: 14)
+            } else {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Text("接收时间").frame(width: 92, alignment: .leading)
+                        Text(store.consumedChannel == .wechat ? "会话" : "发送方").frame(width: 150, alignment: .leading)
+                        Text("结果").frame(width: 66, alignment: .leading)
+                        Text("处理摘要").frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.dim)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+
+                    ForEach(items, id: \.source.id) { summary in
+                        let src = summary.source
+                        let isSelected = activeSelection?.source.id == src.id
+                        let outcome = src.errorFlag ? (label: "已标错例", tone: SemanticTag.Tone.destructive) : sourceOutcomeDisplay(summary.outcome)
+
+                        Rectangle().fill(DRColor.line).frame(height: 1)
+
+                        Button {
+                            selectedConsumedSourceId = src.id
+                            if editingErrorSourceId != src.id {
+                                editingErrorSourceId = nil
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(shortConsumedTimestamp(src.receivedAt))
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .frame(width: 92, alignment: .leading)
+                                Text(src.senderId ?? src.streamKey)
+                                    .foregroundStyle(DRColor.ink)
+                                    .lineLimit(1)
+                                    .frame(width: 150, alignment: .leading)
+                                SemanticTag(outcome.label, tone: outcome.tone)
+                                    .frame(width: 66, alignment: .leading)
+                                Text(verdictSummaryLine(summary))
+                                    .font(isSelected ? DRFont.bodyStrong : DRFont.body)
+                                    .foregroundStyle(summary.outcome == .filteredOut || summary.outcome == .failed ? DRColor.dim : DRColor.ink)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .font(DRFont.body)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(isSelected ? DRColor.tint : .clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .drElevatedCard(cornerRadius: 14)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                // Bottom Selected Message Inspector & Quick Error Tagging Card
+                if let selected = activeSelection {
+                    consumedInspectorCard(selected)
                 }
             }
         }
     }
 
-    private var consumedOutcomeSelection: Binding<SourceConsumptionOutcome?> {
-        Binding(
-            get: { store.consumedOutcomeFilter },
-            set: { outcome in
-                store.consumedOutcomeFilter = outcome
-                store.consumedFlaggedOnly = false
+    private func consumedInspectorCard(_ summary: ConsumedSourceSummary) -> some View {
+        let src = summary.source
+        let isEditingNote = editingErrorSourceId == src.id
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text("\(src.senderId ?? src.streamKey) · \(shortConsumedTimestamp(src.receivedAt))")
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+
+                if let firstOfferId = summary.linkedOfferIds.first {
+                    Button("打开活动") { onOpenOffer(firstOfferId) }
+                        .buttonStyle(.drCompactNeutral)
+                }
+
+                // WeChat sources only: open in browser via wx-db (Handoff §8)
+                if store.consumedChannel == .wechat && store.isWxDBSource(id: src.id) {
+                    Button {
+                        Task { await store.openWxDBContextInBrowser(sourceId: src.id) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("在 wx-db 中查看")
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                    }
+                    .buttonStyle(.drCompactSecondary)
+                    .help("在浏览器中打开 wx-db 查看上下文")
+                }
             }
-        )
+
+            // Raw message white quote box
+            Text(src.rawText)
+                .font(DRFont.body)
+                .foregroundStyle(DRColor.ink)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+
+            // 6 Quick Error Tagging Pills (SettingsConsumed.dc.html)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("标记错误：")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
+                                let isActive = src.errorFlag && src.errorCategory == cat
+                                Button {
+                                    draftErrorCategory = cat
+                                    draftErrorNote = src.errorNote ?? ""
+                                    editingErrorSourceId = src.id
+                                    do {
+                                        _ = try store.flagSourceError(id: src.id, category: cat, note: draftErrorNote)
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
+                                } label: {
+                                    Text(sourceErrorCategoryShortDisplay(cat))
+                                        .font(DRFont.footnote.weight(isActive ? .semibold : .regular))
+                                        .foregroundStyle(isActive ? DRColor.danger : DRColor.ink)
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 26)
+                                        .background(isActive ? DRColor.dangerTint : DRColor.paper, in: Capsule())
+                                        .overlay {
+                                            Capsule()
+                                                .strokeBorder(isActive ? DRColor.danger.opacity(0.35) : DRColor.line, lineWidth: 0.5)
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if isEditingNote {
+                    HStack(spacing: 8) {
+                        TextField("备注", text: $draftErrorNote, prompt: Text("补充预期提取或归属结果（选填）…"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+
+                        Button("保存") {
+                            do {
+                                _ = try store.flagSourceError(id: src.id, category: draftErrorCategory, note: draftErrorNote)
+                                editingErrorSourceId = nil
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(.drCompactPrimary)
+
+                        if src.errorFlag {
+                            Button("取消标记") {
+                                do {
+                                    _ = try store.clearSourceError(id: src.id)
+                                    editingErrorSourceId = nil
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                            .buttonStyle(.drCompactNeutral)
+                        }
+                    }
+                } else if let note = src.errorNote, !note.isEmpty {
+                    Text("错例备注：\(note)")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .drElevatedCard(cornerRadius: 14)
+    }
+
+    private var jsonlPreviewCard: some View {
+        let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("错例 JSONL 预览")
+                    .font(DRFont.bodyStrong)
+                Spacer()
+                Picker("范围", selection: $jsonlExportScope) {
+                    Text("全部渠道").tag(ConsumedSourceChannel?.none)
+                    Text("仅短信").tag(ConsumedSourceChannel.sms)
+                    Text("仅微信").tag(ConsumedSourceChannel.wechat)
+                }
+                .labelsHidden()
+                .fixedSize()
+                Button("复制 JSONL") { copyTextToPasteboard(payload) }
+                    .buttonStyle(.drCompactPrimary)
+                    .disabled(payload.isEmpty)
+            }
+
+            ScrollView {
+                Text(payload.isEmpty ? "当前范围内暂无已标记错例。" : payload)
+                    .font(DRFont.monoFootnote)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 130)
+            .padding(10)
+            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .padding(14)
+        .drElevatedCard(cornerRadius: 14)
+    }
+
+    private func consumedOutcomeLabel(_ filter: SourceConsumptionOutcome?) -> String {
+        switch filter {
+        case .none: return "全部"
+        case .ingested: return "入库"
+        case .filteredOut: return "已过滤"
+        case .failed: return "失败"
+        case .pending: return "待处理"
+        }
+    }
+
+    private func shortConsumedTimestamp(_ iso: String) -> String {
+        guard iso.count >= 16 else { return iso }
+        let start = iso.index(iso.startIndex, offsetBy: 5)
+        let end = iso.index(iso.startIndex, offsetBy: 16)
+        return String(iso[start..<end]).replacingOccurrences(of: "-", with: "/").replacingOccurrences(of: "T", with: " ")
     }
 
     private var consumedFlaggedSelection: Binding<Bool> {
@@ -493,160 +917,6 @@ public struct SettingsSplitView: View {
                 store.consumedFlaggedOnly = isOn
             }
         )
-    }
-
-    private var jsonlPreviewSection: some View {
-        let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
-        return Section("错例 JSONL 预览（离线 Prompt / 管线调优）") {
-            Picker("范围", selection: $jsonlExportScope) {
-                Text("全部渠道").tag(ConsumedSourceChannel?.none)
-                Text("仅短信").tag(ConsumedSourceChannel.sms)
-                Text("仅微信").tag(ConsumedSourceChannel.wechat)
-            }
-            .pickerStyle(.menu)
-
-            ScrollView {
-                Text(payload.isEmpty ? "当前范围内暂无已标记错例。" : payload)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxHeight: 150)
-
-            HStack {
-                Button {
-                    copyTextToPasteboard(payload)
-                } label: {
-                    Label("复制 JSONL", systemImage: "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(payload.isEmpty)
-            }
-        }
-    }
-
-    private func consumedMessageCard(_ summary: ConsumedSourceSummary) -> some View {
-        let src = summary.source
-        let outcome = sourceOutcomeDisplay(summary.outcome)
-        let isEditing = editingErrorSourceId == src.id
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 6) {
-                Text(src.senderId ?? src.streamKey)
-                    .font(.headline)
-                SemanticTag(outcome.label, tone: outcome.tone)
-                if src.errorFlag, let cat = src.errorCategory {
-                    SemanticTag("错例 · \(sourceErrorCategoryDisplay(cat))", systemImage: "flag.fill", tone: .destructive)
-                }
-                Spacer()
-                Text(String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-
-            Text(verdictSummaryLine(summary))
-
-            if let fail = src.failureReason, !fail.isEmpty {
-                Text("失败原因：\(fail)")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let note = src.errorNote, !note.isEmpty {
-                Text("错例备注：\(note)")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            DisclosureGroup("查看原始消息") {
-                Text(src.rawText)
-                    .font(.footnote)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack {
-                if let firstOfferId = summary.linkedOfferIds.first {
-                    Button("打开关联活动 →") {
-                        onOpenOffer(firstOfferId)
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                Spacer()
-                Button {
-                    if isEditing {
-                        editingErrorSourceId = nil
-                    } else {
-                        draftErrorCategory = src.errorCategory ?? .falseNegative
-                        draftErrorNote = src.errorNote ?? ""
-                        editingErrorSourceId = src.id
-                    }
-                } label: {
-                    Label(
-                        src.errorFlag ? "已标错例 · 编辑" : "标记消费错误",
-                        systemImage: src.errorFlag ? "flag.fill" : "flag"
-                    )
-                    .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            if isEditing {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("错误类型", selection: $draftErrorCategory) {
-                        ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
-                            Text(sourceErrorCategoryDisplay(cat)).tag(cat)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("备注 / 预期结果（用于后续优化 Prompt）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("备注", text: $draftErrorNote, prompt: Text("输入预期提取或归属结果…"))
-                            .labelsHidden()
-                            .multilineTextAlignment(.leading)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    HStack {
-                        Button("保存错例") {
-                            do {
-                                _ = try store.flagSourceError(id: src.id, category: draftErrorCategory, note: draftErrorNote)
-                                editingErrorSourceId = nil
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        if src.errorFlag {
-                            Button("取消标记", role: .destructive) {
-                                do {
-                                    _ = try store.clearSourceError(id: src.id)
-                                    editingErrorSourceId = nil
-                                } catch {
-                                    errorMessage = error.localizedDescription
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        Spacer()
-                        Button("收起") { editingErrorSourceId = nil }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Tab 3: Data Sources & Local Models

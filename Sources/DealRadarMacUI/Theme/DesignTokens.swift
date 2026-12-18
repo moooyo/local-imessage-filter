@@ -3,8 +3,7 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Semantic adaptive color tokens across Light, Dark, and Increase Contrast modes.
-/// Dark mode follows Apple elevation hierarchy: cards (`page`) sit subtly lighter than the base reading canvas (`paper`).
+/// Semantic adaptive color tokens matching the macOS 27 Liquid Glass specification across Light and Dark modes.
 public enum DRColor {
     private static func dynamic(light: (CGFloat, CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat, CGFloat)) -> Color {
         #if canImport(AppKit)
@@ -18,158 +17,184 @@ public enum DRColor {
         #endif
     }
 
-    /// Primary reading surface (`--paper`: #FFFFFF / #1A1C22)
+    /// Primary opaque reading surface (`--win`: #FFFFFF / #1C1C1F)
     public static let paper = dynamic(
         light: (1.0, 1.0, 1.0, 1.0),
-        dark: (0.102, 0.110, 0.133, 1.0)
+        dark: (0.110, 0.110, 0.122, 1.0)
     )
 
-    /// Elevated tonal card / container surface (`--page`: #F4F5F8 / #242731)
-    /// Lighter than `paper` in Dark Mode so cards read as elevated surfaces rather than dark pits.
+    /// Grouped content card / table surface (`--card`: #F3F3F6 / #2A2A2E)
     public static let page = dynamic(
-        light: (0.957, 0.961, 0.973, 1.0),
-        dark: (0.141, 0.153, 0.192, 1.0)
+        light: (0.953, 0.953, 0.965, 1.0),
+        dark: (0.165, 0.165, 0.180, 1.0)
     )
 
-    /// Subtle rim stroke for elevated cards (especially visible in Dark Mode and Increase Contrast)
+    /// Opaque modal sheet surface (`--sheet`: #F7F7F9 / #26262A)
+    public static let sheetBackground = dynamic(
+        light: (0.969, 0.969, 0.976, 1.0),
+        dark: (0.149, 0.149, 0.165, 1.0)
+    )
+
+    /// Subtle hairline border for cards in high-contrast or outlined containers (`--sep`)
     public static let cardBorder = dynamic(
-        light: (0.082, 0.153, 0.267, 0.065),
+        light: (0.0, 0.0, 0.0, 0.08),
         dark: (1.0, 1.0, 1.0, 0.10)
     )
 
-    /// Master list column subtle backdrop
-    public static let listBackground = dynamic(
-        light: (0.985, 0.987, 0.992, 1.0),
-        dark: (0.086, 0.094, 0.114, 1.0)
-    )
+    /// Master list column opaque background (matches windowBackground per spec)
+    public static let listBackground = paper
 
-    /// Subtle hover / tonal container fill (`--hover`)
+    /// Neutral button fill / sidebar selection / hover (`--selN`: rgba(0,0,0,.065) / rgba(255,255,255,.10))
     public static let hover = dynamic(
-        light: (0.082, 0.153, 0.267, 0.055),
-        dark: (1.0, 1.0, 1.0, 0.085)
+        light: (0.0, 0.0, 0.0, 0.065),
+        dark: (1.0, 1.0, 1.0, 0.10)
     )
 
-    /// Hairline divider (`--line`)
+    /// Alias for neutral container fill (`--selN`)
+    public static let neutralFill = hover
+
+    /// Hairline divider (`--sep`: rgba(0,0,0,.08) / rgba(255,255,255,.10))
     public static let line = dynamic(
-        light: (0.082, 0.153, 0.267, 0.095),
-        dark: (1.0, 1.0, 1.0, 0.12)
+        light: (0.0, 0.0, 0.0, 0.08),
+        dark: (1.0, 1.0, 1.0, 0.10)
     )
 
-    /// Primary ink (`--ink`)
+    /// Primary ink (`--fg`: #1D1D1F / #F5F5F7)
     public static let ink = dynamic(
-        light: (0.078, 0.114, 0.173, 1.0),
-        dark: (0.945, 0.953, 0.969, 1.0)
+        light: (0.114, 0.114, 0.122, 1.0),
+        dark: (0.961, 0.961, 0.969, 1.0)
     )
 
-    /// Secondary ink (`--dim`)
+    /// Secondary ink (`--fg2`: #6B6B70 / #A1A1A6)
     public static let dim = dynamic(
-        light: (0.376, 0.431, 0.514, 1.0),
-        dark: (0.643, 0.682, 0.749, 1.0)
+        light: (0.420, 0.420, 0.439, 1.0),
+        dark: (0.631, 0.631, 0.651, 1.0)
     )
 
-    /// Primary interactive accent text (`--accent`: #075FC7 / #7BB9FF)
+    /// Interactive accent text & icons (`--acct`: #0060D6 / #4DA3FF)
     public static let accent = dynamic(
-        light: (0.027, 0.373, 0.780, 1.0),
-        dark: (0.482, 0.725, 1.0, 1.0)
+        light: (0.0, 0.376, 0.839, 1.0),
+        dark: (0.302, 0.639, 1.0, 1.0)
     )
 
-    /// Primary solid pill fill (`--solid`: #086AD9 / #1472E0)
+    /// Primary solid accent fill (`--acc`: #0064E1 / #1A6FE0)
     public static let solid = dynamic(
-        light: (0.031, 0.416, 0.851, 1.0),
-        dark: (0.078, 0.447, 0.878, 1.0)
+        light: (0.0, 0.392, 0.882, 1.0),
+        dark: (0.102, 0.435, 0.878, 1.0)
     )
 
-    /// Soft accent tint fill (`--tint`: #E5F0FF / #1F3957)
+    /// Soft accent tint fill (`--accs`: rgba(0,100,225,.10) / rgba(77,163,255,.16))
     public static let tint = dynamic(
-        light: (0.898, 0.941, 1.0, 1.0),
-        dark: (0.122, 0.224, 0.341, 1.0)
+        light: (0.0, 0.392, 0.882, 0.10),
+        dark: (0.302, 0.639, 1.0, 0.16)
     )
 
-    /// Positive ink (`--good`: #076952 / #6CE0BA)
+    /// Positive ink (`--ok`: #17733A / #4CD07D)
     public static let good = dynamic(
-        light: (0.027, 0.412, 0.322, 1.0),
-        dark: (0.424, 0.878, 0.729, 1.0)
+        light: (0.090, 0.451, 0.227, 1.0),
+        dark: (0.298, 0.816, 0.490, 1.0)
     )
 
-    /// Positive soft fill (`--mint`: #E0F5EF / #17382F)
+    /// Positive soft fill (`--oks`: rgba(52,199,89,.15) / rgba(76,208,125,.16))
     public static let mint = dynamic(
-        light: (0.878, 0.961, 0.937, 1.0),
-        dark: (0.090, 0.220, 0.184, 1.0)
+        light: (0.204, 0.780, 0.349, 0.15),
+        dark: (0.298, 0.816, 0.490, 0.16)
     )
 
-    /// Warning / pending ink (`--gold`: #8B4E08 / #FFCA7A)
+    /// Warning / pending / deadline ink (`--wn`: #9A5200 / #FFB340)
     public static let gold = dynamic(
-        light: (0.545, 0.306, 0.031, 1.0),
-        dark: (1.0, 0.792, 0.478, 1.0)
+        light: (0.604, 0.322, 0.0, 1.0),
+        dark: (1.0, 0.702, 0.251, 1.0)
     )
 
-    /// Warning / pending soft fill (`--sand`: #FFF1DC / #3E2D16)
+    /// Warning / pending soft fill (`--wns`: rgba(255,159,10,.17) / rgba(255,179,64,.16))
     public static let sand = dynamic(
-        light: (1.0, 0.945, 0.863, 1.0),
-        dark: (0.243, 0.176, 0.086, 1.0)
+        light: (1.0, 0.624, 0.039, 0.17),
+        dark: (1.0, 0.702, 0.251, 0.16)
     )
 
-    /// Material change / prior period ink (`--plum`: #7041A2 / #D2A8FF)
+    /// Personal reminder / prior-period accent ink (`--pu`: #7A3FC2 / #C99BFF)
     public static let plum = dynamic(
-        light: (0.439, 0.255, 0.635, 1.0),
-        dark: (0.824, 0.659, 1.0, 1.0)
+        light: (0.478, 0.247, 0.761, 1.0),
+        dark: (0.788, 0.608, 1.0, 1.0)
     )
 
-    /// Material change / prior period soft fill (`--lav`: #F1E9FF / #302246)
+    /// Personal reminder soft fill (`--pus`: rgba(175,82,222,.14) / rgba(201,155,255,.16))
     public static let lav = dynamic(
-        light: (0.945, 0.914, 1.0, 1.0),
-        dark: (0.188, 0.133, 0.275, 1.0)
+        light: (0.686, 0.322, 0.871, 0.14),
+        dark: (0.788, 0.608, 1.0, 0.16)
     )
 
-    /// Destructive / error ink (`--danger`: #C03336 / #FF8D87)
+    /// Destructive / error ink (`--er`: #C4261D / #FF6B60)
     public static let danger = dynamic(
-        light: (0.753, 0.200, 0.212, 1.0),
-        dark: (1.0, 0.553, 0.529, 1.0)
+        light: (0.769, 0.149, 0.114, 1.0),
+        dark: (1.0, 0.420, 0.376, 1.0)
     )
 
-    /// Destructive soft fill
+    /// Destructive soft fill (`--ers`: rgba(255,59,48,.12) / rgba(255,107,96,.16))
     public static let dangerTint = dynamic(
-        light: (0.753, 0.200, 0.212, 0.12),
-        dark: (1.0, 0.553, 0.529, 0.17)
+        light: (1.0, 0.231, 0.188, 0.12),
+        dark: (1.0, 0.420, 0.376, 0.16)
+    )
+
+    /// Evidence / search match highlight (`--hl`: rgba(255,204,0,.36) / rgba(255,204,0,.26))
+    public static let evidenceHighlight = dynamic(
+        light: (1.0, 0.800, 0.0, 0.36),
+        dark: (1.0, 0.800, 0.0, 0.26)
+    )
+
+    /// Toolbar numeric badge red (`#D93025`)
+    public static let badgeRed = Color(red: 0.851, green: 0.188, blue: 0.145)
+
+    /// Poster viewer canvas backdrop (`#E6E7EC` / `#141417`)
+    public static let posterBackdrop = dynamic(
+        light: (0.902, 0.906, 0.925, 1.0),
+        dark: (0.078, 0.078, 0.090, 1.0)
     )
 }
 
-/// Dynamic Type semantic typography tokens built strictly on native SwiftUI text styles.
+/// Typography tokens calibrated to the macOS 27 Liquid Glass scale (SF Pro + PingFang SC).
 public enum DRFont {
-    /// Giant numeric hero (e.g. wallet shared balance / mileage total)
-    public static let heroMetric: Font = .largeTitle.weight(.bold)
-    /// Detail H1 headline (offer benefit, entitlement title)
-    public static let detailTitle: Font = .title.weight(.bold)
-    /// Medium display metric (e.g. progress headline, stepper count)
-    public static let metric: Font = .title2.weight(.bold)
-    /// Workspace toolbar / sheet / empty-state title
-    public static let sheetTitle: Font = .title3.weight(.semibold)
-    /// Primary list row headline (offer benefit, campaign title)
-    public static let rowTitle: Font = .headline
-    /// Secondary card / section / button headline
-    public static let subheadlineStrong: Font = .subheadline.weight(.semibold)
-    /// Standard readable body text
-    public static let body: Font = .body
-    /// Emphasized body text
-    public static let bodyStrong: Font = .body.weight(.semibold)
-    /// Key-value & control label text
-    public static let callout: Font = .callout
-    /// Emphasized callout
-    public static let calloutStrong: Font = .callout.weight(.semibold)
-    /// Metadata, subtitles, section headers
-    public static let footnote: Font = .footnote
-    /// Emphasized footnote (section titles, compact action labels)
-    public static let footnoteStrong: Font = .footnote.weight(.semibold)
-    /// Compact secondary badges & timestamps
-    public static let caption: Font = .caption
-    /// Emphasized caption (semantic tags, filter pills)
-    public static let captionStrong: Font = .caption.weight(.semibold)
-    /// Micro calendar / badge captions
-    public static let micro: Font = .caption2.weight(.medium)
-    /// Monospaced code / voucher credential
-    public static let code: Font = .system(.title3, design: .monospaced, weight: .semibold)
-    /// Monospaced excerpt / URL
-    public static let monoFootnote: Font = .system(.footnote, design: .monospaced)
+    /// Giant balance display (44pt Bold, e.g. "6 次", "¥20")
+    public static let heroMetric: Font = .system(size: 44, weight: .bold)
+    /// Offer benefit hero headline (30pt Bold)
+    public static let benefitHero: Font = .system(size: 30, weight: .bold)
+    /// Detail H1 title (26pt Bold, e.g. "12月消费达标礼")
+    public static let detailTitle: Font = .system(size: 26, weight: .bold)
+    /// Section / calendar / settings pane title (20pt Bold)
+    public static let metric: Font = .system(size: 20, weight: .bold)
+    /// Sheet / modal title (17pt Bold)
+    public static let sheetTitle: Font = .system(size: 17, weight: .bold)
+    /// Toolbar title (15pt Bold)
+    public static let toolbarTitle: Font = .system(size: 15, weight: .bold)
+    /// Primary list row headline (14pt Semibold)
+    public static let rowTitle: Font = .system(size: 14, weight: .semibold)
+    /// Secondary card / section / button headline (13pt Semibold)
+    public static let subheadlineStrong: Font = .system(size: 13, weight: .semibold)
+    /// Standard readable body text (13pt Regular)
+    public static let body: Font = .system(size: 13, weight: .regular)
+    /// Emphasized body text (13pt Semibold)
+    public static let bodyStrong: Font = .system(size: 13, weight: .semibold)
+    /// Key-value & control label text (13pt Regular)
+    public static let callout: Font = .system(size: 13, weight: .regular)
+    /// Emphasized callout (13pt Semibold)
+    public static let calloutStrong: Font = .system(size: 13, weight: .semibold)
+    /// Auxiliary metadata & subtitles (12pt Regular)
+    public static let footnote: Font = .system(size: 12, weight: .regular)
+    /// Emphasized auxiliary text (12pt Semibold)
+    public static let footnoteStrong: Font = .system(size: 12, weight: .semibold)
+    /// Compact secondary captions & timestamps (11pt Regular)
+    public static let caption: Font = .system(size: 11, weight: .regular)
+    /// Emphasized tags & group headers (11pt Semibold)
+    public static let captionStrong: Font = .system(size: 11, weight: .semibold)
+    /// Micro calendar / badge captions (11pt Semibold)
+    public static let micro: Font = .system(size: 11, weight: .semibold)
+    /// Monospaced voucher code inside detail card (17pt Semibold)
+    public static let code: Font = .system(size: 17, weight: .semibold, design: .monospaced)
+    /// Large monospaced voucher code inside credential sheet (20pt Semibold)
+    public static let credentialCode: Font = .system(size: 20, weight: .semibold, design: .monospaced)
+    /// Monospaced excerpt / URL (11pt Regular)
+    public static let monoFootnote: Font = .system(size: 11, weight: .regular, design: .monospaced)
 }
 
 /// Native macOS 26 segmented control wrapper for automatic Liquid Glass refraction, dark-mode contrast, and focus rings.
@@ -199,7 +224,7 @@ struct DRSegmentedControl<Value: Hashable>: View {
     }
 }
 
-// MARK: - Unified macOS 26 Native Button Styles
+// MARK: - Unified macOS 26 Native Content Button Styles (Opaque, Never Glass)
 
 public struct DRPillButtonStyle: ButtonStyle {
     public enum Variant {
@@ -223,14 +248,16 @@ public struct DRPillButtonStyle: ButtonStyle {
 
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(compact ? DRFont.captionStrong : DRFont.calloutStrong)
+            .font(compact ? DRFont.footnoteStrong : DRFont.calloutStrong)
             .foregroundStyle(foreground)
-            .padding(.horizontal, compact ? 11 : (isCompactDetail ? 12 : 16))
-            .frame(minHeight: compact ? 26 : 34)
+            .padding(.horizontal, compact ? 12 : (isCompactDetail ? 12 : 16))
+            .frame(minHeight: compact ? 28 : 34)
             .background(background(isHighlighted: isEnabled && isHovered), in: Capsule())
             .overlay {
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: contrast == .increased ? 1 : 0.5)
+                if contrast == .increased || variant == .destructive {
+                    Capsule()
+                        .strokeBorder(borderColor, lineWidth: contrast == .increased ? 1 : 0.5)
+                }
             }
             .contentShape(Capsule())
             .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1) : (contrast == .increased ? 0.68 : 0.45))
@@ -261,12 +288,41 @@ public struct DRPillButtonStyle: ButtonStyle {
         case .primary:
             return DRColor.solid.opacity(isHighlighted ? 0.90 : 1)
         case .secondary:
-            return isHighlighted ? DRColor.accent.opacity(0.20) : DRColor.tint
+            return isHighlighted ? DRColor.accent.opacity(0.18) : DRColor.tint
         case .neutral:
-            return isHighlighted ? DRColor.hover : DRColor.page
+            return isHighlighted ? DRColor.line : DRColor.hover
         case .destructive:
             return isHighlighted ? DRColor.danger.opacity(0.22) : DRColor.dangerTint
         }
+    }
+}
+
+/// Compact inline neutral button (`h: 30`, `r: 8`, `neutralFill`) used inside content views (e.g. `调整`, `我的笔记`, `AI 总结`).
+struct DRInlineRoundedButtonStyle: ButtonStyle {
+    var height: CGFloat = 30
+    var cornerRadius: CGFloat = 8
+    var horizontalPadding: CGFloat = 12
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(DRFont.footnote)
+            .foregroundStyle(DRColor.ink)
+            .padding(.horizontal, horizontalPadding)
+            .frame(minHeight: height)
+            .background(isEnabled && isHovered ? DRColor.line : DRColor.hover,
+                        in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay {
+                if contrast == .increased {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
+            .onHover { isHovered = $0 }
     }
 }
 
@@ -275,6 +331,7 @@ public extension ButtonStyle where Self == DRPillButtonStyle {
     static var drSecondary: DRPillButtonStyle { DRPillButtonStyle(.secondary, compact: false) }
     static var drNeutral: DRPillButtonStyle { DRPillButtonStyle(.neutral, compact: false) }
     static var drDestructive: DRPillButtonStyle { DRPillButtonStyle(.destructive, compact: false) }
+    static var drCompactPrimary: DRPillButtonStyle { DRPillButtonStyle(.primary, compact: true) }
     static var drCompactSecondary: DRPillButtonStyle { DRPillButtonStyle(.secondary, compact: true) }
     static var drCompactNeutral: DRPillButtonStyle { DRPillButtonStyle(.neutral, compact: true) }
 }
@@ -290,9 +347,19 @@ extension View {
         modifier(AdaptiveDetailLayout())
     }
 
-    /// Applies an elevated card fill with subtle dark-mode rim stroke and Increase Contrast border.
-    func drElevatedCard(cornerRadius: CGFloat = 12) -> some View {
+    /// Applies an opaque grouped card fill (`r: 14`) with Increase Contrast border support.
+    func drElevatedCard(cornerRadius: CGFloat = 14) -> some View {
         modifier(DRElevatedCardModifier(cornerRadius: cornerRadius))
+    }
+
+    /// Applies an outlined transparent card surface (e.g. prior cycle / estimated payout / empty card slot).
+    func drOutlinedCard(cornerRadius: CGFloat = 14) -> some View {
+        modifier(DROutlinedCardModifier(cornerRadius: cornerRadius))
+    }
+
+    /// Applies the opaque sheet surface background (`#F7F7F9` / `#26262A`).
+    func drOpaqueSheetSurface() -> some View {
+        background(DRColor.sheetBackground)
     }
 }
 
@@ -304,10 +371,26 @@ private struct DRElevatedCardModifier: ViewModifier {
         content
             .background(DRColor.page, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay {
+                if contrast == .increased {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
+private struct DROutlinedCardModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        contrast == .increased ? Color.primary.opacity(0.35) : DRColor.cardBorder,
-                        lineWidth: contrast == .increased ? 1 : 0.75
+                        contrast == .increased ? Color.primary.opacity(0.40) : DRColor.line,
+                        lineWidth: 1
                     )
                     .allowsHitTesting(false)
             }
@@ -320,7 +403,7 @@ private struct AdaptiveDetailLayout: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.isCompactDetail, isCompact)
-            .onGeometryChange(for: Bool.self, of: { $0.size.width < 350 }) { isCompact = $0 }
+            .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { isCompact = $0 }
     }
 }
 
@@ -343,68 +426,7 @@ struct DetailActionGroup<Content: View>: View {
     }
 }
 
-/// Floating Liquid Glass bottom action dock (D2A) with soft scroll-edge integration and zero hard 1px divider.
-public struct ActionDockBar<Content: View>: View {
-    let content: Content
-    @Environment(\.isCompactDetail) private var isCompact
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    public init(@ViewBuilder content: () -> Content) {
-        self.content = content()
-    }
-
-    public var body: some View {
-        HStack {
-            if !isCompact {
-                Spacer(minLength: 0)
-            }
-            ViewThatFits(in: .horizontal) {
-                dockShell(shape: Capsule()) {
-                    HStack(spacing: 8) { content }
-                }
-                dockShell(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)) {
-                    VStack(alignment: .center, spacing: 8) { content }
-                }
-            }
-            if isCompact {
-                Spacer(minLength: 0)
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, isCompact ? 16 : 24)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .background {
-            if reduceTransparency {
-                DRColor.paper
-                    .overlay(alignment: .top) {
-                        Rectangle().fill(DRColor.line).frame(height: 1)
-                    }
-                    .allowsHitTesting(false)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func dockShell<S: InsettableShape, Inner: View>(shape: S, @ViewBuilder inner: () -> Inner) -> some View {
-        let padded = inner().padding(6)
-        if reduceTransparency {
-            padded
-                .background(DRColor.paper, in: shape)
-                .overlay(shape.strokeBorder(DRColor.line, lineWidth: 1).allowsHitTesting(false))
-                .shadow(color: .black.opacity(0.10), radius: 10, y: 4)
-        } else {
-            padded
-                .background {
-                    Color.clear
-                        .glassEffect(.regular, in: shape)
-                        .allowsHitTesting(false)
-                }
-        }
-    }
-}
-
-/// Standard macOS right-aligned `[Cancel] [Primary]` sheet footer bar (D4A).
+/// Standard macOS right-aligned `[Cancel] [Primary]` sheet footer bar.
 struct SheetFooterBar<Leading: View, Actions: View>: View {
     let leading: Leading
     let actions: Actions
@@ -472,10 +494,11 @@ public struct WorkspaceEmptyStateView: View {
     }
 }
 
-/// Editorial record identity header. Uses `ViewThatFits` so compact icon buttons stay inline without orphan rows (F3).
+/// Editorial record identity header with 40pt rounded-square institution mark.
 public struct RecordIdentityHeaderView<Trailing: View>: View {
     let issuer: String
     let subtitle: String
+    let leadingOverride: AnyView?
     let onTapIssuer: (() -> Void)?
     let trailing: Trailing
     @State private var isOrgHovered = false
@@ -488,6 +511,21 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
     ) {
         self.issuer = issuer
         self.subtitle = subtitle
+        self.leadingOverride = nil
+        self.onTapIssuer = onTapIssuer
+        self.trailing = trailing()
+    }
+
+    init<Leading: View>(
+        issuer: String,
+        subtitle: String,
+        onTapIssuer: (() -> Void)? = nil,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) {
+        self.issuer = issuer
+        self.subtitle = subtitle
+        self.leadingOverride = AnyView(leading())
         self.onTapIssuer = onTapIssuer
         self.trailing = trailing()
     }
@@ -516,25 +554,29 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
 
     private var identity: some View {
         HStack(spacing: 12) {
-            IssuerMarkView(issuer: issuer, size: 40)
+            if let leadingOverride {
+                leadingOverride
+            } else {
+                IssuerMarkView(issuer: issuer, size: 40, cornerRadius: 10)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 if let onTapIssuer {
                     Button(action: onTapIssuer) {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Text(issuer)
                                 .font(DRFont.subheadlineStrong)
                                 .foregroundStyle(DRColor.ink)
                                 .lineLimit(1)
                             Image(systemName: "chevron.right")
-                                .font(DRFont.captionStrong)
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(DRColor.dim)
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(isOrgHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(isOrgHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .padding(.leading, -7)
+                    .padding(.leading, -6)
                     .onHover { isOrgHovered = $0 }
                 } else {
                     Text(issuer)
@@ -554,7 +596,7 @@ public struct RecordIdentityHeaderView<Trailing: View>: View {
     }
 }
 
-/// Circular subtle header icon button matching native macOS 26 circular chrome.
+/// Circular subtle icon button for compact controls.
 public struct CircularIconButton: View {
     let systemImage: String
     let isActive: Bool
@@ -581,7 +623,7 @@ public struct CircularIconButton: View {
     public var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(DRFont.callout.weight(.medium))
+                .font(DRFont.footnote.weight(.medium))
                 .foregroundStyle(isActive ? DRColor.accent : DRColor.ink)
                 .frame(width: size, height: size)
                 .background(
@@ -589,11 +631,10 @@ public struct CircularIconButton: View {
                     in: Circle()
                 )
                 .overlay {
-                    Circle()
-                        .strokeBorder(
-                            isActive ? DRColor.accent.opacity(0.28) : (contrast == .increased ? Color.primary.opacity(0.3) : DRColor.cardBorder),
-                            lineWidth: contrast == .increased ? 1 : 0.5
-                        )
+                    if contrast == .increased {
+                        Circle()
+                            .strokeBorder(isActive ? DRColor.accent.opacity(0.5) : Color.primary.opacity(0.35), lineWidth: 1)
+                    }
                 }
                 .contentShape(Circle())
         }
@@ -604,7 +645,7 @@ public struct CircularIconButton: View {
     }
 }
 
-/// Circular menu button that preserves its circular chrome without `.menuStyle(.borderlessButton)` clipping it (F3).
+/// Circular menu button that preserves its circular chrome without `.menuStyle(.borderlessButton)` clipping it.
 struct CircularMenuButton<MenuContent: View>: View {
     let systemImage: String
     let helpText: String
@@ -630,7 +671,7 @@ struct CircularMenuButton<MenuContent: View>: View {
             content
         } label: {
             Image(systemName: systemImage)
-                .font(DRFont.callout.weight(.medium))
+                .font(DRFont.footnote.weight(.medium))
                 .foregroundStyle(DRColor.ink)
                 .frame(width: size, height: size)
                 .contentShape(Circle())
@@ -640,12 +681,11 @@ struct CircularMenuButton<MenuContent: View>: View {
         .frame(width: size, height: size)
         .background(isHovered ? DRColor.line : DRColor.hover, in: Circle())
         .overlay {
-            Circle()
-                .strokeBorder(
-                    contrast == .increased ? Color.primary.opacity(0.3) : DRColor.cardBorder,
-                    lineWidth: contrast == .increased ? 1 : 0.5
-                )
-                .allowsHitTesting(false)
+            if contrast == .increased {
+                Circle()
+                    .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
         }
         .help(helpText)
         .accessibilityLabel(helpText)
@@ -653,7 +693,7 @@ struct CircularMenuButton<MenuContent: View>: View {
     }
 }
 
-/// Clean section heading.
+/// Clean section heading (13pt bold inside detail panes).
 public struct EditorialSectionHeading: View {
     let title: String
     let trailing: String?
@@ -666,22 +706,22 @@ public struct EditorialSectionHeading: View {
     public var body: some View {
         HStack {
             Text(title)
-                .font(DRFont.footnoteStrong)
-                .foregroundStyle(DRColor.dim)
+                .font(DRFont.bodyStrong)
+                .foregroundStyle(DRColor.ink)
             Spacer()
             if let trailing {
                 Text(trailing)
-                    .font(DRFont.caption)
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .monospacedDigit()
             }
         }
-        .padding(.top, 10)
-        .padding(.bottom, 4)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 }
 
-/// Hairline disclosure group respecting Reduce Motion (D6A).
+/// Hairline disclosure group respecting Reduce Motion.
 public struct EditorialDisclosure<Content: View>: View {
     let title: String
     @Binding var isExpanded: Bool
@@ -729,15 +769,17 @@ public struct EditorialDisclosure<Content: View>: View {
     }
 }
 
-/// Flat key-value row with compact stacking.
+/// Flat key-value row with compact stacking, designed for use inside grouped cards (`r: 14`).
 public struct EditorialKVRow: View {
     let label: String
     let value: String
+    let showBottomDivider: Bool
     @Environment(\.isCompactDetail) private var isCompact
 
-    public init(_ label: String, value: String) {
+    public init(_ label: String, value: String, showBottomDivider: Bool = true) {
         self.label = label
         self.value = value
+        self.showBottomDivider = showBottomDivider
     }
 
     public var body: some View {
@@ -748,17 +790,19 @@ public struct EditorialKVRow: View {
                 Text(label)
                     .font(DRFont.callout)
                     .foregroundStyle(DRColor.dim)
-                    .frame(width: isCompact ? nil : 96, alignment: .leading)
+                    .frame(width: isCompact ? nil : 84, alignment: .leading)
                 Text(value)
                     .font(DRFont.callout)
                     .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.vertical, 9)
-            Rectangle()
-                .fill(DRColor.line)
-                .frame(height: 1)
+            .padding(.vertical, 10)
+            if showBottomDivider {
+                Rectangle()
+                    .fill(DRColor.line)
+                    .frame(height: 1)
+            }
         }
     }
 }

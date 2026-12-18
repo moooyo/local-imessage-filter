@@ -69,16 +69,23 @@ public struct PendingPanelView: View {
                 }
 
                 Text(focusedReceipt != nil ? "核对回执归属" : "待办汇总")
-                    .font(DRFont.rowTitle)
+                    .font(DRFont.toolbarTitle)
                     .foregroundStyle(DRColor.ink)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("pending.title")
+
+                if focusedReceipt == nil {
+                    Text("未来 7 天 · \(projection.badgeCount) 项")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                }
 
                 Spacer()
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-            .padding(.bottom, 10)
+            .padding(.bottom, 6)
 
             if let receipt = focusedReceipt {
                 ScrollView {
@@ -90,39 +97,31 @@ public struct PendingPanelView: View {
             } else if projection.isEmpty {
                 WorkspaceEmptyStateView(
                     title: "现在没有待办",
-                    message: "临近的权益和已跟踪场次会在这里出现。",
+                    message: "未来 7 天的临期权益和已跟踪场次会在这里出现。",
                     systemImage: "checkmark.circle"
                 )
                 .frame(minHeight: 180)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
                         if !projection.receipts.isEmpty {
-                            sectionHeader("待确认")
-                            VStack(spacing: 2) {
-                                ForEach(projection.receipts) { receipt in
-                                    PendingMenuRow(
-                                        issuer: receipt.pendingFact.fact.issuer,
-                                        title: receipt.headline,
-                                        subtitle: receiptOverviewSubtitle(receipt),
-                                        actionWord: "核对"
-                                    ) {
-                                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
-                                    }
+                            sectionHeader("待确认 · \(projection.receipts.count)")
+                            ForEach(projection.receipts) { receipt in
+                                inlineReceiptCard(receipt)
                                     .accessibilityIdentifier("pending.receipt.\(receipt.id)")
-                                }
                             }
                         }
 
                         if !projection.expiryItems.isEmpty {
-                            sectionHeader("临期权益", trailing: "未来 7 天")
-                            VStack(spacing: 2) {
-                                ForEach(projection.expiryItems) { item in
+                            sectionHeader("临期权益 · \(projection.expiryItems.count)")
+                            VStack(spacing: 0) {
+                                ForEach(Array(projection.expiryItems.enumerated()), id: \.element.id) { idx, item in
                                     PendingMenuRow(
                                         issuer: item.issuer,
                                         title: item.title,
-                                        subtitle: "\(item.subtitle) · \(item.dueDisplay)",
-                                        actionWord: "查看"
+                                        subtitle: item.subtitle,
+                                        trailing: item.dueDisplay,
+                                        trailingColor: DRColor.gold
                                     ) {
                                         switch item.kind {
                                         case .airlineValidity(let event):
@@ -139,19 +138,29 @@ public struct PendingPanelView: View {
                                             break
                                         }
                                     }
+                                    if idx < projection.expiryItems.count - 1 {
+                                        Rectangle().fill(DRColor.line).frame(height: 1)
+                                    }
                                 }
+                            }
+                            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                                    .allowsHitTesting(false)
                             }
                         }
 
                         if !projection.deadlineItems.isEmpty {
-                            sectionHeader("报名与开抢", trailing: "未来 7 天")
-                            VStack(spacing: 2) {
-                                ForEach(projection.deadlineItems) { item in
+                            sectionHeader("报名与开抢 · \(projection.deadlineItems.count)")
+                            VStack(spacing: 0) {
+                                ForEach(Array(projection.deadlineItems.enumerated()), id: \.element.id) { idx, item in
                                     PendingMenuRow(
                                         issuer: item.issuer,
                                         title: item.title,
-                                        subtitle: "\(item.subtitle) · \(item.dueDisplay)",
-                                        actionWord: "查看"
+                                        subtitle: item.subtitle,
+                                        trailing: item.dueDisplay,
+                                        trailingColor: idx == 0 ? DRColor.gold : DRColor.dim
                                     ) {
                                         switch item.kind {
                                         case .trackedDeadline(let offerId):
@@ -168,36 +177,79 @@ public struct PendingPanelView: View {
                                             break
                                         }
                                     }
+                                    if idx < projection.deadlineItems.count - 1 {
+                                        Rectangle().fill(DRColor.line).frame(height: 1)
+                                    }
                                 }
+                            }
+                            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                                    .allowsHitTesting(false)
                             }
                         }
 
                         if !projection.progressItems.isEmpty {
                             sectionHeader("进行中")
-                            VStack(spacing: 2) {
+                            VStack(spacing: 6) {
                                 ForEach(projection.progressItems, id: \.identity.stableID) { item in
                                     if let part = store.pendingProgressRoute(for: item.identity),
                                        let offer = store.offerDetail(offerId: part.offerId)?.offer {
-                                        PendingMenuRow(
-                                            issuer: offer.issuer,
-                                            title: item.title,
-                                            subtitle: item.detail,
-                                            actionWord: "进度"
-                                        ) {
+                                        Button {
                                             if let onSelectTrackedOffer { onSelectTrackedOffer(offer.id, part.periodKey, nil) }
                                             else { onSelectOffer(offer.id) }
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                IssuerMarkView(issuer: offer.issuer, size: 26, cornerRadius: 7)
+                                                VStack(alignment: .leading, spacing: 5) {
+                                                    HStack {
+                                                        Text(item.title)
+                                                            .font(DRFont.bodyStrong)
+                                                            .foregroundStyle(DRColor.ink)
+                                                            .lineLimit(1)
+                                                        Spacer()
+                                                        Text(part.periodKey)
+                                                            .font(DRFont.footnote)
+                                                            .foregroundStyle(DRColor.dim)
+                                                            .monospacedDigit()
+                                                    }
+                                                    GeometryReader { geo in
+                                                        ZStack(alignment: .leading) {
+                                                            Capsule().fill(DRColor.line).frame(height: 4)
+                                                            Capsule().fill(DRColor.solid).frame(width: geo.size.width * 0.72, height: 4)
+                                                        }
+                                                    }
+                                                    .frame(height: 4)
+                                                    Text(item.detail)
+                                                        .font(DRFont.footnote)
+                                                        .foregroundStyle(DRColor.dim)
+                                                        .monospacedDigit()
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                    .strokeBorder(DRColor.line, lineWidth: 0.75)
+                                                    .allowsHitTesting(false)
+                                            }
+                                            .contentShape(Rectangle())
                                         }
+                                        .buttonStyle(.plain)
                                     }
                                 }
                             }
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 12)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
+        .background(DRColor.sheetBackground)
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -221,6 +273,80 @@ public struct PendingPanelView: View {
             }
         }
         .padding(.horizontal, 6)
+        .padding(.top, 6)
+    }
+
+    /// Inline confirmation card matching `Pending.dc.html` with SMS quote + direct action pills.
+    private func inlineReceiptCard(_ receipt: SyntheticPendingReceipt) -> some View {
+        let poolIds = receipt.pendingFact.candidateEntitlementIds
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                IssuerMarkView(issuer: receipt.pendingFact.fact.issuer, size: 26, cornerRadius: 7)
+                Text(receipt.headline)
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(shortPendingDate(receipt.receivedDisplay))
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+            }
+
+            Text(receipt.rawExcerpt)
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.dim)
+                .lineLimit(2)
+                .lineSpacing(2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            HStack(spacing: 6) {
+                if case .sharedPoolUsage = receipt.targetKind, !poolIds.isEmpty {
+                    ForEach(Array(poolIds.prefix(2).enumerated()), id: \.element) { idx, entId in
+                        if let title = store.entitlementDetail(entitlementId: entId, contextHoldingId: nil)?.entitlement.title {
+                            Button("计入 \(title)") {
+                                confirm(receiptId: receipt.id, choice: .applySharedPoolUsage(entitlementId: entId))
+                            }
+                            .buttonStyle(DRPillButtonStyle(idx == 0 ? .primary : .neutral, compact: true))
+                        }
+                    }
+                } else {
+                    Button("核对归属") {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
+                    }
+                    .buttonStyle(.drCompactPrimary)
+                }
+
+                Button("忽略") {
+                    confirm(receiptId: receipt.id, choice: .ignore)
+                }
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.dim)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(DRColor.line, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func shortPendingDate(_ raw: String) -> String {
+        let prefix = String(raw.prefix(10))
+        let parts = prefix.split(separator: "-")
+        if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
+            return "\(m)月\(d)日"
+        }
+        return raw
     }
 
     private func receiptOverviewSubtitle(_ receipt: SyntheticPendingReceipt) -> String {
@@ -575,33 +701,35 @@ private struct PendingMenuRow: View {
     let issuer: String
     let title: String
     let subtitle: String
-    let actionWord: String
+    let trailing: String
+    let trailingColor: Color
     let action: () -> Void
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                IssuerMarkView(issuer: issuer.isEmpty ? "other" : issuer, size: 26)
+                IssuerMarkView(issuer: issuer.isEmpty ? "other" : issuer, size: 26, cornerRadius: 7)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(DRFont.callout.weight(.medium))
+                        .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(DRFont.caption)
+                        .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
                         .monospacedDigit()
                 }
                 Spacer(minLength: 6)
-                Text(actionWord)
+                Text(trailing)
                     .font(DRFont.footnoteStrong)
-                    .foregroundStyle(DRColor.accent)
+                    .foregroundStyle(trailingColor)
+                    .monospacedDigit()
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(isHovered ? DRColor.hover : .clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

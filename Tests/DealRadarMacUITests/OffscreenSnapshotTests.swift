@@ -117,20 +117,20 @@ final class OffscreenSnapshotTests: XCTestCase {
         )
 
         return [
-            Snapshot("ai-recognize-input", width: 560, height: 540) {
+            Snapshot("ai-recognize-input", width: 640, height: 320) {
                 AIRecognizeSheetView(store: store, onOpenSettingsTab: { _ in })
             },
-            Snapshot("ai-recognize-running", width: 560, height: 540) {
+            Snapshot("ai-recognize-running", width: 640, height: 370) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, isRunning: true, onOpenSettingsTab: { _ in })
             },
-            Snapshot("ai-recognize-failed", width: 560, height: 540) {
+            Snapshot("ai-recognize-failed", width: 640, height: 370) {
                 AIRecognizeSheetView(store: store, draft: importedDraft,
                                      errorMessage: "识别请求超时，请重试。", onOpenSettingsTab: { _ in })
             },
-            Snapshot("ai-recognize-imported", width: 560, height: 540) {
+            Snapshot("ai-recognize-imported", width: 640, height: 260) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, outcome: outcome, onOpenSettingsTab: { _ in })
             },
-            Snapshot("ai-recognize-queued", width: 560, height: 540) {
+            Snapshot("ai-recognize-queued", width: 640, height: 420) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, outcome: queuedOutcome, onOpenSettingsTab: { _ in })
             },
             Snapshot("discovery-row", width: 400, height: 100) {
@@ -148,7 +148,7 @@ final class OffscreenSnapshotTests: XCTestCase {
                     .padding(8)
                     .background(DRColor.listBackground)
             },
-            Snapshot("offer-detail", width: 610, height: 560) {
+            Snapshot("offer-detail", width: 610, height: 700) {
                 OfferDetailView(store: store, offerId: offer.id)
             },
             Snapshot("offer-detail-enrollment", width: 610, height: 730) {
@@ -230,10 +230,10 @@ final class OffscreenSnapshotTests: XCTestCase {
         XCTAssertEqual(store.flaggedErrorCounts().total, 1)
 
         return [
-            Snapshot("pending-panel", width: 400, height: 520) {
+            Snapshot("pending-panel", width: 420, height: 560) {
                 PendingPanelView(store: store, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
             },
-            Snapshot("pending-receipt", width: 400, height: 520) {
+            Snapshot("pending-receipt", width: 420, height: 520) {
                 PendingPanelView(store: store, initialReceiptID: receiptToReview.id,
                                  onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
             },
@@ -246,7 +246,7 @@ final class OffscreenSnapshotTests: XCTestCase {
             case .walletExport: "wallet-export"
             case .hiddenTrash: "hidden-trash"
             }
-            return Snapshot("settings-\(name)", width: 760, height: 630) {
+            return Snapshot("settings-\(name)", width: 1080, height: 760) {
                 SettingsSplitView(store: store, activeTab: .constant(tab), onOpenOffer: { _ in },
                                   onOpenReprocess: {}, onOpenAI: {}, onOpenManualCreate: { _ in })
             }

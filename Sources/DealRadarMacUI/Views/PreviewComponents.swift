@@ -4,7 +4,7 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Compact 6pt-corner semantic tag with subtle separation stroke so badges stay legible even on tinted banners.
+/// Compact 5–6pt-corner semantic tag matching the Liquid Glass palette.
 public struct SemanticTag: View {
     public enum Tone {
         case positive
@@ -13,6 +13,7 @@ public struct SemanticTag: View {
         case accent
         case plum
         case destructive
+        case outlined
     }
 
     let text: String
@@ -30,19 +31,21 @@ public struct SemanticTag: View {
         HStack(spacing: 3) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .font(DRFont.micro.weight(.semibold))
+                    .font(.system(size: 10, weight: .semibold))
             }
             Text(text)
         }
-        .font(DRFont.caption.weight(.medium))
+        .font(DRFont.captionStrong)
         .padding(.horizontal, 6)
-        .padding(.vertical, 2.5)
+        .padding(.vertical, 2)
         .foregroundStyle(foregroundColor)
-        .background(backgroundColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .background(backgroundColor, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: contrast == .increased ? 1 : 0.6)
-                .allowsHitTesting(false)
+            if tone == .outlined || contrast == .increased {
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: contrast == .increased ? 1 : 1)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -50,7 +53,7 @@ public struct SemanticTag: View {
         switch tone {
         case .positive: return DRColor.good
         case .warning: return DRColor.gold
-        case .neutral: return DRColor.dim
+        case .neutral, .outlined: return DRColor.dim
         case .accent: return DRColor.accent
         case .plum: return DRColor.plum
         case .destructive: return DRColor.danger
@@ -61,22 +64,27 @@ public struct SemanticTag: View {
         switch tone {
         case .positive: return DRColor.mint
         case .warning: return DRColor.sand
-        case .neutral: return DRColor.page
+        case .neutral: return DRColor.hover
         case .accent: return DRColor.tint
         case .plum: return DRColor.lav
         case .destructive: return DRColor.dangerTint
+        case .outlined: return .clear
         }
     }
 
     private var borderColor: Color {
-        let opacity: Double = contrast == .increased ? 0.55 : 0.24
+        if tone == .outlined {
+            return contrast == .increased ? Color.primary.opacity(0.45) : DRColor.line
+        }
+        let opacity: Double = 0.55
         switch tone {
         case .positive: return DRColor.good.opacity(opacity)
-        case .warning: return DRColor.gold.opacity(contrast == .increased ? 0.65 : 0.34)
-        case .neutral: return DRColor.line.opacity(contrast == .increased ? 2.0 : 1.0)
+        case .warning: return DRColor.gold.opacity(0.65)
+        case .neutral: return DRColor.line.opacity(2.0)
         case .accent: return DRColor.accent.opacity(opacity)
         case .plum: return DRColor.plum.opacity(opacity)
         case .destructive: return DRColor.danger.opacity(opacity)
+        case .outlined: return DRColor.line
         }
     }
 }
@@ -92,7 +100,7 @@ public struct FitStatusBadge: View {
     public var body: some View {
         switch status {
         case .eligible:
-            SemanticTag(status.rawValue, systemImage: "checkmark", tone: .positive)
+            SemanticTag(status.rawValue, tone: .positive)
         case .pending:
             SemanticTag(status.rawValue, tone: .warning)
         case .ineligible:
@@ -116,7 +124,7 @@ public struct EntitlementStateBadge: View {
         case .claimable:
             SemanticTag("待领取", tone: .warning)
         case .promised:
-            SemanticTag("待发放", tone: .accent)
+            SemanticTag("待发放", tone: .warning)
         case .used:
             SemanticTag("已使用", tone: .neutral)
         case .expired:
@@ -129,16 +137,19 @@ public struct EntitlementStateBadge: View {
     }
 }
 
-/// Loads real bundled PNG logos from `IssuerLogoResources`.
-/// Uniform circular silhouette across issuers; Dark mode uses a calm softened neutral backing plate (D5A).
+/// Loads real bundled PNG logos from `IssuerLogoResources` with concentric rounded-square geometry.
 public struct IssuerMarkView: View {
     let issuer: String
     let size: CGFloat
+    let cornerRadius: CGFloat
+    let circular: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(issuer: String, size: CGFloat = 24) {
+    public init(issuer: String, size: CGFloat = 24, cornerRadius: CGFloat? = nil, circular: Bool = false) {
         self.issuer = issuer
         self.size = size
+        self.cornerRadius = cornerRadius ?? max(4, (size * 0.26).rounded())
+        self.circular = circular
     }
 
     public var body: some View {
@@ -146,26 +157,10 @@ public struct IssuerMarkView: View {
             #if canImport(AppKit)
             if let url = IssuerLogoResources.imageURL(for: issuer),
                let nsImage = Self.cachedImage(for: url) {
-                if colorScheme == .dark {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .padding(max(2, size * 0.10))
-                        .frame(width: size, height: size)
-                        .background(Color(white: 0.88, opacity: 0.84), in: Circle())
-                        .overlay {
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                        }
-                        .clipShape(Circle())
+                if circular {
+                    logoImage(nsImage, shape: Circle())
                 } else {
-                    Image(nsImage: nsImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
-                        .frame(width: size, height: size)
-                        .clipShape(Circle())
+                    logoImage(nsImage, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 }
             } else {
                 fallbackBadge
@@ -177,13 +172,30 @@ public struct IssuerMarkView: View {
         .accessibilityHidden(true)
     }
 
+    #if canImport(AppKit)
+    @ViewBuilder
+    private func logoImage<S: InsettableShape>(_ nsImage: NSImage, shape: S) -> some View {
+        Image(nsImage: nsImage)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(shape)
+            .overlay {
+                if colorScheme == .dark {
+                    shape.strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                }
+            }
+    }
+    #endif
+
     private var fallbackBadge: some View {
         let isOtherPay = issuer == WorkspacePaymentGrouping.otherPaymentPlatformKey
         let domain: IssuerDomain? = isOtherPay
             ? .payment
             : IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain
         let symbol: String = {
-            if isOtherPay { return "wallet.bifold" }
+            if isOtherPay { return "ellipsis.circle" }
             if issuer == "alipayhk" { return "globe" }
             switch domain {
             case .bank: return "building.columns"
@@ -193,10 +205,26 @@ public struct IssuerMarkView: View {
             case .merchant, .none: return "note.text"
             }
         }()
-        return Image(systemName: symbol)
-            .font(.system(size: size * 0.54, weight: .medium))
-            .foregroundStyle(DRColor.dim)
-            .frame(width: size, height: size)
+        return Group {
+            if isOtherPay {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.85, weight: .medium))
+                    .foregroundStyle(DRColor.accent)
+                    .frame(width: size, height: size)
+            } else if size >= 28 && !issuer.isEmpty {
+                let firstChar = String(IssuerRegistry.canonicalName(for: issuer).prefix(1))
+                Text(firstChar)
+                    .font(.system(size: size * 0.44, weight: .bold))
+                    .foregroundStyle(DRColor.dim)
+                    .frame(width: size, height: size)
+                    .background(DRColor.hover, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.58, weight: .medium))
+                    .foregroundStyle(DRColor.dim)
+                    .frame(width: size, height: size)
+            }
+        }
     }
 
     #if canImport(AppKit)
@@ -311,13 +339,17 @@ public struct EntrySplitActionControl: View {
         case .webURL:
             HStack(spacing: 0) {
                 Button(action: copyPrimary) {
-                    Text(titleOverride ?? entry.label)
-                        .font(compact ? DRFont.footnoteStrong : DRFont.calloutStrong)
-                        .padding(.leading, compact ? 12 : 16)
-                        .padding(.trailing, compact ? 9 : 12)
-                        .frame(minHeight: compact ? 32 : 36)
-                        .background(isMainHovered ? segmentHighlight : .clear)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        Image(systemName: "link")
+                            .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                        Text(titleOverride ?? defaultWebTitle)
+                            .font(compact ? DRFont.footnoteStrong : DRFont.calloutStrong)
+                    }
+                    .padding(.leading, compact ? 12 : 16)
+                    .padding(.trailing, compact ? 10 : 12)
+                    .frame(minHeight: compact ? 32 : 36)
+                    .background(isMainHovered ? segmentHighlight : .clear)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { isMainHovered = $0 }
@@ -326,9 +358,9 @@ public struct EntrySplitActionControl: View {
                     showQRPopover.toggle()
                 } label: {
                     Image(systemName: "qrcode")
-                        .font(compact ? DRFont.calloutStrong : DRFont.bodyStrong)
-                        .padding(.leading, compact ? 9 : 11)
-                        .padding(.trailing, compact ? 11 : 13)
+                        .font(.system(size: compact ? 13 : 15, weight: .medium))
+                        .padding(.leading, compact ? 10 : 11)
+                        .padding(.trailing, compact ? 12 : 13)
                         .frame(minHeight: compact ? 32 : 36)
                         .background(isQRHovered || showQRPopover ? segmentHighlight : .clear)
                         .contentShape(Rectangle())
@@ -336,12 +368,11 @@ public struct EntrySplitActionControl: View {
                 .buttonStyle(.plain)
                 .onHover { isQRHovered = $0 }
                 .padding(.leading, 1)
-                // An overlay follows the button height without competing for the dock's height.
                 .overlay(alignment: .leading) {
                     Rectangle()
-                        .fill(prominent ? Color.white.opacity(0.38) : DRColor.accent.opacity(0.32))
+                        .fill(prominent ? Color.white.opacity(0.35) : DRColor.line)
                         .frame(width: 1)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                         .allowsHitTesting(false)
                 }
                 .accessibilityLabel("显示二维码")
@@ -351,7 +382,15 @@ public struct EntrySplitActionControl: View {
                 }
             }
             .foregroundStyle(prominent ? Color.white : DRColor.accent)
-            .background(prominent ? DRColor.solid : DRColor.tint, in: Capsule())
+            .background(prominent ? DRColor.solid : DRColor.paper, in: Capsule())
+            .overlay {
+                if !prominent {
+                    Capsule()
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
+            .shadow(color: prominent ? .clear : Color.black.opacity(0.08), radius: 2, y: 1)
             .clipShape(Capsule())
 
         case .posterSunCode:
@@ -376,8 +415,15 @@ public struct EntrySplitActionControl: View {
         }
     }
 
+    private var defaultWebTitle: String {
+        if entry.purpose == .enrollment && (entry.label.isEmpty || entry.label == "打开报名页") {
+            return "复制报名链接"
+        }
+        return entry.label.isEmpty ? "复制链接" : entry.label
+    }
+
     private var segmentHighlight: Color {
-        prominent ? Color.white.opacity(0.15) : DRColor.accent.opacity(0.13)
+        prominent ? Color.white.opacity(0.15) : DRColor.tint
     }
 
     private func actionPill(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
@@ -593,24 +639,36 @@ public func walletFamilyDisplay(_ family: WalletFamily) -> String {
     }
 }
 
+/// Displays a concise Chinese label for `SourceErrorCategory` tag pills.
+public func sourceErrorCategoryShortDisplay(_ category: SourceErrorCategory) -> String {
+    switch category {
+    case .falseNegative: return "漏识别"
+    case .falsePositive: return "误识别"
+    case .extractionError: return "字段抽取错误"
+    case .mergeOrRoutingError: return "合并或归属错误"
+    case .receiptOrProgressError: return "回执或进度错误"
+    case .other: return "其他"
+    }
+}
+
 /// Displays a human-readable Chinese label for `SourceErrorCategory`.
 public func sourceErrorCategoryDisplay(_ category: SourceErrorCategory) -> String {
     switch category {
     case .falseNegative: return "漏识别（应入库未入库）"
     case .falsePositive: return "误识别（不应入库却入库）"
-    case .extractionError: return "字段提取错误"
-    case .mergeOrRoutingError: return "合并 / 机构归属错误"
-    case .receiptOrProgressError: return "回执 / 进度识别错误"
-    case .other: return "其他错误"
+    case .extractionError: return "字段抽取错误"
+    case .mergeOrRoutingError: return "合并或归属错误"
+    case .receiptOrProgressError: return "回执或进度错误"
+    case .other: return "其他"
     }
 }
 
 /// Displays a human-readable Chinese label for `SourceConsumptionOutcome`.
 public func sourceOutcomeDisplay(_ outcome: SourceConsumptionOutcome) -> (label: String, tone: SemanticTag.Tone) {
     switch outcome {
-    case .ingested: return ("已入库", .positive)
-    case .filteredOut: return ("已过滤忽略", .neutral)
-    case .failed: return ("识别失败", .warning)
+    case .ingested: return ("入库", .positive)
+    case .filteredOut: return ("已过滤", .neutral)
+    case .failed: return ("失败", .destructive)
     case .pending: return ("待处理", .accent)
     }
 }

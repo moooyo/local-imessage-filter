@@ -1,10 +1,14 @@
 import DealRadarCore
 import SwiftUI
 
-/// Unified Wallet mode switcher (`按卡片 / 账户 | 按到期`) + `管理` button + soft-fading horizontal 8-state status bar (F11).
+/// Wallet status filter bar (`当前 / 待领取 / 待发放 / 已使用 / 已过期`) matching `Wallet.dc.html`.
 public struct WalletHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
     let onOpenManage: (() -> Void)?
+
+    private static let primaryFilters: [WalletStatusFilter] = [
+        .current, .claimable, .promised, .used, .expired
+    ]
 
     public init(store: WorkspaceStore, onOpenManage: (() -> Void)? = nil) {
         self.store = store
@@ -12,56 +16,38 @@ public struct WalletHeaderControlsView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                DRSegmentedControl(selection: $store.walletDisplayMode, options: WalletDisplayMode.allCases, title: \.title)
-                    .fixedSize()
-                    .accessibilityLabel("卡包视图")
+        let filters: [WalletStatusFilter] = Self.primaryFilters.contains(store.selectedWalletStatus)
+            ? Self.primaryFilters
+            : Self.primaryFilters + [store.selectedWalletStatus]
 
-                Spacer()
-
-                if let onOpenManage {
-                    Button("管理", action: onOpenManage)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            }
-
+        if store.walletDisplayMode == .byCard {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(WalletStatusFilter.allCases) { filter in
+                HStack(spacing: 6) {
+                    ForEach(filters) { filter in
                         let on = store.selectedWalletStatus == filter
                         Button {
                             store.selectedWalletStatus = filter
                         } label: {
                             Text(filter.title)
-                                .font(DRFont.caption.weight(on ? .semibold : .regular))
-                                .foregroundStyle(on ? DRColor.accent : DRColor.dim)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(on ? DRColor.tint : .clear, in: Capsule())
+                                .font(DRFont.footnote.weight(on ? .semibold : .regular))
+                                .foregroundStyle(on ? Color.white : DRColor.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 26)
+                                .background(on ? DRColor.solid : DRColor.hover, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
-                .padding(.trailing, 16)
+                .padding(.horizontal, 16)
             }
-            .mask(
-                HStack(spacing: 0) {
-                    Rectangle().fill(.black)
-                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: 18)
-                }
-            )
+            .padding(.top, 6)
+            .padding(.bottom, 6)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
     }
 }
 
-/// Compact Wallet row with 32pt soft-blue symbol box.
+/// Compact Wallet row matching `Wallet.dc.html` (`30×30 r:8` soft-blue symbol box, status pill, bold trailing value).
 public struct WalletEntitlementRowView: View {
     let row: WalletEntitlementRow
     let store: WorkspaceStore?
@@ -69,6 +55,7 @@ public struct WalletEntitlementRowView: View {
     let onSelect: (() -> Void)?
     let onOpenAirlineMember: ((String) -> Void)?
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var isHovered = false
     @State private var confirmMarkUsed = false
     @State private var confirmDelete = false
@@ -92,62 +79,61 @@ public struct WalletEntitlementRowView: View {
         HStack(alignment: .center, spacing: 11) {
             symbolBox
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(row.entitlement.title)
-                        .font(DRFont.subheadlineStrong)
+                        .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     if row.entitlement.muted {
                         Image(systemName: "bell.slash")
-                            .font(DRFont.micro)
+                            .font(.system(size: 10))
                             .foregroundStyle(DRColor.dim)
                     }
-                    Spacer(minLength: 4)
-                    if let compactValue = compactTrailingValue {
-                        Text(compactValue)
-                            .font(DRFont.calloutStrong)
-                            .foregroundStyle(DRColor.ink)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-
-                if let desc = subtitleLine {
-                    Text(desc)
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
-                        .monospacedDigit()
                 }
 
                 HStack(spacing: 6) {
                     if row.entitlement.family == .pointsMilesAccount && row.entitlement.airlineMetadata.sessionNeedsReauth {
                         SemanticTag("需重新登录", tone: .warning)
+                    } else if row.entitlement.family == .allowancePool && row.sharedCardCount > 1 {
+                        SemanticTag("共享", tone: .accent)
                     } else {
                         EntitlementStateBadge(state: row.entitlement.state)
                     }
-                    if let expiry = row.expiryDisplay {
-                        Text(expiry)
-                            .font(DRFont.caption)
+
+                    if let desc = subtitleLine {
+                        Text(desc)
+                            .font(DRFont.footnote)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                             .lineLimit(1)
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let compactValue = compactTrailingValue {
+                Text(compactValue)
+                    .font(DRFont.rowTitle.weight(.bold))
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(
             isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(isSelected ? DRColor.accent.opacity(0.24) : .clear, lineWidth: 1)
-        )
+        .overlay {
+            if contrast == .increased && isSelected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture { onSelect?() }
         .onHover { isHovered = $0 }
@@ -156,7 +142,7 @@ public struct WalletEntitlementRowView: View {
                 let entitlement = row.entitlement
                 if canMarkWalletVoucherUsed(entitlement) {
                     if entitlement.credentialCode != nil {
-                        Button { showCredentialSheet = true } label: { Label("查看券码", systemImage: "ticket") }
+                        Button { showCredentialSheet = true } label: { Label("查看券码", systemImage: "qrcode") }
                     }
                     Button { confirmMarkUsed = true } label: { Label("标记已用…", systemImage: "checkmark.circle") }
                 }
@@ -165,7 +151,7 @@ public struct WalletEntitlementRowView: View {
                     Button {
                         performWalletRowWrite(store) { try store.toggleEntitlementMute(id: entitlement.id) }
                     } label: {
-                        Label(entitlement.muted ? "恢复此项提醒" : "静音此项提醒", systemImage: entitlement.muted ? "bell" : "bell.slash")
+                        Label(entitlement.muted ? "开启到期提醒" : "关闭到期提醒", systemImage: entitlement.muted ? "bell" : "bell.slash")
                     }
                 }
 
@@ -177,7 +163,7 @@ public struct WalletEntitlementRowView: View {
                         Button {
                             onOpenAirlineMember(entitlement.id)
                         } label: {
-                            Label("打开会员账户速览", systemImage: "person.crop.circle")
+                            Label("会员账户", systemImage: "person.crop.circle")
                         }
                     }
                 } else {
@@ -217,14 +203,12 @@ public struct WalletEntitlementRowView: View {
     }
 
     private var formattedRowValue: String {
-        if let balance = row.balance, balance.unit == .miles {
+        if let balance = row.balance {
             return formattedGroupedQuantity(balance)
         }
         return row.displayValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Only render concise metric tokens (e.g. `¥88`, `6 点`, `12,400 里程`) in the trailing slot;
-    /// long descriptive summaries fall back to the muted 1-line subtitle instead of squeezing the title.
     private var compactTrailingValue: String? {
         let value = formattedRowValue
         guard !value.isEmpty, value.count <= 14 else { return nil }
@@ -243,7 +227,7 @@ public struct WalletEntitlementRowView: View {
     private var symbolBox: some View {
         let symbol: String = {
             switch row.entitlement.family {
-            case .allowancePool: return "square.stack.3d.up"
+            case .allowancePool: return "square.3.layers.3d"
             case .voucherInstance: return "ticket"
             case .pointsMilesAccount: return "airplane"
             case .membershipStatus: return "person.crop.circle"
@@ -252,32 +236,27 @@ public struct WalletEntitlementRowView: View {
             }
         }()
         return Image(systemName: symbol)
-            .font(DRFont.callout.weight(.medium))
+            .font(.system(size: 14, weight: .medium))
             .foregroundStyle(DRColor.accent)
-            .frame(width: 32, height: 32)
-            .background(isSelected ? DRColor.page : DRColor.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .frame(width: 30, height: 30)
+            .background(isSelected ? DRColor.paper : DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var subtitleLine: String? {
-        var parts: [String] = []
         if row.entitlement.family == .allowancePool && row.sharedCardCount > 1 {
-            parts.append("\(row.sharedCardCount) 张卡共享")
+            return "\(row.sharedCardCount) 张卡共享"
+        }
+        if let expiry = row.expiryDisplay, !expiry.isEmpty {
+            return expiry
         }
         if let latest = row.latestChangeText, !latest.isEmpty {
-            parts.append(latest)
+            return latest
         }
-        if parts.isEmpty, compactTrailingValue == nil {
-            let value = formattedRowValue
-            let title = row.entitlement.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty && value != title {
-                parts.append(value)
-            }
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        return nil
     }
 }
 
-/// Strictly dated row for Wallet `按到期` view with grouped mileage numbers and consistent expiry phrasing (F14, F16).
+/// Strictly dated row for Wallet `按到期` view matching `WalletExpiry.dc.html`.
 public struct WalletExpiryRowView: View {
     let row: WalletExpiryRow
     let store: WorkspaceStore?
@@ -285,6 +264,7 @@ public struct WalletExpiryRowView: View {
     let onSelect: (() -> Void)?
     let onOpenAirlineMember: ((AirlineEventIdentity) -> Void)?
 
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var isHovered = false
 
     public init(
@@ -302,61 +282,45 @@ public struct WalletExpiryRowView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 11) {
-            IssuerMarkView(issuer: row.issuer, size: 28)
+        HStack(alignment: .center, spacing: 11) {
+            IssuerMarkView(issuer: row.issuer, size: 30, cornerRadius: 8)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text(expiryTitle)
-                        .font(DRFont.subheadlineStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if !expiryAmount.isEmpty && expiryAmount.count <= 14 {
-                        Text(expiryAmount)
-                            .font(DRFont.calloutStrong)
-                            .foregroundStyle(DRColor.ink)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(expiryTitle)
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                    .lineLimit(1)
 
-                if case .airlineValidity(let event) = row.source {
-                    Text(event.kind == .redeemableExpiry ? "可兑换里程批次" : row.detail)
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
-                }
+                Text(expirySubtitle)
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 6) {
-                    if case .airlineValidity(let air) = row.source {
-                        SemanticTag(air.kind == .redeemableExpiry ? "兑换到期" : "定级考核", tone: .warning)
-                    } else if let st = row.state {
-                        EntitlementStateBadge(state: st)
-                    }
-                    Text("\(row.localDate.isoString) 到期")
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                        .monospacedDigit()
-                    if row.isMuted {
-                        Text("· 已静音")
-                            .font(DRFont.caption)
-                            .foregroundStyle(DRColor.dim)
-                    }
-                }
+            if !expiryAmount.isEmpty && expiryAmount.count <= 16 {
+                Text(expiryAmount)
+                    .font(DRFont.rowTitle.weight(.bold))
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(
             isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-            in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(isSelected ? DRColor.accent.opacity(0.24) : .clear, lineWidth: 1)
-        )
+        .overlay {
+            if contrast == .increased && isSelected {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture { onSelect?() }
         .onHover { isHovered = $0 }
@@ -378,7 +342,7 @@ public struct WalletExpiryRowView: View {
                             store.showToast(error.localizedDescription)
                         }
                     } label: {
-                        Label(row.isMuted ? "恢复到期提醒" : "静音此权益提醒", systemImage: row.isMuted ? "bell" : "bell.slash")
+                        Label(row.isMuted ? "开启到期提醒" : "关闭到期提醒", systemImage: row.isMuted ? "bell" : "bell.slash")
                     }
                 }
             }
@@ -386,33 +350,63 @@ public struct WalletExpiryRowView: View {
     }
 
     private var expiryTitle: String {
-        if case .airlineValidity(let event) = row.source { return event.accountTitle }
+        if case .airlineValidity(let event) = row.source {
+            return event.kind == .redeemableExpiry ? "可兑换里程到期" : "定级里程与航段 · 本期考核截止"
+        }
         return row.title
+    }
+
+    private var expirySubtitle: String {
+        if case .airlineValidity(let event) = row.source {
+            return event.kind == .redeemableExpiry
+                ? "\(event.accountTitle) · 官方批次"
+                : "\(event.accountTitle) · 合并为 1 项"
+        }
+        let cardLabel: String = {
+            if let card = store?.entitlementDetail(entitlementId: row.entitlementID, contextHoldingId: nil)?.linkedHoldings.first {
+                return "\(card.name)\(card.last4.map { " ··\($0)" } ?? "")"
+            }
+            return row.issuer
+        }()
+        var parts: [String] = [cardLabel]
+        if let st = row.state {
+            parts.append(walletStateLabel(st))
+        }
+        if row.isMuted {
+            parts.append("提醒关")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var expiryAmount: String {
         guard case .airlineValidity(let event) = row.source else { return row.detail }
-        if let miles = event.redeemableMiles { return "\(formattedGroupedQuantity(miles))到期" }
-        let count = [event.qualifyingMilesRolloff, event.qualifyingSegmentsRolloff].compactMap { $0 }.count
-        return count == 0 ? "本期考核截止" : "定级变化 \(count) 项"
+        if let miles = event.redeemableMiles { return formattedGroupedQuantity(miles) }
+        let parts = [
+            event.qualifyingMilesRolloff.map { formattedGroupedQuantity($0) },
+            event.qualifyingSegmentsRolloff.map { formattedSegments($0) }
+        ].compactMap { $0 }
+        return parts.isEmpty ? "考核截止" : parts.joined(separator: " · ")
     }
 }
 
-/// Editorial Wallet Detail view with floating Liquid Glass dock (D2A), honest stale-login badge (F14),
-/// deduplicated airline schedule copy (F14), and interactive mute switch (F16).
+/// Opaque Editorial Wallet Detail view matching `Wallet.dc.html` & `WalletExpiry.dc.html`.
+/// Primary item actions (`校准余额` / `记录使用` / `标记已用…` / `查看券码`) live in the detail toolbar.
 public struct WalletDetailView: View {
     let store: WorkspaceStore
     let entitlementId: String
     let contextHoldingId: String?
     let onEditHolding: ((HoldingRecord) -> Void)?
     let onOpenAirlineMember: ((String) -> Void)?
+    let ui: PreviewUIActions?
     @Environment(\.isCompactDetail) private var isCompact
 
     @State private var showDeductionSheet = false
     @State private var showCalibrationSheet = false
     @State private var showLedgerSheet = false
+    @State private var showLedgerInline = true
     @State private var showCredentialSheet = false
     @State private var showDeliverySheet = false
+    @State private var revealVoucherCode = false
     @State private var confirmClaim = false
     @State private var confirmMarkUsed = false
     @State private var confirmDelete = false
@@ -423,13 +417,15 @@ public struct WalletDetailView: View {
         entitlementId: String,
         contextHoldingId: String?,
         onEditHolding: ((HoldingRecord) -> Void)? = nil,
-        onOpenAirlineMember: ((String) -> Void)? = nil
+        onOpenAirlineMember: ((String) -> Void)? = nil,
+        ui: PreviewUIActions? = nil
     ) {
         self.store = store
         self.entitlementId = entitlementId
         self.contextHoldingId = contextHoldingId
         self.onEditHolding = onEditHolding
         self.onOpenAirlineMember = onOpenAirlineMember
+        self.ui = ui
     }
 
     public var body: some View {
@@ -438,163 +434,61 @@ public struct WalletDetailView: View {
                 let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
                     && detail.entitlement.airlineMetadata.sessionNeedsReauth
 
-                VStack(spacing: 0) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            RecordIdentityHeaderView(
-                                issuer: detail.entitlement.issuer,
-                                subtitle: walletFamilyDisplay(detail.entitlement.family),
-                                onTapIssuer: {
-                                    store.openInstitution(IssuerRegistry.canonicalKey(for: detail.entitlement.issuer))
-                                }
-                            ) {
-                                HStack(spacing: 8) {
-                                    // F14: Never show green "可用" alongside an expired-login warning banner.
-                                    if isStaleAirline {
-                                        SemanticTag("需重新登录", tone: .warning)
-                                    } else {
-                                        EntitlementStateBadge(state: detail.entitlement.state)
-                                    }
-                                    walletItemMenu(detail.entitlement)
-                                }
-                            }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        detailHeader(detail, isStaleAirline: isStaleAirline)
 
-                            Text(detail.entitlement.title)
-                                .font(DRFont.detailTitle)
-                                .foregroundStyle(DRColor.ink)
-                                .padding(.top, 18)
+                        heroValueBlock(detail, isStaleAirline: isStaleAirline)
 
-                            if detail.entitlement.family == .allowancePool || detail.entitlement.family == .pointsMilesAccount {
-                                let balanceLayout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
-                                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-                                let balanceText: String = {
-                                    if let rem = detail.remainingBalance {
-                                        return rem.unit == .miles ? formattedGroupedQuantity(rem) : rem.formattedString
-                                    }
-                                    return detail.entitlement.valueDisplay
-                                }()
-                                balanceLayout {
-                                    Text(balanceText)
-                                        .accessibilityIdentifier("wallet.detail.balance")
-                                        .font(DRFont.heroMetric)
-                                        .foregroundStyle(DRColor.ink)
-                                        .monospacedDigit()
-                                    if detail.entitlement.family == .allowancePool && detail.linkedHoldings.count > 1 {
-                                        SemanticTag("\(detail.linkedHoldings.count) 张卡共享", tone: .accent)
-                                    }
-                                }
-                                .padding(.top, 8)
-                            } else {
-                                let trimmedValue = detail.entitlement.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let trimmedTitle = detail.entitlement.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmedValue.isEmpty && trimmedValue != trimmedTitle {
-                                    Text(trimmedValue)
-                                        .font(trimmedValue.count > 18 ? DRFont.callout : DRFont.sheetTitle)
-                                        .foregroundStyle(DRColor.dim)
-                                        .monospacedDigit()
-                                        .padding(.top, 6)
-                                }
-                            }
-
-                            if detail.entitlement.family == .allowancePool, detail.remainingBalance?.minorUnits == 0 {
-                                Label("余额已用完，可随时校准或查看流水。", systemImage: "info.circle")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                                    .padding(.top, 12)
-                            }
-
-                            if detail.entitlement.family == .pointsMilesAccount {
-                                airlineDetailSection(detail)
-                                    .padding(.top, 14)
-                            }
-
-                            VStack(spacing: 0) {
-                                if detail.entitlement.family == .pointsMilesAccount {
-                                    airlineMetadataRows(detail.entitlement.airlineMetadata)
-                                } else {
-                                    if detail.entitlement.state == .claimable || detail.entitlement.state == .promised {
-                                        EditorialKVRow("当前状态", value: stateDisplayText(detail.entitlement.state))
-                                    }
-                                    if detail.entitlement.state == .promised, let payout = detail.entitlement.expectedPayoutDeadline {
-                                        EditorialKVRow("最晚发放", value: walletDateDisplay(payout))
-                                    } else if let exp = detail.entitlement.expiresAt {
-                                        EditorialKVRow(detail.entitlement.state == .claimable ? "领取期限" : "到期日", value: walletDateDisplay(exp))
-                                    }
-                                    if let code = detail.entitlement.credentialCode, !code.isEmpty {
-                                        EditorialKVRow("凭证尾号", value: String(code.suffix(4)))
-                                    }
-                                    if let offerTitle = detail.linkedOfferTitle {
-                                        EditorialKVRow("所属活动", value: offerTitle)
-                                    }
-                                }
-                                if detail.linkedHoldings.isEmpty, detail.entitlement.family != .pointsMilesAccount {
-                                    EditorialKVRow("归属", value: "独立权益 · 未关联卡片")
-                                }
-                            }
-                            .padding(.top, 14)
-
-                            if let offerId = detail.entitlement.linkedOfferId, store.trackedCampaign(offerId: offerId) != nil {
-                                Button("查看跟踪") { store.openTrackedOffer(id: offerId, fromTitle: "卡包") }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .padding(.top, 10)
-                            }
-
-                            if detail.entitlement.family == .voucherInstance,
-                               let pairing = detail.entitlement.rewardMetadata.pairing {
-                                EditorialSectionHeading("核对券码")
-                                    .padding(.top, 12)
-                                Text(detail.entitlement.state == .used ? "请选择已使用的券码。" : "请选择属于这张券的券码。")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                                Menu("确认本券对应的码") {
-                                    ForEach(pairing.codes, id: \.self) { code in
-                                        Button(code) {
-                                            performWalletWrite { try store.pairVoucherCode(code, basedOn: detail.entitlement) }
-                                        }
-                                    }
-                                }
-                                .padding(.top, 4)
-                            }
-
-                            if detail.entitlement.family == .allowancePool {
-                                linkedHoldingsSection(detail)
-                            }
-                            if let latest = detail.activeLogs.first {
-                                latestLedgerSection(latest)
-                            }
-                            if detail.entitlement.family != .allowancePool {
-                                linkedHoldingsSection(detail)
-                            }
-
-                            // F16: Explicit interactive Toggle so mute state and affordance are unmistakable.
-                            if canToggleWalletMute(detail.entitlement) {
-                                Toggle(isOn: Binding(
-                                    get: { detail.entitlement.muted },
-                                    set: { _ in performWalletWrite { try store.toggleEntitlementMute(id: detail.id) } }
-                                )) {
-                                    Label("静音此权益到期提醒", systemImage: detail.entitlement.muted ? "bell.slash" : "bell")
-                                        .font(DRFont.footnote.weight(.medium))
-                                        .foregroundStyle(DRColor.ink)
-                                }
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .drElevatedCard(cornerRadius: 11)
-                                .padding(.top, 18)
-                            }
+                        if detail.entitlement.family == .allowancePool {
+                            sharedPoolBody(detail)
+                        } else if detail.entitlement.family == .voucherInstance {
+                            voucherBody(detail)
+                        } else if detail.entitlement.family == .pointsMilesAccount {
+                            airlineBody(detail)
+                        } else {
+                            genericEntitlementBody(detail)
                         }
-                        .padding(.horizontal, isCompact ? 16 : 30)
-                        .padding(.top, 20)
-                        .padding(.bottom, 28)
-                    }
-                    .scrollEdgeEffectStyle(.soft, for: .top)
-                    .scrollEdgeEffectStyle(.soft, for: .bottom)
 
-                    walletBottomDock(detail)
+                        if canToggleWalletMute(detail.entitlement) {
+                            expiryReminderRow(detail.entitlement)
+                        }
+                    }
+                    .padding(.horizontal, isCompact ? 16 : 36)
+                    .padding(.top, 18)
+                    .padding(.bottom, 28)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .background(DRColor.paper)
+                .onChange(of: ui?.detailActionTrigger) { _, _ in
+                    guard let action = ui?.pendingDetailAction else { return }
+                    switch action {
+                    case .walletCalibrate(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        showCalibrationSheet = true
+                    case .walletDeduct(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        showDeductionSheet = true
+                    case .walletCredential(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        showCredentialSheet = true
+                    case .walletMarkUsed(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        confirmMarkUsed = true
+                    case .walletDelivery(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        showDeliverySheet = true
+                    case .walletClaim(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        confirmClaim = true
+                    case .walletDelete(let id) where id == entitlementId:
+                        ui?.pendingDetailAction = nil
+                        confirmDelete = true
+                    default:
+                        break
+                    }
+                }
                 .sheet(isPresented: $showDeductionSheet) {
                     PoolDeductionSheet(store: store, detail: detail)
                 }
@@ -612,11 +506,23 @@ public struct WalletDetailView: View {
                 .sheet(isPresented: $showDeliverySheet) {
                     ManualDeliverySheet(store: store, entitlement: detail.entitlement)
                 }
+                .confirmationDialog("确认已领取？", isPresented: $confirmClaim, titleVisibility: .visible) {
+                    Button("确认领取") {
+                        performWalletWrite {
+                            try store.recordManualClaim(entitlementId: detail.id, expectedPayoutDeadline: nil)
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text(detail.entitlement.title)
+                }
                 .confirmationDialog("确认标记为已使用？", isPresented: $confirmMarkUsed, titleVisibility: .visible) {
                     Button("确认已使用", role: .destructive) {
                         performWalletWrite { _ = try store.markVoucherUsed(entitlementId: detail.id) }
                     }
                     Button("取消", role: .cancel) {}
+                } message: {
+                    Text(detail.entitlement.title)
                 }
                 .confirmationDialog("移入回收站？", isPresented: $confirmDelete, titleVisibility: .visible) {
                     Button("移入回收站", role: .destructive) {
@@ -638,226 +544,551 @@ public struct WalletDetailView: View {
         }
     }
 
+    // MARK: - Header & Hero
+
     @ViewBuilder
-    private func walletItemMenu(_ entitlement: EntitlementRecord) -> some View {
-        if entitlement.family != .pointsMilesAccount || canToggleWalletMute(entitlement) || onOpenAirlineMember != nil {
-            CircularMenuButton(help: "权益操作") {
-                if canMarkWalletVoucherUsed(entitlement) {
-                    if entitlement.credentialCode != nil {
-                        Button("查看券码") { showCredentialSheet = true }
-                    }
-                    Button("标记已用…") { confirmMarkUsed = true }
+    private func detailHeader(_ detail: EntitlementDetailProjection, isStaleAirline: Bool) -> some View {
+        let ent = detail.entitlement
+        if ent.family == .allowancePool {
+            let periodSubtitle = ent.expiresAt.map { "有效至 \(walletDateDisplay($0))" } ?? "无到期日"
+            RecordIdentityHeaderView(
+                issuer: "共享权益池 · \(IssuerRegistry.canonicalName(for: ent.issuer))",
+                subtitle: periodSubtitle,
+                onTapIssuer: {
+                    store.openInstitution(IssuerRegistry.canonicalKey(for: ent.issuer))
+                },
+                leading: {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(DRColor.accent)
+                        .frame(width: 40, height: 40)
+                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                if canToggleWalletMute(entitlement) {
-                    Button(entitlement.muted ? "恢复此项提醒" : "静音此项提醒") {
-                        performWalletWrite { try store.toggleEntitlementMute(id: entitlement.id) }
+            )
+        } else if ent.family == .voucherInstance, let primaryCard = detail.linkedHoldings.first {
+            let cardLabel = "\(primaryCard.name)\(primaryCard.last4.map { " ··\($0)" } ?? "")"
+            RecordIdentityHeaderView(
+                issuer: cardLabel,
+                subtitle: "\(IssuerRegistry.canonicalName(for: ent.issuer)) · 单张券",
+                onTapIssuer: {
+                    if let onEditHolding {
+                        onEditHolding(primaryCard)
+                    } else {
+                        store.openInstitution(IssuerRegistry.canonicalKey(for: ent.issuer))
+                    }
+                },
+                leading: {
+                    IssuerMarkView(issuer: ent.issuer, size: 40, cornerRadius: 10)
+                }
+            )
+        } else {
+            RecordIdentityHeaderView(
+                issuer: IssuerRegistry.canonicalName(for: ent.issuer),
+                subtitle: walletFamilyDisplay(ent.family),
+                onTapIssuer: {
+                    store.openInstitution(IssuerRegistry.canonicalKey(for: ent.issuer))
+                }
+            )
+        }
+    }
+
+    private func heroValueBlock(_ detail: EntitlementDetailProjection, isStaleAirline: Bool) -> some View {
+        let ent = detail.entitlement
+        let parts = heroNumberAndUnit(detail)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(ent.title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(DRColor.ink)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(parts.number)
+                    .accessibilityIdentifier("wallet.detail.balance")
+                    .font(DRFont.heroMetric)
+                    .tracking(-1)
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+
+                if let unit = parts.unit {
+                    Text(unit)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(DRColor.ink)
+                }
+
+                Group {
+                    if isStaleAirline {
+                        SemanticTag("需重新登录", tone: .warning)
+                    } else {
+                        EntitlementStateBadge(state: ent.state)
                     }
                 }
-                if canMarkWalletVoucherUsed(entitlement) || canToggleWalletMute(entitlement) {
-                    if entitlement.family != .pointsMilesAccount || onOpenAirlineMember != nil { Divider() }
+                .padding(.leading, 4)
+            }
+        }
+    }
+
+    private func heroNumberAndUnit(_ detail: EntitlementDetailProjection) -> (number: String, unit: String?) {
+        let ent = detail.entitlement
+        if ent.family == .allowancePool || ent.family == .pointsMilesAccount, let rem = detail.remainingBalance {
+            let numStr = rem.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+            let unitStr: String? = switch rem.unit {
+            case .count: "次"
+            case .points: "点"
+            case .miles: "里程"
+            case .cny: nil
+            case .usd: nil
+            case .hkd: nil
+            case .percent: "%"
+            }
+            if rem.unit == .cny { return ("¥\(numStr)", nil) }
+            if rem.unit == .usd { return ("$\(numStr)", nil) }
+            if rem.unit == .hkd { return ("HK$\(numStr)", nil) }
+            return (numStr, unitStr)
+        }
+        return (ent.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines), nil)
+    }
+
+    // MARK: - Shared Allowance Pool Body (Wallet.dc.html)
+
+    @ViewBuilder
+    private func sharedPoolBody(_ detail: EntitlementDetailProjection) -> some View {
+        if !detail.linkedHoldings.isEmpty {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("\(detail.linkedHoldings.count) 张卡共享此池")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                    Spacer()
                 }
-                if entitlement.family == .pointsMilesAccount {
-                    if let onOpenAirlineMember {
-                        Button("打开会员账户速览") { onOpenAirlineMember(entitlement.id) }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                ForEach(Array(detail.linkedHoldings.enumerated()), id: \.element.id) { idx, holding in
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    let row = HStack(spacing: 12) {
+                        IssuerMarkView(issuer: holding.institution, size: 22, cornerRadius: 6)
+                        Text("\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")")
+                            .font(DRFont.body)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                        Spacer()
+                        Text(idx == 0 ? "主卡" : "共享")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(DRColor.dim)
                     }
-                } else {
-                    Button("移入回收站…", role: .destructive) { confirmDelete = true }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+
+                    if let onEditHolding {
+                        Button { onEditHolding(holding) } label: { row }
+                            .buttonStyle(.plain)
+                    } else {
+                        row
+                    }
+                }
+            }
+            .drElevatedCard(cornerRadius: 14)
+        }
+
+        // Inline Balance Ledger Table (Handoff §5.5 & Wallet.dc.html)
+        if !detail.activeLogs.isEmpty {
+            let ledgerRows = computeLedgerRows(detail.activeLogs)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("余额变动")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                    Spacer()
+                    Button(showLedgerInline ? "收起" : "展开") {
+                        showLedgerInline.toggle()
+                    }
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.accent)
+                    .buttonStyle(.plain)
+                }
+
+                if showLedgerInline {
+                    VStack(spacing: 0) {
+                        // Header row
+                        HStack(spacing: 8) {
+                            Text("日期")
+                                .frame(width: 78, alignment: .leading)
+                            Text("变动")
+                                .frame(width: 56, alignment: .trailing)
+                            Text("余额")
+                                .frame(width: 56, alignment: .trailing)
+                            Text("依据")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.leading, 8)
+                        }
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.dim)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+
+                        ForEach(Array(ledgerRows.enumerated()), id: \.element.id) { _, item in
+                            Rectangle().fill(DRColor.line).frame(height: 1)
+                            HStack(spacing: 8) {
+                                Text(shortLedgerDate(item.entry.effectiveAt))
+                                    .foregroundStyle(DRColor.ink)
+                                    .monospacedDigit()
+                                    .frame(width: 78, alignment: .leading)
+                                Text(item.deltaText)
+                                    .font(DRFont.bodyStrong)
+                                    .foregroundStyle(item.isPositive ? DRColor.good : DRColor.ink)
+                                    .monospacedDigit()
+                                    .frame(width: 56, alignment: .trailing)
+                                Text(item.runningBalanceText)
+                                    .foregroundStyle(DRColor.ink)
+                                    .monospacedDigit()
+                                    .frame(width: 56, alignment: .trailing)
+                                Text(logKindTitle(item.entry))
+                                    .foregroundStyle(DRColor.dim)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.leading, 8)
+                            }
+                            .font(DRFont.body)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                        }
+                    }
+                    .drElevatedCard(cornerRadius: 14)
                 }
             }
         }
     }
 
-    private func latestLedgerSection(_ latest: EntitlementLogEntry) -> some View {
+    // MARK: - Single Voucher Body (WalletExpiry.dc.html)
+
+    @ViewBuilder
+    private func voucherBody(_ detail: EntitlementDetailProjection) -> some View {
+        let ent = detail.entitlement
+        let expiryRaw = ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt
+        let expiryFormatted = expiryRaw.map { walletDateDisplay($0) } ?? "无到期日"
+        let remaining = expiryRaw.flatMap { walletRemainingDays($0, today: store.referenceDate) }
+
+        // 2x2 Metadata Grid matching WalletExpiry.dc.html
         VStack(spacing: 0) {
-            HStack {
-                Text("最近变动")
-                    .font(DRFont.footnoteStrong)
-                    .foregroundStyle(DRColor.dim)
-                Spacer()
-                Button { showLedgerSheet = true } label: {
+            let row1 = isCompact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            row1 {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(ent.state == .promised ? "最晚发放" : "到期")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
                     HStack(spacing: 4) {
-                        Text("全部流水")
-                        Image(systemName: "chevron.right").font(DRFont.micro.weight(.semibold))
+                        Text(expiryFormatted)
+                            .foregroundStyle(DRColor.ink)
+                        if let remaining {
+                            Text("· \(remaining)")
+                                .foregroundStyle(DRColor.gold)
+                        }
+                    }
+                    .font(DRFont.subheadlineStrong)
+                    .monospacedDigit()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if !isCompact { Rectangle().fill(DRColor.line).frame(width: 1) }
+                else { Rectangle().fill(DRColor.line).frame(height: 1) }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("可用时间")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                    Text("\(shortLedgerDate(ent.createdAt)) 起")
+                        .font(DRFont.subheadlineStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            let row2 = isCompact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            row2 {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("归属")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                    Text(detail.linkedHoldings.first.map { "\($0.name)\($0.last4.map { " ··\($0)" } ?? "")" } ?? "独立权益")
+                        .font(DRFont.subheadlineStrong)
+                        .foregroundStyle(DRColor.ink)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                if !isCompact { Rectangle().fill(DRColor.line).frame(width: 1) }
+                else { Rectangle().fill(DRColor.line).frame(height: 1) }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("来源")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                    if let offerId = ent.linkedOfferId, let offerTitle = detail.linkedOfferTitle {
+                        Button(offerTitle) {
+                            if store.trackedCampaign(offerId: offerId) != nil {
+                                store.openTrackedOffer(id: offerId, fromTitle: "卡包")
+                            } else {
+                                store.openOffer(id: offerId, fromTitle: "卡包")
+                            }
+                        }
+                        .font(DRFont.subheadlineStrong)
+                        .foregroundStyle(DRColor.accent)
+                        .buttonStyle(.plain)
+                        .lineLimit(1)
+                    } else {
+                        Text("手动记录")
+                            .font(DRFont.subheadlineStrong)
+                            .foregroundStyle(DRColor.ink)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+        }
+        .drElevatedCard(cornerRadius: 14)
+
+        // Masked Voucher Code Card matching WalletExpiry.dc.html
+        if let code = ent.credentialCode, !code.isEmpty {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("券码")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                    Text(revealVoucherCode ? code : maskVoucherCode(code))
+                        .font(DRFont.code)
+                        .tracking(1.0)
+                        .foregroundStyle(DRColor.ink)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 4)
+
+                Button(revealVoucherCode ? "隐藏" : "显示") {
+                    revealVoucherCode.toggle()
+                }
+                .buttonStyle(.drCompactNeutral)
+
+                Button {
+                    copyTextToPasteboard(code)
+                    store.showToast("已复制券码")
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("复制券码")
                     }
                     .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.accent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+                    .background(DRColor.paper, in: Capsule())
+                    .overlay { Capsule().strokeBorder(DRColor.line, lineWidth: 0.5) }
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.bottom, 6)
-
-            HStack(alignment: .center, spacing: 8) {
-                if isCompact {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(logKindTitle(latest))
-                            .font(DRFont.callout.weight(.medium))
-                            .foregroundStyle(DRColor.ink)
-                        Text(walletDateDisplay(latest.effectiveAt))
-                            .font(DRFont.caption)
-                            .foregroundStyle(DRColor.dim)
-                            .monospacedDigit()
-                    }
-                } else {
-                    Text(logKindTitle(latest))
-                        .font(DRFont.callout.weight(.medium))
-                        .foregroundStyle(DRColor.ink)
-                    Text(walletDateDisplay(latest.effectiveAt))
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                        .monospacedDigit()
-                }
-                Spacer()
-                Text(logDeltaDisplay(latest))
-                    .font(DRFont.calloutStrong)
-                    .foregroundStyle(latest.kind == .use ? DRColor.gold : DRColor.ink)
-                    .monospacedDigit()
-                    .fixedSize(horizontal: true, vertical: false)
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .drElevatedCard(cornerRadius: 14)
         }
-        .padding(.top, 14)
-    }
 
-    @ViewBuilder
-    private func linkedHoldingsSection(_ detail: EntitlementDetailProjection) -> some View {
-        let isAirline = detail.entitlement.family == .pointsMilesAccount
-        let airlineAction = isAirline ? onOpenAirlineMember : nil
-        if !detail.linkedHoldings.isEmpty || airlineAction != nil {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(isAirline ? "归属与账户" : detail.entitlement.family == .allowancePool ? "关联卡片" : "归属")
-                        .font(DRFont.footnoteStrong)
-                        .foregroundStyle(DRColor.dim)
-                    Spacer()
-                    if let airlineAction {
-                        Button { airlineAction(detail.id) } label: {
-                            HStack(spacing: 4) {
-                                Text("账户速览")
-                                Image(systemName: "chevron.right").font(DRFont.micro.weight(.semibold))
-                            }
-                            .font(DRFont.footnoteStrong)
-                            .foregroundStyle(DRColor.accent)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.bottom, 6)
-                ForEach(detail.linkedHoldings, id: \.id) { holding in
-                    if let onEditHolding {
-                        Button { onEditHolding(holding) } label: {
-                            linkedHoldingRow(holding, isInteractive: true)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        linkedHoldingRow(holding, isInteractive: false)
-                    }
-                }
-            }
-            .padding(.top, 14)
-        }
-    }
-
-    private func linkedHoldingRow(_ holding: HoldingRecord, isInteractive: Bool) -> some View {
-        HStack(spacing: 10) {
-            IssuerMarkView(issuer: holding.institution, size: 24)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")")
-                    .font(DRFont.callout.weight(.medium))
+        if let pairing = ent.rewardMetadata.pairing {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("核对券码")
+                    .font(DRFont.bodyStrong)
                     .foregroundStyle(DRColor.ink)
-                Text(holding.institution)
-                    .font(DRFont.caption)
-                    .foregroundStyle(DRColor.dim)
+                Menu("确认本券对应的码") {
+                    ForEach(pairing.codes, id: \.self) { code in
+                        Button(code) {
+                            performWalletWrite { try store.pairVoucherCode(code, basedOn: ent) }
+                        }
+                    }
+                }
             }
-            Spacer()
-            if isInteractive {
-                Image(systemName: "chevron.right")
-                    .font(DRFont.captionStrong)
-                    .foregroundStyle(DRColor.dim)
-            }
-        }
-        .padding(.vertical, 9)
-        .contentShape(Rectangle())
-        .overlay(alignment: .top) { Rectangle().fill(DRColor.line).frame(height: 1) }
-    }
-
-    @ViewBuilder
-    private func airlineMetadataRows(_ meta: AirlineMetadata) -> some View {
-        EditorialKVRow("会员等级", value: meta.eliteTier ?? "未记录")
-        if let tierExpiry = meta.tierExpiresAt {
-            EditorialKVRow("等级有效期", value: tierExpiry.isoString)
-        }
-        EditorialKVRow("定级里程", value: meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新")
-        EditorialKVRow("定级航段", value: meta.qualifyingSegments.map(formattedSegments) ?? "未刷新")
-        if let calibration = meta.calibratedAt {
-            EditorialKVRow("手动校准", value: walletDateDisplay(calibration))
-        }
-        if let refreshed = meta.lastRefreshedAt {
-            EditorialKVRow(meta.sessionNeedsReauth ? "上次确认" : "官方刷新", value: walletDateDisplay(refreshed))
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drElevatedCard(cornerRadius: 14)
         }
     }
 
+    // MARK: - Airline & Generic Bodies
+
     @ViewBuilder
-    private func airlineDetailSection(_ detail: EntitlementDetailProjection) -> some View {
+    private func airlineBody(_ detail: EntitlementDetailProjection) -> some View {
         let meta = detail.entitlement.airlineMetadata
         if meta.sessionNeedsReauth {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(DRColor.gold)
-                Text("官方登录已失效 · 当前为历史快照，到期日程已暂停核对。")
-                    .font(DRFont.footnote)
+                Text("官方登录已失效 · 当前为历史快照")
+                    .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.gold)
                 Spacer(minLength: 6)
                 if let onOpenAirlineMember {
                     Button("查看账户") { onOpenAirlineMember(detail.id) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.drCompactNeutral)
                 }
             }
-            .padding(12)
-            .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(DRColor.gold.opacity(0.28), lineWidth: 0.75)
-            }
+            .padding(14)
+            .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         } else {
-            if meta.redeemableBatchesPendingVerification {
-                Text("可兑换里程已更新，兑换批次待官方核实。")
-                    .font(DRFont.footnote)
-                    .foregroundStyle(DRColor.dim)
-            }
             let events = store.airlineAccounts(forInstitutionKey: IssuerRegistry.canonicalKey(for: detail.entitlement.issuer))
                 .first(where: { $0.id == detail.id })?.validityEvents ?? []
             if !events.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("已核实到期与考核日程")
-                        .font(DRFont.footnoteStrong)
-                        .foregroundStyle(DRColor.dim)
-                    ForEach(events, id: \.identity.stableID) { ev in
-                        HStack(spacing: 12) {
-                            Text(ev.localDate.isoString)
-                                .font(DRFont.footnoteStrong)
-                                .foregroundStyle(DRColor.ink)
-                                .monospacedDigit()
-                                .frame(width: 88, alignment: .leading)
-                            VStack(alignment: .leading, spacing: 2) {
-                                // F14: Clean deduplicated event title + grouped mileage subtitle.
-                                Text(airlineEventShortTitle(ev))
-                                    .font(DRFont.callout.weight(.medium))
+                    Text("到期与考核日程")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                    VStack(spacing: 0) {
+                        ForEach(Array(events.enumerated()), id: \.element.identity.stableID) { idx, ev in
+                            HStack(spacing: 12) {
+                                Text(ev.localDate.isoString)
+                                    .font(DRFont.footnoteStrong)
                                     .foregroundStyle(DRColor.ink)
-                                if let detailLine = airlineEventSubtitle(ev) {
-                                    Text(detailLine)
-                                        .font(DRFont.caption)
-                                        .foregroundStyle(DRColor.dim)
-                                        .monospacedDigit()
+                                    .monospacedDigit()
+                                    .frame(width: 88, alignment: .leading)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(airlineEventShortTitle(ev))
+                                        .font(DRFont.bodyStrong)
+                                        .foregroundStyle(DRColor.ink)
+                                    if let sub = airlineEventSubtitle(ev) {
+                                        Text(sub)
+                                            .font(DRFont.footnote)
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                    }
                                 }
+                                Spacer()
                             }
-                            Spacer()
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            if idx < events.count - 1 {
+                                Rectangle().fill(DRColor.line).frame(height: 1)
+                            }
                         }
-                        .padding(11)
-                        .drElevatedCard(cornerRadius: 10)
                     }
+                    .drElevatedCard(cornerRadius: 14)
                 }
             }
         }
+
+        VStack(spacing: 0) {
+            EditorialKVRow("会员等级", value: meta.eliteTier ?? "未记录")
+            if let tierExpiry = meta.tierExpiresAt {
+                EditorialKVRow("等级有效期", value: tierExpiry.isoString)
+            }
+            EditorialKVRow("定级里程", value: meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新")
+            EditorialKVRow("定级航段", value: meta.qualifyingSegments.map(formattedSegments) ?? "未刷新", showBottomDivider: meta.lastRefreshedAt != nil)
+            if let refreshed = meta.lastRefreshedAt {
+                EditorialKVRow(meta.sessionNeedsReauth ? "上次确认" : "官方刷新", value: walletDateDisplay(refreshed), showBottomDivider: false)
+            }
+        }
+        .padding(.horizontal, 16)
+        .drElevatedCard(cornerRadius: 14)
+    }
+
+    @ViewBuilder
+    private func genericEntitlementBody(_ detail: EntitlementDetailProjection) -> some View {
+        let ent = detail.entitlement
+        VStack(spacing: 0) {
+            EditorialKVRow("当前状态", value: walletStateLabel(ent.state))
+            if ent.state == .promised, let payout = ent.expectedPayoutDeadline {
+                EditorialKVRow("最晚发放", value: walletDateDisplay(payout))
+            } else if let exp = ent.expiresAt {
+                EditorialKVRow(ent.state == .claimable ? "领取期限" : "到期日", value: walletDateDisplay(exp))
+            }
+            if let offerTitle = detail.linkedOfferTitle {
+                EditorialKVRow("所属活动", value: offerTitle, showBottomDivider: false)
+            } else {
+                EditorialKVRow("归属", value: detail.linkedHoldings.first?.name ?? "独立权益", showBottomDivider: false)
+            }
+        }
+        .padding(.horizontal, 16)
+        .drElevatedCard(cornerRadius: 14)
+
+        if ent.state == .claimable, let rawURL = ent.entryURL, let url = URL(string: rawURL),
+           let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil {
+            EntrySplitActionControl(
+                entry: OfferEntry(label: "复制领取链接", kind: .url, value: rawURL, purpose: .claim),
+                compact: true,
+                onCopied: { message, link in store.showToast(message, openURL: link) }
+            )
+        }
+    }
+
+    private func expiryReminderRow(_ ent: EntitlementRecord) -> some View {
+        HStack(spacing: 12) {
+            Text("到期提醒 · 提前 7 天、1 天")
+                .font(DRFont.body)
+                .foregroundStyle(DRColor.ink)
+            Spacer()
+            Toggle("", isOn: Binding(
+                get: { !ent.muted },
+                set: { _ in performWalletWrite { try store.toggleEntitlementMute(id: ent.id) } }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .accessibilityLabel("到期提醒")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .drElevatedCard(cornerRadius: 14)
+    }
+
+    private struct LedgerDisplayRow: Identifiable {
+        let entry: EntitlementLogEntry
+        let deltaText: String
+        let runningBalanceText: String
+        let isPositive: Bool
+        var id: String { entry.id }
+    }
+
+    private func computeLedgerRows(_ descendingLogs: [EntitlementLogEntry]) -> [LedgerDisplayRow] {
+        let chronological = Array(descendingLogs.reversed())
+        var running: Int64 = 0
+        var rows: [LedgerDisplayRow] = []
+        for entry in chronological {
+            switch entry.kind {
+            case .balanceCheckpoint, .calibration:
+                running = entry.deltaMinorUnits
+            case .grant, .use:
+                running += entry.deltaMinorUnits
+            }
+            let balQty = ScaledQuantity(minorUnits: max(0, running), unit: entry.unit)
+            let balNum = balQty.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+            let isPos = entry.kind == .grant || (entry.kind == .balanceCheckpoint && entry.deltaMinorUnits > 0)
+            let deltaVal = ScaledQuantity(minorUnits: abs(entry.deltaMinorUnits), unit: entry.unit)
+                .decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+            let deltaStr: String = switch entry.kind {
+            case .grant: "+\(deltaVal)"
+            case .use: "−\(deltaVal)"
+            case .balanceCheckpoint: entry.deltaMinorUnits > 0 ? "+\(deltaVal)" : deltaVal
+            case .calibration: deltaVal
+            }
+            rows.append(LedgerDisplayRow(entry: entry, deltaText: deltaStr, runningBalanceText: balNum, isPositive: isPos))
+        }
+        return rows.reversed()
+    }
+
+    private func maskVoucherCode(_ code: String) -> String {
+        let parts = code.split(separator: "-")
+        if parts.count >= 3 {
+            return "\(parts.first!)-\(String(repeating: "•", count: max(4, parts[1].count)))-\(parts.last!)"
+        }
+        guard code.count > 6 else { return String(repeating: "•", count: code.count) }
+        return "\(code.prefix(3))••••\(code.suffix(4))"
     }
 
     private func airlineEventShortTitle(_ event: AirlineValidityEvent) -> String {
@@ -877,66 +1108,6 @@ public struct WalletDetailView: View {
         return parts.joined(separator: "、") + "不再计入"
     }
 
-    @ViewBuilder
-    private func walletBottomDock(_ detail: EntitlementDetailProjection) -> some View {
-        let ent = detail.entitlement
-        switch ent.family {
-        case .allowancePool:
-            ActionDockBar {
-                Button("校准余额") { showCalibrationSheet = true }
-                    .buttonStyle(.drSecondary)
-                if let balance = detail.remainingBalance, balance.minorUnits > 0 {
-                    Button("记录使用") { showDeductionSheet = true }
-                        .buttonStyle(.drPrimary)
-                }
-            }
-
-        case .pointsMilesAccount:
-            ActionDockBar {
-                Button("校准里程") { showCalibrationSheet = true }
-                    .buttonStyle(.drPrimary)
-            }
-
-        case .voucherInstance where canMarkWalletVoucherUsed(ent):
-            ActionDockBar {
-                Button("标记已用") { confirmMarkUsed = true }
-                    .buttonStyle(.drSecondary)
-                if ent.credentialCode != nil {
-                    Button("查看券码") { showCredentialSheet = true }
-                        .buttonStyle(.drPrimary)
-                }
-            }
-
-        default:
-            if ent.state == .claimable {
-                ActionDockBar {
-                    if let rawURL = ent.entryURL, let url = URL(string: rawURL),
-                       let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), url.host != nil {
-                        EntrySplitActionControl(entry: OfferEntry(label: "打开领取页", kind: .url, value: rawURL, purpose: .claim),
-                                                onCopied: { message, link in store.showToast(message, openURL: link) })
-                    }
-                    Button("我已领取") { confirmClaim = true }
-                        .buttonStyle(.drPrimary)
-                        .confirmationDialog("确认已领取？", isPresented: $confirmClaim, titleVisibility: .visible) {
-                            Button("确认领取") {
-                                performWalletWrite {
-                                    try store.recordManualClaim(entitlementId: ent.id, expectedPayoutDeadline: nil)
-                                }
-                            }
-                            Button("取消", role: .cancel) {}
-                        } message: {
-                            Text(ent.title)
-                        }
-                }
-            } else if ent.state == .promised {
-                ActionDockBar {
-                    Button("确认已到账") { showDeliverySheet = true }
-                        .buttonStyle(.drPrimary)
-                }
-            }
-        }
-    }
-
     private func performWalletWrite(_ write: () throws -> Void) {
         do {
             try write()
@@ -945,38 +1116,61 @@ public struct WalletDetailView: View {
             errorMessage = error.localizedDescription
         }
     }
+}
 
-    private func stateDisplayText(_ st: EntitlementState) -> String {
-        switch st {
-        case .available: return "可用"
-        case .claimable: return "待领取"
-        case .promised: return "待发放"
-        case .used: return "已使用"
-        case .expired: return "已过期"
-        case .fulfilled: return "已兑现"
-        case .credited: return "已入账"
-        }
+private func walletStateLabel(_ st: EntitlementState) -> String {
+    switch st {
+    case .available: return "可用"
+    case .claimable: return "待领取"
+    case .promised: return "待发放"
+    case .used: return "已使用"
+    case .expired: return "已过期"
+    case .fulfilled: return "已兑现"
+    case .credited: return "已入账"
     }
 }
 
 private func walletDateDisplay(_ raw: String) -> String {
     switch CalendarPlanner.parseDeadline(raw) {
-    case .dateOnly(let day): return day.isoString
+    case .dateOnly(let day): return "\(day.month)月\(day.day)日"
     case .timed(let date):
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: date)
+        let cal = Calendar(identifier: .gregorian)
+        let c = cal.dateComponents(in: .current, from: date)
+        return String(format: "%d月%d日 %02d:%02d", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
     case nil: return raw
     }
 }
 
-private func canMarkWalletVoucherUsed(_ entitlement: EntitlementRecord) -> Bool {
+private func shortLedgerDate(_ iso: String) -> String {
+    guard iso.count >= 10 else { return iso }
+    let parts = String(iso.prefix(10)).split(separator: "-")
+    if parts.count == 3, let m = Int(parts[1]), let d = Int(parts[2]) {
+        return "\(m)月\(d)日"
+    }
+    return String(iso.prefix(10))
+}
+
+private func walletRemainingDays(_ raw: String, today: CivilDate) -> String? {
+    guard let parsed = CalendarPlanner.parseDeadline(raw) else { return nil }
+    let target: CivilDate = switch parsed {
+    case .dateOnly(let d): d
+    case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
+    }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = .gmt
+    guard let s = cal.date(from: DateComponents(year: today.year, month: today.month, day: today.day)),
+          let e = cal.date(from: DateComponents(year: target.year, month: target.month, day: target.day)),
+          let diff = cal.dateComponents([.day], from: s, to: e).day, diff >= 0 else {
+        return nil
+    }
+    return diff == 0 ? "今天到期" : "还剩 \(diff) 天"
+}
+
+func canMarkWalletVoucherUsed(_ entitlement: EntitlementRecord) -> Bool {
     entitlement.family == .voucherInstance && entitlement.state == .available && entitlement.rewardMetadata.pairing == nil
 }
 
-private func canToggleWalletMute(_ entitlement: EntitlementRecord) -> Bool {
+func canToggleWalletMute(_ entitlement: EntitlementRecord) -> Bool {
     [.available, .claimable, .promised].contains(entitlement.state)
         && (entitlement.expiresAt != nil || entitlement.expectedPayoutDeadline != nil || entitlement.family == .pointsMilesAccount)
 }
@@ -985,9 +1179,9 @@ private func logKindTitle(_ entry: EntitlementLogEntry) -> String {
     switch (entry.kind, entry.origin) {
     case (.balanceCheckpoint, _): return "官方余额快照"
     case (.calibration, _): return "手动余额校准"
-    case (.grant, _): return "权益发放"
-    case (.use, .official): return "已确认核销回执"
-    case (.use, .manualMac): return "手动记录使用"
+    case (.grant, _): return "权益发放 · 官方"
+    case (.use, .official): return "官方核销回执"
+    case (.use, .manualMac): return "手动记录"
     case (.use, .airlineAPI): return "航司同步扣减"
     }
 }
@@ -998,7 +1192,7 @@ private func logDeltaDisplay(_ entry: EntitlementLogEntry) -> String {
     return entry.kind == .grant ? "+\(quantity)" : quantity
 }
 
-// MARK: - Wallet Detail Sheets (D4A, F5, F16)
+// MARK: - Wallet Detail Sheets (Opaque Surfaces)
 
 struct PoolDeductionSheet: View {
     let store: WorkspaceStore
@@ -1033,9 +1227,7 @@ struct PoolDeductionSheet: View {
                         Button(preset.formattedString) {
                             amountText = NSDecimalNumber(decimal: preset.decimalValue).stringValue
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(deduction == preset ? DRColor.accent : nil)
+                        .buttonStyle(DRPillButtonStyle(deduction == preset ? .secondary : .neutral, compact: true))
                         .disabled(minorUnits > balance.minorUnits)
                     }
                     Spacer()
@@ -1072,7 +1264,7 @@ struct PoolDeductionSheet: View {
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("确认扣减") {
                     guard let deduction, deduction.minorUnits > 0 else {
@@ -1086,11 +1278,12 @@ struct PoolDeductionSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 390)
     }
 
@@ -1162,7 +1355,7 @@ struct BalanceCalibrationSheet: View {
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("保存校准") {
                     guard let val = Double(balanceText.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -1178,11 +1371,12 @@ struct BalanceCalibrationSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 380)
     }
 }
@@ -1197,7 +1391,7 @@ struct PoolLedgerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("全部变动记录")
+            Text("余额变动")
                 .font(DRFont.sheetTitle)
 
             ScrollView {
@@ -1206,16 +1400,16 @@ struct PoolLedgerSheet: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(logKindTitle(entry))
-                                    .font(DRFont.callout.weight(.medium))
+                                    .font(DRFont.bodyStrong)
                                 Text(walletDateDisplay(entry.effectiveAt))
-                                    .font(DRFont.caption)
+                                    .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.dim)
                                     .monospacedDigit()
                             }
                             Spacer()
                             Text(logDeltaDisplay(entry))
-                                .font(DRFont.calloutStrong)
-                                .foregroundStyle(entry.kind == .use ? DRColor.gold : DRColor.ink)
+                                .font(DRFont.bodyStrong)
+                                .foregroundStyle(entry.kind == .grant ? DRColor.good : DRColor.ink)
                                 .monospacedDigit()
                         }
                         .padding(.vertical, 10)
@@ -1228,16 +1422,17 @@ struct PoolLedgerSheet: View {
 
             SheetFooterBar {
                 Button("完成") { dismiss() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.drPrimary)
                     .keyboardShortcut(.cancelAction)
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 420)
     }
 }
 
-/// Copy-first Credential Sheet with scan-safe pure white QR quiet zone, unified "标记已用" copy, and balanced controls (D4A, F16).
+/// Voucher Credential Sheet matching `Credential.dc.html` (400pt wide, opaque surface, pure white QR safe zone in both Light & Dark).
 struct VoucherCredentialSheet: View {
     let store: WorkspaceStore
     let entitlement: EntitlementRecord
@@ -1253,60 +1448,78 @@ struct VoucherCredentialSheet: View {
         self.code = code
     }
 
+    private var subtitleLine: String {
+        let cardName = store.holdings.first(where: { entitlement.linkedHoldingIds.contains($0.id) })
+            .map { "\($0.name)\($0.last4.map { " ··\($0)" } ?? "")" }
+        let expText = entitlement.expiresAt.map { "\(walletDateDisplay($0)) 到期" }
+        return [cardName, expText].compactMap { $0 }.joined(separator: " · ")
+    }
+
     var body: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Text("核销券码")
+        VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(entitlement.title) · \(entitlement.valueDisplay)")
                     .font(DRFont.sheetTitle)
-                Spacer()
+                    .foregroundStyle(DRColor.ink)
+                if !subtitleLine.isEmpty {
+                    Text(subtitleLine)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text("\(entitlement.title) · \(entitlement.valueDisplay)")
-                .font(DRFont.subheadlineStrong)
-                .foregroundStyle(DRColor.ink)
-
-            if let cgImage = QRCodeRenderer.generateCGImage(from: code, dimension: 196) {
+            if let cgImage = QRCodeRenderer.generateCGImage(from: code, dimension: 208) {
                 Image(decorative: cgImage, scale: 1.0)
                     .interpolation(.none)
                     .resizable()
-                    .frame(width: 184, height: 184)
-                    .padding(16)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                Text("可供手机扫码核销")
-                    .font(DRFont.caption)
-                    .foregroundStyle(DRColor.dim)
+                    .frame(width: 208, height: 208)
+                    .padding(18)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                    }
             }
 
             Text(code)
-                .font(DRFont.code)
-                .tracking(1.2)
+                .font(DRFont.credentialCode)
+                .tracking(1.5)
                 .foregroundStyle(DRColor.ink)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .drElevatedCard(cornerRadius: 10)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             VStack(spacing: 8) {
                 Button {
                     copyTextToPasteboard(code)
                     copied = true
                 } label: {
-                    Label(copied ? "已复制券码" : "复制券码", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 7) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        Text(copied ? "已复制券码" : "复制券码")
+                    }
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(DRColor.solid, in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.plain)
                 .keyboardShortcut(.defaultAction)
 
                 if entitlement.state == .available {
                     Button {
                         confirmMarkUsed = true
                     } label: {
-                        Text("标记已用")
-                            .frame(maxWidth: .infinity)
+                        Text("标记已用…")
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(DRColor.hover, in: Capsule())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(.plain)
                 }
             }
 
@@ -1318,12 +1531,16 @@ struct VoucherCredentialSheet: View {
 
             SheetFooterBar {
                 Button("完成") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drCompactNeutral)
                     .keyboardShortcut(.cancelAction)
             }
+            .padding(.top, 4)
         }
-        .padding(20)
-        .frame(width: 340)
+        .padding(.top, 22)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 18)
+        .drOpaqueSheetSurface()
+        .frame(width: 400)
         .confirmationDialog("确认将此券标记为已使用？", isPresented: $confirmMarkUsed, titleVisibility: .visible) {
             Button("确认已使用", role: .destructive) {
                 do {
@@ -1368,8 +1585,8 @@ struct ManualDeliverySheet: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
             }
-            .padding(12)
-            .drElevatedCard(cornerRadius: 12)
+            .padding(14)
+            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             if let errorMessage {
                 Text(errorMessage)
@@ -1378,7 +1595,7 @@ struct ManualDeliverySheet: View {
             }
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("确认到账") {
                     do {
@@ -1389,16 +1606,17 @@ struct ManualDeliverySheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 380)
     }
 }
 
-/// Editable Card / Account Profile Sheet with aligned bordered inputs and accurate card vs account impact copy (D4A, F5).
+/// Editable Card / Account Profile Sheet (opaque surface).
 public struct HoldingProfileEditorSheet: View {
     let store: WorkspaceStore
     let holding: HoldingRecord
@@ -1423,12 +1641,12 @@ public struct HoldingProfileEditorSheet: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                IssuerMarkView(issuer: holding.institution, size: 28)
+                IssuerMarkView(issuer: holding.institution, size: 28, cornerRadius: 7)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(isCard ? "卡片资料" : "账户资料")
                         .font(DRFont.sheetTitle)
                     Text(holding.institution)
-                        .font(DRFont.caption)
+                        .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 }
                 Spacer()
@@ -1456,12 +1674,12 @@ public struct HoldingProfileEditorSheet: View {
                 }
             }
             .padding(14)
-            .drElevatedCard(cornerRadius: 12)
+            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             Button(isCard ? "查看换卡或停用影响 ›" : "查看停用或变更账户影响 ›") {
                 showImpactAlert = true
             }
-            .font(DRFont.footnote.weight(.medium))
+            .font(DRFont.footnoteStrong)
             .foregroundStyle(DRColor.accent)
             .buttonStyle(.plain)
 
@@ -1473,7 +1691,7 @@ public struct HoldingProfileEditorSheet: View {
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("保存资料") {
                     let suffix = last4.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1499,12 +1717,13 @@ public struct HoldingProfileEditorSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(20)
+        .padding(22)
+        .drOpaqueSheetSurface()
         .frame(width: 420)
         .alert(isCard ? "换卡或停用影响" : "停用或变更账户影响", isPresented: $showImpactAlert) {
             Button("知道了", role: .cancel) {}

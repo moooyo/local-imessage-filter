@@ -92,9 +92,12 @@ public struct WorkspaceMenuBarView: View {
             },
             onSelectEntitlement: { id in
                 openWorkspace { store.openEntitlement(id: id, fromTitle: "菜单栏") }
+            },
+            onOpenMainWindow: {
+                openWorkspace {}
             }
         )
-        .frame(width: 340)
+        .frame(width: 380)
     }
 
     private func openWorkspace(_ navigate: () -> Void) {

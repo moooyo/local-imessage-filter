@@ -92,12 +92,9 @@ extension OffscreenSnapshotTests {
             Snapshot("tracking-detail", width: 610, height: 560) {
                 TrackingDetailView(store: store, offerId: offer.id, focusedPeriodKey: tracked.currentParticipation.periodKey)
             },
-            Snapshot("tracking-calendar-agenda", width: 550, height: 570) {
-                VStack(spacing: 0) {
-                    TrackingHeaderControlsView(store: calendarStore)
-                    TrackingCalendarView(store: calendarStore)
-                }
-                .background(DRColor.listBackground)
+            Snapshot("tracking-calendar-agenda", width: 660, height: 640) {
+                TrackingCalendarView(store: calendarStore, showsEmbeddedMonthControls: true)
+                    .background(DRColor.listBackground)
             },
             Snapshot("tracking-progress-sheet", width: 410, height: 280) {
                 ManualProgressEditorSheet(store: store, offerId: offer.id, offerTitle: offer.title, cutoffDate: date)

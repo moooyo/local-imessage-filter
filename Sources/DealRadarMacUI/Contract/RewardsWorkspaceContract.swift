@@ -23,7 +23,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
 
     public var institutionTabTitle: String {
         switch self {
-        case .discovery: return "优惠"
+        case .discovery: return "活动"
         case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
         case .wallet: return "卡片权益"
@@ -33,8 +33,8 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
     public var systemImage: String {
         switch self {
         case .discovery: return "safari"
-        case .cardApply: return "creditcard.and.123"
-        case .tracking: return "calendar.badge.checkmark"
+        case .cardApply: return "gift"
+        case .tracking: return "checklist"
         case .wallet: return "wallet.bifold"
         }
     }
@@ -199,7 +199,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .operations: return "运行与状态"
         case .consumed: return "已消费信息"
         case .sources: return "数据源与模型"
-        case .notifications: return "提醒与免打扰"
+        case .notifications: return "提醒与勿扰"
         case .walletExport: return "卡包与导出"
         case .hiddenTrash: return "隐藏与回收站"
         }
@@ -208,10 +208,10 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable 
     public var systemImage: String {
         switch self {
         case .operations: return "waveform.path.ecg"
-        case .consumed: return "flag.badge.ellipsis"
+        case .consumed: return "bubble.left"
         case .sources: return "cpu"
-        case .notifications: return "bell.badge"
-        case .walletExport: return "creditcard.and.123"
+        case .notifications: return "bell"
+        case .walletExport: return "wallet.pass"
         case .hiddenTrash: return "trash"
         }
     }
