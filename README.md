@@ -52,7 +52,7 @@ cd macOS && xcodegen generate && xcodebuild build -project DealRadar.xcodeproj -
 
 The [isolated macOS SwiftUI preview](native-preview/README.md) reuses `DealRadarMacUI` against synthetic in-memory fixtures to exercise `RewardsWorkspaceContract` without touching your local SQLite library. Use fresh, disposable libraries for kernel tests: the unreleased clean schema (`v1_mac_local`) has no legacy migration.
 
-Do not treat older packaging scripts as release evidence. The kernel has no built-in library backup or full restore. Per-item 30-day trash and targeted undo remain independent.
+The production and preview Xcode targets compile the shared [Icon Composer document](assets/AppIcon.icon). Use the Xcode build above to validate the production app and its icon; older packaging scripts are not release evidence. The kernel has no built-in library backup or full restore. Per-item 30-day trash and targeted undo remain independent.
 
 ## Archived historical designs
 

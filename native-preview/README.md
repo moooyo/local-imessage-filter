@@ -44,7 +44,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 
 ## Preview app icon
 
-The preview target compiles the editable [Icon Composer draft](Resources/PreviewAppIcon.icon) as its app icon. Open the document in Icon Composer to inspect its layers and appearance variants. The production target still uses its existing icon.
+The preview and production targets compile the same editable [Icon Composer document](../assets/AppIcon.icon). Open it in Icon Composer to inspect its layers and appearance variants.
 
 ## Preview commands
 
