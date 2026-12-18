@@ -13,6 +13,7 @@ public enum DiscoverCodec {
        - 同一次消费/任务的多档位阶梯（如满200返30或满500返100）、同一规则的每周/每月循环、参与步骤、适用列表，合并为一条。
        - 同一通知中两期需分别独立报名的活动，拆成两条并保留各自日期窗口。
        - 绝对不要把文章总标题、或文末统一适用的报名/上限总则单独输出成数组元素；应将适用的公共前提/上限融入对应活动的描述中。
+       - 银行或支付平台活动页展示的多个合作商户代金券列表（如交通银行「最红星期五」、招商银行「周三五折」、广发「超级广发日」下的本地商户半价券列表），`issuer` 必须填写主办银行或支付平台（如“交通银行”“招商银行”），合并为一条活动并保留适用范围，绝不能把每个本地小商户拆成独立条目或把商户名写成 `issuer`。
     4. 明确正收益边界：
        - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品的活动（区分新户/老户/不限）属于有效优惠。
        - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、以及仍需支付息费的账单/现金分期手续费打折，不属于优惠（返回 {"offers": []}）。
@@ -130,6 +131,22 @@ public enum DiscoverCodec {
         return merged
     }
 
+    private static let terminalSoldOutMarkers = [
+        "目前已售罄", "已售罄", "已抢光", "已抢完", "名额已满", "已领完", "活动已结束",
+    ]
+    private static let recurringCadenceMarkers = [
+        "每周", "每月", "每日", "每天", "下周", "下月", "每逢", "逢周",
+    ]
+
+    private static func isTerminalSoldOut(_ card: DiscoverCard) -> Bool {
+        let combined = "\(card.title) \(card.benefit)"
+        guard terminalSoldOutMarkers.contains(where: { combined.contains($0) }) else {
+            return false
+        }
+        let cadenceText = "\(card.cadence ?? "") \(card.title) \(card.benefit)"
+        return !recurringCadenceMarkers.contains(where: { cadenceText.contains($0) })
+    }
+
     private static func decodeValidatedCards(from resp: AIChatResponse) throws -> [DiscoverCard] {
         let decoded = try OMLXClient.decodeJSONResponse(OffersEnvelope.self, from: resp).offers
         // Validate non-blank required fields before publication.
@@ -140,6 +157,6 @@ public enum DiscoverCodec {
                 throw OMLXClientError.decodeFailed("blank_required_discover_field")
             }
         }
-        return decoded
+        return decoded.filter { !isTerminalSoldOut($0) }
     }
 }

@@ -79,7 +79,7 @@ public enum IssuerRegistry {
                         aliases: ["华夏", "华夏信用卡", "华彩生活", "hxb"],
                         smsShortcodes: ["95577"]),
         CanonicalIssuer(key: "psbc", canonicalName: "中国邮政储蓄银行", domain: .bank,
-                        aliases: ["邮储银行", "邮储", "邮政储蓄银行", "psbc"],
+                        aliases: ["邮储银行", "邮储", "邮政储蓄银行", "邮储信用卡", "邮政信用卡", "邮政银行", "psbc"],
                         smsShortcodes: ["95580"]),
         CanonicalIssuer(key: "bosc", canonicalName: "上海银行", domain: .bank,
                         aliases: ["上行", "上海银行信用卡", "bosc"],

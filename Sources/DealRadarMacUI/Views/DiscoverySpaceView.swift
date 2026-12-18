@@ -64,7 +64,7 @@ public struct DiscoveryOfferRowView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(summary.offer.issuer)
+                    Text(IssuerRegistry.canonicalName(for: summary.offer.issuer))
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
@@ -650,7 +650,7 @@ public struct OfferDetailView: View {
 
     private func recordHeader(_ detail: OfferDetailProjection) -> some View {
         RecordIdentityHeaderView(
-            issuer: detail.offer.issuer,
+            issuer: IssuerRegistry.canonicalName(for: detail.offer.issuer),
             subtitle: detail.offer.title,
             onTapIssuer: {
                 let key = IssuerRegistry.canonicalKey(for: detail.offer.issuer)
@@ -1657,7 +1657,7 @@ struct OfferPosterZoomSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(detail.offer.title)
                         .font(DRFont.rowTitle)
-                    Text("\(detail.offer.issuer) · 原图与标注")
+                    Text("\(IssuerRegistry.canonicalName(for: detail.offer.issuer)) · 原图与标注")
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }

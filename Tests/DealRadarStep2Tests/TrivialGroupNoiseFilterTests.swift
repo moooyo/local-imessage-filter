@@ -97,13 +97,37 @@ struct TrivialGroupNoiseFilterTests {
         #expect(reloaded?.factStatus == .done)
     }
 
-    @Test("IssuerRegistry normalizes 最红星期五 and bilingual parenthetical airline names")
+    @Test("IssuerRegistry normalizes 最红星期五, 邮政信用卡, and bilingual parenthetical airline names")
     func issuerAliasesAndBilingualAirlines() {
         #expect(IssuerRegistry.canonicalKey(for: "最红星期五") == "bocom")
         #expect(IssuerRegistry.canonicalName(for: "最红星期五") == "交通银行")
+        #expect(IssuerRegistry.canonicalKey(for: "邮政信用卡") == "psbc")
+        #expect(IssuerRegistry.canonicalName(for: "邮政信用卡") == "中国邮政储蓄银行")
         #expect(IssuerRegistry.canonicalKey(for: "Cathay Pacific (国泰航空)") == "cathaypacific")
         #expect(IssuerRegistry.canonicalName(for: "Cathay Pacific (国泰航空)") == "国泰航空")
         #expect(IssuerRegistry.canonicalKey(for: "CX (国泰航空)") == "cathaypacific")
+    }
+
+    @Test("DiscoverCodec deterministically drops one-off sold-out cards while keeping recurring weekly promos")
+    func dropsTerminalSoldOutCards() async throws {
+        final class SoldOutMock: AIInferenceTransport {
+            func probeHealth() async -> OMLXHealthStatus { .ready(loadedModels: ["test"]) }
+            func send(_ request: AIChatRequest) async throws -> AIChatResponse {
+                let json = """
+                {"offers":[
+                  {"issuer":"廊坊特价奶站","title":"奶站零食折扣券","benefit":"50元代金券售价25元（5折），目前已售罄","category":"timed_drop","audience":"all","cadence":null,"deadline":null,"path":"最红星期五活动页面抢购"},
+                  {"issuer":"交通银行","title":"最红星期五半价券","benefit":"每周五上午10点抢5折券（本期已抢完）","category":"timed_drop","audience":"all","cadence":"每周五","deadline":null,"path":"买单吧App"}
+                ]}
+                """
+                return AIChatResponse(content: json, finishReason: "stop")
+            }
+        }
+        let cards = try await DiscoverCodec.discover(
+            source: makeSource(text: "测试抢购页"),
+            transport: SoldOutMock()
+        )
+        #expect(cards.count == 1)
+        #expect(cards[0].issuer == "交通银行")
     }
 
     @Test("PipelineOrchestrator skips unreadable tiny WeChat thumbnails without invoking VLM")
