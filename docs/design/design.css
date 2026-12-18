@@ -1306,7 +1306,7 @@ aside.sidebar .issuer {
   display: grid;
   grid-template-columns: minmax(0, 1fr) max-content;
   align-items: start;
-  column-gap: 8px;
+  align-self: stretch;
 }
 .trackCopy {
   display: grid;
@@ -1354,21 +1354,15 @@ aside.sidebar .issuer {
   line-height: 1.45;
   color: var(--dim);
 }
-.trackInfo {
+.trackStatus {
   color: var(--ink);
 }
 .trackSep {
   opacity: 0.55;
 }
 .trackActions {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-}
-.trackPhases {
-  display: flex;
-  gap: 4px;
+  align-self: center;
+  margin-inline-start: 8px;
 }
 .item.trackrow .secondary {
   min-height: 25px;

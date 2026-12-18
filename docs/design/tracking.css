@@ -48,10 +48,6 @@
   text-overflow: ellipsis;
   padding: 0 2px;
 }
-.fitHint {
-  color: var(--gold);
-  font-weight: 520;
-}
 .trackrow.stopped {
   opacity: 0.88;
 }

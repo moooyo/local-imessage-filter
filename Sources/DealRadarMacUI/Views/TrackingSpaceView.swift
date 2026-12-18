@@ -32,9 +32,9 @@ public struct TrackedCampaignRowView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        let awards = store?.linkedEntitlements(offerId: row.id, periodKey: row.currentParticipation.periodKey) ?? []
+        HStack(alignment: .center, spacing: 10) {
             IssuerMarkView(issuer: row.offer.issuer, size: 24)
-                .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.offer.title)
@@ -58,7 +58,8 @@ public struct TrackedCampaignRowView: View {
                 .foregroundStyle(DRColor.dim)
                 .frame(height: 18)
 
-                Text(row.statusText)
+                Text(row.listStatus(fitStatus: fitStatus, currentAwards: awards))
+                    .accessibilityIdentifier("tracking.row.status")
                     .font(.system(size: 12.5))
                     .foregroundStyle(row.isStopped ? DRColor.dim : DRColor.ink)
                     .lineLimit(1, reservesSpace: true)
@@ -66,11 +67,7 @@ public struct TrackedCampaignRowView: View {
             .monospacedDigit()
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 4) {
-                SemanticTag(phaseBadgeTitle, tone: phaseBadgeTone)
-                quickActionButton
-            }
-            .fixedSize(horizontal: true, vertical: false)
+            quickActionButton
         }
         .padding(.horizontal, 14)
         .frame(height: 76)
@@ -207,25 +204,27 @@ public struct TrackedCampaignRowView: View {
             store.showToast(error.localizedDescription)
         }
     }
+}
 
-    private var phaseBadgeTitle: String {
-        if row.isStopped { return "已停止" }
-        if row.phases.contains(.needsEnrollment) {
+extension TrackedCampaignRow {
+    /// A single current-period state. Other periods remain accessible through their own link.
+    func listStatus(fitStatus: FitStatus?, currentAwards: [EntitlementRecord]) -> String {
+        if isStopped { return "已停止" }
+        if let occurrence = openOccurrence, occurrence.canConfirmNow {
             if fitStatus == .ineligible { return "不适用" }
-            return fitStatus == .pending ? "待核对" : "待报名"
+            return occurrence.deadlineLabel.isEmpty ? "未报名" : "未报名 · \(occurrence.deadlineLabel)"
         }
-        if row.phases.contains(.claimable) { return "待领取" }
-        if row.phases.contains(.promised) { return "待发放" }
-        if row.phases.contains(.inProgress) { return "进行中" }
-        return "历史"
-    }
-
-    private var phaseBadgeTone: SemanticTag.Tone {
-        if row.isStopped || phaseBadgeTitle == "不适用" { return .neutral }
-        if row.phases.contains(.needsEnrollment) || row.phases.contains(.claimable) { return .warning }
-        if row.phases.contains(.promised) { return .accent }
-        if row.phases.contains(.inProgress) { return .positive }
-        return .neutral
+        if currentAwards.contains(where: { $0.state == .claimable }) { return "待领取" }
+        if currentAwards.contains(where: { $0.state == .promised }) { return "待发放" }
+        if headlineProgress?.isAchieved == true { return "已达标" }
+        if canRecordProgress {
+            guard let progress = headlineProgress else { return "待完成" }
+            // The detail keeps provenance; the list prioritizes the progress itself.
+            let prefix = progress.origin == .official ? "官方进度 · " : "手动记录 · "
+            let label = progress.label.hasPrefix(prefix) ? String(progress.label.dropFirst(prefix.count)) : progress.label
+            return "待完成 · \(label)"
+        }
+        return statusText
     }
 }
 

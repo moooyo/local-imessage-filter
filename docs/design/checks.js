@@ -29,6 +29,8 @@ function key(k, opts = {}) {
   document.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true, ...opts }));
 }
 const text = (selector = ".sheet") => find(selector)?.textContent || "";
+const track = (id) => find(`.trackrow[data-track="${id}"]`);
+const trackSummary = (id) => $(".trackLine", track(id))?.textContent;
 const noMotion = document.createElement("style");
 noMotion.textContent = "*,.macbar .toolbarPanelButton::before{transition:none!important;animation:none!important}";
 
@@ -115,6 +117,10 @@ for (const [space, rowClass, label, narrow] of [
   if (space === 1) {
     assert(rows().some((row) => $(".trackPrior", row)) && rows().some((row) => !$(".trackPrior", row)), `${label} includes rows with and without a prior award`);
     assert(rows().every((row) => row.offsetHeight === 76), `${label} rows all use the same 76px height`);
+    assert(
+      rows().every((row) => !$(".tag, .trackPhases", row) && $$(".trackCopy .trackLine > .trackStatus", row).length === 1),
+      `${label} rows show one plain status on the left and no phase tags`,
+    );
   }
   for (const [select] of before) {
     m(select);
@@ -124,17 +130,25 @@ for (const [space, rowClass, label, narrow] of [
 }
 {
   const bounds = (selector, root) => $(selector, root).getBoundingClientRect();
-  for (const [id, action] of [["market", "confirm:market"], ["trip", "progress"], ["coffee", "direct:2:claim"]]) {
-    const row = find(`.trackrow[data-track="${id}"]`);
-    const copy = bounds(".trackCopy", row);
-    const badge = bounds(".trackActions .tag", row);
-    const quick = bounds(`.trackActions button[data-action="${action}"]`, row);
+  for (const [id, action, summary] of [
+    ["market", "confirm:market", "未报名 · 今天 12:00 截止"],
+    ["trip", "progress", "待完成 · 2/5 笔 · 12/31 截止"],
+    ["coffee", "direct:2:claim", "待领取 · 明天 18:00 截止"],
+  ]) {
+    const row = track(id);
+    const line = $(".trackLine", row);
+    const quick = $(`.trackActions > button[data-action="${action}"]:only-child`, row);
+    assert(line.textContent === summary && line.scrollWidth <= line.clientWidth, `narrow Tracking shows the complete ${id} status and deadline or progress`);
+    assert(quick && !quick.disabled, `narrow Tracking keeps ${id}'s quick action as the only right-side control`);
+    const buttonBounds = quick.getBoundingClientRect();
+    const rowBounds = row.getBoundingClientRect();
     assert(
-      copy.right <= Math.min(badge.left, quick.left) && badge.bottom < quick.top && quick.right <= row.getBoundingClientRect().right,
-      `narrow Tracking keeps ${id} text clear of the stacked badge and action`,
+      bounds(".trackCopy", row).right <= buttonBounds.left && buttonBounds.right <= rowBounds.right &&
+        Math.abs((buttonBounds.top + buttonBounds.bottom) - (rowBounds.top + rowBounds.bottom)) < 1,
+      `narrow Tracking centers the ${id} action vertically and keeps it clear of the summary`,
     );
   }
-  const trip = find('.trackrow[data-track="trip"]');
+  const trip = track("trip");
   const prior = $('.trackMeta button[data-action="past"]', trip);
   const priorBounds = prior.getBoundingClientRect();
   const issuerBounds = bounds(".trackMeta > span", trip);
@@ -142,7 +156,7 @@ for (const [space, rowClass, label, narrow] of [
     prior.textContent === "上期未结" && issuerBounds.right < priorBounds.left &&
       Math.max(issuerBounds.top, priorBounds.top) < Math.min(issuerBounds.bottom, priorBounds.bottom) &&
       priorBounds.right <= bounds(".trackCopy", trip).right,
-    "narrow Tracking shows the prior award badge next to the issuer and period",
+    "narrow Tracking shows the prior award link next to the issuer and period",
   );
   assert(
     prior.title.includes("11 月 · 2 次接送机资格 · 待发放 · 预计 12/20") && prior.getAttribute("aria-label") === prior.title,
@@ -155,8 +169,17 @@ for (const [space, rowClass, label, narrow] of [
   const old = find('[data-part="old"].focus');
   assert(
     mac.selected === "trip" && mac.part === "old" && old?.textContent.includes("2 次接送机资格") && old.textContent.includes("预计 12/20"),
-    "award badge opens the exact prior period with its full award and timing",
+    "award link opens the exact prior period with its full award and timing",
   );
+  $('.trackActions button[data-action="confirm:market"]', track("market")).click();
+  assert(mac.sheet === "confirm" && mac.target === "market", "Tracking signup action opens the existing confirmation");
+  m("joined");
+  assert(trackSummary("market") === "待完成 · 当天单笔满 ¥200" && !$(".trackActions", track("market")), "confirmed signup shows the remaining task without a right-side control");
+  $('.trackActions button[data-action="progress"]', track("trip")).click();
+  assert(mac.sheet === "progress" && mac.target === "trip", "Tracking progress action opens the existing editor");
+  m("close");
+  $('.trackActions button[data-action="direct:2:claim"]', track("coffee")).click();
+  assert(mac.space === 2 && mac.selected === "claim", "Tracking claim action still opens the exact Wallet record");
 }
 narrowMaster.remove();
 layout = 1;
@@ -165,7 +188,7 @@ m("sidebar", "space:1");
 const compactRows = $$(".trackrow", $("#mac"));
 assert(compactRows.length > 1 && compactRows.every((row) => row.offsetHeight === 76), "compact window uses the same fixed Tracking row height");
 m("past");
-assert(mac.detail && find('[data-part="old"].focus'), "compact window award badge opens prior period detail");
+assert(mac.detail && find('[data-part="old"].focus'), "compact window award link opens prior period detail");
 layout = 0;
 reset();
 
@@ -412,8 +435,15 @@ m("space:2");
   assert(Math.max(...chipTops) - Math.min(...chipTops) <= 2, "Wallet filter chips stay on a single horizontal row without orphan wrap");
   assert(find(".walletrow").offsetHeight < 90, "compact Wallet rows match Discovery/Tracking density");
 }
-m("select:claim:dragon", "claim", "claimYes", "grant", "grantYes");
-assert(db.claim === 2, "claim delivered");
+m("select:claim:dragon", "claim", "claimYes", "space:1", "filter:4");
+assert(trackSummary("coffee") === "待发放 · 发放日期未公布" && !$(".trackActions", track("coffee")), "claimed current-cycle award awaits delivery without a claim button");
+assert(trackSummary("trip") === "待完成 · 2/5 笔 · 12/31 截止" && target("past").title.includes("预计 12/20"), "payout filter can match a prior award without changing the current-cycle summary");
+m("select:trip");
+assert(mac.part === "old", "selecting a matching prior payout still focuses the prior period");
+m("paid", "paidYes", "filter:0", "filter:3");
+assert(trackSummary("trip") === "待完成 · 2/5 笔 · 12/31 截止" && target("past").title.endsWith("待领取"), "claim filter keeps the prior award's claim status separate from current progress");
+m("space:2", "select:claim:dragon", "grant", "grantYes", "space:1", "filter:0");
+assert(db.claim === 2 && trackSummary("coffee") === "已到账 · 01/15 使用截止", "delivered current-cycle award shows confirmed delivery and its use deadline");
 m("space:0", "select:coffee");
 assert(!text(".actiondock").includes("打开领取页") && text(".actiondock").includes("查看权益"), "delivered CTA");
 

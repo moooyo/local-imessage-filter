@@ -175,23 +175,6 @@ function calendarEvents(d) {
     .map((e) => [e.day, e.id, e.label, e.part]);
 }
 
-function primaryPhase(d, id) {
-  const ps = phase(id);
-  if (d.filter?.length) {
-    const matched = ps.find((p) => d.filter.includes(p));
-    if (matched !== undefined) return matched;
-  }
-  if (id === "market" && db.confirmed.includes(id) && !isStopped(id)) return 1;
-  return ps[0];
-}
-
-function phaseTone(p, joined = false) {
-  if (p === 0 || p === 2) return "warm";
-  if (p === 4) return "muted";
-  if (p === 1 && joined) return "positive";
-  return "blue";
-}
-
 function tripPastSummary() {
   if (!db.paid) return "待发放";
   return ["待领取", "已领取，待发放", "已到账"][db.transfer || 0] || "已到账";
@@ -202,99 +185,66 @@ function trackRow(d, id) {
   const stopped = isStopped(id);
   const fit = fitOf(id);
   const joined = db.confirmed.includes(id);
-  const p = primaryPhase(d, id);
-  let info = "";
+  let status = "待完成";
   let detail = x.when;
   let prior = "";
   let quick = "";
-  let badges = "";
 
   if (id === "trip") {
     const pastPhase = tripPastPhase();
-    info = `已记 ${db.quant} / 5 笔`;
-    if (stopped) {
-      detail = `截至 12/${db.cutoff} · 已停止后续跟踪`;
-      badges =
-        (pastPhase !== 4 ? tag(phases[pastPhase], phaseTone(pastPhase)) : "") + tag("已停止", "muted");
-    } else {
-      detail = `截至 12/${db.cutoff} · 12/31 达标截止`;
-      quick = action("progress", "记进度");
-      badges = tag(phases[p], phaseTone(p, true));
-    }
+    status = stopped ? "已停止" : db.quant >= 5 ? "达标待确认" : "待完成";
+    detail = `${db.quant}/5 笔 · ${stopped ? `截至 12/${db.cutoff}` : "12/31 截止"}`;
+    if (!stopped) quick = action("progress", "记进度");
+    // Filters may match the prior award, but the row summary still describes the current cycle.
     if (pastPhase !== 4 || (d.filter || []).includes(4) || stopped) {
       const pastStatus = tripPastSummary() + (!db.paid ? " · 预计 12/20" : "");
       const label = pastPhase === 4 ? "上期记录" : "上期未结";
       prior = button("past", label, "trackPrior", esc(`${label}：11 月 · 2 次接送机资格 · ${pastStatus}`));
     }
   } else if (id === "market") {
-    const skipNow = db.skipped.includes("now");
-    const skipNext = db.skipped.includes("next");
     if (stopped) {
-      info = joined ? "12/18 已报名（已停止后续跟踪）" : skipNow ? "12/18 已跳过" : "已停止后续跟踪";
-      detail = "已保留历史记录，不安排后续场次";
-      badges = tag("已停止", "muted");
+      status = "已停止";
+      detail = "保留历史记录";
     } else if (fit === 2 && !joined) {
-      info = "当前判为不适用";
-      detail = "已停止新增报名任务";
-      badges = tag("不适用", "muted");
+      status = "不适用";
+      detail = "不新增报名任务";
+    } else if (joined) {
+      detail = "当天单笔满 ¥200";
+    } else if (db.skipped.includes("now")) {
+      status = "已跳过";
+      detail = db.skipped.includes("next") ? "无后续场次" : "下场 12/25 10:00";
     } else {
-      info = joined
-        ? "12/18 已报名"
-        : skipNow
-          ? "12/18 已跳过"
-          : fit === 1
-            ? `<span class="fitHint">资格待核对 · ${db.fit[id] === undefined ? x.match : "待确认"}</span>`
-            : "今天 12:00 报名截止";
-      detail = skipNext ? "12/25 场已跳过" : "下场 12/25 · 10:00 开抢";
-      if (!joined && !skipNow) {
-        quick = fit === 1 ? action("fit:market", "核对资格") : action("confirm:market", "我已报名");
-      }
-      const label = skipNow && skipNext && !joined ? "已跳过" : fit === 1 && !joined ? "待核对" : phases[p];
-      badges = tag(label, skipNow && skipNext && !joined ? "muted" : phaseTone(p, joined));
+      status = fit === 1 ? "资格待核对" : "未报名";
+      detail = "今天 12:00 截止";
+      quick = fit === 1 ? action("fit:market", "核对资格") : action("confirm:market", "我已报名");
     }
   } else if (id === "coffee") {
-    info = ["¥25 咖啡券资格", "已领取，尚未到账", "已确认到账 · ¥25 咖啡券"][db.claim];
-    detail =
-      db.claim === 0
-        ? (stopped ? "已停止后续跟踪 · " : "") + "明天 18:00 领取截止"
-        : db.claim === 1
-          ? "发放日期未公布"
-          : "01/15 使用截止";
-    if (stopped) {
-      badges =
-        (db.claim < 2 ? tag(phases[db.claim === 0 ? 2 : 3], db.claim === 0 ? "warm" : "blue") : "") + tag("已停止", "muted");
-    } else {
-      badges = tag(db.claim === 2 ? "已到账" : phases[p], db.claim === 2 ? "positive" : phaseTone(p));
-    }
+    status = ["待领取", "待发放", "已到账"][db.claim];
+    detail = ["明天 18:00 截止", "发放日期未公布", "01/15 使用截止"][db.claim];
     if (db.claim === 0) quick = action("direct:2:claim", "去领取");
   } else if (stopped) {
-    info = joined ? "已报名" : db.skipped.includes(id) ? "已跳过" : "";
-    detail = "已停止后续跟踪 · 保留历史记录";
-    badges = tag("已停止", "muted");
+    status = "已停止";
+    detail = "保留历史记录";
   } else if (db.skipped.includes(id)) {
-    info = "已跳过";
+    status = "已跳过";
     quick = action("resume:" + id, "恢复");
-    badges = tag("已跳过", "muted");
   } else if (fit === 2 && !joined) {
-    info = "当前判为不适用";
-    detail = `不新增报名任务 · ${x.when}`;
-    badges = tag("不适用", "muted");
+    status = "不适用";
+    detail = "不新增报名任务";
   } else if (fit === 1 && !joined) {
-    info = `<span class="fitHint">资格待核对 · ${db.fit[id] === undefined ? x.match : "待确认"}</span>`;
+    status = "资格待核对";
     quick = action("fit:" + id, "核对资格");
-    badges = tag(x.manual ? "待核对" : phases[p], "warm");
-  } else if (joined) {
-    info = "已报名";
-    badges = tag("进行中", "positive");
-  } else {
-    if (x.manual) quick = action("confirm:" + id, "我已报名");
-    badges = tag(phases[p], phaseTone(p));
+  } else if (!joined && x.manual) {
+    status = "未报名";
+    quick = action("confirm:" + id, "我已报名");
+  } else if (joined && id === "fly") {
+    detail = "01/31 飞行截止";
+  } else if (joined && id === "winterFlight") {
+    detail = "次年 1 月搭乘指定航班";
   }
 
   const issuer = x.bank === "manual" ? "手动记录" : issuers[x.bank];
-  const summary = [info && `<span class="trackInfo">${info}</span>`, detail]
-    .filter(Boolean)
-    .join('<span class="trackSep"> · </span>');
+  const summary = `<span class="trackStatus">${status}</span>${detail ? `<span class="trackSep"> · </span>${esc(detail)}` : ""}`;
   return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">
     ${logo(x.bank)}<div class="trackMain grow">
       <div class="trackCopy">
@@ -302,7 +252,7 @@ function trackRow(d, id) {
         <div class="trackMeta"><span>${esc(`${issuer} · ${x.period}`)}</span>${prior}</div>
         <div class="trackLine">${summary}</div>
       </div>
-      <div class="trackActions"><div class="trackPhases">${badges}</div>${quick}</div>
+      ${quick ? `<div class="trackActions">${quick}</div>` : ""}
     </div>
   </div>`;
 }
