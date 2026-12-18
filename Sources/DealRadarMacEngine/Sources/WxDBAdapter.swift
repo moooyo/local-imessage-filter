@@ -330,6 +330,16 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     /// When `minTimestamp` (Unix seconds) is set, messages older than `minTimestamp` are skipped and
     /// each room is marked done as soon as its page reaches across that cutoff.
     public func stepBackfill(pageSize: Int = 100, minTimestamp: Int64?) async throws -> SourcePageResult {
+        try await stepBackfill(pageSize: pageSize, groupMinTimestamp: minTimestamp, bizMinTimestamp: minTimestamp)
+    }
+
+    /// Walks backward through selected rooms with independent Unix-second cutoffs for WeChat groups
+    /// (`groupMinTimestamp`) and official accounts (`bizMinTimestamp`).
+    public func stepBackfill(
+        pageSize: Int = 100,
+        groupMinTimestamp: Int64?,
+        bizMinTimestamp: Int64?
+    ) async throws -> SourcePageResult {
         guard let cfg = config else { throw WxDBClientError.unconfigured }
         guard let sourceRepo else {
             return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
@@ -349,9 +359,17 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 continue
             }
 
+            let roomMinTimestamp = (room.kind == .group) ? groupMinTimestamp : bizMinTimestamp
             let backfillKey = Self.backfillCursorKey(roomId: room.roomId)
             let liveKey = Self.liveCursorKey(roomId: room.roomId)
             let cursor = try sourceRepo.readKV(MessageCursor.self, key: backfillKey)
+
+            // If a prior run already walked past the configured cutoff, finalize immediately without extra HTTP calls.
+            if let cursor, let roomMinTimestamp, cursor.sentTs < roomMinTimestamp {
+                let nowISO = ISO8601Timestamp.string(from: nowProvider())
+                try sourceRepo.writeKV(true, key: doneKey, now: nowISO)
+                continue
+            }
 
             var queryItems = [URLQueryItem(name: "limit", value: String(perRoomLimit))]
             if let cursor {
@@ -375,7 +393,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 if newest == nil || rowCursor > newest! {
                     newest = rowCursor
                 }
-                if let minTimestamp, row.sentTs < minTimestamp {
+                if let roomMinTimestamp, row.sentTs < roomMinTimestamp {
                     reachedCutoff = true
                     continue
                 }

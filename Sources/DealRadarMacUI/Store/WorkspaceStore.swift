@@ -2179,10 +2179,16 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
     }
 
-    public func startOneTimeInitialBackfill(weChatLookbackDays: Int = 365) {
+    public func startOneTimeInitialBackfill(
+        weChatGroupLookbackDays: Int = 60,
+        weChatOfficialLookbackDays: Int = 365
+    ) {
         guard let runtime else { return }
-        runtime.startOneTimeInitialBackfill(weChatLookbackDays: weChatLookbackDays)
-        activeToast = WorkspaceToast(message: "已启动一次性全量历史回扫（全部短信 + 近一年已选微信）")
+        runtime.startOneTimeInitialBackfill(
+            weChatGroupLookbackDays: weChatGroupLookbackDays,
+            weChatOfficialLookbackDays: weChatOfficialLookbackDays
+        )
+        activeToast = WorkspaceToast(message: "已启动一次性全量历史回扫（全部短信 + 近 \(weChatGroupLookbackDays) 天群聊 / 近一年公众号）")
     }
 
     public func cancelOneTimeInitialBackfill() {

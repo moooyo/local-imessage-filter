@@ -790,7 +790,7 @@ public struct SettingsSplitView: View {
         LabeledContent("回扫范围") {
             Text(
                 runtime.wxDBPreferences.enabled && !runtime.wxDBPreferences.selectedRooms.isEmpty
-                    ? "全部历史短信 + 近一年已选微信（\(runtime.wxDBPreferences.selectedRooms.count) 个会话）"
+                    ? "全部历史短信 + 近 60 天群聊 / 近一年公众号（\(runtime.wxDBPreferences.selectedRooms.count) 个会话）"
                     : "全部历史短信（未勾选微信会话）"
             )
             .font(.footnote)
@@ -872,7 +872,7 @@ public struct SettingsSplitView: View {
         switch phase {
         case .idle: return "未开始"
         case .capturingSMS: return "第 1/3 步：拉取全部历史短信…"
-        case .capturingWeChat: return "第 2/3 步：拉取近一年已选微信记录…"
+        case .capturingWeChat: return "第 2/3 步：拉取近 60 天群聊与近一年公众号…"
         case .processingAI: return "第 3/3 步：并发 AI 识别历史消息…"
         case .completed: return "一次性全量回扫已完成"
         case .cancelled: return "已暂停（保留断点）"

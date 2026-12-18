@@ -672,14 +672,20 @@ public final class MacEngineRuntime {
         }
     }
 
-    // MARK: - One-Time Initial Full Backfill (All SMS + Recent 1-Year Selected WeChat)
+    // MARK: - One-Time Initial Full Backfill (All SMS + 60-Day Selected Groups + 1-Year Official Accounts)
 
-    public func startOneTimeInitialBackfill(weChatLookbackDays: Int = 365) {
+    public func startOneTimeInitialBackfill(
+        weChatGroupLookbackDays: Int = 60,
+        weChatOfficialLookbackDays: Int = 365
+    ) {
         guard !oneTimeBackfill.isRunning else { return }
         oneTimeBackfillTask?.cancel()
         oneTimeBackfillTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.runOneTimeInitialBackfill(weChatLookbackDays: weChatLookbackDays)
+            await self.runOneTimeInitialBackfill(
+                weChatGroupLookbackDays: weChatGroupLookbackDays,
+                weChatOfficialLookbackDays: weChatOfficialLookbackDays
+            )
             self.oneTimeBackfillTask = nil
         }
     }
@@ -690,7 +696,10 @@ public final class MacEngineRuntime {
     }
 
     @discardableResult
-    public func runOneTimeInitialBackfill(weChatLookbackDays: Int = 365) async -> OneTimeBackfillState {
+    public func runOneTimeInitialBackfill(
+        weChatGroupLookbackDays: Int = 60,
+        weChatOfficialLookbackDays: Int = 365
+    ) async -> OneTimeBackfillState {
         guard !oneTimeBackfill.isRunning else { return oneTimeBackfill }
         guard !isPaused else {
             lastRuntimeNote = "本机识别已暂停，请先恢复识别再开始一次性回扫"
@@ -767,14 +776,20 @@ public final class MacEngineRuntime {
             return oneTimeBackfill
         }
 
-        // Phase 1B: Pull recent 1 year (default 365 days) of selected WeChat groups & official accounts from wx-db.
+        // Phase 1B: Pull recent 60 days of selected WeChat groups + recent 1 year of official accounts from wx-db.
         if hasWeChat {
             oneTimeBackfill.phase = .capturingWeChat
-            lastRuntimeNote = "正在拉取近一年已选微信记录…"
-            let cutoffTs = Int64(Date().addingTimeInterval(-Double(max(1, weChatLookbackDays)) * 86_400).timeIntervalSince1970)
+            lastRuntimeNote = "正在拉取近 \(weChatGroupLookbackDays) 天微信群聊与近一年公众号…"
+            let now = Date()
+            let groupCutoffTs = Int64(now.addingTimeInterval(-Double(max(1, weChatGroupLookbackDays)) * 86_400).timeIntervalSince1970)
+            let bizCutoffTs = Int64(now.addingTimeInterval(-Double(max(1, weChatOfficialLookbackDays)) * 86_400).timeIntervalSince1970)
             do {
                 while !Task.isCancelled && !isPaused {
-                    let page = try await wxDBAdapter.stepBackfill(pageSize: 200, minTimestamp: cutoffTs)
+                    let page = try await wxDBAdapter.stepBackfill(
+                        pageSize: 200,
+                        groupMinTimestamp: groupCutoffTs,
+                        bizMinTimestamp: bizCutoffTs
+                    )
                     oneTimeBackfill.weChatCaptured += page.capturedSources.count
                     if page.reachedEnd || page.rawRowCount == 0 {
                         break

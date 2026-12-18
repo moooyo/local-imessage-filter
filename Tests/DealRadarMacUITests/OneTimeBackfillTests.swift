@@ -145,17 +145,26 @@ struct OneTimeBackfillTests {
 
         let nowTs = Int64(Date().timeIntervalSince1970)
         let recentWxTs = nowTs - 20 * 86_400
-        let staleWxTs = nowTs - 420 * 86_400 // Older than 1 year -> must be excluded!
+        let staleWxTs = nowTs - 90 * 86_400 // Older than 60-day group cutoff -> must be excluded!
+        let bizWithinYearTs = nowTs - 180 * 86_400 // Inside 365-day official account cutoff -> must be kept!
 
         let wxTransport = MockWxDBTransport { req in
             let path = req.url?.path ?? ""
             if path.hasSuffix("/api/status") {
                 return (200, Data(#"{"archive_uid":"u1","messages":50,"articles_total":3}"#.utf8))
             }
+            if path.contains("gh_cmb") {
+                let bizMsgs = """
+                [
+                  {"id":601,"msg_key":"wx:biz180","room_id":"gh_cmb","sender":"gh_cmb","sender_name":"招行信用卡","sent_ts":\(bizWithinYearTs),"sort_seq":1,"recalled":false,"text":"【招商银行】周五满100减20餐饮立减","attachments":[]}
+                ]
+                """
+                return (200, Data(bizMsgs.utf8))
+            }
             let msgs = """
             [
               {"id":502,"msg_key":"wx:recent","room_id":"grp1@chatroom","sender":"u1","sender_name":"群友A","sent_ts":\(recentWxTs),"sort_seq":1,"recalled":false,"text":"招行周五满100减20实测可用","attachments":[]},
-              {"id":501,"msg_key":"wx:stale","room_id":"grp1@chatroom","sender":"u2","sender_name":"群友B","sent_ts":\(staleWxTs),"sort_seq":1,"recalled":false,"text":"420天前的过期群聊消息","attachments":[]}
+              {"id":501,"msg_key":"wx:stale","room_id":"grp1@chatroom","sender":"u2","sender_name":"群友B","sent_ts":\(staleWxTs),"sort_seq":1,"recalled":false,"text":"90天前的旧群聊消息","attachments":[]}
             ]
             """
             return (200, Data(msgs.utf8))
@@ -195,21 +204,24 @@ struct OneTimeBackfillTests {
             WxDBRuntimePreferences(
                 enabled: true,
                 baseURLString: "http://127.0.0.1:8787",
-                selectedRooms: [WxDBRoomSelection(roomId: "grp1@chatroom", title: "卡友群", kind: .group)]
+                selectedRooms: [
+                    WxDBRoomSelection(roomId: "grp1@chatroom", title: "卡友群", kind: .group),
+                    WxDBRoomSelection(roomId: "gh_cmb", title: "招行信用卡", kind: .biz),
+                ]
             )
         )
 
-        let result = await runtime.runOneTimeInitialBackfill(weChatLookbackDays: 365)
+        let result = await runtime.runOneTimeInitialBackfill(weChatGroupLookbackDays: 60, weChatOfficialLookbackDays: 365)
 
-        // Full SMS (5 rows including 3-year-old SMS) + only recent WeChat (1 row; 420-day-old excluded).
+        // Full SMS (5 rows including 3-year-old SMS) + 60-day group (1 row; 90-day excluded) + 1-year biz (1 row at 180d).
         #expect(result.phase == .completed)
         #expect(result.smsCaptured == 5)
-        #expect(result.weChatCaptured == 1)
-        #expect(result.processedCount == 6)
+        #expect(result.weChatCaptured == 2)
+        #expect(result.processedCount == 7)
         #expect(result.failedCount == 0)
 
-        // Hybrid local decision gate ran on all 6 sources; concurrent chat executed with overlap (> 1).
-        #expect(decisionMock.count.withLock { $0 } >= 6)
+        // Hybrid local decision gate ran on all 7 sources; concurrent chat executed with overlap (> 1).
+        #expect(decisionMock.count.withLock { $0 } >= 7)
         let chatMetrics = chatMock.metrics.withLock { $0 }
         #expect(chatMetrics.maxActive >= 2)
 
