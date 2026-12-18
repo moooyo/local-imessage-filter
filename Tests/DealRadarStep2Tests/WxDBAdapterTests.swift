@@ -273,4 +273,67 @@ struct WxDBAdapterTests {
         #expect(q["before_seq"] == "1")
         #expect(q["before_id"] == "201")
     }
+
+    @Test("stepBackfill stops at 1-year minTimestamp cutoff without ingesting older messages")
+    func stepBackfillRespectsMinTimestampCutoff() async throws {
+        let (_, repo, attachments, tempDir) = try makeFixtureEnv()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let nowTs: Int64 = 1_800_000_000
+        let oneYearAgoTs: Int64 = nowTs - 365 * 86_400
+        let recentTs: Int64 = nowTs - 30 * 86_400
+        let oldTs: Int64 = nowTs - 400 * 86_400
+
+        let transport = MockWxDBTransport { _ in
+            let json = """
+            [
+              {
+                "id": 302,
+                "msg_key": "srv:grp:302",
+                "room_id": "100@chatroom",
+                "sender": "wxid_a",
+                "sender_name": "Alice",
+                "sent_ts": \(recentTs),
+                "sort_seq": 1,
+                "recalled": false,
+                "text": "近期招行满100减20活动",
+                "attachments": []
+              },
+              {
+                "id": 301,
+                "msg_key": "srv:grp:301",
+                "room_id": "100@chatroom",
+                "sender": "wxid_b",
+                "sender_name": "Bob",
+                "sent_ts": \(oldTs),
+                "sort_seq": 1,
+                "recalled": false,
+                "text": "一年多以前的旧消息",
+                "attachments": []
+              }
+            ]
+            """
+            return (200, Data(json.utf8), [:])
+        }
+
+        let room = WxDBRoomSelection(roomId: "100@chatroom", title: "卡友群", kind: .group)
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok", selectedRooms: [room]),
+            sourceRepository: repo,
+            attachmentStore: attachments,
+            transport: transport
+        )
+
+        // Even with pageSize == 2 (matching row count), hitting `oldTs < oneYearAgoTs` marks reachedEnd = true.
+        let page = try await adapter.stepBackfill(pageSize: 2, minTimestamp: oneYearAgoTs)
+        #expect(page.reachedEnd == true)
+        #expect(page.capturedSources.count == 1)
+        #expect(page.capturedSources[0].upstreamId == "srv:grp:302")
+
+        // Subsequent call must not issue another network request because the room is marked done.
+        let second = try await adapter.stepBackfill(pageSize: 2, minTimestamp: oneYearAgoTs)
+        #expect(second.reachedEnd == true)
+        #expect(second.capturedSources.isEmpty)
+        #expect(transport.requests.count == 1)
+    }
 }

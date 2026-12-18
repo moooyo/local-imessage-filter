@@ -48,12 +48,17 @@ public final class PipelineOrchestrator: Sendable {
     private let linkAdapter: LinkMetadataAdapter
     private let transport: any AIInferenceTransport
     private let explicitDecisionTransport: (any AIDecisionTransport)?
+    private let decisionTransportProvider: (@Sendable () -> (any AIDecisionTransport)?)?
     private let queue: InferenceQueue
+    private let decisionQueue: InferenceQueue
 
-    /// Resolves the active Decision API transport dynamically per call so switching `OMLXClient.config`
-    /// to or from a remote OpenAI-compatible backfill endpoint (`decisionModel == nil`) never fails with
-    /// `decisionModelUnconfigured` or stays stuck on a stale init-time snapshot.
+    /// Resolves the active Decision API transport dynamically per call so:
+    /// - Hybrid backfill can pair a local `d3-flash-oQ4e` decision transport with a remote high-throughput chat/vision endpoint.
+    /// - Switching `OMLXClient.config` to a remote endpoint without a live local decision model falls back cleanly to Chat.
     private var activeDecisionTransport: (any AIDecisionTransport)? {
+        if let decisionTransportProvider {
+            return decisionTransportProvider()
+        }
         if let explicitDecisionTransport {
             return explicitDecisionTransport
         }
@@ -70,7 +75,9 @@ public final class PipelineOrchestrator: Sendable {
         linkMetadataAdapter: LinkMetadataAdapter = LinkMetadataAdapter(),
         transport: any AIInferenceTransport,
         decisionTransport: (any AIDecisionTransport)? = nil,
-        queue: InferenceQueue = InferenceQueue(maxConcurrency: 2)
+        decisionTransportProvider: (@Sendable () -> (any AIDecisionTransport)?)? = nil,
+        queue: InferenceQueue = InferenceQueue(maxConcurrency: 2),
+        decisionQueue: InferenceQueue = InferenceQueue(maxConcurrency: 2)
     ) {
         self.offerRepo = offerRepository
         self.sourceRepo = sourceRepository
@@ -78,7 +85,17 @@ public final class PipelineOrchestrator: Sendable {
         self.linkAdapter = linkMetadataAdapter
         self.transport = transport
         self.explicitDecisionTransport = decisionTransport
+        self.decisionTransportProvider = decisionTransportProvider
         self.queue = queue
+        self.decisionQueue = decisionQueue
+    }
+
+    public func setChatConcurrency(_ limit: Int) async {
+        await queue.setMaxConcurrency(limit)
+    }
+
+    public func setDecisionConcurrency(_ limit: Int) async {
+        await decisionQueue.setMaxConcurrency(limit)
     }
 
     // MARK: - Full Same-Source Pipeline (JointGate -> Discover -> Match/Enrich -> FactRead)
@@ -103,7 +120,7 @@ public final class PipelineOrchestrator: Sendable {
            hasTextMaterial,
            (source.discoverStatus == .pending || source.factStatus == .pending) {
             do {
-                jointGate = try await queue.enqueue(priority: priority) {
+                jointGate = try await decisionQueue.enqueue(priority: priority) {
                     try await JointGateCodec.evaluate(source: source, decisionTransport: decisionTransport)
                 }
             } catch {
@@ -157,18 +174,21 @@ public final class PipelineOrchestrator: Sendable {
                         )
                     }
 
-                    // Extract URL entries from source text and scope Vision-verified poster QR codes per offer
+                    // Extract URL entries from source text and scope Vision-verified poster QR codes per offer.
+                    // Skip live external OpenGraph fetches during historical backfill to avoid slow dead-link timeouts.
                     let textURLs = IssuerRegistry.extractOrderedURLs(from: source.rawText)
                     var textEntries: [OfferEntry] = []
                     for url in textURLs {
-                        let preview = await linkAdapter.fetchPreviewIfSafe(
-                            url: url,
-                            surroundingText: source.rawText,
-                            sourceKind: source.kind,
-                            sender: source.senderId ?? source.streamKey,
-                            transport: transport,
-                            decisionTransport: decisionTransport
-                        )
+                        let preview = priority == .backfill
+                            ? nil
+                            : await linkAdapter.fetchPreviewIfSafe(
+                                url: url,
+                                surroundingText: source.rawText,
+                                sourceKind: source.kind,
+                                sender: source.senderId ?? source.streamKey,
+                                transport: transport,
+                                decisionTransport: decisionTransport
+                            )
                         textEntries.append(
                             OfferEntry(
                                 label: preview?.title ?? "活动链接",
@@ -231,7 +251,8 @@ public final class PipelineOrchestrator: Sendable {
                             let matchCandidates = candidates.map {
                                 MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
                             }
-                            let matchedID = try await queue.enqueue(priority: priority) { [transport, decisionTransport] in
+                            let matchQueue = decisionTransport != nil ? decisionQueue : queue
+                            let matchedID = try await matchQueue.enqueue(priority: priority) { [transport, decisionTransport] in
                                 try await MatchCodec.match(
                                     targetKind: "discover_offer",
                                     sourceKind: source.kind,
@@ -543,7 +564,8 @@ public final class PipelineOrchestrator: Sendable {
                 MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
             }
             let decisionTransport = activeDecisionTransport
-            let chosen = try await queue.enqueue(priority: priority) { [transport, decisionTransport] in
+            let matchQueue = decisionTransport != nil ? decisionQueue : queue
+            let chosen = try await matchQueue.enqueue(priority: priority) { [transport, decisionTransport] in
                 try await MatchCodec.match(
                     targetKind: fact.category.rawValue,
                     sourceKind: source.kind,

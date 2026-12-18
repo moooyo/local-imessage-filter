@@ -45,6 +45,8 @@ public struct SettingsSplitView: View {
     @State private var wxDBPrefs: WxDBRuntimePreferences = .defaultUnconfigured
     @State private var wxDBTokenInput: String = ""
     @State private var wxDBRoomSearch: String = ""
+    @State private var wxDBRoomKindFilter: WxDBRoomKind? = nil
+    @State private var isWxDBRoomPickerExpanded: Bool = true
 
     @State private var errorMessage: String?
 
@@ -174,8 +176,16 @@ public struct SettingsSplitView: View {
             if let runtime = store.runtime {
                 aiPrefs = runtime.aiPreferences
                 wxDBPrefs = runtime.wxDBPreferences
-                Task { await runtime.refreshDiagnostics() }
+                Task {
+                    await runtime.refreshDiagnostics()
+                    if runtime.wxDBPreferences.enabled && runtime.wxDBStatus.isAvailable && runtime.availableWxDBRooms.isEmpty {
+                        await runtime.loadWxDBRooms()
+                    }
+                }
             }
+        }
+        .onChange(of: store.runtime?.aiPreferences) { _, next in
+            if let next { aiPrefs = next }
         }
         .onChange(of: store.consumedChannel) { editingErrorSourceId = nil }
         .onChange(of: store.consumedOutcomeFilter) { editingErrorSourceId = nil }
@@ -349,18 +359,24 @@ public struct SettingsSplitView: View {
         .buttonStyle(.bordered)
         .disabled(runtime.isScanningMessages)
 
-        Button(runtime.isRunningBackfill ? "回扫中…" : "回扫历史短信") {
-            Task { await store.triggerHistoricalBackfillStep() }
-        }
-        .buttonStyle(.bordered)
-        .disabled(runtime.isRunningBackfill)
-
         if runtime.wxDBPreferences.enabled {
             Button(runtime.isSyncingWxDB ? "同步中…" : "同步微信") {
                 Task { await store.triggerWxDBLiveSync() }
             }
             .buttonStyle(.bordered)
             .disabled(runtime.isSyncingWxDB)
+        }
+
+        if runtime.oneTimeBackfill.isRunning {
+            Button("停止一次性回扫", role: .destructive) {
+                store.cancelOneTimeInitialBackfill()
+            }
+            .buttonStyle(.bordered)
+        } else if runtime.oneTimeBackfillCompletedAt == nil {
+            Button("一次性全量回扫") {
+                store.startOneTimeInitialBackfill()
+            }
+            .buttonStyle(.bordered)
         }
 
         Button("重新检测") {
@@ -712,6 +728,16 @@ public struct SettingsSplitView: View {
                         prompt: Text(store.runtime?.hasStoredRemoteAPIKey == true ? "已存入钥匙串（留空保持不变）" : "存入本机钥匙串")
                     )
 
+                    if let runtime = store.runtime {
+                        LabeledContent("初筛加速") {
+                            if runtime.localDecisionHealth.isReady {
+                                SemanticTag("本机 \(aiPrefs.localDecisionModel) 初筛 + 远程并发提取", tone: .positive)
+                            } else {
+                                SemanticTag("仅远程提取（本机决策模型未连接）", tone: .neutral)
+                            }
+                        }
+                    }
+
                     if let runtime = store.runtime, runtime.hasStoredRemoteAPIKey {
                         Button("清除 Key", role: .destructive) {
                             Task { await runtime.clearRemoteAPIKey() }
@@ -719,6 +745,10 @@ public struct SettingsSplitView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+                }
+
+                if let runtime = store.runtime {
+                    oneTimeBackfillControls(runtime)
                 }
             }
 
@@ -754,6 +784,103 @@ public struct SettingsSplitView: View {
     }
 
     @ViewBuilder
+    private func oneTimeBackfillControls(_ runtime: MacEngineRuntime) -> some View {
+        let bf = runtime.oneTimeBackfill
+
+        LabeledContent("回扫范围") {
+            Text(
+                runtime.wxDBPreferences.enabled && !runtime.wxDBPreferences.selectedRooms.isEmpty
+                    ? "全部历史短信 + 近一年已选微信（\(runtime.wxDBPreferences.selectedRooms.count) 个会话）"
+                    : "全部历史短信（未勾选微信会话）"
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+
+        if let completedAt = runtime.oneTimeBackfillCompletedAt, !bf.isRunning {
+            LabeledContent("回扫状态") {
+                SemanticTag(
+                    "已完成 · \(String(completedAt.prefix(16)).replacingOccurrences(of: "T", with: " "))",
+                    tone: .positive
+                )
+            }
+            Text("一次性历史回扫已完成并自动切回本机模型，后续仅增量监听新消息。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+
+        if bf.phase != .idle {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(oneTimeBackfillPhaseTitle(bf.phase))
+                        .font(.footnote.weight(.medium))
+                    Spacer()
+                    if !bf.activeChatEndpointLabel.isEmpty {
+                        Text(bf.activeChatEndpointLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if bf.phase == .processingAI && bf.totalPendingAtStart > 0 {
+                    ProgressView(value: bf.progressFraction)
+                } else if bf.isRunning {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+
+                Text("已拉取：短信 \(bf.smsCaptured) 条 · 微信 \(bf.weChatCaptured) 条 | 已识别 \(bf.processedCount) / \(max(bf.totalPendingAtStart, bf.processedCount))（活动 \(bf.offersDiscovered) · 权益 \(bf.factsApplied)\(bf.failedCount > 0 ? " · 失败 \(bf.failedCount)" : "")）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+
+                if let err = bf.errorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+
+        HStack(spacing: 8) {
+            if bf.isRunning {
+                Button("停止回扫", role: .destructive) {
+                    store.cancelOneTimeInitialBackfill()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else if runtime.oneTimeBackfillCompletedAt == nil {
+                Button(bf.phase == .cancelled ? "继续一次性全量回扫" : "开始一次性全量回扫") {
+                    let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task {
+                        await runtime.saveAIPreferences(
+                            aiPrefs,
+                            newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
+                        )
+                        remoteAPIKeyInput = ""
+                        store.startOneTimeInitialBackfill()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func oneTimeBackfillPhaseTitle(_ phase: OneTimeBackfillPhase) -> String {
+        switch phase {
+        case .idle: return "未开始"
+        case .capturingSMS: return "第 1/3 步：拉取全部历史短信…"
+        case .capturingWeChat: return "第 2/3 步：拉取近一年已选微信记录…"
+        case .processingAI: return "第 3/3 步：并发 AI 识别历史消息…"
+        case .completed: return "一次性全量回扫已完成"
+        case .cancelled: return "已暂停（保留断点）"
+        case .failed: return "回扫中断"
+        }
+    }
+
+    @ViewBuilder
     private func wxDBStatusTag(_ status: WxDBAvailability) -> some View {
         switch status {
         case .available(_, let messages, let articles):
@@ -782,7 +909,7 @@ public struct SettingsSplitView: View {
             )
 
             HStack(spacing: 8) {
-                Button("保存并测试连接") {
+                Button("保存并连接") {
                     let nextToken = wxDBTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
                         await runtime.saveWxDBPreferences(
@@ -790,13 +917,17 @@ public struct SettingsSplitView: View {
                             newAPIToken: nextToken.isEmpty ? nil : nextToken
                         )
                         wxDBTokenInput = ""
+                        if runtime.wxDBStatus.isAvailable {
+                            await runtime.loadWxDBRooms()
+                            isWxDBRoomPickerExpanded = true
+                        }
                         store.showToast(runtime.lastRuntimeNote)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
-                Button(runtime.isLoadingWxDBRooms ? "加载中…" : "加载群聊与公众号") {
+                Button(runtime.isLoadingWxDBRooms ? "刷新中…" : "刷新群聊与公众号") {
                     let nextToken = wxDBTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
                         await runtime.saveWxDBPreferences(
@@ -805,6 +936,7 @@ public struct SettingsSplitView: View {
                         )
                         wxDBTokenInput = ""
                         await runtime.loadWxDBRooms()
+                        isWxDBRoomPickerExpanded = true
                         store.showToast(runtime.lastRuntimeNote)
                     }
                 }
@@ -822,43 +954,51 @@ public struct SettingsSplitView: View {
             }
 
             if !wxDBPrefs.selectedRooms.isEmpty {
-                LabeledContent("已选采集会话") {
-                    Text("\(wxDBPrefs.selectedRooms.count) 个")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack(spacing: 8) {
-                    Button(runtime.isSyncingWxDB ? "同步中…" : "立即同步微信") {
-                        Task { await store.triggerWxDBLiveSync() }
+                LabeledContent("已选监听会话") {
+                    HStack(spacing: 8) {
+                        Text("\(wxDBPrefs.selectedRooms.count) 个")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Button(runtime.isSyncingWxDB ? "同步中…" : "立即同步微信") {
+                            Task { await store.triggerWxDBLiveSync() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(runtime.isSyncingWxDB)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(runtime.isSyncingWxDB)
-
-                    Button(runtime.isRunningWxDBBackfill ? "回扫中…" : "回扫历史微信") {
-                        Task { await store.triggerWxDBBackfillStep() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(runtime.isRunningWxDBBackfill)
                 }
             }
 
             if !runtime.availableWxDBRooms.isEmpty {
                 let query = wxDBRoomSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let filtered = runtime.availableWxDBRooms.filter { room in
-                    query.isEmpty
+                    let kindOK = wxDBRoomKindFilter == nil || room.roomKind == wxDBRoomKindFilter
+                    let queryOK = query.isEmpty
                         || room.title.lowercased().contains(query)
                         || room.roomId.lowercased().contains(query)
+                    return kindOK && queryOK
                 }
 
-                DisclosureGroup("选择要采集的群聊与公众号（\(wxDBPrefs.selectedRooms.count) / \(runtime.availableWxDBRooms.count)）") {
-                    TextField("搜索群聊或公众号名称…", text: $wxDBRoomSearch)
-                        .textFieldStyle(.roundedBorder)
+                DisclosureGroup(
+                    "选择监听的群聊与公众号（已选 \(wxDBPrefs.selectedRooms.count) / 共 \(runtime.availableWxDBRooms.count)）",
+                    isExpanded: $isWxDBRoomPickerExpanded
+                ) {
+                    HStack(spacing: 8) {
+                        TextField("搜索群聊或公众号名称…", text: $wxDBRoomSearch)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("类型", selection: $wxDBRoomKindFilter) {
+                            Text("全部").tag(WxDBRoomKind?.none)
+                            Text("群聊").tag(WxDBRoomKind?.some(.group))
+                            Text("公众号").tag(WxDBRoomKind?.some(.biz))
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 165)
+                    }
 
                     ScrollView {
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(filtered.prefix(120)) { room in
+                            ForEach(filtered.prefix(150)) { room in
                                 if let roomKind = room.roomKind {
                                     let isSelected = wxDBPrefs.selectedRooms.contains(where: { $0.roomId == room.roomId })
                                     Toggle(isOn: Binding(
@@ -898,8 +1038,12 @@ public struct SettingsSplitView: View {
                         }
                         .padding(.vertical, 4)
                     }
-                    .frame(maxHeight: 200)
+                    .frame(maxHeight: 220)
                 }
+            } else if runtime.wxDBStatus.isAvailable {
+                Text("点击「刷新群聊与公众号」以勾选要监听的微信群或公众号。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         } else if runtime.wxDBPreferences.enabled {
             Button("保存关闭状态") {

@@ -323,6 +323,13 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     }
 
     public func stepBackfill(pageSize: Int = 100) async throws -> SourcePageResult {
+        try await stepBackfill(pageSize: pageSize, minTimestamp: nil)
+    }
+
+    /// Walks backward through selected rooms using `before_ts / before_seq / before_id`.
+    /// When `minTimestamp` (Unix seconds) is set, messages older than `minTimestamp` are skipped and
+    /// each room is marked done as soon as its page reaches across that cutoff.
+    public func stepBackfill(pageSize: Int = 100, minTimestamp: Int64?) async throws -> SourcePageResult {
         guard let cfg = config else { throw WxDBClientError.unconfigured }
         guard let sourceRepo else {
             return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
@@ -358,6 +365,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
             var oldest = cursor
             var newest = try sourceRepo.readKV(MessageCursor.self, key: liveKey)
+            var reachedCutoff = false
 
             for row in rows {
                 let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
@@ -366,6 +374,10 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 }
                 if newest == nil || rowCursor > newest! {
                     newest = rowCursor
+                }
+                if let minTimestamp, row.sentTs < minTimestamp {
+                    reachedCutoff = true
+                    continue
                 }
                 if let saved = try await ingestMessage(row, room: room, config: cfg, sourceRepo: sourceRepo) {
                     captured.append(saved)
@@ -379,7 +391,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             if let newest {
                 try sourceRepo.writeKV(newest, key: liveKey, now: nowISO)
             }
-            if rows.count < perRoomLimit {
+            if rows.count < perRoomLimit || reachedCutoff {
                 try sourceRepo.writeKV(true, key: doneKey, now: nowISO)
             } else {
                 allRoomsReachedEnd = false
@@ -537,7 +549,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         config: WxDBConfig,
         sourceRepo: SourceRepository
     ) async throws -> [SourceRecord] {
-        guard var trackers = try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey),
+        guard let trackers = try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey),
               !trackers.isEmpty else {
             return []
         }

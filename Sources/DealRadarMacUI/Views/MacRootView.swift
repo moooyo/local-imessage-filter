@@ -1412,7 +1412,7 @@ public struct OnboardingSetupSheet: View {
                     Button("上一步") { step = 1 }
                         .buttonStyle(.bordered)
                     Button("开始扫描") {
-                        Task { await store.triggerHistoricalBackfillStep() }
+                        store.startOneTimeInitialBackfill()
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)

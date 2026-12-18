@@ -266,6 +266,41 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
         }
     }
 
+    /// Checks HTTP reachability AND verifies only the configured `decisionModel` is listed in `/v1/models`.
+    /// Used during hybrid remote backfill so local `d3-flash-oQ4e` can gate out noise even if local chat model is unloaded.
+    public func probeDecisionHealth() async -> OMLXHealthStatus {
+        let cfg = config
+        guard let decModel = cfg.decisionModel, !decModel.isEmpty else {
+            return .offline(reason: "decision_model_unconfigured")
+        }
+        let modelsURL = cfg.baseURL.appendingPathComponent("models")
+        var req = URLRequest(url: modelsURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 4
+        if let key = cfg.apiKey, !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                return .offline(reason: "HTTP \(code)")
+            }
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = obj["data"] as? [[String: Any]] {
+                let ids = list.compactMap { $0["id"] as? String }
+                if !ids.isEmpty && !ids.contains(decModel) {
+                    return .modelMissing(expected: decModel, loadedModels: ids)
+                }
+                return .ready(loadedModels: ids)
+            }
+            return .ready(loadedModels: [])
+        } catch {
+            return .offline(reason: error.localizedDescription)
+        }
+    }
+
     public func send(_ request: AIChatRequest) async throws -> AIChatResponse {
         let cfg = config
         let endpoint = cfg.baseURL.appendingPathComponent("chat/completions")
