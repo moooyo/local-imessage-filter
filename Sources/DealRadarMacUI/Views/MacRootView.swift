@@ -316,16 +316,10 @@ public struct MacRootView: View {
         // 2. Detail item actions (strictly at most ONE `.glassProminent` per toolbar)
         detailActionToolbarItems
 
-        // 3. Global right cluster: unified [Pending | New▾] glass capsule + Spacer + [Search ⌘K] glass capsule
-        ToolbarItem(placement: .primaryAction) {
-            HStack(spacing: 4) {
-                pendingToolbarButton
-                Rectangle()
-                    .fill(DRColor.line)
-                    .frame(width: 1, height: 16)
-                addToolbarMenu
-            }
-            .padding(.horizontal, 4)
+        // 3. Global right cluster: unified [Pending | New▾] glass capsule + Spacer + separate [Search ⌘K] glass capsule
+        ToolbarItemGroup(placement: .primaryAction) {
+            pendingToolbarButton
+            addToolbarMenu
         }
 
         ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -333,6 +327,7 @@ public struct MacRootView: View {
         ToolbarItem(placement: .primaryAction) {
             inlineSearchToolbarControl
         }
+        .sharedBackgroundVisibility(.hidden)
     }
 
     @ToolbarContentBuilder
@@ -397,7 +392,7 @@ public struct MacRootView: View {
                             _ = store.toggleFavorite(offerId: detail.id)
                         } label: {
                             Image(systemName: detail.offer.isFavorite ? "star.fill" : "star")
-                                .foregroundStyle(detail.offer.isFavorite ? DRColor.gold : DRColor.ink)
+                                .foregroundStyle(detail.offer.isFavorite ? DRColor.gold : .primary)
                         }
                         .help(detail.offer.isFavorite ? "取消收藏" : "收藏")
                         .accessibilityLabel(detail.offer.isFavorite ? "取消收藏" : "收藏")
@@ -420,6 +415,7 @@ public struct MacRootView: View {
                             Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(detail.id)) }
                         } label: {
                             Image(systemName: "ellipsis")
+                                .foregroundStyle(.primary)
                         }
                         .menuIndicator(.hidden)
                         .help("更多操作")
@@ -471,6 +467,7 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
+                                .foregroundStyle(.primary)
                         }
                         .menuIndicator(.hidden)
                         .help("更多操作")
@@ -618,20 +615,10 @@ public struct MacRootView: View {
             Button("添加卡片…") { ui.manualCreateKind = .card }
             Button("添加账户 / 会籍…") { ui.manualCreateKind = .account }
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "plus")
-                    .font(.system(size: 14, weight: .medium))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(DRColor.dim)
-            }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .contentShape(Capsule())
+            Label("新建", systemImage: "plus")
+                .labelStyle(.iconOnly)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .menuIndicator(.visible)
         .accessibilityIdentifier("workspace.add")
         .help("新建或 AI 识别 (⌘N / ⌘I)")
     }
@@ -655,11 +642,8 @@ public struct MacRootView: View {
                         .background(DRColor.badgeRed, in: Capsule())
                 }
             }
-            .padding(.horizontal, 6)
-            .frame(height: 26)
-            .contentShape(Capsule())
+            .padding(.horizontal, 4)
         }
-        .buttonStyle(.plain)
         .help("待办汇总（未来 7 天）")
         .accessibilityLabel("待办汇总")
         .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")
@@ -914,6 +898,7 @@ public struct MacRootView: View {
                 }
             }
             .listStyle(.sidebar)
+            .scrollEdgeEffectStyle(.soft, for: .top)
 
             sidebarHealthFooter
         }
@@ -988,7 +973,9 @@ public struct MacRootView: View {
             if bf.isRunning {
                 let pct = Int((bf.progressFraction * 100).rounded())
                 let total = max(bf.totalPendingAtStart, bf.processedCount)
-                return (DRColor.accent, "历史回扫 \(pct)%", "已处理 \(bf.processedCount) / \(total) 条", bf.progressFraction)
+                let processedText = bf.processedCount.formatted(.number.grouping(.automatic))
+                let totalText = total.formatted(.number.grouping(.automatic))
+                return (DRColor.accent, "历史回扫 \(pct)%", "已处理 \(processedText) / \(totalText) 条", bf.progressFraction)
             }
             if runtime.isPaused {
                 return (DRColor.gold, "本机识别已暂停", "点击查看运行与状态", nil)

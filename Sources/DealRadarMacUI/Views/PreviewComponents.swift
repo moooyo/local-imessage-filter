@@ -199,7 +199,7 @@ public struct IssuerMarkView: View {
                 .clipShape(shape)
                 .overlay {
                     if colorScheme == .dark {
-                        shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
                     }
                 }
         }

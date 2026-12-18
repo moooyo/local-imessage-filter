@@ -26,6 +26,7 @@ struct DealRadarMacPreviewApp: App {
         Settings {
             WorkspaceSettingsView(store: store, ui: ui)
         }
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
 
         MenuBarExtra {
             WorkspaceMenuBarView(store: store, ui: ui)

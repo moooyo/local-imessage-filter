@@ -128,7 +128,7 @@ public enum IssuerRegistry {
         CanonicalIssuer(key: "alipayhk", canonicalName: "AlipayHK", domain: .payment,
                         aliases: ["alipayhk", "alipay hk", "alipay+", "支付宝hk", "支付宝香港"]),
         CanonicalIssuer(key: "cloudquickpass", canonicalName: "云闪付", domain: .payment,
-                        aliases: ["银联云闪付", "云闪付app"]),
+                        aliases: ["中国银联云闪付", "银联云闪付", "云闪付app"]),
         CanonicalIssuer(key: "douyinpay", canonicalName: "抖音支付", domain: .payment,
                         aliases: ["douyin pay", "字节支付"]),
         CanonicalIssuer(key: "jdpay", canonicalName: "京东支付", domain: .payment,

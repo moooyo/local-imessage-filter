@@ -146,6 +146,8 @@ public struct SettingsSplitView: View {
                 .tag(tab)
             }
             .listStyle(.sidebar)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .toolbar(removing: .sidebarToggle)
             .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 260)
         } detail: {
             Group {
@@ -203,6 +205,8 @@ public struct SettingsSplitView: View {
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("")
+        .toolbar(removing: .title)
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .frame(minWidth: 760, idealWidth: 1080, minHeight: 630, idealHeight: 760)
         .onAppear {
             quietStartHour = store.userProfile.quietStartHour
@@ -280,7 +284,7 @@ public struct SettingsSplitView: View {
 
     private func tabIconColor(_ tab: SettingsTab) -> Color {
         switch tab {
-        case .operations: return Color(red: 0.557, green: 0.557, blue: 0.576)
+        case .operations: return Color(red: 0.0, green: 0.478, blue: 1.0)
         case .consumed: return Color(red: 0.188, green: 0.643, blue: 0.424)
         case .sources: return Color(red: 0.478, green: 0.353, blue: 0.973)
         case .notifications: return Color(red: 0.898, green: 0.282, blue: 0.302)
@@ -328,9 +332,10 @@ public struct SettingsSplitView: View {
 
                 VStack(spacing: 0) {
                     let smsOK = store.runtime == nil || store.runtime?.messagesPermission == .authorized
+                    let smsCountText = store.consumedChannelCounts().sms.formatted(.number.grouping(.automatic))
                     statusRow(
                         title: "短信与 iMessage",
-                        subtitle: smsOK ? "实时监听 · 已采集 \(store.consumedChannelCounts().sms) 条" : "需要“完全磁盘访问权限”",
+                        subtitle: smsOK ? "实时监听 · 已采集 \(smsCountText) 条" : "需要“完全磁盘访问权限”",
                         status: smsOK ? "正常" : "暂停",
                         isHealthy: smsOK
                     )
@@ -338,9 +343,10 @@ public struct SettingsSplitView: View {
 
                     let wxConnected = store.runtime?.wxDBStatus.isAvailable ?? true
                     let wxRooms = store.runtime?.wxDBPreferences.selectedRooms.count ?? 0
+                    let wxCountText = store.consumedChannelCounts().wechat.formatted(.number.grouping(.automatic))
                     statusRow(
                         title: "微信（wx-db）",
-                        subtitle: wxRooms > 0 ? "\(wxRooms) 个已选会话 · 已拉取 \(store.consumedChannelCounts().wechat) 条" : "经 wx-db API 拉取已选群聊与公众号",
+                        subtitle: wxRooms > 0 ? "\(wxRooms) 个已选会话 · 已拉取 \(wxCountText) 条" : "经 wx-db API 拉取已选群聊与公众号",
                         status: wxConnected ? "正常" : "未连接",
                         isHealthy: wxConnected
                     )
@@ -356,9 +362,10 @@ public struct SettingsSplitView: View {
                     Rectangle().fill(DRColor.line).frame(height: 1)
 
                     let pendingTotal = stats.discoverPending + stats.factPending
+                    let doneTotal = stats.discoverDone + stats.factDone
                     statusRow(
                         title: "AI 识别队列",
-                        subtitle: "\(pendingTotal) 项排队 · 已处理 \(stats.discoverDone + stats.factDone) 条",
+                        subtitle: "\(pendingTotal.formatted(.number.grouping(.automatic))) 项排队 · 已处理 \(doneTotal.formatted(.number.grouping(.automatic))) 条",
                         status: pendingTotal == 0 ? "空闲" : "处理中",
                         isHealthy: true
                     )
@@ -384,8 +391,8 @@ public struct SettingsSplitView: View {
                                     .foregroundStyle(DRColor.ink)
                                 Spacer()
                                 Text(bf?.isRunning == true
-                                     ? "\(bf!.processedCount) / \(max(bf!.totalPendingAtStart, bf!.processedCount)) 条 · \(pct)%"
-                                     : (store.runtime?.oneTimeBackfillCompletedAt != nil ? "已完成 · \(stats.totalCount) 条" : "待回扫"))
+                                     ? "\(bf!.processedCount.formatted(.number.grouping(.automatic))) / \(max(bf!.totalPendingAtStart, bf!.processedCount).formatted(.number.grouping(.automatic))) 条 · \(pct)%"
+                                     : (store.runtime?.oneTimeBackfillCompletedAt != nil ? "已完成 · \(stats.totalCount.formatted(.number.grouping(.automatic))) 条" : "待回扫"))
                                     .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.dim)
                                     .monospacedDigit()
@@ -422,7 +429,7 @@ public struct SettingsSplitView: View {
                             Text("微信（wx-db）")
                                 .font(DRFont.bodyStrong)
                                 .foregroundStyle(DRColor.ink)
-                            Text("共 \(store.consumedChannelCounts().wechat) 条已消费")
+                            Text("共 \(store.consumedChannelCounts().wechat.formatted(.number.grouping(.automatic))) 条已消费")
                                 .font(DRFont.footnote)
                                 .foregroundStyle(DRColor.dim)
                                 .monospacedDigit()

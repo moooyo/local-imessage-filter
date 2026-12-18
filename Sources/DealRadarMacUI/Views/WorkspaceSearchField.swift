@@ -16,7 +16,7 @@ struct WorkspaceToolbarSearch: View {
                                  placeholder: isCompact ? "搜索…" : "搜索活动、跟踪与卡包", onActivate: onActivate)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: isCompact ? 156 : 244)
-                .frame(height: 28)
+                .frame(height: 30)
 
             if !isCompact && (query ?? "").isEmpty {
                 Text("⌘K")
@@ -27,7 +27,8 @@ struct WorkspaceToolbarSearch: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 6)
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 }
 

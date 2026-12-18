@@ -279,9 +279,29 @@ public struct DiscoveryOfferRowView: View {
                     return String(format: "%d/%d %02d:%02d", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
                 }
             }
+            if let normalized = Self.normalizeShortDeadlineDate(raw) {
+                return "\(normalized) 截止"
+            }
             return raw
         }()
         return (display, isSoon)
+    }
+
+    private static func normalizeShortDeadlineDate(_ raw: String) -> String? {
+        let trimmed = raw
+            .replacingOccurrences(of: "截止", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Match YYYY.M.D, YYYY/M/D, YYYY-M-D, M.D, M/D, or M月D日
+        if let regex = try? NSRegularExpression(pattern: #"^(?:20\d{2}[./\-年])?(\d{1,2})[./\-月](\d{1,2})日?$"#) {
+            let ns = trimmed as NSString
+            if let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+               let m = Int(ns.substring(with: match.range(at: 1))),
+               let d = Int(ns.substring(with: match.range(at: 2))),
+               (1...12).contains(m), (1...31).contains(d) {
+                return "\(m)/\(d)"
+            }
+        }
+        return nil
     }
 
     private func shortMonthDay(_ iso: String) -> String {
@@ -766,14 +786,14 @@ public struct OfferDetailView: View {
 
     private func offerHeadlines(_ detail: OfferDetailProjection) -> some View {
         let benefitLen = detail.offer.benefit.count
-        let heroFont: Font = benefitLen <= 14
+        let heroFont: Font = benefitLen <= 12
             ? DRFont.benefitHero
-            : (benefitLen <= 24 ? .system(size: 25, weight: .bold) : .system(size: 22, weight: .bold))
+            : (benefitLen <= 18 ? .system(size: 24, weight: .bold) : .system(size: 21, weight: .bold))
 
         return VStack(alignment: .leading, spacing: 6) {
             Text(detail.offer.benefit)
                 .font(heroFont)
-                .tracking(benefitLen <= 14 ? -0.4 : -0.2)
+                .tracking(benefitLen <= 12 ? -0.4 : -0.2)
                 .lineSpacing(3)
                 .foregroundStyle(DRColor.ink)
                 .monospacedDigit()
@@ -1216,15 +1236,9 @@ public struct OfferDetailView: View {
         let canOpenWxDB = store.isWxDBSource(id: item.sourceId)
 
         let chipBody = HStack(spacing: 5) {
-            if isOfficial {
-                Circle()
-                    .fill(DRColor.accent)
-                    .frame(width: 6, height: 6)
-            } else {
-                Circle()
-                    .strokeBorder(DRColor.dim, lineWidth: 1.5)
-                    .frame(width: 6, height: 6)
-            }
+            Circle()
+                .fill(isOfficial ? DRColor.accent : DRColor.dim.opacity(0.7))
+                .frame(width: 6, height: 6)
             Text(label)
                 .font(DRFont.footnote)
                 .foregroundStyle(DRColor.ink)
@@ -1276,10 +1290,10 @@ public struct OfferDetailView: View {
             switch source.kind {
             case .wxOfficial:
                 let name = source.senderId ?? source.streamKey
-                return "公众号「\(name)」· \(authority)"
+                return "公众号「\(name)」 · \(authority)"
             case .wxGroup:
                 let name = source.senderId ?? source.streamKey
-                return "群聊「\(name)」· \(authority)"
+                return "群聊「\(name)」 · \(authority)"
             case .messages:
                 let sender = source.senderId ?? "短信"
                 return "短信 \(sender) · \(authority)"
@@ -1391,8 +1405,10 @@ public struct OfferDetailView: View {
                 .disabled(isGeneratingSummary)
             }
 
-            Button("重新分析") {
+            Button {
                 store.requeueOfferSources(offerId: detail.id)
+            } label: {
+                Label("重新分析", systemImage: "arrow.clockwise")
             }
             .buttonStyle(DRInlineRoundedButtonStyle())
 
