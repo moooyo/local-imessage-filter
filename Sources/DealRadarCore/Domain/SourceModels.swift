@@ -162,6 +162,7 @@ public extension SourceKind {
 
 public enum SourceConsumptionOutcome: String, Codable, Hashable, CaseIterable, Sendable {
     case ingested
+    case merged
     case filteredOut = "filtered_out"
     case failed
     case pending

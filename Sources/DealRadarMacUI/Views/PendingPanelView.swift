@@ -60,7 +60,7 @@ public struct PendingPanelView: View {
         let focusedReceipt = activeReceiptId.flatMap { id in projection.receipts.first(where: { $0.id == id }) }
 
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if focusedReceipt != nil {
                     Button {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = nil }
@@ -128,7 +128,7 @@ public struct PendingPanelView: View {
                                         title: item.title,
                                         subtitle: item.subtitle,
                                         trailing: item.dueDisplay,
-                                        trailingColor: DRColor.gold
+                                        trailingColor: item.isUrgent ? DRColor.gold : DRColor.dim
                                     ) {
                                         switch item.kind {
                                         case .airlineValidity(let event):
@@ -150,7 +150,8 @@ public struct PendingPanelView: View {
                                     }
                                 }
                             }
-                            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .strokeBorder(DRColor.line, lineWidth: 0.5)
@@ -167,7 +168,7 @@ public struct PendingPanelView: View {
                                         title: item.title,
                                         subtitle: item.subtitle,
                                         trailing: item.dueDisplay,
-                                        trailingColor: idx == 0 ? DRColor.gold : DRColor.dim
+                                        trailingColor: item.isUrgent ? DRColor.gold : DRColor.dim
                                     ) {
                                         switch item.kind {
                                         case .trackedDeadline(let offerId):
@@ -189,7 +190,8 @@ public struct PendingPanelView: View {
                                     }
                                 }
                             }
-                            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                                     .strokeBorder(DRColor.line, lineWidth: 0.5)
@@ -198,53 +200,22 @@ public struct PendingPanelView: View {
                         }
 
                         if !projection.progressItems.isEmpty {
-                            sectionHeader("进行中 · \(projection.progressItems.count)")
+                            sectionHeader("进行中")
                             VStack(spacing: 6) {
                                 ForEach(projection.progressItems, id: \.identity.stableID) { item in
                                     if let part = store.pendingProgressRoute(for: item.identity),
                                        let offer = store.offerDetail(offerId: part.offerId)?.offer {
-                                        Button {
+                                        let info = store.pendingProgressDisplayInfo(for: item)
+                                        PendingProgressCard(
+                                            issuer: offer.issuer,
+                                            title: item.title,
+                                            deadlineText: info.deadlineText,
+                                            ratio: info.ratio,
+                                            detail: item.detail
+                                        ) {
                                             if let onSelectTrackedOffer { onSelectTrackedOffer(offer.id, part.periodKey, nil) }
                                             else { onSelectOffer(offer.id) }
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                IssuerMarkView(issuer: offer.issuer, size: 26, cornerRadius: 7)
-                                                VStack(alignment: .leading, spacing: 5) {
-                                                    HStack {
-                                                        Text(item.title)
-                                                            .font(DRFont.bodyStrong)
-                                                            .foregroundStyle(DRColor.ink)
-                                                            .lineLimit(1)
-                                                        Spacer()
-                                                        Text(part.periodKey)
-                                                            .font(DRFont.footnote)
-                                                            .foregroundStyle(DRColor.dim)
-                                                            .monospacedDigit()
-                                                    }
-                                                    GeometryReader { geo in
-                                                        ZStack(alignment: .leading) {
-                                                            Capsule().fill(DRColor.line).frame(height: 4)
-                                                            Capsule().fill(DRColor.solid).frame(width: geo.size.width * 0.72, height: 4)
-                                                        }
-                                                    }
-                                                    .frame(height: 4)
-                                                    Text(item.detail)
-                                                        .font(DRFont.footnote)
-                                                        .foregroundStyle(DRColor.dim)
-                                                        .monospacedDigit()
-                                                        .lineLimit(1)
-                                                }
-                                            }
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 10)
-                                            .overlay {
-                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                    .strokeBorder(DRColor.line, lineWidth: 0.75)
-                                                    .allowsHitTesting(false)
-                                            }
-                                            .contentShape(Rectangle())
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                 }
                             }
@@ -333,19 +304,14 @@ public struct PendingPanelView: View {
                     .buttonStyle(.drCompactPrimary)
                 }
 
-                Button("忽略") {
+                PendingIgnoreButton {
                     confirm(receiptId: receipt.id, choice: .ignore)
                 }
-                .font(DRFont.footnote)
-                .foregroundStyle(DRColor.dim)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(DRColor.line, lineWidth: 0.5)
@@ -397,7 +363,12 @@ public struct PendingPanelView: View {
                 .foregroundStyle(DRColor.ink)
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .drElevatedCard(cornerRadius: 11)
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .textSelection(.enabled)
 
             receiptActionButtons(for: receipt)
@@ -698,7 +669,7 @@ private struct ReceiptChoiceRow: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
-            .background(isEnabled && isHovered ? DRColor.hover : DRColor.page,
+            .background(isEnabled && isHovered ? DRColor.hover : DRColor.popoverCard,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -709,6 +680,83 @@ private struct ReceiptChoiceRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct PendingProgressCard: View {
+    let issuer: String
+    let title: String
+    let deadlineText: String
+    let ratio: Double
+    let detail: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                IssuerMarkView(issuer: issuer, size: 26, cornerRadius: 7)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(title)
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(deadlineText)
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(DRColor.line).frame(height: 4)
+                            let clamped = min(1.0, max(0.0, ratio))
+                            if clamped > 0 {
+                                Capsule()
+                                    .fill(DRColor.solid)
+                                    .frame(width: max(4, geo.size.width * clamped), height: 4)
+                            }
+                        }
+                    }
+                    .frame(height: 4)
+                    Text(detail)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(isHovered ? DRColor.hover : DRColor.popoverCard,
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct PendingIgnoreButton: View {
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button("忽略", action: action)
+            .font(DRFont.footnote)
+            .foregroundStyle(isHovered ? DRColor.ink : DRColor.dim)
+            .padding(.horizontal, 8)
+            .frame(height: 28)
+            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
     }
 }
 

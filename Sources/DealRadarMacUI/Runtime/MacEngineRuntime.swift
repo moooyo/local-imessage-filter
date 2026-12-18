@@ -174,6 +174,7 @@ public struct ManualAIRecognitionOutcome: Sendable {
     public let storedImageHash: String?
     public let queuedOffline: Bool
     public let statusMessage: String
+    public let elapsedSeconds: Int?
 
     public init(
         sourceId: String,
@@ -183,7 +184,8 @@ public struct ManualAIRecognitionOutcome: Sendable {
         pendingFactsQueued: Int,
         storedImageHash: String?,
         queuedOffline: Bool,
-        statusMessage: String
+        statusMessage: String,
+        elapsedSeconds: Int? = nil
     ) {
         self.sourceId = sourceId
         self.discoveredOfferIds = discoveredOfferIds
@@ -193,6 +195,7 @@ public struct ManualAIRecognitionOutcome: Sendable {
         self.storedImageHash = storedImageHash
         self.queuedOffline = queuedOffline
         self.statusMessage = statusMessage
+        self.elapsedSeconds = elapsedSeconds
     }
 }
 
@@ -1240,6 +1243,7 @@ public final class MacEngineRuntime {
         imageData: Data?,
         imageExtension: String = "png"
     ) async throws -> ManualAIRecognitionOutcome {
+        let startedAt = Date()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var assetHashes: [String] = []
         var storedHash: String?
@@ -1310,6 +1314,8 @@ public final class MacEngineRuntime {
             summary = "识别完成，未发现可入库的优惠活动或权益事实"
         }
 
+        let elapsedSeconds = max(1, Int(Date().timeIntervalSince(startedAt).rounded()))
+
         return ManualAIRecognitionOutcome(
             sourceId: outcome.sourceId,
             discoveredOfferIds: outcome.discoveredOfferIds,
@@ -1318,7 +1324,8 @@ public final class MacEngineRuntime {
             pendingFactsQueued: outcome.pendingFactsQueued,
             storedImageHash: storedHash,
             queuedOffline: false,
-            statusMessage: summary
+            statusMessage: summary,
+            elapsedSeconds: elapsedSeconds
         )
     }
 

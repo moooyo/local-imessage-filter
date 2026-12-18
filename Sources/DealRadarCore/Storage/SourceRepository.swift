@@ -790,7 +790,8 @@ public final class SourceRepository: Sendable {
             offerIDsBySource[srcId, default: []].insert(offerId)
         }
 
-        // 2. Linked offers from offers.source_ids_json
+        // 2. Linked offers from offers.source_ids_json (track primary source ID to distinguish merged vs newly ingested)
+        var primarySourceByOffer: [String: String] = [:]
         let offerRows = try Row.fetchAll(
             db,
             sql: "SELECT id, source_ids_json FROM offers WHERE source_ids_json != '[]'"
@@ -798,7 +799,11 @@ public final class SourceRepository: Sendable {
         for row in offerRows {
             guard let offerId: String = row["id"],
                   let rawJSON: String = row["source_ids_json"] else { continue }
-            for srcId in CoreJSON.decode([String].self, from: rawJSON, default: []) where sourceIDs.contains(srcId) {
+            let orderedIds = CoreJSON.decode([String].self, from: rawJSON, default: [])
+            if let first = orderedIds.first {
+                primarySourceByOffer[offerId] = first
+            }
+            for srcId in orderedIds where sourceIDs.contains(srcId) {
                 offerIDsBySource[srcId, default: []].insert(offerId)
             }
         }
@@ -827,7 +832,15 @@ public final class SourceRepository: Sendable {
             } else if src.discoverStatus == .pending || src.factStatus == .pending {
                 computedOutcome = .pending
             } else if !linkedOffers.isEmpty || !linkedFacts.isEmpty {
-                computedOutcome = .ingested
+                let allMergedIntoExistingOffer = linkedFacts.isEmpty
+                    && !linkedOffers.isEmpty
+                    && linkedOffers.allSatisfy { offerId in
+                        if let primary = primarySourceByOffer[offerId] {
+                            return primary != src.id
+                        }
+                        return false
+                    }
+                computedOutcome = allMergedIntoExistingOffer ? .merged : .ingested
             } else {
                 computedOutcome = .filteredOut
             }

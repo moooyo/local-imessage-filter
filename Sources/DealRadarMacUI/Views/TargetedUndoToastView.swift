@@ -64,9 +64,9 @@ public struct TargetedUndoToastView: View {
     }
 
     private var message: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(DRFont.body)
+        HStack(alignment: .center, spacing: 7) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(DRColor.good)
                 .accessibilityHidden(true)
 
@@ -98,13 +98,17 @@ public struct TargetedUndoToastView: View {
         }
     }
 
+    @ViewBuilder
     private func actionButton(_ title: String, isPrimary: Bool, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
-            .tint(isPrimary ? DRColor.accent : nil)
-            .fixedSize()
+        if isPrimary {
+            Button(title, action: action)
+                .buttonStyle(.drCompactSecondary)
+                .fixedSize()
+        } else {
+            Button(title, action: action)
+                .buttonStyle(.drCompactNeutral)
+                .fixedSize()
+        }
     }
 }
 
@@ -126,18 +130,16 @@ private struct ToastGlassSurface<S: InsettableShape>: ViewModifier {
                 .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         } else {
             content
-                .background {
-                    Color.clear
-                        .glassEffect(.regular, in: shape)
-                        .allowsHitTesting(false)
-                }
+                .background(DRColor.popoverCard.opacity(0.86), in: shape)
+                .glassEffect(.regular, in: shape)
                 .overlay {
                     shape.strokeBorder(
-                        contrast == .increased ? Color.primary.opacity(0.4) : DRColor.line,
+                        contrast == .increased ? Color.primary.opacity(0.45) : DRColor.line,
                         lineWidth: contrast == .increased ? 1 : 0.5
                     )
                     .allowsHitTesting(false)
                 }
+                .clipShape(shape)
                 .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
         }
     }

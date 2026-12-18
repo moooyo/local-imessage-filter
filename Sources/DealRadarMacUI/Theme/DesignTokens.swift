@@ -131,6 +131,12 @@ public enum DRColor {
         dark: (1.0, 0.420, 0.376, 1.0)
     )
 
+    /// Solid destructive pill fill achieving ≥4.5:1 contrast with pure white text in both Light & Dark modes
+    public static let dangerSolid = dynamic(
+        light: (0.769, 0.149, 0.114, 1.0),
+        dark: (0.816, 0.176, 0.141, 1.0)
+    )
+
     /// Destructive soft fill (`--ers`: rgba(255,59,48,.12) / rgba(255,107,96,.16))
     public static let dangerTint = dynamic(
         light: (1.0, 0.231, 0.188, 0.12),
@@ -140,7 +146,13 @@ public enum DRColor {
     /// Evidence / search match highlight (`--hl`: rgba(255,204,0,.36) / rgba(255,214,10,.26))
     public static let evidenceHighlight = dynamic(
         light: (1.0, 0.800, 0.0, 0.36),
-        dark: (1.0, 0.839, 0.039, 0.24)
+        dark: (1.0, 0.839, 0.039, 0.26)
+    )
+
+    /// Elevated reading card inside popovers, menu bar panel, and sheets (pure white in light, lifted #2A2A2E in dark so it never sinks darker than the glass/sheet container)
+    public static let popoverCard = dynamic(
+        light: (1.0, 1.0, 1.0, 1.0),
+        dark: (0.165, 0.165, 0.180, 1.0)
     )
 
     /// Elevated chip fill inside grouped cards (pure white in light mode, subtle translucent light in dark mode)
@@ -240,7 +252,7 @@ public struct DRPillButtonStyle: ButtonStyle {
                 }
             }
             .contentShape(Capsule())
-            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1) : (contrast == .increased ? 0.68 : 0.45))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1) : 1)
             .scaleEffect(reduceMotion || !configuration.isPressed ? 1 : 0.985)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
@@ -248,6 +260,9 @@ public struct DRPillButtonStyle: ButtonStyle {
     }
 
     private var foreground: Color {
+        if !isEnabled {
+            return contrast == .increased ? DRColor.ink.opacity(0.65) : DRColor.dim
+        }
         switch variant {
         case .primary: return .white
         case .secondary: return DRColor.accent
@@ -266,6 +281,9 @@ public struct DRPillButtonStyle: ButtonStyle {
     }
 
     private func background(isHighlighted: Bool) -> Color {
+        if !isEnabled {
+            return DRColor.hover
+        }
         switch variant {
         case .primary:
             return DRColor.solid.opacity(isHighlighted ? 0.90 : 1)
@@ -287,6 +305,55 @@ public extension ButtonStyle where Self == DRPillButtonStyle {
     static var drCompactPrimary: DRPillButtonStyle { DRPillButtonStyle(.primary, compact: true) }
     static var drCompactSecondary: DRPillButtonStyle { DRPillButtonStyle(.secondary, compact: true) }
     static var drCompactNeutral: DRPillButtonStyle { DRPillButtonStyle(.neutral, compact: true) }
+}
+
+/// Flat subtle neutral rounded-rect chip button (`--selN`, `r: 8`, zero bevel shadow) for inline utility actions (`调整`, `我的笔记`, `AI 总结`, `账户资料`, `资料`, etc.).
+public struct DRFlatChipButtonStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+    let minHeight: CGFloat
+    let horizontalPadding: CGFloat
+    let accentTinted: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    public init(cornerRadius: CGFloat = 8, minHeight: CGFloat = 26, horizontalPadding: CGFloat = 10, accentTinted: Bool = false) {
+        self.cornerRadius = cornerRadius
+        self.minHeight = minHeight
+        self.horizontalPadding = horizontalPadding
+        self.accentTinted = accentTinted
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        configuration.label
+            .font(DRFont.footnoteStrong)
+            .foregroundStyle(accentTinted ? DRColor.accent : DRColor.ink)
+            .padding(.horizontal, horizontalPadding)
+            .frame(minHeight: minHeight)
+            .background(
+                accentTinted
+                    ? (isEnabled && isHovered ? DRColor.accent.opacity(0.18) : DRColor.tint)
+                    : (isEnabled && isHovered ? DRColor.line : DRColor.hover),
+                in: shape
+            )
+            .overlay {
+                if contrast == .increased {
+                    shape.strokeBorder(DRColor.cardBorder.opacity(2.6), lineWidth: 1)
+                }
+            }
+            .contentShape(shape)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1) : 0.45)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
+public extension ButtonStyle where Self == DRFlatChipButtonStyle {
+    static var drFlatChip: DRFlatChipButtonStyle { DRFlatChipButtonStyle() }
+    static var drFlatChipCompact: DRFlatChipButtonStyle { DRFlatChipButtonStyle(cornerRadius: 7, minHeight: 22, horizontalPadding: 8) }
+    static var drFlatChipAccent: DRFlatChipButtonStyle { DRFlatChipButtonStyle(accentTinted: true) }
 }
 
 // MARK: - Editorial Layout Chrome Helpers

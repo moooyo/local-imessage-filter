@@ -98,6 +98,9 @@ public struct WorkspaceMenuBarView: View {
             onSelectEntitlement: { id in
                 openWorkspace { store.openEntitlement(id: id, fromTitle: "菜单栏") }
             },
+            onOpenPending: {
+                openWorkspace { ui.toolbarPanel = .pending }
+            },
             onOpenMainWindow: {
                 openWorkspace {}
             }

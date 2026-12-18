@@ -14,13 +14,22 @@ struct AIRecognitionPasteEditor: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
 
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 4
+
         let editor = AIRecognitionTextView(frame: .zero)
         editor.isRichText = false
         editor.isEditable = isEnabled
         editor.allowsUndo = true
         editor.drawsBackground = false
-        editor.font = .systemFont(ofSize: 13.5)
+        editor.defaultParagraphStyle = paragraphStyle
+        editor.font = .systemFont(ofSize: 13)
         editor.textColor = .labelColor
+        editor.typingAttributes = [
+            .font: NSFont.systemFont(ofSize: 13),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraphStyle,
+        ]
         editor.textContainerInset = NSSize(width: 0, height: 6)
         editor.isVerticallyResizable = true
         editor.isHorizontallyResizable = false

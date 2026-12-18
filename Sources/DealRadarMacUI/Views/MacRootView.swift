@@ -94,6 +94,7 @@ public struct MacRootView: View {
     @State private var warningBannerDismissed = false
     @State private var isCompactWorkspace = false
     @State private var isSearchPresented = false
+    @State private var isHealthFooterHovered = false
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -101,7 +102,7 @@ public struct MacRootView: View {
     }
 
     private var isCalendarWideMode: Bool {
-        store.activeSpace == .tracking && store.trackingDisplayMode == .calendar
+        !store.isGlobalSearch && store.activeSpace == .tracking && store.trackingDisplayMode == .calendar
     }
 
     public var body: some View {
@@ -111,15 +112,39 @@ public struct MacRootView: View {
             contentColumnView
                 .toolbar { contentColumnToolbar }
                 .navigationSplitViewColumnWidth(
-                    min: isCalendarWideMode ? (isCompactWorkspace ? 340 : 520) : (isCompactWorkspace ? 260 : 320),
-                    ideal: isCalendarWideMode ? (isCompactWorkspace ? 380 : 660) : (isCompactWorkspace ? 300 : 388),
-                    max: isCalendarWideMode ? 760 : 460
+                    min: isCalendarWideMode ? (isCompactWorkspace ? 340 : 620) : (isCompactWorkspace ? 260 : 356),
+                    ideal: isCalendarWideMode ? (isCompactWorkspace ? 380 : 680) : (isCompactWorkspace ? 300 : 388),
+                    max: isCalendarWideMode ? 820 : 460
                 )
         } detail: {
             detailColumnView
                 .adaptiveDetailLayout()
                 .background(DRColor.paper)
                 .toolbar { detailColumnToolbar }
+                .overlay(alignment: .bottom) {
+                    ZStack {
+                        if let toast = store.activeToast {
+                            TargetedUndoToastView(
+                                toast: toast,
+                                onUndo: { token in
+                                    if !store.performUndo(token) {
+                                        store.showToast("这项操作已无法撤销")
+                                    }
+                                },
+                                onSecondaryAction: { action in
+                                    switch action {
+                                    case .openReminder(let offerId):
+                                        reminderOfferId = IdentifiableID(id: offerId)
+                                    }
+                                },
+                                onDismiss: { store.dismissToast() }
+                            )
+                            .padding(.bottom, 22)
+                            .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
+                }
         }
         .searchable(
             text: nativeSearchTextBinding,
@@ -218,31 +243,15 @@ public struct MacRootView: View {
             )
         }
         .sheet(isPresented: $ui.showOnboardingSheet) {
-            OnboardingSetupSheet(store: store)
-        }
-        .overlay(alignment: .bottom) {
-            ZStack {
-                if let toast = store.activeToast {
-                    TargetedUndoToastView(
-                        toast: toast,
-                        onUndo: { token in
-                            if !store.performUndo(token) {
-                                store.showToast("这项操作已无法撤销")
-                            }
-                        },
-                        onSecondaryAction: { action in
-                            switch action {
-                            case .openReminder(let offerId):
-                                reminderOfferId = IdentifiableID(id: offerId)
-                            }
-                        },
-                        onDismiss: { store.dismissToast() }
-                    )
-                    .padding(.bottom, 22)
-                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            OnboardingSetupSheet(
+                store: store,
+                onOpenSettingsTab: { tab in
+                    showSettings(tab)
+                },
+                onOpenAddCard: {
+                    ui.manualCreateKind = .card
                 }
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
+            )
         }
     }
 
@@ -318,24 +327,37 @@ public struct MacRootView: View {
             }
 
             if isCalendarWideMode && !isCompactWorkspace {
-                ToolbarItemGroup(placement: .navigation) {
-                    Button {
-                        store.shiftCalendarMonth(by: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .help("上个月")
+                ToolbarSpacer(.flexible, placement: .navigation)
 
-                    Button("今天") {
-                        store.jumpCalendarToToday()
-                    }
+                ToolbarItem(placement: .navigation) {
+                    ControlGroup {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                store.shiftCalendarMonth(by: -1)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .help("上个月")
+                        .accessibilityLabel("上个月")
 
-                    Button {
-                        store.shiftCalendarMonth(by: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
+                        Button("今天") {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                store.jumpCalendarToToday()
+                            }
+                        }
+
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                store.shiftCalendarMonth(by: 1)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .help("下个月")
+                        .accessibilityLabel("下个月")
                     }
-                    .help("下个月")
+                    .controlGroupStyle(.navigation)
                 }
             }
         }
@@ -343,10 +365,10 @@ public struct MacRootView: View {
 
     @ToolbarContentBuilder
     private var detailColumnToolbar: some ToolbarContent {
-        // 1. Detail item actions anchored cleanly inside the right detail column (at most ONE `.glassProminent`)
+        // 1. Detail item actions anchored cleanly to the leading edge of the right detail column (at most ONE `.glassProminent`)
         detailActionToolbarItems
 
-        ToolbarSpacer(.fixed, placement: .primaryAction)
+        ToolbarSpacer(.flexible, placement: .primaryAction)
 
         // 2. Global trailing actions (native minimized `.searchable` sits cleanly to the right of `.primaryAction`)
         ToolbarItemGroup(placement: .primaryAction) {
@@ -381,7 +403,7 @@ public struct MacRootView: View {
         } else if store.activeSpace == .discovery {
             Picker("发现范围", selection: $store.discoveryScope) {
                 ForEach(DiscoveryScope.allCases, id: \.self) { scope in
-                    Text(scope == .discovery ? "全部" : scope.title).tag(scope)
+                    Text(scope.title).tag(scope)
                 }
             }
             .pickerStyle(.segmented)
@@ -411,12 +433,26 @@ public struct MacRootView: View {
     @ToolbarContentBuilder
     private var detailActionToolbarItems: some ToolbarContent {
         if store.isGlobalSearch {
-            if store.activeSpace == .wallet, store.selectedWalletRowId != nil {
-                ToolbarItem(placement: .primaryAction) {
-                    Button("在卡包中打开") {
-                        store.endGlobalSearch()
+            if let target = store.effectiveGlobalSearchPreviewTarget {
+                switch target {
+                case .entitlement(let id, _):
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("在卡包中打开") {
+                            store.openEntitlement(id: id, fromTitle: "全局搜索")
+                        }
                     }
-                    .buttonStyle(.glass)
+                case .offer(let id):
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("在发现中打开") {
+                            store.openOffer(id: id, fromTitle: "全局搜索")
+                        }
+                    }
+                case .tracking(let offerId, let periodKey):
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("在跟踪中打开") {
+                            store.openTrackedOffer(id: offerId, fromTitle: "全局搜索", periodKey: periodKey)
+                        }
+                    }
                 }
             }
         } else {
@@ -482,8 +518,13 @@ public struct MacRootView: View {
                         Button {
                             ui.triggerDetailAction(.trackingReminder(row.id))
                         } label: {
-                            Label(remOn ? "提醒 · 开" : "提醒 · 关", systemImage: remOn ? "bell.fill" : "bell")
-                                .labelStyle(.titleAndIcon)
+                            Label {
+                                Text(remOn ? "提醒 · 开" : "提醒 · 关")
+                            } icon: {
+                                Image(systemName: "bell")
+                                    .foregroundStyle(remOn ? DRColor.accent : .primary)
+                            }
+                            .labelStyle(.titleAndIcon)
                         }
 
                         Menu {
@@ -502,11 +543,12 @@ public struct MacRootView: View {
                         .help("更多操作")
                     }
 
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+
                     ToolbarItem(placement: .primaryAction) {
                         Button("查看原活动") {
                             store.openOffer(id: row.id, fromTitle: "跟踪")
                         }
-                        .buttonStyle(.glass)
                     }
                 }
 
@@ -598,7 +640,9 @@ public struct MacRootView: View {
             if ent.family == .pointsMilesAccount {
                 Button("会员账户") { openAirlineAccount(ent.id) }
             } else {
-                Divider()
+                if canToggleWalletMute(ent) {
+                    Divider()
+                }
                 Button("移入回收站…", role: .destructive) {
                     ui.triggerDetailAction(.walletDelete(ent.id))
                 }
@@ -617,34 +661,25 @@ public struct MacRootView: View {
         )
     }
 
-    /// Native system `Menu` matching `NewMenu.dc.html` & Handoff §3.1 (`AI 识别… ⌘I` pinned at top).
+    /// Unified `+` toolbar popover matching `NewMenu.dc.html` (`AI 识别… ⌘I` pinned at top).
     private var addToolbarMenu: some View {
-        Menu {
-            Button {
-                ui.closeAllModals()
-                ui.showAIRecognize = true
-            } label: {
-                Label("AI 识别…", systemImage: "sparkles")
-            }
-            .keyboardShortcut("i", modifiers: .command)
-
-            Divider()
-
-            Button("新建活动…") { ui.manualCreateKind = .offer }
-            Button("新建跟踪…") { ui.manualCreateKind = .tracking }
-            Button("新建权益…") { ui.manualCreateKind = .entitlement }
-
-            Divider()
-
-            Button("添加卡片…") { ui.manualCreateKind = .card }
-            Button("添加账户 / 会籍…") { ui.manualCreateKind = .account }
+        let isPresented = toolbarPanelBinding(.add)
+        return Button {
+            isPresented.wrappedValue.toggle()
         } label: {
-            Label("新建", systemImage: "plus")
-                .labelStyle(.iconOnly)
+            HStack(spacing: 3) {
+                Image(systemName: "plus")
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+            }
         }
-        .menuIndicator(.visible)
+        .accessibilityLabel("新建")
         .accessibilityIdentifier("workspace.add")
+        .accessibilityAddTraits(isPresented.wrappedValue ? .isSelected : [])
         .help("新建或 AI 识别 (⌘N / ⌘I)")
+        .popover(isPresented: isPresented, arrowEdge: .bottom) {
+            addNewPopoverContent
+        }
     }
 
     private var pendingToolbarButton: some View {
@@ -695,7 +730,7 @@ public struct MacRootView: View {
                 onClose: { isPresented.wrappedValue = false }
             )
             .frame(width: 420)
-            .frame(minHeight: 240, idealHeight: 460, maxHeight: 560)
+            .frame(minHeight: 300, idealHeight: 540, maxHeight: 640)
         }
     }
 
@@ -739,6 +774,10 @@ public struct MacRootView: View {
             } label: {
                 Label("会员账户", systemImage: "person")
                     .labelStyle(.titleAndIcon)
+                    .foregroundStyle(inToolbar && showAirlinePopover ? DRColor.accent : DRColor.ink)
+                    .padding(.horizontal, inToolbar && showAirlinePopover ? 7 : 0)
+                    .padding(.vertical, inToolbar && showAirlinePopover ? 3 : 0)
+                    .background(inToolbar && showAirlinePopover ? DRColor.tint : .clear, in: Capsule())
             }
             .accessibilityLabel("会员账户")
             .help("会员账户")
@@ -819,8 +858,7 @@ public struct MacRootView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("workspace.create.ai")
-
-            Divider().padding(.vertical, 4).padding(.horizontal, 6)
+            .padding(.bottom, 4)
 
             AddMenuRow(title: "新建活动…") {
                 ui.toolbarPanel = nil
@@ -866,7 +904,7 @@ public struct MacRootView: View {
                 case .space(let space):
                     store.openSpace(space)
                 case .institution(let key):
-                    store.openInstitution(key)
+                    store.openInstitution(key, fromSidebar: true)
                 }
             }
         )
@@ -892,18 +930,19 @@ public struct MacRootView: View {
             List(selection: sidebarSelection) {
                 ForEach(PrimarySpace.allCases) { space in
                     let count = store.sidebarBadgeCount(for: space)
+                    let isSelected = store.selectedInstitutionKey == nil && store.selectedSpace == space
                     HStack(spacing: 9) {
                         Image(systemName: space.systemImage)
                             .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(DRColor.accent)
                             .frame(width: 18)
                         Text(space.title)
-                            .font(DRFont.body)
+                            .font(isSelected ? DRFont.bodyStrong : DRFont.body)
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         if count > 0 {
                             Text(count.formatted(.number.grouping(.automatic)))
-                                .font(DRFont.footnote)
+                                .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
@@ -941,6 +980,10 @@ public struct MacRootView: View {
             .listStyle(.sidebar)
             .scrollEdgeEffectStyle(.soft, for: .top)
 
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
+
             sidebarHealthFooter
         }
         .navigationSplitViewColumnWidth(min: 220, ideal: 232, max: 260)
@@ -960,12 +1003,13 @@ public struct MacRootView: View {
                         .background {
                             Circle()
                                 .fill(state.dotColor.opacity(0.22))
-                                .frame(width: 14, height: 14)
+                                .frame(width: 18, height: 18)
                         }
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(state.headline)
-                            .font(DRFont.footnoteStrong)
+                            .font(DRFont.subheadlineStrong)
+                            .foregroundStyle(DRColor.ink)
                             .lineLimit(1)
                         Text(state.subline)
                             .font(DRFont.caption)
@@ -998,16 +1042,19 @@ public struct MacRootView: View {
             .padding(.top, 12)
             .padding(.bottom, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isHealthFooterHovered ? DRColor.hover : .clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(DRColor.line)
-                .frame(height: 1)
-                .padding(.horizontal, 10)
-        }
+        .onHover { isHealthFooterHovered = $0 }
         .help("打开设置 › 运行与状态 (⌘,)")
+    }
+
+    private func formattedLatestCapturedTime(_ iso: String?) -> String? {
+        guard let iso, let date = ISO8601Timestamp.date(from: iso) else { return nil }
+        let comps = Calendar(identifier: .gregorian).dateComponents(in: .current, from: date)
+        guard let h = comps.hour, let m = comps.minute else { return nil }
+        return String(format: "%02d:%02d", h, m)
     }
 
     private var sidebarHealthPresentation: (dotColor: Color, headline: String, subline: String, progress: Double?) {
@@ -1030,10 +1077,15 @@ public struct MacRootView: View {
                 return (DRColor.gold, runtime.sidebarHealthHeadline, runtime.lastRuntimeNote, nil)
             }
             let groupedCount = store.sourceHealthStats.totalCount.formatted(.number.grouping(.automatic))
-            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条", nil)
+            let recentText = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt)
+                .map { " · 最近 \($0)" } ?? ""
+            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条\(recentText)", nil)
         }
         switch store.healthStatus {
         case .healthy:
+            if let recent = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt) {
+                return (DRColor.good, "本地识别正常", "最近 \(recent)", nil)
+            }
             return (DRColor.good, "本地识别正常", "本地只读", nil)
         case .paused:
             return (DRColor.gold, "本机识别已暂停", "点击恢复", nil)
@@ -1080,7 +1132,7 @@ public struct MacRootView: View {
             Button("查看") {
                 showSettings(.operations)
             }
-            .buttonStyle(.drCompactNeutral)
+            .buttonStyle(.drFlatChipCompact)
 
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -1119,6 +1171,18 @@ public struct MacRootView: View {
                             .padding(.top, 6)
                     }
                 }
+            } else if isCompactWorkspace && store.activeSpace == .wallet && store.selectedInstitutionKey == nil {
+                Picker("卡包视图", selection: $store.walletDisplayMode) {
+                    ForEach(WalletDisplayMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("卡包视图")
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 2)
             }
 
             switch store.activeSpace {
@@ -1198,28 +1262,53 @@ public struct MacRootView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(groups) { group in
-                                let heading = isInstitutionView ? "进行中 · \(group.items.count)" : group.title
-                                Text(heading)
+                            if isInstitutionView {
+                                let allItems = groups.flatMap(\.items)
+                                Text("进行中 · \(allItems.count)")
                                     .font(DRFont.captionStrong)
                                     .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
                                     .padding(.horizontal, 20)
                                     .padding(.top, 14)
                                     .padding(.bottom, 6)
 
-                                ForEach(group.items) { summary in
+                                ForEach(allItems) { summary in
                                     let isSelected = store.selectedOfferId == summary.id
                                     DiscoveryOfferRowView(
                                         summary: summary,
                                         store: store,
                                         isSelected: isSelected,
                                         showDateInMeta: store.sortOrder == .byInstitution,
-                                        hideIssuerLogo: isInstitutionView,
+                                        hideIssuerLogo: true,
                                         onSelect: { store.selectedOfferId = summary.id },
                                         onEdit: { editOfferId = IdentifiableID(id: summary.id) }
                                     )
                                     .padding(.horizontal, 8)
                                     .id(summary.id)
+                                }
+                            } else {
+                                ForEach(groups) { group in
+                                    Text(group.title)
+                                        .font(DRFont.captionStrong)
+                                        .foregroundStyle(DRColor.dim)
+                                        .padding(.horizontal, 20)
+                                        .padding(.top, 14)
+                                        .padding(.bottom, 6)
+
+                                    ForEach(group.items) { summary in
+                                        let isSelected = store.selectedOfferId == summary.id
+                                        DiscoveryOfferRowView(
+                                            summary: summary,
+                                            store: store,
+                                            isSelected: isSelected,
+                                            showDateInMeta: store.sortOrder == .byInstitution,
+                                            hideIssuerLogo: false,
+                                            onSelect: { store.selectedOfferId = summary.id },
+                                            onEdit: { editOfferId = IdentifiableID(id: summary.id) }
+                                        )
+                                        .padding(.horizontal, 8)
+                                        .id(summary.id)
+                                    }
                                 }
                             }
                         }
@@ -1308,7 +1397,7 @@ public struct MacRootView: View {
                     }
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(rows) { row in
                                 let isSelected = store.selectedTrackedOfferId == row.id
                                 TrackedCampaignRowView(
@@ -1438,7 +1527,7 @@ public struct MacRootView: View {
                                             Text(group.title)
                                                 .font(DRFont.bodyStrong)
                                                 .foregroundStyle(DRColor.ink)
-                                            Text("不属于任何卡片")
+                                            Text(group.subtitle.isEmpty ? "不属于任何卡片" : group.subtitle)
                                                 .font(DRFont.caption)
                                                 .foregroundStyle(DRColor.dim)
                                         }
@@ -1446,8 +1535,7 @@ public struct MacRootView: View {
                                         Button("添加") {
                                             ui.manualCreateKind = .entitlement
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
+                                        .buttonStyle(.drFlatChipCompact)
                                     }
                                     .padding(.horizontal, 20)
                                     .padding(.top, 12)
@@ -1516,7 +1604,7 @@ public struct MacRootView: View {
             return ("", false)
         }
         if diff <= 0 { return ("今天到期", true) }
-        if diff <= 7 { return ("还剩 \(diff) 天", true) }
+        if diff <= 14 { return ("还剩 \(diff) 天", true) }
         return ("\(diff) 天后", false)
     }
 
@@ -1546,6 +1634,45 @@ public struct MacRootView: View {
 
     @ViewBuilder
     private var detailColumnView: some View {
+        if store.isGlobalSearch {
+            switch store.effectiveGlobalSearchPreviewTarget {
+            case .entitlement(let id, let holdingId):
+                WalletDetailView(
+                    store: store,
+                    entitlementId: id,
+                    contextHoldingId: holdingId,
+                    onEditHolding: { holding in
+                        editingHolding = IdentifiableHolding(holding: holding)
+                    },
+                    onOpenAirlineMember: { openAirlineAccount($0) },
+                    ui: ui
+                )
+                .id("search-ent:\(id)")
+            case .offer(let id):
+                OfferDetailView(store: store, offerId: id, ui: ui)
+                    .id("search-offer:\(id)")
+            case .tracking(let offerId, let periodKey):
+                TrackingDetailView(
+                    store: store,
+                    offerId: offerId,
+                    focusedPeriodKey: periodKey,
+                    focusedOccurrence: nil,
+                    onOpenOfferInDiscovery: { targetOfferId in
+                        store.openOffer(id: targetOfferId, fromTitle: "全局搜索")
+                    },
+                    ui: ui
+                )
+                .id("search-track:\(offerId)")
+            case nil:
+                DRColor.paper
+            }
+        } else {
+            normalDetailColumnView
+        }
+    }
+
+    @ViewBuilder
+    private var normalDetailColumnView: some View {
         switch store.activeSpace {
         case .discovery, .cardApply:
             if let offerId = store.selectedOfferId {
@@ -1677,22 +1804,14 @@ private struct WalletCardGroupHeaderBar: View {
     let isCollapsed: Bool
     let onToggleFold: () -> Void
     let onAction: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 10) {
             Button(action: onToggleFold) {
-                HStack(spacing: 8) {
-                    if isFoldable {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(isHovered ? DRColor.ink : DRColor.dim)
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                            .frame(width: 12)
-                    }
+                HStack(spacing: 10) {
                     IssuerMarkView(issuer: holding.institution, size: 24, cornerRadius: 6)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(title.replacingOccurrences(of: " · ", with: " ··"))
+                        Text(title)
                             .font(DRFont.bodyStrong)
                             .foregroundStyle(DRColor.ink)
                             .lineLimit(1)
@@ -1706,11 +1825,9 @@ private struct WalletCardGroupHeaderBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .onHover { isHovered = $0 }
 
             Button(actionLabel, action: onAction)
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
+                .buttonStyle(.drFlatChipCompact)
         }
     }
 }
@@ -1830,9 +1947,19 @@ public struct WalletManageSheet: View {
 /// Five-step Onboarding window/sheet matching `Onboarding.dc.html` & Handoff §5.10.
 public struct OnboardingSetupSheet: View {
     let store: WorkspaceStore
+    let onOpenSettingsTab: ((SettingsTab) -> Void)?
+    let onOpenAddCard: (() -> Void)?
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var step: Int
     @State private var selectedRoomIds: Set<String> = []
+    @State private var showRoomSearch = false
+    @State private var roomSearchQuery = ""
+    @State private var showWxDBConfig = false
+    @State private var wxDBURLDraft = ""
+    @State private var isConnectingWxDB = false
 
     private let steps: [(title: String, subtitle: String)] = [
         ("本地资料库", "已创建"),
@@ -1842,243 +1969,77 @@ public struct OnboardingSetupSheet: View {
         ("卡片与提醒", "可跳过")
     ]
 
-    init(store: WorkspaceStore, step: Int = 2) {
+    init(
+        store: WorkspaceStore,
+        step: Int = 2,
+        onOpenSettingsTab: ((SettingsTab) -> Void)? = nil,
+        onOpenAddCard: (() -> Void)? = nil
+    ) {
         self.store = store
+        self.onOpenSettingsTab = onOpenSettingsTab
+        self.onOpenAddCard = onOpenAddCard
         _step = State(initialValue: max(1, min(5, step)))
+        let preselected = Set(store.runtime?.wxDBPreferences.selectedRooms.map(\.roomId) ?? [])
+        _selectedRoomIds = State(initialValue: preselected)
+        _wxDBURLDraft = State(initialValue: store.runtime?.wxDBPreferences.baseURLString ?? "http://127.0.0.1:8000")
     }
 
     public var body: some View {
         HStack(spacing: 0) {
-            // Left stepper sidebar
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(spacing: 8) {
-                    AppIconMarkView(size: 76)
-                    Text("设置 Rewards Filter")
-                        .font(DRFont.toolbarTitle)
-                        .foregroundStyle(DRColor.ink)
-                    Text("全部数据只保存在这台 Mac")
-                        .font(DRFont.footnote)
-                        .foregroundStyle(DRColor.dim)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 16)
-                .padding(.bottom, 22)
-
-                VStack(spacing: 2) {
-                    ForEach(Array(steps.enumerated()), id: \.offset) { idx, item in
-                        let stepNumber = idx + 1
-                        let isDone = stepNumber < step
-                        let isCurrent = stepNumber == step
-
-                        HStack(spacing: 10) {
-                            ZStack {
-                                if isDone {
-                                    Circle().fill(DRColor.good)
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.white)
-                                } else if isCurrent {
-                                    Circle().fill(DRColor.solid)
-                                } else {
-                                    Circle().strokeBorder(DRColor.line, lineWidth: 1.5)
-                                }
-                            }
-                            .frame(width: 22, height: 22)
-
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(item.title)
-                                    .font(DRFont.body.weight(isCurrent ? .bold : .medium))
-                                    .foregroundStyle(DRColor.ink)
-                                Text(item.subtitle)
-                                    .font(DRFont.caption)
-                                    .foregroundStyle(DRColor.dim)
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 40)
-                        .background(isCurrent ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-
-                Spacer()
-            }
-            .padding(12)
-            .frame(width: 240)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .padding(8)
+            onboardingSidebar
 
             // Right opaque step content
-            VStack(alignment: .leading, spacing: 18) {
-                if step == 1 {
-                    Text("开始使用 Rewards Filter")
-                        .font(DRFont.detailTitle)
-                        .foregroundStyle(DRColor.ink)
-                    Text("全部数据与识别都在这台 Mac 本机运行。")
-                        .font(.system(size: 14))
-                        .foregroundStyle(DRColor.dim)
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("本地只读短信与已勾选微信会话", systemImage: "lock.shield")
-                        Label("本机混合模型识别活动、跟踪与卡包权益", systemImage: "cpu")
-                        Label("无云端同步，随时可暂停或导出", systemImage: "externaldrive")
-                    }
-                    .font(DRFont.body)
-                    .foregroundStyle(DRColor.ink)
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .drElevatedCard(cornerRadius: 16)
-                } else {
-                    Text("选择要读取的信息来源")
-                        .font(DRFont.detailTitle)
-                        .foregroundStyle(DRColor.ink)
-                    Text("两类来源分别授权，都可以稍后设置。")
-                        .font(.system(size: 14))
-                        .foregroundStyle(DRColor.dim)
-
-                    // Card 1: SMS & iMessage
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "message.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color(red: 0.204, green: 0.780, blue: 0.349),
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("短信与 iMessage")
-                                    .font(DRFont.rowTitle.weight(.bold))
-                                    .foregroundStyle(DRColor.ink)
-                                Text("只读本机“信息”数据库，用于银行与航司官方短信")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                            }
-
-                            Spacer()
-
-                            let isAuthorized = store.runtime?.messagesPermission == .authorized
-                            SemanticTag(isAuthorized ? "已授权" : "未授权", tone: isAuthorized ? .positive : .warning)
-                        }
-
-                        Rectangle().fill(DRColor.line).frame(height: 1)
-
-                        HStack {
-                            Text("需要“完全磁盘访问权限”")
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.dim)
-                            Spacer()
-                            Button("打开系统设置…") {
-                                store.runtime?.openFullDiskAccessSettings()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 16)
-                    .drElevatedCard(cornerRadius: 16)
-
-                    // Card 2: WeChat via wx-db
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "bubble.left.fill")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color(red: 0.102, green: 0.678, blue: 0.098),
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("微信群聊与公众号（经 wx-db）")
-                                    .font(DRFont.rowTitle.weight(.bold))
-                                    .foregroundStyle(DRColor.ink)
-                                Text("只通过 wx-db 接口读取你勾选的会话，不直接读取微信")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                            }
-
-                            Spacer()
-
-                            let connected = store.runtime?.wxDBStatus.isAvailable == true
-                            SemanticTag(connected ? "已连接" : "未连接", tone: connected ? .positive : .neutral)
-                        }
-
-                        if let rooms = store.runtime?.availableWxDBRooms, !rooms.isEmpty {
-                            Rectangle().fill(DRColor.line).frame(height: 1)
-                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 20), GridItem(.flexible(), spacing: 20)], alignment: .leading, spacing: 6) {
-                                ForEach(rooms.prefix(6)) { room in
-                                    let checked = selectedRoomIds.contains(room.roomId)
-                                    Toggle(isOn: Binding(
-                                        get: { checked },
-                                        set: { on in
-                                            if on { selectedRoomIds.insert(room.roomId) } else { selectedRoomIds.remove(room.roomId) }
-                                        }
-                                    )) {
-                                        HStack {
-                                            Text(room.title.isEmpty ? room.roomId : room.title)
-                                                .font(DRFont.body)
-                                                .lineLimit(1)
-                                            Spacer()
-                                            Text(room.roomKind == .biz ? "官方" : "\(room.messageCount) 条")
-                                                .font(DRFont.caption)
-                                                .foregroundStyle(DRColor.dim)
-                                        }
-                                    }
-                                    .toggleStyle(.checkbox)
-                                }
-                            }
-                            Text("已选 \(selectedRoomIds.count) 个")
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.dim)
-                                .monospacedDigit()
-                        } else {
-                            Rectangle().fill(DRColor.line).frame(height: 1)
-                            HStack {
-                                Text("在「设置 › 数据源与模型」中配置 wx-db 服务地址并勾选会话")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                                Spacer()
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 16)
-                    .drElevatedCard(cornerRadius: 16)
+            VStack(alignment: .leading, spacing: 20) {
+                switch step {
+                case 1:
+                    onboardingStep1Intro
+                case 2:
+                    onboardingStep2Sources
+                case 3:
+                    onboardingStep3LocalModel
+                case 4:
+                    onboardingStep4HistoryBackfill
+                default:
+                    onboardingStep5CardsAndReminders
                 }
 
                 Spacer(minLength: 0)
 
                 HStack(spacing: 10) {
                     if step > 1 {
-                        Button("返回") { step -= 1 }
-                            .buttonStyle(.bordered)
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                step -= 1
+                            }
+                        } label: {
+                            Text("返回")
+                                .font(DRFont.calloutStrong)
+                                .foregroundStyle(DRColor.dim)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                     Spacer()
                     Button("稍后设置") { dismiss() }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.drNeutral)
                         .keyboardShortcut(.cancelAction)
-                    Button(step < 2 ? "继续" : "开始扫描") {
-                        if step < 2 {
-                            step += 1
-                        } else {
-                            if let runtime = store.runtime, !selectedRoomIds.isEmpty {
-                                var prefs = runtime.wxDBPreferences
-                                let chosen: [WxDBRoomSelection] = runtime.availableWxDBRooms.compactMap { room in
-                                    guard selectedRoomIds.contains(room.roomId), let kind = room.roomKind else { return nil }
-                                    return WxDBRoomSelection(roomId: room.roomId, title: room.title, kind: kind)
-                                }
-                                if !chosen.isEmpty {
-                                    prefs.selectedRooms = chosen
-                                    let updated = prefs
-                                    Task { await runtime.saveWxDBPreferences(updated, newAPIToken: nil) }
-                                }
+                    Button(step < 5 ? "继续" : "开始使用") {
+                        if step == 2 {
+                            persistSelectedRoomsIfNeeded()
+                        }
+                        if step < 5 {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                step += 1
                             }
+                        } else {
+                            persistSelectedRoomsIfNeeded()
                             store.startOneTimeInitialBackfill()
                             dismiss()
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.drPrimary)
                     .keyboardShortcut(.defaultAction)
                 }
             }
@@ -2091,6 +2052,525 @@ public struct OnboardingSetupSheet: View {
         .presentationBackground(DRColor.paper)
         .frame(width: 960, height: 640)
     }
+
+    private var onboardingSidebar: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 8) {
+                AppIconMarkView(size: 76)
+                Text("设置 Rewards Filter")
+                    .font(DRFont.toolbarTitle)
+                    .foregroundStyle(DRColor.ink)
+                Text("全部数据只保存在这台 Mac")
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 16)
+            .padding(.bottom, 22)
+
+            VStack(spacing: 2) {
+                ForEach(Array(steps.enumerated()), id: \.offset) { idx, item in
+                    let stepNumber = idx + 1
+                    let isDone = stepNumber < step
+                    let isCurrent = stepNumber == step
+
+                    HStack(spacing: 10) {
+                        ZStack {
+                            if isDone {
+                                Circle().fill(DRColor.good)
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                            } else if isCurrent {
+                                Circle().fill(DRColor.solid)
+                                Circle()
+                                    .fill(.white)
+                                    .frame(width: 6, height: 6)
+                            } else {
+                                Circle().strokeBorder(DRColor.line, lineWidth: 1.5)
+                            }
+                        }
+                        .frame(width: 22, height: 22)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title)
+                                .font(DRFont.body.weight(isCurrent ? .bold : .medium))
+                                .foregroundStyle(DRColor.ink)
+                            Text(item.subtitle)
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 40)
+                    .background(isCurrent ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+
+            Spacer()
+        }
+        .padding(12)
+        .frame(width: 240)
+        .background {
+            if reduceTransparency {
+                shape.fill(DRColor.page)
+            } else {
+                ZStack {
+                    shape.fill(DRColor.page.opacity(0.82))
+                    Color.clear
+                        .glassEffect(.regular, in: shape)
+                }
+            }
+        }
+        .overlay {
+            shape
+                .strokeBorder(DRColor.line, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .padding(10)
+    }
+
+    private func onboardingStepHeader(title: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(DRFont.detailTitle)
+                .foregroundStyle(DRColor.ink)
+            Text(subtitle)
+                .font(.system(size: 14))
+                .foregroundStyle(DRColor.dim)
+        }
+    }
+
+    @ViewBuilder
+    private var onboardingStep1Intro: some View {
+        onboardingStepHeader(
+            title: "开始使用 Rewards Filter",
+            subtitle: "全部数据与识别都在这台 Mac 本机运行。"
+        )
+
+        VStack(alignment: .leading, spacing: 12) {
+            Label("本地只读短信与已勾选微信会话", systemImage: "lock.shield")
+            Label("本机混合模型识别活动、跟踪与卡包权益", systemImage: "cpu")
+            Label("无云端同步，随时可暂停或导出", systemImage: "externaldrive")
+        }
+        .font(DRFont.body)
+        .foregroundStyle(DRColor.ink)
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .drElevatedCard(cornerRadius: 16)
+    }
+
+    @ViewBuilder
+    private var onboardingStep2Sources: some View {
+        onboardingStepHeader(
+            title: "选择要读取的信息来源",
+            subtitle: "两类来源分别授权，都可以稍后设置。"
+        )
+
+        // Card 1: SMS & iMessage
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "message.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color(red: 0.204, green: 0.780, blue: 0.349),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("短信与 iMessage")
+                        .font(DRFont.rowTitle.weight(.bold))
+                        .foregroundStyle(DRColor.ink)
+                    Text("只读本机“信息”数据库，用于银行与航司官方短信")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+
+                Spacer()
+
+                let isAuthorized = store.runtime?.messagesPermission == .authorized
+                SemanticTag(isAuthorized ? "已授权" : "未授权", tone: isAuthorized ? .positive : .warning)
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            let isAuthorized = store.runtime?.messagesPermission == .authorized
+            HStack {
+                Text(isAuthorized ? "完全磁盘访问权限已开启" : "需要“完全磁盘访问权限”")
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                Spacer()
+                if isAuthorized {
+                    Button("重新检查") {
+                        Task { await store.runtime?.refreshDiagnostics() }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                } else {
+                    Button("打开系统设置…") {
+                        store.runtime?.openFullDiskAccessSettings()
+                    }
+                    .buttonStyle(.drCompactPrimary)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .drElevatedCard(cornerRadius: 16)
+
+        // Card 2: WeChat via wx-db
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color(red: 0.102, green: 0.678, blue: 0.098),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("微信群聊与公众号（经 wx-db）")
+                        .font(DRFont.rowTitle.weight(.bold))
+                        .foregroundStyle(DRColor.ink)
+                    Text("只通过 wx-db 接口读取你勾选的会话，不直接读取微信")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+
+                Spacer()
+
+                let connected = store.runtime?.wxDBStatus.isAvailable == true
+                SemanticTag(connected ? "已连接" : "未连接", tone: connected ? .positive : .neutral)
+            }
+
+            if let rooms = store.runtime?.availableWxDBRooms, !rooms.isEmpty {
+                Rectangle().fill(DRColor.line).frame(height: 1)
+
+                if showRoomSearch {
+                    TextField("搜索群聊或公众号名称…", text: $roomSearchQuery)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                let trimmedQuery = roomSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                let visibleRooms: [WxDBRoomSummary] = {
+                    if trimmedQuery.isEmpty {
+                        return Array(rooms.prefix(6))
+                    }
+                    return Array(rooms.filter { room in
+                        room.title.localizedCaseInsensitiveContains(trimmedQuery)
+                            || room.roomId.localizedCaseInsensitiveContains(trimmedQuery)
+                    }.prefix(10))
+                }()
+
+                if visibleRooms.isEmpty {
+                    Text("未找到匹配的会话")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 20), GridItem(.flexible(), spacing: 20)], alignment: .leading, spacing: 6) {
+                        ForEach(visibleRooms) { room in
+                            let checked = selectedRoomIds.contains(room.roomId)
+                            Toggle(isOn: Binding(
+                                get: { checked },
+                                set: { on in
+                                    if on { selectedRoomIds.insert(room.roomId) } else { selectedRoomIds.remove(room.roomId) }
+                                }
+                            )) {
+                                HStack {
+                                    Text(room.title.isEmpty ? room.roomId : room.title)
+                                        .font(DRFont.body)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(room.roomKind == .biz ? "官方" : "\(room.messageCount) 条")
+                                        .font(DRFont.caption)
+                                        .foregroundStyle(DRColor.dim)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                        }
+                    }
+                }
+
+                HStack {
+                    Text("已选 \(selectedRoomIds.count) 个")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                    Spacer()
+                    Button(showRoomSearch ? "收起搜索" : "搜索全部 \(rooms.count) 个会话…") {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                            showRoomSearch.toggle()
+                            if !showRoomSearch {
+                                roomSearchQuery = ""
+                            }
+                        }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+            } else {
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                HStack(spacing: 8) {
+                    Text("在「设置 › 数据源与模型」中配置 wx-db 服务地址并勾选会话")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                    Spacer()
+                    Button("配置 wx-db 连接…") {
+                        if let onOpenSettingsTab {
+                            dismiss()
+                            onOpenSettingsTab(.sources)
+                        } else {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                                showWxDBConfig.toggle()
+                            }
+                        }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+
+                if showWxDBConfig {
+                    HStack(spacing: 8) {
+                        TextField("http://127.0.0.1:8000", text: $wxDBURLDraft)
+                            .textFieldStyle(.roundedBorder)
+                        Button(isConnectingWxDB ? "连接中…" : "连接") {
+                            guard let runtime = store.runtime else { return }
+                            isConnectingWxDB = true
+                            var next = runtime.wxDBPreferences
+                            next.enabled = true
+                            next.baseURLString = wxDBURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let updated = next
+                            Task {
+                                await runtime.saveWxDBPreferences(updated, newAPIToken: nil)
+                                if runtime.wxDBStatus.isAvailable {
+                                    await runtime.loadWxDBRooms()
+                                }
+                                isConnectingWxDB = false
+                            }
+                        }
+                        .buttonStyle(.drCompactPrimary)
+                        .disabled(isConnectingWxDB || wxDBURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .drElevatedCard(cornerRadius: 16)
+    }
+
+    @ViewBuilder
+    private var onboardingStep3LocalModel: some View {
+        let aiReady = store.runtime?.aiHealth.isReady ?? false
+        let decisionReady = store.runtime?.localDecisionHealth.isReady ?? false
+        let decisionModel = store.runtime?.aiPreferences.localDecisionModel ?? "d3-flash-oQ4e"
+        let chatModel = store.runtime?.aiPreferences.localChatModel ?? "Qwen3.5-4B-8bit"
+
+        onboardingStepHeader(
+            title: "本机混合推理模型",
+            subtitle: "短信筛选、活动提取与海报识别均由本机 oMLX 服务完成，数据不离开这台 Mac。"
+        )
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "cpu.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("oMLX 本机推理引擎")
+                        .font(DRFont.rowTitle.weight(.bold))
+                        .foregroundStyle(DRColor.ink)
+                    Text("混合双模型：\(decisionModel) + \(chatModel)")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+
+                Spacer()
+
+                SemanticTag(
+                    aiReady ? "已就绪" : (store.runtime == nil ? "待连接" : "未连接"),
+                    tone: aiReady ? .positive : .warning
+                )
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("高速筛选模型（Decision API）")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.ink)
+                    Spacer()
+                    Text("\(decisionModel) · \(decisionReady ? "已就绪" : "自动回退")")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                HStack {
+                    Text("主抽取与视觉模型")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.ink)
+                    Spacer()
+                    Text("\(chatModel) · \(aiReady ? "已就绪" : "待启动")")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            HStack(spacing: 8) {
+                Text("未启动本机模型时，来源会暂存在本地队列中，启动后自动继续。")
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                Spacer()
+                if store.runtime != nil {
+                    Button("重新检测") {
+                        Task { await store.runtime?.refreshDiagnostics() }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+                if let onOpenSettingsTab {
+                    Button("打开运行与状态检查") {
+                        dismiss()
+                        onOpenSettingsTab(.operations)
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .drElevatedCard(cornerRadius: 16)
+    }
+
+    @ViewBuilder
+    private var onboardingStep4HistoryBackfill: some View {
+        onboardingStepHeader(
+            title: "首次全量历史回扫",
+            subtitle: "完成后会在后台低打扰扫描历史记录，随时可在左下角查看进度或暂停。"
+        )
+
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("短信与 iMessage：自动扫描全部历史银行与航司官方短信", systemImage: "message")
+                Label("微信会话（若已连接）：自动覆盖群聊近 60 天与公众号近一年内容", systemImage: "bubble.left.and.bubble.right")
+                Label("断点续扫：退出应用或暂停后，下次打开会自动从中断处继续", systemImage: "arrow.clockwise.circle")
+            }
+            .font(DRFont.body)
+            .foregroundStyle(DRColor.ink)
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("可选：一次性远程高速回扫")
+                        .font(DRFont.subheadlineStrong)
+                        .foregroundStyle(DRColor.ink)
+                    Text("若历史短信较多，可在「设置 › 数据源与模型」中临时配置 OpenAI 兼容接口提速，首次回扫完成后自动切回纯本机模型。")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                Spacer()
+                if let onOpenSettingsTab {
+                    Button("数据源与模型…") {
+                        dismiss()
+                        onOpenSettingsTab(.sources)
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .drElevatedCard(cornerRadius: 16)
+    }
+
+    @ViewBuilder
+    private var onboardingStep5CardsAndReminders: some View {
+        let activeHoldingCount = store.holdings.filter(\.active).count
+
+        onboardingStepHeader(
+            title: "卡片与到期提醒",
+            subtitle: "录入你持有的卡片与常旅客会籍后，可自动筛选「适用」活动并汇总临期权益。"
+        )
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "creditcard.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("个人持卡与会籍目录")
+                        .font(DRFont.rowTitle.weight(.bold))
+                        .foregroundStyle(DRColor.ink)
+                    Text(activeHoldingCount > 0
+                         ? "已录入 \(activeHoldingCount) 张卡片 / 账户，可随时在卡包补充"
+                         : "尚未录入卡片，可先跳过或现在添加第一张")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+
+                Spacer()
+
+                if let onOpenAddCard {
+                    Button("添加第一张卡片…") {
+                        dismiss()
+                        onOpenAddCard()
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            HStack(spacing: 12) {
+                Image(systemName: "bell.badge.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(DRColor.gold, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("仅按计划提醒")
+                        .font(DRFont.rowTitle.weight(.bold))
+                        .foregroundStyle(DRColor.ink)
+                    Text("加入「跟踪」的活动默认静默，只对开启提醒的场次与未来 7 天临期权益发通知。")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+
+                Spacer()
+
+                if let runtime = store.runtime {
+                    Button("授权通知") {
+                        Task { _ = await runtime.requestNotificationAuthorization() }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .drElevatedCard(cornerRadius: 16)
+    }
+
+    private func persistSelectedRoomsIfNeeded() {
+        guard let runtime = store.runtime, !selectedRoomIds.isEmpty else { return }
+        var prefs = runtime.wxDBPreferences
+        let chosen: [WxDBRoomSelection] = runtime.availableWxDBRooms.compactMap { room in
+            guard selectedRoomIds.contains(room.roomId), let kind = room.roomKind else { return nil }
+            return WxDBRoomSelection(roomId: room.roomId, title: room.title, kind: kind)
+        }
+        guard !chosen.isEmpty else { return }
+        prefs.selectedRooms = chosen
+        let updated = prefs
+        Task { await runtime.saveWxDBPreferences(updated, newAPIToken: nil) }
+    }
 }
 
 /// Content of the system menu bar companion window matching `MenuBar.dc.html` & Handoff §5.8 (width 380).
@@ -2100,7 +2580,11 @@ public struct MenuBarCompanionContentView: View {
     let onOpenSettings: (SettingsTab) -> Void
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
+    let onOpenPending: (() -> Void)?
     let onOpenMainWindow: (() -> Void)?
+
+    @State private var isViewAllHovered = false
+    @State private var isAIHovered = false
 
     public init(
         store: WorkspaceStore,
@@ -2108,6 +2592,7 @@ public struct MenuBarCompanionContentView: View {
         onOpenSettings: @escaping (SettingsTab) -> Void,
         onSelectOffer: @escaping (String) -> Void,
         onSelectEntitlement: @escaping (String) -> Void,
+        onOpenPending: (() -> Void)? = nil,
         onOpenMainWindow: (() -> Void)? = nil
     ) {
         self.store = store
@@ -2115,7 +2600,17 @@ public struct MenuBarCompanionContentView: View {
         self.onOpenSettings = onOpenSettings
         self.onSelectOffer = onSelectOffer
         self.onSelectEntitlement = onSelectEntitlement
+        self.onOpenPending = onOpenPending
         self.onOpenMainWindow = onOpenMainWindow
+    }
+
+    private struct MenuBarPendingEntry: Identifiable {
+        let id: String
+        let dot: Color
+        let title: String
+        let trailing: String
+        let trailingColor: Color
+        let action: () -> Void
     }
 
     private var statusDotColor: Color {
@@ -2129,8 +2624,56 @@ public struct MenuBarCompanionContentView: View {
         }
     }
 
+    private func topPendingEntries(from pending: PendingProjection) -> [MenuBarPendingEntry] {
+        var entries: [MenuBarPendingEntry] = []
+        let openPendingAction: () -> Void = {
+            if let onOpenPending {
+                onOpenPending()
+            } else {
+                onOpenMainWindow?()
+            }
+        }
+        for receipt in pending.receipts {
+            if entries.count >= 3 { break }
+            entries.append(MenuBarPendingEntry(
+                id: "receipt:\(receipt.id)",
+                dot: DRColor.accent,
+                title: receipt.headline,
+                trailing: "核对",
+                trailingColor: DRColor.accent,
+                action: openPendingAction
+            ))
+        }
+        for item in pending.deadlineItems {
+            if entries.count >= 3 { break }
+            let tint = item.isUrgent ? DRColor.gold : DRColor.dim
+            entries.append(MenuBarPendingEntry(
+                id: "deadline:\(item.id)",
+                dot: tint,
+                title: item.title,
+                trailing: item.dueDisplay,
+                trailingColor: tint,
+                action: { onSelectOffer(item.eventIdentity.targetRecordID) }
+            ))
+        }
+        for item in pending.expiryItems {
+            if entries.count >= 3 { break }
+            let tint = item.isUrgent ? DRColor.gold : DRColor.dim
+            entries.append(MenuBarPendingEntry(
+                id: "expiry:\(item.id)",
+                dot: tint,
+                title: item.title,
+                trailing: item.dueDisplay,
+                trailingColor: tint,
+                action: { onSelectEntitlement(item.eventIdentity.targetRecordID) }
+            ))
+        }
+        return entries
+    }
+
     public var body: some View {
         let pending = store.pendingProjection()
+        let topEntries = topPendingEntries(from: pending)
 
         VStack(alignment: .leading, spacing: 10) {
             // 1. App Status Header (no explanatory copy per Handoff §6)
@@ -2161,7 +2704,7 @@ public struct MenuBarCompanionContentView: View {
             }
             .padding(.horizontal, 4)
 
-            // 2. Opaque Pending Summary Card (top 3 items + 查看全部)
+            // 2. Elevated Pending Summary Card (top 3 urgent items overall + 查看全部)
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text("待办")
@@ -2177,61 +2720,55 @@ public struct MenuBarCompanionContentView: View {
                 .padding(.top, 9)
                 .padding(.bottom, 4)
 
-                if pending.isEmpty {
+                if topEntries.isEmpty {
                     Text("未来 7 天暂无待办")
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                 } else {
-                    ForEach(pending.receipts.prefix(1)) { receipt in
-                        menuBarPendingRow(
-                            dot: DRColor.accent,
-                            title: receipt.headline,
-                            trailing: "核对",
-                            trailingColor: DRColor.accent
-                        ) {
+                    ForEach(Array(topEntries.enumerated()), id: \.element.id) { idx, entry in
+                        MenuBarPendingRow(
+                            dot: entry.dot,
+                            title: entry.title,
+                            trailing: entry.trailing,
+                            trailingColor: entry.trailingColor,
+                            action: entry.action
+                        )
+                        if idx < topEntries.count - 1 {
+                            Rectangle()
+                                .fill(DRColor.line)
+                                .frame(height: 1)
+                                .padding(.horizontal, 14)
+                        }
+                    }
+                }
+
+                if !pending.isEmpty {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+
+                    Button {
+                        if let onOpenPending {
+                            onOpenPending()
+                        } else {
                             onOpenMainWindow?()
                         }
+                    } label: {
+                        Text("查看全部")
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(DRColor.accent)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(isViewAllHovered ? DRColor.hover : .clear)
+                            .contentShape(Rectangle())
                     }
-                    ForEach(pending.deadlineItems.prefix(1)) { item in
-                        menuBarPendingRow(
-                            dot: DRColor.gold,
-                            title: item.title,
-                            trailing: item.dueDisplay,
-                            trailingColor: DRColor.gold
-                        ) {
-                            onSelectOffer(item.eventIdentity.targetRecordID)
-                        }
-                    }
-                    ForEach(pending.expiryItems.prefix(1)) { item in
-                        menuBarPendingRow(
-                            dot: DRColor.gold,
-                            title: item.title,
-                            trailing: item.dueDisplay,
-                            trailingColor: DRColor.gold
-                        ) {
-                            onSelectEntitlement(item.eventIdentity.targetRecordID)
-                        }
-                    }
+                    .buttonStyle(.plain)
+                    .onHover { isViewAllHovered = $0 }
                 }
-
-                Rectangle().fill(DRColor.line).frame(height: 1)
-
-                Button {
-                    onOpenMainWindow?()
-                } label: {
-                    Text("查看全部")
-                        .font(DRFont.footnoteStrong)
-                        .foregroundStyle(DRColor.accent)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(DRColor.line, lineWidth: 0.5)
@@ -2252,17 +2789,21 @@ public struct MenuBarCompanionContentView: View {
                 .foregroundStyle(DRColor.accent)
                 .padding(.horizontal, 12)
                 .frame(height: 36)
-                .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(
+                    isAIHovered ? DRColor.accent.opacity(0.18) : DRColor.tint,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
+            .onHover { isAIHovered = $0 }
 
             // 4. Menu Action Rows
             VStack(spacing: 0) {
-                menuActionRow("打开主窗口", shortcut: "⌘0") {
+                MenuBarActionRow(title: "打开主窗口", shortcut: "⌘0") {
                     if let onOpenMainWindow { onOpenMainWindow() }
                 }
-                menuActionRow("设置…", shortcut: "⌘,") {
+                MenuBarActionRow(title: "设置…", shortcut: "⌘,") {
                     onOpenSettings(.operations)
                 }
                 Rectangle()
@@ -2270,7 +2811,7 @@ public struct MenuBarCompanionContentView: View {
                     .frame(height: 1)
                     .padding(.vertical, 5)
                     .padding(.horizontal, 12)
-                menuActionRow("退出 Rewards Filter", shortcut: "⌘Q") {
+                MenuBarActionRow(title: "退出 Rewards Filter", shortcut: "⌘Q") {
                     #if canImport(AppKit)
                     NSApp.terminate(nil)
                     #endif
@@ -2278,9 +2819,20 @@ public struct MenuBarCompanionContentView: View {
             }
         }
         .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(DRColor.sheetBackground)
     }
+}
 
-    private func menuBarPendingRow(dot: Color, title: String, trailing: String, trailingColor: Color, action: @escaping () -> Void) -> some View {
+private struct MenuBarPendingRow: View {
+    let dot: Color
+    let title: String
+    let trailing: String
+    let trailingColor: Color
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Circle().fill(dot).frame(width: 6, height: 6)
@@ -2296,12 +2848,21 @@ public struct MenuBarCompanionContentView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
+            .background(isHovered ? DRColor.hover : .clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
+}
 
-    private func menuActionRow(_ title: String, shortcut: String, action: @escaping () -> Void) -> some View {
+private struct MenuBarActionRow: View {
+    let title: String
+    let shortcut: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
         Button(action: action) {
             HStack {
                 Text(title)
@@ -2314,8 +2875,10 @@ public struct MenuBarCompanionContentView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 30)
+            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }

@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 #if canImport(AppKit)
 import AppKit
 #endif
+#if canImport(CoreImage)
+import CoreImage
+#endif
 
 /// `AI 识别` intake sheet with native Liquid Glass sheet chrome, inline error status card (F9), and adaptive height (D4A).
 public struct AIRecognizeSheetView: View {
@@ -13,11 +16,20 @@ public struct AIRecognizeSheetView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var draft = AIRecognitionDraft()
+    @State private var attachedImageHasQRCode = false
     @State private var showFileImporter = false
     @State private var isDropTargeted = false
     @State private var isRunningRealAI = false
     @State private var realOutcome: ManualAIRecognitionOutcome?
     @State private var errorMessage: String?
+
+    private struct DoneResultRowItem: Identifiable {
+        let id: String
+        let badge: String
+        let tone: SemanticTag.Tone
+        let text: String
+        let onOpen: (() -> Void)?
+    }
 
     private func selectableIssuers(for kind: AIRecognitionResultKind) -> [CanonicalIssuer] {
         IssuerRegistry.allIssuers.filter { kind != .card || $0.domain == .bank }
@@ -41,6 +53,7 @@ public struct AIRecognizeSheetView: View {
         self.store = store
         self.onOpenSettingsTab = onOpenSettingsTab
         _draft = State(initialValue: draft)
+        _attachedImageHasQRCode = State(initialValue: Self.detectQRCode(in: draft.imageData))
         _isRunningRealAI = State(initialValue: isRunning)
         _realOutcome = State(initialValue: outcome)
         _errorMessage = State(initialValue: errorMessage)
@@ -58,12 +71,17 @@ public struct AIRecognizeSheetView: View {
             return []
         }
         let range = NSRange(draft.text.startIndex..<draft.text.endIndex, in: draft.text)
-        return detector.matches(in: draft.text, options: [], range: range).compactMap { match in
-            guard let url = match.url, let host = url.host else { return nil }
+        var seen: Set<String> = []
+        var result: [String] = []
+        for match in detector.matches(in: draft.text, options: [], range: range) {
+            guard let url = match.url, let host = url.host else { continue }
             let path = url.path
             let display = path.isEmpty || path == "/" ? host : "\(host)\(path.prefix(12))…"
-            return display
+            if seen.insert(display).inserted {
+                result.append(display)
+            }
         }
+        return result
     }
 
     private var modelReadyState: (isReady: Bool, label: String) {
@@ -85,12 +103,11 @@ public struct AIRecognizeSheetView: View {
                 inputStateView
             }
         }
-        .padding(.top, 22)
+        .padding(.vertical, 20)
         .padding(.horizontal, 24)
-        .padding(.bottom, 20)
-        .drOpaqueSheetSurface()
         .frame(width: 640)
-        .frame(maxHeight: 580)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.image]
@@ -111,40 +128,45 @@ public struct AIRecognizeSheetView: View {
     }
 
     private var inputStateView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Header matching AIRecognize.dc.html
-            HStack(spacing: 12) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(DRColor.accent)
-                    .frame(width: 36, height: 36)
-                    .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                // Header matching AIRecognize.dc.html
+                HStack(spacing: 12) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(DRColor.accent)
+                        .frame(width: 36, height: 36)
+                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("AI 识别")
-                        .font(DRFont.sheetTitle)
-                        .foregroundStyle(DRColor.ink)
-                    Text("粘贴短信、链接或截图，本机识别后直接入库")
-                        .font(DRFont.footnote)
-                        .foregroundStyle(DRColor.dim)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AI 识别")
+                            .font(DRFont.sheetTitle)
+                            .foregroundStyle(DRColor.ink)
+                        Text("粘贴短信、链接或截图，本机识别后直接入库")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    Spacer()
                 }
-                Spacer()
-            }
 
-            Group {
-                if draft.result != nil {
-                    ScrollView {
+                Group {
+                    if draft.result != nil {
+                        ScrollView {
+                            inputStackBody
+                        }
+                        .frame(maxHeight: 420)
+                        .scrollEdgeEffectStyle(.soft, for: .bottom)
+                    } else {
                         inputStackBody
                     }
-                    .scrollEdgeEffectStyle(.soft, for: .bottom)
-                } else {
-                    inputStackBody
                 }
             }
+
+            Spacer(minLength: 14)
 
             SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("ai-recognize.close")
 
@@ -154,9 +176,17 @@ public struct AIRecognizeSheetView: View {
                     Button {
                         triggerRecognition()
                     } label: {
-                        Text(isRunningRealAI ? "识别中…" : "开始识别 ⌘↩")
+                        if isRunningRealAI {
+                            Text("识别中…")
+                        } else {
+                            HStack(spacing: 5) {
+                                Text("开始识别")
+                                Text("⌘↩")
+                                    .opacity(0.75)
+                            }
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.drPrimary)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!draft.hasInput || isRunningRealAI || realOutcome != nil)
                 }
@@ -177,7 +207,7 @@ public struct AIRecognizeSheetView: View {
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
 
             if let errorMessage {
@@ -223,83 +253,58 @@ public struct AIRecognizeSheetView: View {
 
     /// Completed state matching `AIDone.dc.html`.
     private func doneStateView(_ outcome: ManualAIRecognitionOutcome) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(DRColor.good)
-                    .frame(width: 36, height: 36)
-                    .background(DRColor.mint, in: Circle())
+        let rows = doneResultRows(for: outcome)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("已识别并入库")
-                        .font(DRFont.sheetTitle)
-                        .foregroundStyle(DRColor.ink)
-                    Text(outcome.statusMessage)
-                        .font(DRFont.footnote)
-                        .foregroundStyle(DRColor.dim)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(DRColor.good)
+                        .frame(width: 36, height: 36)
+                        .background(DRColor.mint, in: Circle())
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已识别并入库")
+                            .font(DRFont.sheetTitle)
+                            .foregroundStyle(DRColor.ink)
+                        Text(doneSubtitle(for: outcome))
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
+                    Spacer()
                 }
-                Spacer()
+
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
+                        if idx > 0 { Rectangle().fill(DRColor.line).frame(height: 1) }
+                        doneResultRow(badge: item.badge, tone: item.tone, text: item.text, onOpen: item.onOpen)
+                    }
+                }
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
             }
 
-            VStack(spacing: 0) {
-                ForEach(Array(outcome.discoveredOfferIds.enumerated()), id: \.element) { idx, offerId in
-                    if idx > 0 { Rectangle().fill(DRColor.line).frame(height: 1) }
-                    let offer = store.offerDetail(offerId: offerId)?.offer
-                    doneResultRow(
-                        badge: "新增",
-                        tone: .positive,
-                        text: offer.map { "\($0.issuer) · \($0.benefit)" } ?? offerId,
-                        onOpen: {
-                            store.openOffer(id: offerId)
-                            dismiss()
-                        }
-                    )
-                }
-                ForEach(Array(outcome.mergedOfferIds.enumerated()), id: \.element) { idx, offerId in
-                    if idx > 0 || !outcome.discoveredOfferIds.isEmpty {
-                        Rectangle().fill(DRColor.line).frame(height: 1)
-                    }
-                    let offer = store.offerDetail(offerId: offerId)?.offer
-                    doneResultRow(
-                        badge: "合并",
-                        tone: .accent,
-                        text: offer.map { "并入已有活动：\($0.issuer) \($0.title)" } ?? offerId,
-                        onOpen: {
-                            store.openOffer(id: offerId)
-                            dismiss()
-                        }
-                    )
-                }
-                if outcome.storedImageHash != nil {
-                    if !outcome.discoveredOfferIds.isEmpty || !outcome.mergedOfferIds.isEmpty {
-                        Rectangle().fill(DRColor.line).frame(height: 1)
-                    }
-                    doneResultRow(badge: "保存", tone: .neutral, text: "海报原图与识别区域", onOpen: nil)
-                }
-                if outcome.discoveredOfferIds.isEmpty && outcome.mergedOfferIds.isEmpty && outcome.storedImageHash == nil {
-                    doneResultRow(badge: "保存", tone: .neutral, text: outcome.statusMessage, onOpen: nil)
-                }
-            }
-            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(DRColor.line, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
+            Spacer(minLength: 14)
 
             SheetFooterBar {
                 Button("继续识别") {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                         draft = AIRecognitionDraft()
+                        attachedImageHasQRCode = false
                         realOutcome = nil
                         errorMessage = nil
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.drNeutral)
 
                 Button("完成") { dismiss() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.drPrimary)
                     .keyboardShortcut(.defaultAction)
             }
         }
@@ -307,6 +312,98 @@ public struct AIRecognizeSheetView: View {
             dismiss()
             return .handled
         }
+    }
+
+    private func doneSubtitle(for outcome: ManualAIRecognitionOutcome) -> String {
+        let raw = outcome.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned: String
+        if raw.hasPrefix("已识别并入库") {
+            cleaned = String(raw.dropFirst("已识别并入库".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            cleaned = raw
+        }
+        var parts: [String] = []
+        if let sec = outcome.elapsedSeconds {
+            parts.append("用时 \(sec) 秒")
+        }
+        if !cleaned.isEmpty {
+            parts.append(cleaned)
+        }
+        return parts.isEmpty ? "已完成" : parts.joined(separator: " · ")
+    }
+
+    private func doneResultRows(for outcome: ManualAIRecognitionOutcome) -> [DoneResultRowItem] {
+        var rows: [DoneResultRowItem] = []
+
+        for offerId in outcome.discoveredOfferIds {
+            let offer = store.offerDetail(offerId: offerId)?.offer
+            rows.append(DoneResultRowItem(
+                id: "new:\(offerId)",
+                badge: "新增",
+                tone: .positive,
+                text: offer.map { "\($0.issuer) · \($0.benefit)" } ?? offerId,
+                onOpen: {
+                    store.openOffer(id: offerId)
+                    dismiss()
+                }
+            ))
+        }
+
+        for offerId in outcome.mergedOfferIds {
+            let offer = store.offerDetail(offerId: offerId)?.offer
+            rows.append(DoneResultRowItem(
+                id: "merge:\(offerId)",
+                badge: "合并",
+                tone: .accent,
+                text: offer.map { "并入已有活动：\($0.issuer) \($0.title)" } ?? offerId,
+                onOpen: {
+                    store.openOffer(id: offerId)
+                    dismiss()
+                }
+            ))
+        }
+
+        if outcome.factsApplied > 0 {
+            rows.append(DoneResultRowItem(
+                id: "facts-applied",
+                badge: "更新",
+                tone: .positive,
+                text: "已更新 \(outcome.factsApplied) 条回执/进度",
+                onOpen: nil
+            ))
+        }
+
+        if outcome.pendingFactsQueued > 0 {
+            rows.append(DoneResultRowItem(
+                id: "facts-pending",
+                badge: "待核对",
+                tone: .warning,
+                text: "已加入 \(outcome.pendingFactsQueued) 条待核对回执",
+                onOpen: nil
+            ))
+        }
+
+        if outcome.storedImageHash != nil {
+            rows.append(DoneResultRowItem(
+                id: "stored-image",
+                badge: "保存",
+                tone: .neutral,
+                text: "海报原图与识别区域",
+                onOpen: nil
+            ))
+        }
+
+        if rows.isEmpty {
+            rows.append(DoneResultRowItem(
+                id: "fallback",
+                badge: "保存",
+                tone: .neutral,
+                text: outcome.statusMessage,
+                onOpen: nil
+            ))
+        }
+
+        return rows
     }
 
     private func doneResultRow(badge: String, tone: SemanticTag.Tone, text: String, onOpen: (() -> Void)?) -> some View {
@@ -368,6 +465,7 @@ public struct AIRecognizeSheetView: View {
                 if draft.text.isEmpty {
                     Text("粘贴或输入活动文案、短信、链接，或用 ⌘V 粘贴截图 / 拖入图片…")
                         .font(DRFont.body)
+                        .lineSpacing(4)
                         .foregroundStyle(DRColor.dim)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 7)
@@ -377,66 +475,68 @@ public struct AIRecognizeSheetView: View {
             }
 
             if draft.imageName != nil || !detectedURLs.isEmpty {
-                HStack(spacing: 8) {
-                    if let imageName = draft.imageName {
-                        HStack(spacing: 8) {
-                            #if canImport(AppKit)
-                            if let data = draft.imageData, let nsImage = NSImage(data: data) {
-                                Image(nsImage: nsImage)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 36, height: 48)
-                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            } else {
-                                Image(systemName: "photo")
-                                    .frame(width: 36, height: 48)
-                                    .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if let imageName = draft.imageName {
+                            HStack(spacing: 8) {
+                                #if canImport(AppKit)
+                                if let data = draft.imageData, let nsImage = NSImage(data: data) {
+                                    Image(nsImage: nsImage)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 36, height: 48)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                } else {
+                                    Image(systemName: "photo")
+                                        .frame(width: 36, height: 48)
+                                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                #endif
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(imageName)
+                                        .font(DRFont.footnoteStrong)
+                                        .foregroundStyle(DRColor.ink)
+                                        .lineLimit(1)
+                                    Text(attachedImageHasQRCode ? "含二维码" : "图片附件")
+                                        .font(DRFont.caption)
+                                        .foregroundStyle(DRColor.dim)
+                                }
+                                Button {
+                                    draft.imageData = nil
+                                    draft.imageName = nil
+                                    attachedImageHasQRCode = false
+                                    clearRecognitionResult()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(DRColor.dim)
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("移除图片")
                             }
-                            #endif
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(imageName)
-                                    .font(DRFont.footnoteStrong)
+                            .padding(.leading, 5)
+                            .padding(.trailing, 8)
+                            .padding(.vertical, 5)
+                            .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        ForEach(detectedURLs, id: \.self) { urlLabel in
+                            HStack(spacing: 6) {
+                                Image(systemName: "link")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(DRColor.accent)
+                                Text(urlLabel)
+                                    .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.ink)
                                     .lineLimit(1)
-                                Text("图片附件")
-                                    .font(DRFont.caption)
-                                    .foregroundStyle(DRColor.dim)
                             }
-                            Button {
-                                draft.imageData = nil
-                                draft.imageName = nil
-                                clearRecognitionResult()
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(DRColor.dim)
-                                    .frame(width: 20, height: 20)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("移除图片")
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
-                        .padding(.leading, 5)
-                        .padding(.trailing, 8)
-                        .padding(.vertical, 5)
-                        .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-
-                    ForEach(detectedURLs.prefix(2), id: \.self) { urlLabel in
-                        HStack(spacing: 6) {
-                            Image(systemName: "link")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(DRColor.accent)
-                            Text(urlLabel)
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.ink)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    Spacer(minLength: 0)
                 }
             }
 
@@ -448,6 +548,7 @@ public struct AIRecognizeSheetView: View {
                     ForEach(AIRecognitionSampleKind.allCases) { kind in
                         Button(kind.title) {
                             draft = store.sampleDraft(for: kind)
+                            attachedImageHasQRCode = Self.detectQRCode(in: draft.imageData)
                             draft.result = store.runAIRecognition(
                                 text: draft.text,
                                 imageData: draft.imageData,
@@ -455,27 +556,22 @@ public struct AIRecognizeSheetView: View {
                                 sampleKind: kind
                             )
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.drCompactNeutral)
                     }
                     Spacer()
                 }
             }
 
-            Rectangle().fill(DRColor.line).frame(height: 1)
-
             HStack(spacing: 8) {
                 Button("粘贴图片 ⌘V") {
                     pasteImageFromPasteboard()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.drCompactNeutral)
 
                 Button("选择图片…") {
                     showFileImporter = true
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.drCompactNeutral)
 
                 Spacer()
 
@@ -492,7 +588,7 @@ public struct AIRecognizeSheetView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .background(isDropTargeted ? DRColor.tint : DRColor.paper,
+        .background(isDropTargeted ? DRColor.tint : DRColor.popoverCard,
                     in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             if isDropTargeted {
@@ -607,7 +703,7 @@ public struct AIRecognizeSheetView: View {
                 dismiss()
                 onOpenSettingsTab(.hiddenTrash)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.drPrimary)
             .keyboardShortcut(.defaultAction)
 
         case .dismissed:
@@ -615,22 +711,22 @@ public struct AIRecognizeSheetView: View {
                 dismiss()
                 onOpenSettingsTab(.hiddenTrash)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.drPrimary)
             .keyboardShortcut(.defaultAction)
 
         case .existingCard:
             Button("查看已有卡片") { commit(result) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
 
         case .merge:
             Button("确认合并来源") { commit(result) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
 
         case .new:
             Button(result.kind == .card ? "确认录入卡片" : "确认入库") { commit(result) }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.drPrimary)
                 .keyboardShortcut(.defaultAction)
         }
     }
@@ -699,7 +795,25 @@ public struct AIRecognizeSheetView: View {
         }
         draft.imageData = data
         draft.imageName = name
+        attachedImageHasQRCode = Self.detectQRCode(in: data)
         clearRecognitionResult()
+    }
+
+    private static func detectQRCode(in data: Data?) -> Bool {
+        #if canImport(CoreImage)
+        guard let data,
+              let ciImage = CIImage(data: data),
+              let detector = CIDetector(
+                  ofType: CIDetectorTypeQRCode,
+                  context: nil,
+                  options: [CIDetectorAccuracy: CIDetectorAccuracyLow]
+              ) else {
+            return false
+        }
+        return !detector.features(in: ciImage).isEmpty
+        #else
+        return false
+        #endif
     }
 
     private func clearRecognitionResult() {

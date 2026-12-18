@@ -36,6 +36,7 @@ public struct SemanticTag: View {
             Text(text)
         }
         .font(DRFont.captionStrong)
+        .monospacedDigit()
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .foregroundStyle(foregroundColor)
@@ -158,9 +159,9 @@ public struct IssuerMarkView: View {
             if let url = IssuerLogoResources.imageURL(for: issuer),
                let cached = Self.cachedImage(for: url) {
                 if circular {
-                    logoImage(cached.image, needsLightBacking: cached.needsLightBacking, shape: Circle())
+                    logoImage(cached.image, darkModeStyle: cached.darkModeStyle, shape: Circle())
                 } else {
-                    logoImage(cached.image, needsLightBacking: cached.needsLightBacking, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    logoImage(cached.image, darkModeStyle: cached.darkModeStyle, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 }
             } else {
                 fallbackBadge
@@ -173,35 +174,35 @@ public struct IssuerMarkView: View {
     }
 
     #if canImport(AppKit)
+    private enum DarkModeLogoStyle {
+        case normal
+        case liftBrightness
+        case lightBacking
+    }
+
     @ViewBuilder
-    private func logoImage<S: InsettableShape>(_ nsImage: NSImage, needsLightBacking: Bool, shape: S) -> some View {
-        if needsLightBacking {
+    private func logoImage<S: InsettableShape>(_ nsImage: NSImage, darkModeStyle: DarkModeLogoStyle, shape: S) -> some View {
+        if darkModeStyle == .lightBacking && colorScheme == .dark {
             Image(nsImage: nsImage)
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
                 .padding(max(2, size * 0.12))
                 .frame(width: size, height: size)
-                .background(Color.white.opacity(colorScheme == .dark ? 0.94 : 1.0), in: shape)
+                .background(Color.white.opacity(0.92), in: shape)
                 .overlay {
-                    shape.strokeBorder(
-                        colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.06),
-                        lineWidth: 0.5
-                    )
+                    shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
                 }
                 .clipShape(shape)
         } else {
             Image(nsImage: nsImage)
                 .resizable()
                 .interpolation(.high)
-                .scaledToFill()
+                .scaledToFit()
+                .brightness(darkModeStyle == .liftBrightness && colorScheme == .dark ? 0.16 : 0)
+                .saturation(darkModeStyle == .liftBrightness && colorScheme == .dark ? 1.15 : 1)
                 .frame(width: size, height: size)
                 .clipShape(shape)
-                .overlay {
-                    if colorScheme == .dark {
-                        shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75)
-                    }
-                }
         }
     }
     #endif
@@ -247,7 +248,7 @@ public struct IssuerMarkView: View {
     #if canImport(AppKit)
     private struct CachedLogo {
         let image: NSImage
-        let needsLightBacking: Bool
+        let darkModeStyle: DarkModeLogoStyle
     }
 
     @MainActor private static var imageCache: [URL: CachedLogo] = [:]
@@ -256,15 +257,17 @@ public struct IssuerMarkView: View {
     private static func cachedImage(for url: URL) -> CachedLogo? {
         if let existing = imageCache[url] { return existing }
         guard let loaded = NSImage(contentsOf: url) else { return nil }
-        let needsBacking = detectNeedsLightBacking(loaded)
-        let entry = CachedLogo(image: loaded, needsLightBacking: needsBacking)
+        let style = detectDarkModeLogoStyle(loaded)
+        let entry = CachedLogo(image: loaded, darkModeStyle: style)
         imageCache[url] = entry
         return entry
     }
 
-    private static func detectNeedsLightBacking(_ image: NSImage) -> Bool {
+    /// Only pure-black transparent marks (e.g. Apple Pay) need a light backing in Dark Mode.
+    /// Deep navy/crimson bare marks (e.g. BOCOM, CMB, Air China) get a subtle brightness lift in Dark Mode without white stickers.
+    private static func detectDarkModeLogoStyle(_ image: NSImage) -> DarkModeLogoStyle {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return false
+            return .normal
         }
         let sampleSize = 32
         var pixels = [UInt8](repeating: 0, count: sampleSize * sampleSize * 4)
@@ -277,15 +280,39 @@ public struct IssuerMarkView: View {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return false
+            return .normal
         }
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
         var transparentCount = 0
-        for i in stride(from: 3, to: pixels.count, by: 4) {
-            if pixels[i] < 128 { transparentCount += 1 }
+        var opaqueCount = 0
+        var darkOpaqueCount = 0
+        var lumSum = 0.0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = Double(pixels[i + 3]) / 255.0
+            if a < 0.15 {
+                transparentCount += 1
+                continue
+            }
+            opaqueCount += 1
+            let r = Double(pixels[i]) / (255.0 * a)
+            let g = Double(pixels[i + 1]) / (255.0 * a)
+            let b = Double(pixels[i + 2]) / (255.0 * a)
+            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            lumSum += luminance
+            if luminance < 0.18 {
+                darkOpaqueCount += 1
+            }
         }
-        // Bare transparent symbol PNGs (e.g. cmb, bankcomm, ccb, psbc) exceed 45% transparency and need a light backing badge.
-        return Double(transparentCount) / Double(sampleSize * sampleSize) > 0.45
+        let transparentFraction = Double(transparentCount) / Double(sampleSize * sampleSize)
+        let darkFraction = opaqueCount > 0 ? Double(darkOpaqueCount) / Double(opaqueCount) : 0
+        let avgLum = opaqueCount > 0 ? lumSum / Double(opaqueCount) : 1.0
+        if transparentFraction > 0.40 && darkFraction > 0.50 {
+            return .lightBacking
+        }
+        if transparentFraction > 0.45 && avgLum < 0.34 {
+            return .liftBrightness
+        }
+        return .normal
     }
     #endif
 }
@@ -362,7 +389,7 @@ public struct QuietCard<Content: View>: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .drElevatedCard(cornerRadius: 11)
+        .drElevatedCard(cornerRadius: 14)
     }
 }
 
@@ -776,6 +803,7 @@ public func sourceErrorCategoryDisplay(_ category: SourceErrorCategory) -> Strin
 public func sourceOutcomeDisplay(_ outcome: SourceConsumptionOutcome) -> (label: String, tone: SemanticTag.Tone) {
     switch outcome {
     case .ingested: return ("入库", .positive)
+    case .merged: return ("合并", .accent)
     case .filteredOut: return ("已过滤", .neutral)
     case .failed: return ("失败", .destructive)
     case .pending: return ("待处理", .accent)

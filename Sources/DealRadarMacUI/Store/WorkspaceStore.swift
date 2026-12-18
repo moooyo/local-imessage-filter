@@ -86,11 +86,58 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public private(set) var navigationBackStack: [NavigationSnapshot] = []
 
+    public enum GlobalSearchPreviewTarget: Hashable, Sendable {
+        case entitlement(id: String, contextHoldingId: String?)
+        case offer(id: String)
+        case tracking(offerId: String, periodKey: String?)
+    }
+
     // In-place global search and independent workspace filters.
-    public var globalSearchQuery: String?
+    public var globalSearchQuery: String? {
+        didSet {
+            if globalSearchQuery != oldValue {
+                globalSearchPreviewTarget = nil
+            }
+        }
+    }
+    public var globalSearchPreviewTarget: GlobalSearchPreviewTarget? = nil
     public var isGlobalSearch: Bool { !searchTerm.isEmpty }
     private var searchTerm: String {
         (globalSearchQuery ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Resolves the active in-place preview target during Global Search without mutating `selectedSpace`.
+    /// Defaults automatically to the first matching result (`entitlements -> offers -> tracking -> holdings`).
+    public var effectiveGlobalSearchPreviewTarget: GlobalSearchPreviewTarget? {
+        guard isGlobalSearch else { return nil }
+        let results = globalSearchResults
+        guard !results.isEmpty else { return nil }
+        if let explicit = globalSearchPreviewTarget {
+            switch explicit {
+            case .entitlement(let id, _):
+                if results.entitlements.contains(where: { $0.entitlement.id == id }) { return explicit }
+            case .offer(let id):
+                if results.offers.contains(where: { $0.offer.id == id }) { return explicit }
+            case .tracking(let offerId, _):
+                if results.tracking.contains(where: { $0.offer.id == offerId }) { return explicit }
+            }
+        }
+        if let first = results.entitlements.first {
+            return .entitlement(id: first.entitlement.id, contextHoldingId: first.entitlement.linkedHoldingIds.first)
+        }
+        if let first = results.offers.first {
+            return .offer(id: first.offer.id)
+        }
+        if let first = results.tracking.first {
+            return .tracking(offerId: first.offer.id, periodKey: first.participation.periodKey)
+        }
+        if let first = results.holdings.first,
+           let group = walletCardGroups(statusFilter: nil, institutionKey: nil)
+            .first(where: { $0.holding?.id == first.holding.id }),
+           let firstRow = group.rows.first {
+            return .entitlement(id: firstRow.entitlement.id, contextHoldingId: first.holding.id)
+        }
+        return nil
     }
     public var sortOrder: DiscoverySortOrder = .byTime
     public var selectedIssuerFilters: Set<String> = []
@@ -256,7 +303,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // MARK: - Computed Properties
 
-    public var canNavigateBack: Bool { !navigationBackStack.isEmpty || selectedInstitutionKey != nil }
+    public var canNavigateBack: Bool { !navigationBackStack.isEmpty }
 
     public var backButtonTitle: String {
         if let last = navigationBackStack.last {
@@ -430,7 +477,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func openInstitution(_ key: String) {
-        if selectedInstitutionKey != key || isGlobalSearch {
+        openInstitution(key, fromSidebar: false)
+    }
+
+    public func openInstitution(_ key: String, fromSidebar: Bool) {
+        if fromSidebar {
+            navigationBackStack.removeAll()
+        } else if selectedInstitutionKey != key || isGlobalSearch {
             pushNavigationSnapshot()
         }
         selectedInstitutionKey = key
@@ -490,6 +543,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func endGlobalSearch() {
         globalSearchQuery = nil
+        globalSearchPreviewTarget = nil
     }
 
     public func resetDiscoveryFilters() {
@@ -679,8 +733,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     }
                     return String(item.offer.publishedAt.prefix(10))
                 }()
-                key = dayKey
-                title = formatPublishedDayHeading(dayKey)
+                let bucket = publishedDayBucket(dayKey)
+                key = bucket.key
+                title = bucket.title
             }
             if let idx = indexByKey[key] {
                 let existing = groups[idx]
@@ -693,19 +748,43 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return groups
     }
 
-    private func formatPublishedDayHeading(_ isoDay: String) -> String {
+    private func publishedDayBucket(_ isoDay: String) -> (key: String, title: String) {
         let today = referenceDate
         if isoDay == today.isoString {
-            return "今天 · \(today.month)月\(today.day)日"
+            let wd = chineseWeekdayLabel(today)
+            return (isoDay, "今天 · \(today.month)月\(today.day)日\(wd.isEmpty ? "" : " \(wd)")")
         }
         let yesterday = today.addingDays(-1)
         if isoDay == yesterday.isoString {
-            return "昨天 · \(yesterday.month)月\(yesterday.day)日"
+            return (isoDay, "昨天 · \(yesterday.month)月\(yesterday.day)日")
         }
         if let parsed = CivilDate(isoString: isoDay) {
-            return "\(parsed.month)月\(parsed.day)日"
+            let diff = calendarDayDistance(from: parsed, to: today)
+            if diff >= 2 && diff <= 6 {
+                return ("earlier-this-week", "本周早些时候")
+            }
+            return (isoDay, "\(parsed.month)月\(parsed.day)日")
         }
-        return isoDay
+        return (isoDay, isoDay)
+    }
+
+    private func localGregorianCalendar() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = previewZone
+        return cal
+    }
+
+    private func chineseWeekdayLabel(_ civil: CivilDate) -> String {
+        guard let date = civil.date(in: previewZone.identifier, hour: 12) else { return "" }
+        let wd = localGregorianCalendar().component(.weekday, from: date)
+        let names = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        return (1...7).contains(wd) ? names[wd] : ""
+    }
+
+    private func calendarDayDistance(from start: CivilDate, to end: CivilDate) -> Int {
+        guard let d1 = start.date(in: previewZone.identifier, hour: 12),
+              let d2 = end.date(in: previewZone.identifier, hour: 12) else { return 0 }
+        return localGregorianCalendar().dateComponents([.day], from: d1, to: d2).day ?? 0
     }
 
     public func discoveryOffers(
@@ -983,10 +1062,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             let priorNote = entitlements.compactMap { item -> PriorPeriodInlineNote? in
                 guard item.linkedOfferId == offer.id, let key = item.periodKey, key < part.periodKey,
                       item.state == .promised || item.state == .claimable else { return nil }
+                let estimatedText: String? = item.expectedPayoutDeadline.flatMap { raw -> String? in
+                    guard let parsed = CalendarPlanner.parseDeadline(raw) else { return nil }
+                    let civil: CivilDate = switch parsed {
+                    case .dateOnly(let d): d
+                    case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: previewZone)
+                    }
+                    return "预计 \(civil.month)月\(civil.day)日前（仅供参考）"
+                }
                 return PriorPeriodInlineNote(
                     periodKey: key,
-                    label: "\(key) · \(item.title)",
-                    statusText: item.state == .promised ? "待发放" : "待领取"
+                    label: item.title,
+                    statusText: item.state == .promised ? "待发放" : "待领取",
+                    valueDisplay: item.valueDisplay,
+                    estimatedPayoutText: estimatedText,
+                    isClaimable: item.state == .claimable
                 )
             }.max { $0.periodKey < $1.periodKey }
             return TrackedCampaignRow(
@@ -1044,11 +1134,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
-    /// Grouped Wallet `按到期` buckets matching `walletRows()` in `docs/design/views.js`.
+    /// Grouped Wallet `按到期` buckets grouped by each exact local date (matching design mockup `卡包 · 按到期`).
     public func walletExpiryBuckets(institutionKey: String? = nil) -> [WalletExpiryBucket] {
         let rows = walletExpiryRows(institutionKey: institutionKey)
         guard !rows.isEmpty else { return [] }
-        let today = referenceDate
         var buckets: [(id: String, title: String, rows: [WalletExpiryRow])] = []
 
         func appendRow(_ row: WalletExpiryRow, key: String, title: String) {
@@ -1071,16 +1160,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 }
                 appendRow(row, key: "state:\(st.rawValue)", title: label)
             } else {
-                if row.localDate <= today.addingDays(7) {
-                    appendRow(row, key: "7d", title: "未来 7 天")
-                } else if row.localDate.year == today.year && row.localDate.month == today.month {
-                    appendRow(row, key: "thisMonth", title: "\(today.month) 月底")
-                } else if (row.localDate.year == today.year && row.localDate.month == today.month + 1)
-                    || (today.month == 12 && row.localDate.year == today.year + 1 && row.localDate.month == 1) {
-                    appendRow(row, key: "nextMonth", title: "次月")
-                } else {
-                    appendRow(row, key: "later", title: "更晚到期")
-                }
+                let wd = chineseWeekdayLabel(row.localDate)
+                let title = "\(row.localDate.month)月\(row.localDate.day)日\(wd.isEmpty ? "" : " \(wd)")"
+                appendRow(row, key: "date:\(row.localDate.isoString)", title: title)
             }
         }
         return buckets.map { WalletExpiryBucket(id: $0.id, title: $0.title, rows: $0.rows) }
@@ -1152,23 +1234,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         let visibleHoldings = holdings.filter { holding in
-            guard holding.active && (holding.kind == .card || holding.kind == .account) else { return false }
+            guard holding.active && (holding.kind == .card || holding.kind == .account || holding.kind == .membership) else { return false }
             if let instKey = institutionKey, !instKey.isEmpty,
                !matchesInstitution(holding.institution, filterKey: instKey) {
                 return false
             }
             return true
         }
+        // Prioritize held cards before accounts/memberships so primary bank cards lead the Wallet list.
+        let orderedHoldings = visibleHoldings.filter { $0.kind == .card }
+            + visibleHoldings.filter { $0.kind != .card }
 
-        var groups = visibleHoldings.map { holding in
-            WalletHoldingGroup(
+        var groups = orderedHoldings.map { holding in
+            let holdingRows = filteredEntitlements
+                .filter { $0.linkedHoldingIds.contains(holding.id) }
+                .map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
+            return WalletHoldingGroup(
                 id: holding.id,
                 holding: holding,
-                title: "\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")",
-                subtitle: [holding.institution, holding.region].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                rows: filteredEntitlements
-                    .filter { $0.linkedHoldingIds.contains(holding.id) }
-                    .map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
+                title: walletHoldingTitle(holding),
+                subtitle: walletHoldingSubtitle(holding, linkedEntitlements: filteredEntitlements.filter { $0.linkedHoldingIds.contains(holding.id) }),
+                rows: holdingRows
             )
         }
         let independent = filteredEntitlements.filter { $0.linkedHoldingIds.isEmpty }
@@ -1230,16 +1316,51 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return groups
     }
 
+    private func walletHoldingTitle(_ holding: HoldingRecord) -> String {
+        if let last4 = holding.last4, !last4.isEmpty {
+            return "\(holding.name) ··\(last4)"
+        }
+        return holding.name
+    }
+
+    private func walletHoldingSubtitle(_ holding: HoldingRecord, linkedEntitlements: [EntitlementRecord]) -> String {
+        let canonicalIssuer = IssuerRegistry.canonicalName(for: holding.institution)
+        if let milesEnt = linkedEntitlements.first(where: { $0.family == .pointsMilesAccount }),
+           let refreshed = milesEnt.airlineMetadata.lastRefreshedAt,
+           let date = ISO8601Timestamp.date(from: refreshed) {
+            let civil = CalendarPlanner.civilDate(of: date, in: previewZone)
+            let cal = localGregorianCalendar()
+            let comps = cal.dateComponents([.hour, .minute], from: date)
+            let hhmm = String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+            let dayPart = civil == referenceDate ? "今天 \(hhmm)" : "\(civil.month)月\(civil.day)日 \(hhmm)"
+            return "\(canonicalIssuer) · 官方刷新 \(dayPart)"
+        }
+        let networkDisplay: String? = holding.network.map { net in
+            switch net {
+            case .unionpay: return "银联"
+            case .visa: return "Visa"
+            case .mastercard: return "Mastercard"
+            case .amex: return "Amex"
+            case .jcb: return "JCB"
+            }
+        }
+        return [canonicalIssuer, networkDisplay, holding.region]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
     /// Wallet `按到期` view combining strictly dated non-airline entitlements + verified split airline validity events.
+    /// Always shows current active/pending upcoming items regardless of the hidden `按卡片 / 账户` status filter.
     public func walletExpiryRows(institutionKey: String? = nil) -> [WalletExpiryRow] {
         let instFilter = institutionKey ?? selectedInstitutionKey
 
         var rows: [WalletExpiryRow] = []
 
-        // 1. Strictly dated non-airline entitlements matching status filter
+        // 1. Strictly dated active/pending non-airline entitlements
         for rawEnt in entitlements where rawEnt.family != .pointsMilesAccount {
             let ent = effectiveWalletEntitlement(rawEnt)
-            guard selectedWalletStatus.matches(ent.state) else { continue }
+            guard WalletStatusFilter.current.matches(ent.state) else { continue }
             if let instFilter, !instFilter.isEmpty, !matchesInstitution(ent.issuer, filterKey: instFilter) {
                 continue
             }
@@ -1268,29 +1389,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         // 2. Split verified airline validity events via real `CalendarPlanner.planAirlineValidityEvents`
-        if selectedWalletStatus == .current || selectedWalletStatus == .available {
-            let airlineEvents = CalendarPlanner.planAirlineValidityEvents(
-                entitlements: entitlements,
-                localTimeZone: previewZone
-            )
-            for air in airlineEvents {
-                if let instFilter, !instFilter.isEmpty, !matchesInstitution(air.issuer, filterKey: instFilter) {
-                    continue
-                }
-                rows.append(
-                    WalletExpiryRow(
-                        id: air.identity.stableID,
-                        entitlementID: air.entitlementID,
-                        issuer: air.issuer,
-                        title: air.title,
-                        detail: air.detailSummary,
-                        localDate: air.localDate,
-                        state: .available,
-                        isMuted: air.isMuted,
-                        source: .airlineValidity(air)
-                    )
-                )
+        let airlineEvents = CalendarPlanner.planAirlineValidityEvents(
+            entitlements: entitlements,
+            localTimeZone: previewZone
+        )
+        for air in airlineEvents {
+            if let instFilter, !instFilter.isEmpty, !matchesInstitution(air.issuer, filterKey: instFilter) {
+                continue
             }
+            rows.append(
+                WalletExpiryRow(
+                    id: air.identity.stableID,
+                    entitlementID: air.entitlementID,
+                    issuer: air.issuer,
+                    title: air.title,
+                    detail: air.detailSummary,
+                    localDate: air.localDate,
+                    state: .available,
+                    isMuted: air.isMuted,
+                    source: .airlineValidity(air)
+                )
+            )
         }
 
         return rows.sorted { lhs, rhs in
@@ -1408,37 +1527,64 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         var deadlines: [PreviewPendingItem] = [], expiries: [PreviewPendingItem] = []
         for item in summary.items {
             let day = "\(item.localDate.month)/\(item.localDate.day)"
+            let daysRemaining = calendarDayDistance(from: referenceDate, to: item.localDate)
             switch item.identity {
             case .trackedOccurrence(let slot):
-                let issuer = offers.first(where: { $0.id == slot.offerID })?.issuer ?? ""
+                let offer = offers.first(where: { $0.id == slot.offerID })
+                let issuer = offer?.issuer ?? ""
+                let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let dueDisplay: String = {
+                    if let exact = item.exactTime {
+                        let cal = localGregorianCalendar()
+                        let c = cal.dateComponents([.hour, .minute], from: exact)
+                        return String(format: "%@ %02d:%02d", day, c.hour ?? 0, c.minute ?? 0)
+                    }
+                    return day
+                }()
                 deadlines.append(PreviewPendingItem(
                     eventIdentity: item.identity,
                     kind: .trackedDeadline(offerId: slot.offerID),
                     issuer: issuer,
-                    title: item.title,
+                    title: cleanTitle,
                     subtitle: item.detail,
-                    dueDisplay: day
+                    dueDisplay: dueDisplay,
+                    isUrgent: daysRemaining <= 2
                 ))
             case .walletExpiry:
                 let entId = item.identity.targetRecordID
-                let issuer = entitlements.first(where: { $0.id == entId })?.issuer ?? ""
+                let ent = entitlements.first(where: { $0.id == entId })
+                let issuer = ent?.issuer ?? ""
+                let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let holdingSubtitle: String = {
+                    if let firstHoldingId = ent?.linkedHoldingIds.first,
+                       let holding = holdings.first(where: { $0.id == firstHoldingId }) {
+                        return walletHoldingTitle(holding)
+                    }
+                    return item.detail == "卡包权益即将到期" ? (issuer.isEmpty ? "独立权益" : IssuerRegistry.canonicalName(for: issuer)) : item.detail
+                }()
+                let dueDisplay = daysRemaining >= 0 ? "\(day) · \(daysRemaining) 天" : day
                 expiries.append(PreviewPendingItem(
                     eventIdentity: item.identity,
                     kind: .expiringEntitlement(entitlementId: entId),
                     issuer: issuer,
-                    title: item.title,
-                    subtitle: item.detail,
-                    dueDisplay: day
+                    title: cleanTitle,
+                    subtitle: holdingSubtitle,
+                    dueDisplay: dueDisplay,
+                    isUrgent: daysRemaining <= 7
                 ))
             case .airlineValidity(let air):
-                let issuer = entitlements.first(where: { $0.id == air.entitlementID })?.issuer ?? ""
+                let ent = entitlements.first(where: { $0.id == air.entitlementID })
+                let issuer = ent?.issuer ?? ""
+                let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let dueDisplay = daysRemaining >= 0 ? "\(day) · \(daysRemaining) 天" : day
                 expiries.append(PreviewPendingItem(
                     eventIdentity: item.identity,
                     kind: .airlineValidity(air),
                     issuer: issuer,
-                    title: item.title,
+                    title: cleanTitle,
                     subtitle: item.detail,
-                    dueDisplay: day
+                    dueDisplay: dueDisplay,
+                    isUrgent: daysRemaining <= 7
                 ))
             case .pendingFactConfirmation, .overduePayoutCheck, .activeProgress, .estimatedPayout:
                 continue
@@ -1453,9 +1599,46 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
+    private func stripIssuerPrefix(_ title: String, issuer: String) -> String {
+        guard !issuer.isEmpty else { return title }
+        for candidate in [issuer, IssuerRegistry.canonicalName(for: issuer)] where !candidate.isEmpty {
+            let prefix = "\(candidate) · "
+            if title.hasPrefix(prefix) {
+                return String(title.dropFirst(prefix.count))
+            }
+        }
+        return title
+    }
+
     func pendingProgressRoute(for identity: ActionEventIdentity) -> ParticipationRecord? {
         guard case .activeProgress(let id) = identity else { return nil }
         return participations.first { $0.id == id }
+    }
+
+    func pendingProgressDisplayInfo(for item: PendingActionItem) -> (ratio: Double, deadlineText: String) {
+        guard let part = pendingProgressRoute(for: item.identity),
+              let offer = offers.first(where: { $0.id == part.offerId }) else {
+            return (0.0, "\(item.localDate.month)/\(item.localDate.day)")
+        }
+        let headline = BalanceCalculator.headlineProgressSnapshot(from: part.logs)
+        let currentMinor = headline?.value?.minorUnits ?? 0
+        let firstTierMinor = offer.planningRules?.tiers?.sorted(by: { $0.threshold.minorUnits < $1.threshold.minorUnits }).first?.threshold.minorUnits
+        let ratio: Double = {
+            if let target = firstTierMinor, target > 0 {
+                return min(1.0, max(0.0, Double(currentMinor) / Double(target)))
+            }
+            return currentMinor > 0 ? 0.5 : 0.0
+        }()
+        let deadlineDate: CivilDate = {
+            if let raw = offer.deadline, let parsed = CalendarPlanner.parseDeadline(raw) {
+                switch parsed {
+                case .dateOnly(let d): return d
+                case .timed(let dt): return CalendarPlanner.civilDate(of: dt, in: previewZone)
+                }
+            }
+            return item.localDate
+        }()
+        return (ratio, "截至 \(deadlineDate.month)/\(deadlineDate.day)")
     }
 
     public var pendingProgressItems: [PendingActionItem] {
@@ -1644,11 +1827,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             throw WorkspaceWriteError.staleState("请先将活动加入跟踪再记录进度。")
         }
         let now = nextTimestamp()
+        let cutoff = cutoffDate ?? referenceDate
         let snapshot = ProgressSnapshot(
             label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动记录进度" : label,
             value: value,
             progressKind: .total,
-            cutoffDate: cutoffDate ?? referenceDate,
+            cutoffDate: cutoff,
             origin: .manualMac,
             createdAt: now
         )
@@ -1658,7 +1842,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
         }
         reload()
-        activeToast = WorkspaceToast(message: "已记录最新进度")
+        let periodShort: String = {
+            let parts = part.periodKey.split(separator: "-")
+            if parts.count == 2, let m = Int(parts[1]) { return "\(m)月" }
+            return ""
+        }()
+        let token = TargetedUndoToken(kind: .manualProgress(participationId: part.id, snapshotId: snapshot.id))
+        let valueText = value?.formattedString ?? label
+        activeToast = WorkspaceToast(
+            message: "已记录 \(periodShort)进度 \(valueText) · 截至 \(cutoff.month)月\(cutoff.day)日",
+            undoToken: token
+        )
     }
 
     public func setReminderLevel(offerId: String, level: ReminderLevel) throws {
@@ -2465,11 +2659,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let cardCount = holdings.filter {
             $0.kind == .card && IssuerRegistry.canonicalKey(for: $0.institution) == key
         }.count
-        return cardCount > 0 ? "\(cardCount) 张" : nil
+        return cardCount > 1 ? "\(cardCount) 张" : nil
     }
 
     public func trackingPhaseCounts() -> [TrackingPhaseFilter: Int] {
-        let all = trackedCampaigns(filter: .all)
+        let all = allTrackedCampaignRows(institutionKey: selectedInstitutionKey, includeStopped: true)
         var counts: [TrackingPhaseFilter: Int] = [:]
         for phase in TrackingPhaseFilter.allCases {
             counts[phase] = all.filter { $0.phases.contains(phase) }.count
@@ -3064,6 +3258,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             } else {
                 reverted = (try? sourceRepo.clearSourceError(id: sourceId, now: now)) != nil
             }
+
+        case .manualProgress(let participationId, let snapshotId):
+            reverted = (try? walletRepo.softDeleteProgressSnapshot(participationId: participationId, snapshotId: snapshotId, now: now)) != nil
         }
 
         if reverted {
@@ -3260,12 +3457,30 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             case .calibration: return "手动校准 \(qty)"
             }
         }
+        let expiryDisplay: String? = {
+            if item.state == .promised, let rawPayout = item.expectedPayoutDeadline,
+               let parsed = CalendarPlanner.parseDeadline(rawPayout) {
+                let d: CivilDate = switch parsed {
+                case .dateOnly(let civil): civil
+                case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: previewZone)
+                }
+                return "预计 \(d.month)月\(d.day)日前"
+            }
+            guard let rawExpiry = item.expiresAt, let parsed = CalendarPlanner.parseDeadline(rawExpiry) else {
+                return nil
+            }
+            let d: CivilDate = switch parsed {
+            case .dateOnly(let civil): civil
+            case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: previewZone)
+            }
+            return "\(d.month)月\(d.day)日 到期"
+        }()
         return WalletEntitlementRow(
             entitlement: item, contextHoldingId: contextHoldingId, balance: balance,
             displayValue: balance?.formattedString ?? item.valueDisplay,
             sharedCardCount: item.linkedHoldingIds.count,
             latestChangeText: latestChangeText,
-            expiryDisplay: item.expiresAt.flatMap(CivilDate.init(isoString:)).map { "\($0.month)/\($0.day) 到期" }
+            expiryDisplay: expiryDisplay
         )
     }
 

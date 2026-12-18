@@ -96,7 +96,7 @@ extension OffscreenSnapshotTests {
                 TrackingCalendarView(store: calendarStore, showsEmbeddedMonthControls: true)
                     .background(DRColor.listBackground)
             },
-            Snapshot("tracking-progress-sheet", width: 410, height: 280) {
+            Snapshot("tracking-progress-sheet", width: 410, height: 420) {
                 ManualProgressEditorSheet(store: store, offerId: offer.id, offerTitle: offer.title, cutoffDate: date)
             },
             Snapshot("tracking-reminder-sheet", width: 450, height: 400) {

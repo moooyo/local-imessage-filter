@@ -9,6 +9,7 @@ public struct WorkspaceCommands: Commands {
     private let store: WorkspaceStore
     private let ui: PreviewUIActions
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -78,6 +79,16 @@ public struct WorkspaceCommands: Commands {
         }
 
         CommandMenu("导航") {
+            Button("打开主窗口") {
+                openWindow(id: WorkspaceWindow.id, value: WorkspaceWindow.main)
+                #if canImport(AppKit)
+                NSApp.activate(ignoringOtherApps: true)
+                #endif
+            }
+            .keyboardShortcut("0", modifiers: .command)
+
+            Divider()
+
             Button("发现") {
                 ui.closeAllModals()
                 store.openSpace(.discovery)

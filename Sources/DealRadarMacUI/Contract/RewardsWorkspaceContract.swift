@@ -35,7 +35,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
         case .discovery: return "safari"
         case .cardApply: return "gift"
         case .tracking: return "checklist"
-        case .wallet: return "wallet.bifold"
+        case .wallet: return "creditcard"
         }
     }
 }
@@ -420,6 +420,10 @@ public enum TargetedUndoKind: Hashable, Sendable {
         previousCategory: SourceErrorCategory?,
         previousNote: String?
     )
+    case manualProgress(
+        participationId: String,
+        snapshotId: String
+    )
 }
 
 /// Captures the exact minimal state delta produced by confirming or ignoring a receipt.
@@ -713,11 +717,24 @@ public struct PriorPeriodInlineNote: Hashable, Sendable {
     public let periodKey: String
     public let label: String
     public let statusText: String
+    public let valueDisplay: String?
+    public let estimatedPayoutText: String?
+    public let isClaimable: Bool
 
-    public init(periodKey: String, label: String, statusText: String) {
+    public init(
+        periodKey: String,
+        label: String,
+        statusText: String,
+        valueDisplay: String? = nil,
+        estimatedPayoutText: String? = nil,
+        isClaimable: Bool = false
+    ) {
         self.periodKey = periodKey
         self.label = label
         self.statusText = statusText
+        self.valueDisplay = valueDisplay
+        self.estimatedPayoutText = estimatedPayoutText
+        self.isClaimable = isClaimable
     }
 }
 
@@ -872,6 +889,7 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
     public let title: String
     public let subtitle: String
     public let dueDisplay: String
+    public let isUrgent: Bool
 
     public var id: String { eventIdentity.stableID }
 
@@ -881,7 +899,8 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
         issuer: String = "",
         title: String,
         subtitle: String,
-        dueDisplay: String
+        dueDisplay: String,
+        isUrgent: Bool = false
     ) {
         self.eventIdentity = eventIdentity
         self.kind = kind
@@ -889,6 +908,7 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
         self.title = title
         self.subtitle = subtitle
         self.dueDisplay = dueDisplay
+        self.isUrgent = isUrgent
     }
 }
 
