@@ -98,7 +98,12 @@ assert(getComputedStyle(find(".listing")).paddingRight === "10px", "Tracking cal
 reset();
 
 // Selection changes highlighting, not separator space or any row geometry.
-for (const [space, rowClass, label] of [[0, "offer", "Discovery"], [1, "trackrow", "Tracking"]]) {
+const narrowMaster = document.createElement("style");
+narrowMaster.textContent = "#mac .master { width: 320px }";
+for (const [space, rowClass, label, narrow] of [
+  [0, "offer", "Discovery"], [1, "trackrow", "Tracking"], [1, "trackrow", "narrow Tracking", true],
+]) {
+  if (narrow) document.head.append(narrowMaster);
   m(`space:${space}`);
   const rows = () => $$(`.listing .${rowClass}`, $("#mac"));
   const geometry = () => rows().map((row) => {
@@ -107,6 +112,10 @@ for (const [space, rowClass, label] of [[0, "offer", "Discovery"], [1, "trackrow
   });
   const before = geometry();
   assert(before.length > 1, `${label} has multiple rows to switch between`);
+  if (space === 1) {
+    assert(rows().some((row) => $(".trackPrior", row)) && rows().some((row) => !$(".trackPrior", row)), `${label} includes rows with and without a prior award`);
+    assert(rows().every((row) => row.offsetHeight === 76), `${label} rows all use the same 76px height`);
+  }
   for (const [select] of before) {
     m(select);
     assert(find(`.${rowClass}.selected`)?.dataset.action === select, `${label} highlights ${select}`);
@@ -115,7 +124,6 @@ for (const [space, rowClass, label] of [[0, "offer", "Discovery"], [1, "trackrow
 }
 {
   const bounds = (selector, root) => $(selector, root).getBoundingClientRect();
-  find(".master").style.width = "320px";
   for (const [id, action] of [["market", "confirm:market"], ["trip", "progress"], ["coffee", "direct:2:claim"]]) {
     const row = find(`.trackrow[data-track="${id}"]`);
     const copy = bounds(".trackCopy", row);
@@ -127,19 +135,38 @@ for (const [space, rowClass, label] of [[0, "offer", "Discovery"], [1, "trackrow
     );
   }
   const trip = find('.trackrow[data-track="trip"]');
-  const stripe = $('button[data-action="past"]', trip);
+  const prior = $('.trackMeta button[data-action="past"]', trip);
+  const priorBounds = prior.getBoundingClientRect();
+  const issuerBounds = bounds(".trackMeta > span", trip);
   assert(
-    bounds(".trackMain", trip).bottom < stripe.getBoundingClientRect().top &&
-      bounds(".previousCopy > :first-child", stripe).bottom < bounds(".previousStatus", stripe).top &&
-      stripe.textContent.includes("预计 12/20") && $("svg", stripe),
-    "narrow Tracking keeps the award label and status/date below the main row with a chevron",
+    prior.textContent === "上期未结" && issuerBounds.right < priorBounds.left &&
+      Math.max(issuerBounds.top, priorBounds.top) < Math.min(issuerBounds.bottom, priorBounds.bottom) &&
+      priorBounds.right <= bounds(".trackCopy", trip).right,
+    "narrow Tracking shows the prior award badge next to the issuer and period",
+  );
+  assert(
+    prior.title.includes("11 月 · 2 次接送机资格 · 待发放 · 预计 12/20") && prior.getAttribute("aria-label") === prior.title,
+    "prior award title, status and date are available on hover and to assistive technology",
   );
   trip.focus({ preventScroll: true });
   trip.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   assert(mac.selected === "trip" && document.activeElement === target("select:trip"), "Tracking row remains keyboard selectable and keeps focus");
   m("past");
-  assert(mac.selected === "trip" && mac.part === "old" && find('[data-part="old"].focus'), "award stripe opens the prior period");
+  const old = find('[data-part="old"].focus');
+  assert(
+    mac.selected === "trip" && mac.part === "old" && old?.textContent.includes("2 次接送机资格") && old.textContent.includes("预计 12/20"),
+    "award badge opens the exact prior period with its full award and timing",
+  );
 }
+narrowMaster.remove();
+layout = 1;
+reset();
+m("sidebar", "space:1");
+const compactRows = $$(".trackrow", $("#mac"));
+assert(compactRows.length > 1 && compactRows.every((row) => row.offsetHeight === 76), "compact window uses the same fixed Tracking row height");
+m("past");
+assert(mac.detail && find('[data-part="old"].focus'), "compact window award badge opens prior period detail");
+layout = 0;
 reset();
 
 // Visual / CSS bug fixes: actiondock non-occlusion (D3=A), sidebar/health scoping, 9 payment platforms
@@ -477,6 +504,8 @@ m("filter:5", "select:trip", "paid", "paidYes", "direct:2:transfer");
 assert($$(".walletrow.selected", $("#mac")).length === 1, "shared transfer highlights only one card row");
 m("transferClaim:transfer", "transferClaimYes", "transferGrant:transfer", "transferGrantYes");
 assert(benefit("transfer").status === 1, "previous claim lifecycle");
+m("back");
+assert(target("past")?.textContent === "上期记录" && target("past").title.includes("已到账"), "settled prior awards retain their history shortcut without displaying an unsettled label");
 
 // Personal reminders (M3=A): independent of official level, preserved on Off, additive with 必抢, calendar projection, clear
 reset();
