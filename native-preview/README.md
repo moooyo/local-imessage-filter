@@ -42,6 +42,10 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+## Preview commands
+
+Use the preview app’s **预览** menu in the macOS menu bar to simulate a new arrival or reset the in-memory sample data. The production app does not show this menu.
+
 ## Native interaction tests
 
 The `DealRadarMacPreviewUITests` scheme drives the real preview window through XCUITest. It launches only the synthetic preview app, and each test starts with fresh in-memory data. The suite checks workspace shortcuts, click-to-type in the native search field, in-place global search and focus, the creation popover and AI sheet, the separate system Settings window and its routes back to the workspace, Pending receipt navigation, and pointer hover. It verifies that a Discovery row highlights on pointer entry and returns to its resting color on exit by sampling a small region of the row in memory. It also checks that the enrollment QR popover stays closed on hover, opens only on click, and contains only the code.

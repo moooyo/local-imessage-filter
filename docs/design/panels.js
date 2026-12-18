@@ -617,27 +617,6 @@ function sheetData(d) {
               )
             : ""),
       ];
-    case "more": {
-      const flagCount = Object.keys(db.consumedFlags).length;
-      const sideHidden = !d.showSide || layout === 1;
-      return [
-        "更多",
-        menuItem(
-          "consumed",
-          "flag",
-          "已消费信息",
-          flagCount ? `<span class="menuPill danger">${flagCount} 错例</span>` : "",
-        ) +
-          menuItem("hidden", "eye", "不感兴趣与忽略系列") +
-          menuItem("trash", "trash", "回收站") +
-          menuSep +
-          menuItem("reprocess", "reset", "重新分析") +
-          menuItem("exportData", "download", "导出 JSON / Markdown") +
-          menuSep +
-          menuItem("menubar", "layers", "菜单栏伴随窗口") +
-          (sideHidden ? menuItem("settings", "gear", "设置", "<kbd>⌘,</kbd>") : ""),
-      ];
-    }
     case "menubar":
       return [
         "Rewards Filter",
@@ -1117,7 +1096,7 @@ function positionPopover(d, root, overlay, panel) {
 
   let anchor = d.popoverAnchor;
   if (!anchor) {
-    const fallbackAction = ["add", "more", "pending"].includes(d.sheet)
+    const fallbackAction = ["add", "pending"].includes(d.sheet)
       ? d.sheet
       : d.target
         ? `${d.sheet}:${d.target}`
@@ -1185,7 +1164,7 @@ function showSheet(d) {
   }
   prior?.remove();
   const [title, body] = sheetData(d);
-  const isMenu = ["more", "add", "offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
+  const isMenu = ["add", "offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
   const isQrPop = d.sheet === "entryQr";
   const namedMenu = ["offerMenu", "trackMenu", "walletItemMenu"].includes(d.sheet);
   const pop = isMenu || isQrPop || ["pending", "menubar"].includes(d.sheet);

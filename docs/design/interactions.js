@@ -558,6 +558,7 @@ function guide() {
       ["camera", "原图定位", "放大活动海报与报名码"],
       ["globe", "会员账户", "里程、航段、同日合并提醒"],
       ["flag", "已消费信息", "短信 / 微信分栏查看并标记错例"],
+      ["mac", "菜单栏伴随窗口", "预览 macOS 系统菜单栏中的待办与运行入口"],
     ]
       .map(([k, t, u], i) => line("scene:" + i, k, t, u))
       .join(
@@ -569,6 +570,7 @@ function guide() {
 }
 function jump(j) {
   $("#help").close();
+  if (j === 15) return sheet(mac, "menubar");
   if (j === 12 && scenario === "scan") reset();
   if (j === 13) return reset("rolling");
   if (j === 11) {
@@ -1643,7 +1645,7 @@ document.addEventListener("click", (e) => {
   }
   const cmd = b.dataset.action;
   const head = cmd.split(":")[0];
-  if (["more", "add", "pending", "offerMenu", "trackMenu", "walletItemMenu", "entryQr"].includes(head)) {
+  if (["add", "pending", "offerMenu", "trackMenu", "walletItemMenu", "entryQr"].includes(head)) {
     const root = rootFor();
     const rootRect = root.getBoundingClientRect();
     const scale = rootRect.width / root.offsetWidth || 1;

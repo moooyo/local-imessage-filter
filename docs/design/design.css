@@ -1750,10 +1750,6 @@ body.night .mac .popover .sheet {
   background: var(--hover);
   color: var(--dim);
 }
-.menuPill.danger {
-  background: color-mix(in srgb, var(--danger) 13%, transparent);
-  color: var(--danger);
-}
 .menuSep {
   border: 0;
   height: 1px;

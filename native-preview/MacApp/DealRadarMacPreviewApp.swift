@@ -14,7 +14,14 @@ struct DealRadarMacPreviewApp: App {
             .main
         }
         .defaultSize(width: 1172, height: 798)
-        .commands { WorkspaceCommands(store: store, ui: ui) }
+        .commands {
+            WorkspaceCommands(store: store, ui: ui)
+
+            CommandMenu("预览") {
+                Button("模拟新活动到达", action: store.simulateNewArrival)
+                Button("重置示例", action: store.resetSyntheticLibrary)
+            }
+        }
 
         Settings {
             WorkspaceSettingsView(store: store, ui: ui)
