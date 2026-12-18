@@ -36,6 +36,7 @@ public struct AirlineMemberPopoverView: View {
     let onEditHolding: ((HoldingRecord) -> Void)?
     let onClose: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var page: Page = .summary
     @State private var selectedAccountId: String?
@@ -106,7 +107,6 @@ public struct AirlineMemberPopoverView: View {
                 )
             }
         }
-        .background(DRColor.paper)
     }
 
     private func headerBar(acc: AirlineAccountProjection, accounts: [AirlineAccountProjection]) -> some View {
@@ -115,7 +115,7 @@ public struct AirlineMemberPopoverView: View {
                 if page == .validity {
                     Button {
                         focusedEvent = nil
-                        withAnimation(.easeInOut(duration: 0.14)) { page = .summary }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { page = .summary }
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -348,7 +348,7 @@ public struct AirlineMemberPopoverView: View {
         unitFilter = filter
         focusedEvent = nil
         hoveredMetric = nil
-        withAnimation(.easeInOut(duration: 0.14)) { page = .validity }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { page = .validity }
     }
 
     private func summaryFooterBar(_ acc: AirlineAccountProjection) -> some View {
@@ -367,7 +367,7 @@ public struct AirlineMemberPopoverView: View {
 
             Button("校准里程") {
                 calibrationInput = NSDecimalNumber(decimal: acc.redeemableBalance.decimalValue).stringValue
-                withAnimation(.easeInOut(duration: 0.14)) { showCalibration.toggle() }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { showCalibration.toggle() }
             }
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(DRColor.accent)

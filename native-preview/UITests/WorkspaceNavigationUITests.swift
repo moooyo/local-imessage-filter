@@ -111,7 +111,7 @@ final class WorkspaceNavigationUITests: XCTestCase {
         XCTAssertTrue(results.waitForExistence(timeout: 5))
         XCTAssertEqual(search.value as? String, "5392")
 
-        for (buttonID, panel) in [("workspace.pending", app.staticTexts["待办汇总"]),
+        for (buttonID, panel) in [("workspace.pending", app.descendants(matching: .any)["pending.title"]),
                                   ("workspace.add", app.buttons["workspace.create.ai"])] {
             window.buttons[buttonID].click()
             XCTAssertTrue(panel.waitForExistence(timeout: 5))

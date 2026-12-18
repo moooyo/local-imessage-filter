@@ -57,6 +57,7 @@ public struct MacRootView: View {
     @State private var editOfferId: IdentifiableID?
     @State private var selectedWalletExpiryRowId: String?
     @State private var warningBannerDismissed = false
+    @State private var isCompactWorkspace = false
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -82,6 +83,9 @@ public struct MacRootView: View {
             detailColumnView
                 .background(DRColor.paper)
                 .overlay(alignment: .top) { workspaceHeaderSeparator }
+        }
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 950 }) {
+            isCompactWorkspace = $0
         }
         .navigationTitle("")
         .toolbar { workspaceToolbar }
@@ -168,10 +172,10 @@ public struct MacRootView: View {
                     onDismiss: { store.dismissToast() }
                 )
                 .padding(.bottom, 74)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: store.activeToast?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
     }
 
     private func showSettings(_ tab: SettingsTab) {
@@ -187,25 +191,22 @@ public struct MacRootView: View {
     private var workspaceToolbar: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
             workspaceToolbarTitle
-                .padding(.leading, 14)
+                .padding(.leading, isCompactWorkspace ? 0 : 14)
         }
         .sharedBackgroundVisibility(.hidden)
 
-        ToolbarItem(placement: .automatic) {
-            workspaceToolbarControls
-                .padding(.trailing, 14)
+        ToolbarItemGroup(placement: .primaryAction) {
+            pendingToolbarButton
+            addToolbarButton
         }
-        .sharedBackgroundVisibility(.hidden)
-    }
 
-    var workspaceToolbarControls: some View {
-        HStack(spacing: 12) {
+        ToolbarItem(placement: .primaryAction) {
             inlineSearchToolbarControl
-            toolbarActions
         }
+        .sharedBackgroundVisibility(.hidden)
     }
 
-    var workspaceToolbarTitle: some View {
+    private var workspaceToolbarTitle: some View {
         HStack(spacing: 12) {
             if store.canNavigateBack && !store.isGlobalSearch {
                 Button {
@@ -229,8 +230,8 @@ public struct MacRootView: View {
                 .foregroundStyle(DRColor.ink)
                 .lineLimit(1)
 
-            if store.isSelectedInstitutionAirline {
-                airlineToolbarButton
+            if store.isSelectedInstitutionAirline && !isCompactWorkspace {
+                airlineAccountButton
             }
         }
     }
@@ -242,42 +243,30 @@ public struct MacRootView: View {
         )
     }
 
-    private var toolbarActions: some View {
-        let pending = toolbarPanelBinding(.pending)
-        let add = toolbarPanelBinding(.add)
-        return HStack(spacing: 0) {
-            pendingToolbarButton(isPresented: pending)
-
-            Button {
-                add.wrappedValue.toggle()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-            }
-            .buttonStyle(WorkspaceToolbarButtonStyle(isOpen: add.wrappedValue))
-            .accessibilityLabel("新建")
-            .accessibilityIdentifier("workspace.add")
-            .accessibilityAddTraits(add.wrappedValue ? .isSelected : [])
-            .help("新建或 AI 识别 (⌘N / ⌘I)")
-            .popover(isPresented: add, arrowEdge: .bottom) {
-                addNewPopoverContent
-            }
+    private var addToolbarButton: some View {
+        let isPresented = toolbarPanelBinding(.add)
+        return Button {
+            isPresented.wrappedValue.toggle()
+        } label: {
+            Label("新建", systemImage: "plus")
+                .labelStyle(.iconOnly)
         }
-        .background(.regularMaterial)
-        .clipShape(Capsule())
-        .overlay(Capsule().strokeBorder(DRColor.line, lineWidth: 1).allowsHitTesting(false))
+        .accessibilityIdentifier("workspace.add")
+        .accessibilityAddTraits(isPresented.wrappedValue ? .isSelected : [])
+        .help("新建或 AI 识别 (⌘N / ⌘I)")
+        .popover(isPresented: isPresented, arrowEdge: .bottom) {
+            addNewPopoverContent
+        }
     }
 
-    private func pendingToolbarButton(isPresented: Binding<Bool>) -> some View {
+    private var pendingToolbarButton: some View {
+        let isPresented = toolbarPanelBinding(.pending)
         let count = store.pendingBadgeCount
         return Button {
             isPresented.wrappedValue.toggle()
         } label: {
-            Image(systemName: "checklist")
-                .font(.system(size: 14.5, weight: .medium))
-                .foregroundStyle(DRColor.ink)
-                .frame(width: 32, height: 32)
+            Label("待办汇总", systemImage: "checklist")
+                .labelStyle(.iconOnly)
                 .overlay(alignment: .topTrailing) {
                     if count > 0 {
                         Text("\(count)")
@@ -294,7 +283,6 @@ public struct MacRootView: View {
                     }
                 }
         }
-        .buttonStyle(WorkspaceToolbarButtonStyle(isOpen: isPresented.wrappedValue))
         .help("待办汇总（未来 7 天）")
         .accessibilityLabel("待办汇总")
         .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")
@@ -323,13 +311,12 @@ public struct MacRootView: View {
             )
             .frame(width: 400, height: 520)
         }
-
     }
 
-    // MARK: - Airline Toolbar Pill (`会员账户 ⌄` or `+ 添加会籍`)
+    // MARK: - Airline Account Action
 
     @ViewBuilder
-    private var airlineToolbarButton: some View {
+    private var airlineAccountButton: some View {
         let accounts = store.airlineAccounts(forInstitutionKey: store.selectedInstitutionKey)
         let profiles = store.holdings.filter { holding in
             (holding.kind == .account || holding.kind == .membership)
@@ -380,6 +367,8 @@ public struct MacRootView: View {
                 .background(showAirlinePopover ? DRColor.tint : DRColor.hover, in: Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("会员账户")
+            .help("会员账户")
             .popover(isPresented: $showAirlinePopover, arrowEdge: .bottom) {
                 AirlineMemberPopoverView(
                     store: store,
@@ -411,9 +400,9 @@ public struct MacRootView: View {
 
     // MARK: - Global Search
 
-    var inlineSearchToolbarControl: some View {
+    private var inlineSearchToolbarControl: some View {
         WorkspaceToolbarSearch(query: $store.globalSearchQuery, focusRequest: ui.focusSearchTrigger,
-                               isToolbarPanelPresented: ui.toolbarPanel != nil) {
+                               isToolbarPanelPresented: ui.toolbarPanel != nil, isCompact: isCompactWorkspace) {
             ui.toolbarPanel = nil
         }
     }
@@ -490,6 +479,7 @@ public struct MacRootView: View {
                                 Spacer()
                             }
                         }
+                        .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
                     }
 
                     // Collapsible institution groups (right-aligned chevron, 19pt logos, NO counts)
@@ -681,7 +671,14 @@ public struct MacRootView: View {
             discoveryWarningBanner
 
             if store.selectedInstitutionKey != nil {
-                InstitutionSpaceSwitcherView(store: store)
+                HStack(spacing: 0) {
+                    InstitutionSpaceSwitcherView(store: store)
+                    if store.isSelectedInstitutionAirline && isCompactWorkspace {
+                        airlineAccountButton
+                            .padding(.trailing, 16)
+                            .padding(.top, 10)
+                    }
+                }
             }
 
             switch store.activeSpace {
@@ -1174,6 +1171,7 @@ private struct SidebarNavButton<Label: View>: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { isHovered = $0 }
     }
 }

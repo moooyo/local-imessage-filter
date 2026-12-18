@@ -12,6 +12,7 @@ public struct PendingPanelView: View {
     let onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)?
     let onClose: (() -> Void)?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeReceiptId: String?
     @State private var errorMessage: String?
     @State private var periods: [String: String] = [:]
@@ -65,7 +66,7 @@ public struct PendingPanelView: View {
             HStack(spacing: 8) {
                 if focusedReceipt != nil {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.14)) { activeReceiptId = nil }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = nil }
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 13.5, weight: .semibold))
@@ -82,6 +83,8 @@ public struct PendingPanelView: View {
                 Text(focusedReceipt != nil ? "核对回执归属" : "待办汇总")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("pending.title")
 
                 Spacer()
 
@@ -118,7 +121,7 @@ public struct PendingPanelView: View {
                                         subtitle: receiptOverviewSubtitle(receipt),
                                         actionWord: "核对"
                                     ) {
-                                        withAnimation(.easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
+                                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
                                     }
                                     .accessibilityIdentifier("pending.receipt.\(receipt.id)")
                                 }
@@ -207,7 +210,6 @@ public struct PendingPanelView: View {
                 }
             }
         }
-        .background(DRColor.paper)
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }

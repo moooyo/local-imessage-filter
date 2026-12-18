@@ -80,7 +80,7 @@ final class WorkspacePanelsUITests: XCTestCase {
         XCTAssertTrue(menu.waitForExistence(timeout: timeout))
         menu.click()
         menu.menuItems["模拟新活动到达"].click()
-        let arrival = workspace.staticTexts["1 条新活动"]
+        let arrival = workspace.buttons["1 条新活动"]
         XCTAssertTrue(arrival.waitForExistence(timeout: timeout))
 
         menu.click()
@@ -110,8 +110,12 @@ final class WorkspacePanelsUITests: XCTestCase {
         let app = launchPreview()
         defer { app.terminate() }
         let receipts = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "pending.receipt."))
-        let overview = app.staticTexts["待办汇总"]
-        let review = app.staticTexts["核对回执归属"]
+        let overview = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "pending.title", "待办汇总"
+        )).firstMatch
+        let review = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND label == %@", "pending.title", "核对回执归属"
+        )).firstMatch
 
         app.buttons["workspace.pending"].click()
         XCTAssertTrue(overview.waitForExistence(timeout: timeout))
@@ -130,6 +134,17 @@ final class WorkspacePanelsUITests: XCTestCase {
     func testEnrollmentQRStaysClosedOnHoverAndShowsOnlyCodeOnClick() {
         let app = launchPreview()
         defer { app.terminate() }
+        // The default campaign requires qualification review before showing its enrollment link.
+        let campaign = app.descendants(matching: .any)["discovery.offer.offer-bocom-market"]
+        XCTAssertTrue(campaign.waitForExistence(timeout: timeout))
+        campaign.rightClick()
+        let qualification = app.menuItems["调整资格判断"]
+        XCTAssertTrue(qualification.waitForExistence(timeout: timeout))
+        qualification.hover()
+        let eligible = app.menuItems["手动标为适用"]
+        XCTAssertTrue(eligible.waitForExistence(timeout: timeout))
+        eligible.click()
+
         let trigger = app.buttons["entry.qr"]
         let code = app.images["entry.qr.image"]
         XCTAssertTrue(trigger.waitForExistence(timeout: timeout))

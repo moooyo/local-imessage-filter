@@ -102,10 +102,6 @@ extension OffscreenSnapshotTests {
             )]),
             initialSelection: (fixtures.offer.id, nil, nil)
         )
-        let pendingUI = PreviewUIActions()
-        pendingUI.toolbarPanel = .pending
-        let addUI = PreviewUIActions()
-        addUI.toolbarPanel = .add
         let trackingStore = fixtures.makeStore()
         trackingStore.openSpace(.tracking)
         let trackingRoot = MacRootView(store: trackingStore, ui: PreviewUIActions())
@@ -114,9 +110,6 @@ extension OffscreenSnapshotTests {
         let expiryStore = fixtures.makeStore()
         expiryStore.openSpace(.wallet)
         expiryStore.walletDisplayMode = .byExpiry
-        let airlineStore = fixtures.makeStore()
-        airlineStore.openInstitution("airchina")
-        let airlineRoot = MacRootView(store: airlineStore, ui: PreviewUIActions())
         let search = fixtures.makeStore()
         search.globalSearchQuery = "招商银行"
         let results = search.globalSearchResults
@@ -171,21 +164,6 @@ extension OffscreenSnapshotTests {
                 MacRootView(store: expiryStore, ui: PreviewUIActions()).walletListColumn
                     .background(DRColor.listBackground)
             },
-            Snapshot("toolbar-controls", width: 580, height: 80) {
-                ToolbarContentSnapshot(root: root, showsActions: true)
-            },
-            Snapshot("toolbar-pending-open", width: 580, height: 80) {
-                ToolbarContentSnapshot(root: MacRootView(store: fixtures.store, ui: pendingUI), showsActions: true)
-            },
-            Snapshot("toolbar-add-open", width: 580, height: 80) {
-                ToolbarContentSnapshot(root: MacRootView(store: fixtures.store, ui: addUI), showsActions: true)
-            },
-            Snapshot("toolbar-tracking", width: 580, height: 80) {
-                ToolbarContentSnapshot(root: trackingRoot, showsActions: true)
-            },
-            Snapshot("toolbar-airline", width: 580, height: 80) {
-                ToolbarContentSnapshot(root: airlineRoot, showsActions: false)
-            },
             Snapshot("discovery-warning", width: 470, height: 64) {
                 root.discoveryWarningContent(message: "本机 oMLX 服务未连接，新来源将暂存待识别队列。")
             },
@@ -235,23 +213,5 @@ extension OffscreenSnapshotTests {
         return Snapshot(name, width: 1172, height: 798) {
             MacRootView(store: store, ui: PreviewUIActions())
         }
-    }
-}
-
-private struct ToolbarContentSnapshot: View {
-    let root: MacRootView
-    let showsActions: Bool
-
-    var body: some View {
-        HStack {
-            root.workspaceToolbarTitle
-            Spacer()
-            if showsActions {
-                root.workspaceToolbarControls
-            } else {
-                root.inlineSearchToolbarControl
-            }
-        }
-        .padding(12)
     }
 }
