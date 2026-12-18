@@ -128,6 +128,45 @@ final class WorkspaceNavigationUITests: XCTestCase {
         XCTAssertEqual(search.value as? String, "539")
     }
 
+    func testTrackingRowFramesStayStableWhenSelectionMoves() {
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        app.typeKey("2", modifierFlags: .command)
+        assertWorkspaceTitle("跟踪", in: window)
+
+        let rows = ["offer-bocom-market", "offer-cmb-trip", "offer-ccb-coffee"].map { id in
+            window.descendants(matching: .any)["tracking.row.\(id)"].firstMatch
+        }
+        assertRowFramesStayStable(rows)
+    }
+
+    func testDiscoveryRowFramesStayStableWhenSelectionMoves() {
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+
+        let rows = ["offer-cathay-fly", "offer-cmb-trip"].map { id in
+            window.descendants(matching: .any)["discovery.offer.\(id)"].firstMatch
+        }
+        assertRowFramesStayStable(rows)
+    }
+
+    private func assertRowFramesStayStable(_ rows: [XCUIElement]) {
+        continueAfterFailure = false
+        for row in rows { XCTAssertTrue(row.waitForExistence(timeout: 5)) }
+        let before = rows.map(\.frame)
+        for row in rows {
+            row.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.2)).click()
+            XCTAssertTrue(row.isSelected)
+            XCTAssertEqual(rows.map(\.frame), before, "Selection should repaint rows without moving or resizing them")
+        }
+    }
+
     private func assertWorkspaceTitle(_ title: String, in window: XCUIElement,
                                       file: StaticString = #filePath, line: UInt = #line) {
         let titleText = window.staticTexts["workspace.toolbar.title"]

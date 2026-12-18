@@ -48,12 +48,6 @@
   text-overflow: ellipsis;
   padding: 0 2px;
 }
-.tagGroup {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
 .fitHint {
   color: var(--gold);
   font-weight: 520;

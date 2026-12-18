@@ -30,7 +30,48 @@ extension OffscreenSnapshotTests {
         let laterSlot = try XCTUnwrap(multiSlotStore.trackingSlots(for: multiSlotRow, periodKey: nil, focus: nil).last)
         try multiSlotStore.skipOccurrence(identity: laterSlot.id)
 
+        let listDB = try DatabaseContainer(inMemory: true)
+        let listOffers = OfferRepository(container: listDB)
+        let listWallet = WalletRepository(container: listDB)
+        let titles = ["最红星期五 · 超市返现", "月度出行达标礼", "冬日咖啡礼"]
+        let ids = ["snapshot-tracking-market", "snapshot-tracking-travel", "snapshot-tracking-coffee"]
+        for (index, id) in ids.enumerated() {
+            var sample = offer
+            sample.id = id
+            sample.title = titles[index]
+            let time = "2026-12-18T02:00:0\(3 - index)Z"
+            _ = try listOffers.insertOffer(sample)
+            try listWallet.enableTrackingAndReminders(offerId: id, periodKey: "2026-12", now: time)
+            if index == 1 {
+                let participation = try listWallet.confirmEnrollment(offerId: id, periodKey: "2026-12", now: time)
+                try listWallet.recordManualProgress(
+                    ProgressSnapshot(label: "手动记录 · 已完成 2 / 5 笔", value: ScaledQuantity(minorUnits: 200, unit: .count),
+                                     cutoffDate: fixtures.day, origin: .manualMac, createdAt: time),
+                    basedOn: participation, now: time
+                )
+            }
+        }
+        let catalog = WorkspaceDisplayCatalog(priorPeriodNotes: [ids[1]: PriorPeriodInlineNote(
+            periodKey: "2026-11", label: "上期（11 月期）· 2 次接送机资格",
+            statusText: "待发放 · 预计 12/20 到账（最晚 12/25）"
+        )])
+        func trackingList(selected: String) -> some View {
+            let workspace = WorkspaceStore(container: listDB, fixedReferenceDate: fixtures.day, catalog: catalog,
+                                           initialSelection: (nil, selected, nil))
+            workspace.openSpace(.tracking)
+            XCTAssertEqual(workspace.filteredTrackedCampaigns().map(\.id), ids)
+            XCTAssertEqual(workspace.trackedCampaign(offerId: ids[1])?.statusText, "手动记录 · 已完成 2 / 5 笔")
+            return MacRootView(store: workspace, ui: PreviewUIActions()).trackingListColumn
+                .background(DRColor.listBackground)
+        }
+
         return [
+            Snapshot("tracking-list-select-first", width: 330, height: 410) {
+                trackingList(selected: ids[0])
+            },
+            Snapshot("tracking-list-select-middle", width: 330, height: 410) {
+                trackingList(selected: ids[1])
+            },
             Snapshot("tracking-detail-multiple-slots", width: 610, height: 500) {
                 TrackingDetailView(store: multiSlotStore, offerId: multiSlotRow.id,
                                    focusedPeriodKey: laterSlot.id.periodKey, focusedOccurrence: laterSlot.id)

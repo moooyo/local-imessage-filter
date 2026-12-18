@@ -1301,14 +1301,16 @@ aside.sidebar .issuer {
   height: 24px;
   margin-top: 1px;
 }
-.trackBody {
-  min-width: 0;
+.trackMain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: start;
+  column-gap: 8px;
 }
-.trackTop {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
+.trackCopy {
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
 }
 .trackTitle {
   font-size: 14.5px;
@@ -1320,35 +1322,30 @@ aside.sidebar .issuer {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.trackBank {
+.trackMeta {
   font-size: 12px;
+  line-height: 1.35;
   color: var(--dim);
-  white-space: nowrap;
-  flex: none;
-}
-.trackMid {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 4px;
-  min-width: 0;
 }
 .trackLine {
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--dim);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .trackInfo {
   color: var(--ink);
 }
 .trackSep {
-  margin: 0 5px;
   opacity: 0.55;
+}
+.trackActions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.trackActions .tag {
+  white-space: nowrap;
 }
 .item.trackrow .secondary {
   min-height: 25px;
@@ -1366,22 +1363,37 @@ aside.sidebar .issuer {
   background: var(--paper);
 }
 .previous {
-  color: var(--plum);
-  background: var(--lav);
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+  padding: 5px 8px;
   margin-top: 6px;
   border-radius: 7px;
+  background: color-mix(in srgb, var(--lav) 65%, transparent);
+  color: var(--plum);
   font-size: 11.5px;
   font-weight: 540;
+  line-height: 1.35;
   white-space: normal;
   text-align: left;
 }
-body.larger .trackTitle,
-body.larger .trackLine {
-  white-space: normal;
+.previous:hover {
+  background: var(--lav);
+}
+.previousCopy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.previousStatus,
+.previous svg {
+  color: var(--dim);
+}
+.previousStatus {
+  font-weight: 400;
 }
 .period {
   border: 0;
@@ -2972,6 +2984,8 @@ body.night .consumedCard.flagged {
     .eyebrow,
     .deadline,
     .callout,
+    .trackMeta,
+    .trackLine,
     .previous,
     .warning,
     .warning .text,
@@ -3042,9 +3056,12 @@ body.night .consumedCard.flagged {
     .orgname,
     .cardtitle b,
     .walletrow .between,
-    .trackrow .between
+    .trackTitle
   ) {
   font-size: 17.5px;
+}
+.large .device .trackTitle {
+  white-space: normal;
 }
 .large .device .listing > .heading {
   font-size: 15px;

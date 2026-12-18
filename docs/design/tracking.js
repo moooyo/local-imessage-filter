@@ -203,7 +203,7 @@ function trackRow(d, id) {
   const fit = fitOf(id);
   const joined = db.confirmed.includes(id);
   const p = primaryPhase(d, id);
-  let info = x.period;
+  let info = "";
   let detail = x.when;
   let extra = "";
   let quick = "";
@@ -211,23 +211,23 @@ function trackRow(d, id) {
 
   if (id === "trip") {
     const pastPhase = tripPastPhase();
-    const pastLabel = tripPastSummary();
+    info = `已记 ${db.quant} / 5 笔`;
     if (stopped) {
-      info = `12 月 · 已记 ${db.quant} / 5 笔（已停止）`;
-      detail =
-        pastPhase !== 4 ? `11 月奖励${pastLabel}` : "11 月奖励已结清";
+      detail = `截至 12/${db.cutoff} · 已停止后续跟踪`;
       badges =
-        pastPhase !== 4
-          ? `<span class="tagGroup">${tag(phases[pastPhase], phaseTone(pastPhase))}${tag("已停止", "muted")}</span>`
-          : tag("已停止", "muted");
+        (pastPhase !== 4 ? tag(phases[pastPhase], phaseTone(pastPhase)) : "") + tag("已停止", "muted");
     } else {
-      info = `12 月 · 已记 ${db.quant} / 5 笔`;
       detail = `截至 12/${db.cutoff} · 12/31 达标截止`;
       quick = action("progress", "记进度");
       badges = tag(phases[p], phaseTone(p, true));
     }
     if (pastPhase !== 4 || (d.filter || []).includes(4) || stopped) {
-      extra = button("past", `11 月 · 2 次接送机资格${pastLabel}` + icon("right", 12), "previous");
+      const pastStatus = tripPastSummary() + (!db.paid ? " · 预计 12/20" : "");
+      extra = button(
+        "past",
+        `<span class="previousCopy"><span>11 月 · 2 次接送机资格</span><span class="previousStatus">${pastStatus}</span></span>${icon("right", 12)}`,
+        "previous",
+      );
     }
   } else if (id === "market") {
     const skipNow = db.skipped.includes("now");
@@ -256,29 +256,26 @@ function trackRow(d, id) {
       badges = tag(label, skipNow && skipNext && !joined ? "muted" : phaseTone(p, joined));
     }
   } else if (id === "coffee") {
-    info = ["¥25 咖啡券资格 · 待领取", "已领取，尚未到账", "已确认到账 · ¥25 咖啡券"][db.claim];
+    info = ["¥25 咖啡券资格", "已领取，尚未到账", "已确认到账 · ¥25 咖啡券"][db.claim];
     detail =
       db.claim === 0
         ? (stopped ? "已停止后续跟踪 · " : "") + "明天 18:00 领取截止"
         : db.claim === 1
-          ? "发放日期未公布 · 12 月期"
-          : "01/15 使用截止 · 12 月期";
+          ? "发放日期未公布"
+          : "01/15 使用截止";
     if (stopped) {
       badges =
-        db.claim < 2
-          ? `<span class="tagGroup">${tag(phases[db.claim === 0 ? 2 : 3], db.claim === 0 ? "warm" : "blue")}${tag("已停止", "muted")}</span>`
-          : tag("已停止", "muted");
+        (db.claim < 2 ? tag(phases[db.claim === 0 ? 2 : 3], db.claim === 0 ? "warm" : "blue") : "") + tag("已停止", "muted");
     } else {
       badges = tag(db.claim === 2 ? "已到账" : phases[p], db.claim === 2 ? "positive" : phaseTone(p));
     }
     if (db.claim === 0) quick = action("direct:2:claim", "去领取");
   } else if (stopped) {
-    info = `${x.period}${joined ? " · 已报名" : db.skipped.includes(id) ? " · 已跳过" : ""}`;
+    info = joined ? "已报名" : db.skipped.includes(id) ? "已跳过" : "";
     detail = "已停止后续跟踪 · 保留历史记录";
     badges = tag("已停止", "muted");
   } else if (db.skipped.includes(id)) {
-    info = `${x.period} · 已跳过`;
-    detail = x.when;
+    info = "已跳过";
     quick = action("resume:" + id, "恢复");
     badges = tag("已跳过", "muted");
   } else if (fit === 2 && !joined) {
@@ -287,22 +284,29 @@ function trackRow(d, id) {
     badges = tag("不适用", "muted");
   } else if (fit === 1 && !joined) {
     info = `<span class="fitHint">资格待核对 · ${db.fit[id] === undefined ? x.match : "待确认"}</span>`;
-    detail = x.when;
     quick = action("fit:" + id, "核对资格");
     badges = tag(x.manual ? "待核对" : phases[p], "warm");
   } else if (joined) {
-    info = `${x.period} · 已报名`;
-    detail = x.when;
+    info = "已报名";
     badges = tag("进行中", "positive");
   } else {
-    info = x.period;
-    detail = x.when;
     if (x.manual) quick = action("confirm:" + id, "我已报名");
     badges = tag(phases[p], phaseTone(p));
   }
 
-  const summary = detail && detail !== info ? `<span class="trackInfo">${info}</span><span class="trackSep">·</span><span class="trackSub">${detail}</span>` : `<span class="trackInfo">${info}</span>`;
-  return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">${logo(x.bank)}<div class="grow trackBody"><div class="trackTop"><span class="trackTitle">${esc(x.name)}</span><span class="trackBank">${issuers[x.bank]}</span><div class="grow"></div>${badges}</div><div class="trackMid"><div class="trackLine">${summary}</div>${quick}</div>${extra}</div></div>`;
+  const issuer = x.bank === "manual" ? "手动记录" : issuers[x.bank];
+  const summary = [info && `<span class="trackInfo">${info}</span>`, detail]
+    .filter(Boolean)
+    .join('<span class="trackSep"> · </span>');
+  return `<div class="item trackrow ${stopped ? "stopped " : ""}${!narrow() && d.selected === id ? "selected" : ""}" data-action="select:${id}" data-track="${id}" tabindex="0">
+    ${logo(x.bank)}<div class="grow">
+      <div class="trackMain">
+        <div class="trackCopy"><div class="trackTitle">${esc(x.name)}</div><div class="trackMeta">${issuer} · ${x.period}</div><div class="trackLine">${summary}</div></div>
+        <div class="trackActions">${badges}${quick}</div>
+      </div>
+      ${extra}
+    </div>
+  </div>`;
 }
 
 function calendarEventSub(e) {
