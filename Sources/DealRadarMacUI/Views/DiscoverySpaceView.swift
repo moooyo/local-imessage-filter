@@ -251,24 +251,12 @@ public struct DiscoveryFilterHeaderView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if store.selectedInstitutionKey == nil {
-                    DRSegmentedControl(selection: $store.discoveryScope, options: DiscoveryScope.allCases) {
-                        $0.title
-                    }
-                    .fixedSize()
-                    .accessibilityLabel("发现范围")
-                } else {
-                    let isFav = store.discoveryScope == .favorites
-                    Button {
-                        store.discoveryScope = isFav ? .discovery : .favorites
-                    } label: {
-                        Label("仅看收藏", systemImage: isFav ? "star.fill" : "star")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(isFav ? DRColor.accent : nil)
-                    .accessibilityAddTraits(isFav ? .isSelected : [])
+                let inInstitution = (store.selectedInstitutionKey != nil)
+                DRSegmentedControl(selection: $store.discoveryScope, options: DiscoveryScope.allCases) {
+                    $0.title(inInstitution: inInstitution)
                 }
+                .fixedSize()
+                .accessibilityLabel("发现范围")
 
                 Spacer()
 
@@ -368,6 +356,14 @@ public struct DiscoveryFilterSheetView: View {
         return options
     }
 
+    private var scopeFooterDescription: String {
+        switch store.discoveryScope {
+        case .discovery: return "当前显示日常银行/支付活动（已分离新客开卡礼）"
+        case .cardApply: return "仅显示新办卡、新开户或新注册会员可参与的开卡礼遇"
+        case .favorites: return "已开启 · 隐藏已过期，保留已收藏不适用项"
+        }
+    }
+
     public init(store: WorkspaceStore) {
         self.store = store
     }
@@ -441,24 +437,17 @@ public struct DiscoveryFilterSheetView: View {
                         }
                     }
 
-                    EditorialSectionHeading("收藏范围")
-                    Toggle(isOn: Binding(
-                        get: { store.discoveryScope == .favorites },
-                        set: { store.discoveryScope = $0 ? .favorites : .discovery }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("仅看收藏")
-                                .font(DRFont.callout.weight(.medium))
-                                .foregroundStyle(DRColor.ink)
-                            Text(store.discoveryScope == .favorites
-                                 ? "已开启 · 隐藏已过期，保留已收藏不适用项"
-                                 : "当前显示全部发现活动")
-                                .font(DRFont.caption)
-                                .foregroundStyle(DRColor.dim)
+                    EditorialSectionHeading("展示范围")
+                    VStack(alignment: .leading, spacing: 8) {
+                        DRSegmentedControl(selection: $store.discoveryScope, options: DiscoveryScope.allCases) {
+                            $0.title(inInstitution: store.selectedInstitutionKey != nil)
                         }
+                        Text(scopeFooterDescription)
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
                     }
-                    .toggleStyle(.switch)
                     .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .drElevatedCard(cornerRadius: 11)
                 }
                 .padding(.horizontal, 20)

@@ -431,6 +431,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         endGlobalSearch()
         selectedInstitutionKey = nil
         selectedSpace = .discovery
+        if let target = offers.first(where: { $0.id == id && $0.deletedAt == nil }) {
+            discoveryScope = target.isCardApplyOrNewMember ? .cardApply : .discovery
+        }
         selectedOfferId = id
     }
 
@@ -718,7 +721,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         let effectiveScope: OfferScope = (scope == .favorites) ? .favorites : .discovery
-        let effectiveIncludeIneligible = includeIneligible || fitFilter == .ineligible
+        let effectiveIncludeIneligible = includeIneligible || fitFilter == .ineligible || (scope == .cardApply && fitFilter == nil)
 
         let rawHits = searchEngine.search(
             query: searchQuery,
@@ -730,9 +733,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             ignoredSeriesKeys: Set(userProfile.ignoredSeriesKeys),
             now: previewInstant
         )
+        let scopeFilteredHits: [SearchHit] = switch scope {
+        case .discovery:
+            rawHits.filter { !$0.offer.isCardApplyOrNewMember }
+        case .cardApply:
+            rawHits.filter { $0.offer.isCardApplyOrNewMember }
+        case .favorites:
+            rawHits
+        }
         let hits = aggregateKeys.isEmpty
-            ? rawHits
-            : rawHits.filter { hit in
+            ? scopeFilteredHits
+            : scopeFilteredHits.filter { hit in
                 aggregateKeys.allSatisfy { matchesInstitution(hit.offer.issuer, filterKey: $0) }
             }
 

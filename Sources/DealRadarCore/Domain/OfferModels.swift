@@ -617,6 +617,20 @@ public struct OfferRecord: Codable, Hashable, Sendable, FetchableRecord, Persist
         userFieldTimestamps[fieldKey] != nil
     }
 
+    private static let cardApplyTitleMarkers: [String] = [
+        "新客礼", "新户礼", "开卡礼", "首刷礼", "办卡礼", "申卡礼",
+        "新开户", "新注册", "新户专享", "新客专享", "新客户专享",
+    ]
+
+    /// True when the offer targets new card applications, new account openings, or new member registrations,
+    /// placing it into the dedicated 「开卡礼」 tab separate from regular cardholder promos.
+    public var isCardApplyOrNewMember: Bool {
+        if category == .cardApply || audience == .newCustomer {
+            return true
+        }
+        return Self.cardApplyTitleMarkers.contains { title.contains($0) }
+    }
+
     // MARK: - Campaign Tracking State (Explicit Local Enum)
 
     public enum CampaignTrackingState: String, Codable, Hashable, CaseIterable, Sendable {

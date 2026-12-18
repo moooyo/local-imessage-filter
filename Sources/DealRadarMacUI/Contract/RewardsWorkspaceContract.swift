@@ -38,9 +38,10 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
 
 public typealias WorkspaceSpace = PrimarySpace
 
-/// Two peer scopes inside Discovery.
+/// Three peer scopes inside Discovery separating regular promos from new-card / new-member acquisition offers.
 public enum DiscoveryScope: String, CaseIterable, Identifiable, Hashable, Sendable {
     case discovery
+    case cardApply
     case favorites
 
     public var id: String { rawValue }
@@ -48,6 +49,15 @@ public enum DiscoveryScope: String, CaseIterable, Identifiable, Hashable, Sendab
     public var title: String {
         switch self {
         case .discovery: return "发现"
+        case .cardApply: return "开卡礼"
+        case .favorites: return "收藏"
+        }
+    }
+
+    public func title(inInstitution: Bool) -> String {
+        switch self {
+        case .discovery: return inInstitution ? "活动" : "发现"
+        case .cardApply: return "开卡礼"
         case .favorites: return "收藏"
         }
     }

@@ -704,6 +704,13 @@ public struct MacRootView: View {
                             actionTitle: "清除筛选",
                             action: store.resetDiscoveryFilters
                         )
+                    } else if store.discoveryScope == .cardApply {
+                        let prefix = store.selectedInstitutionName.map { "\($0) · " } ?? ""
+                        WorkspaceEmptyStateView(
+                            title: "\(prefix)暂无开卡礼活动",
+                            message: "新办卡、新开户或新注册会员可参与的活动会单独归类在这里。",
+                            systemImage: "creditcard.and.123"
+                        )
                     } else if store.discoveryScope == .favorites {
                         WorkspaceEmptyStateView(
                             title: "暂无收藏",

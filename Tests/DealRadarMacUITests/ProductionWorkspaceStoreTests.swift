@@ -331,4 +331,44 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let expiredRows = store.walletCardGroups(statusFilter: .expired, institutionKey: nil).flatMap(\.rows)
         XCTAssertEqual(expiredRows.first(where: { $0.entitlement.id == expiredEnt.id })?.entitlement.state, .expired)
     }
+
+    func testCardApplyAndNewCustomerOffersAreIsolatedIntoDedicatedCardApplyTab() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let regular = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-regular", issuer: "中国农业银行", title: "周五满100减20",
+            benefit: "每周五消费满100元立减20元", category: .directDiscount, audience: .all,
+            deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+        ))
+        let cardApply = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-card-apply", issuer: "中国农业银行", title: "广深尊然白金新客礼",
+            benefit: "128刷卡金+购五倍积分包年返88元", category: .cardApply, audience: .newCustomer,
+            deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+        ))
+        let newAccount = try offerRepo.insertOffer(OfferRecord(
+            id: "offer-new-acct", issuer: "四川银行", title: "首开II类户快捷支付送权益值",
+            benefit: "单笔赠送500权益值", category: .taskCampaign, audience: .newCustomer,
+            deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+        ))
+
+        let store = WorkspaceStore(container: container)
+        store.discoveryScope = .discovery
+        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [regular.id])
+
+        store.discoveryScope = .cardApply
+        let cardApplyIds = Set(store.filteredDiscoveryOffers().map(\.id))
+        XCTAssertEqual(cardApplyIds, Set([cardApply.id, newAccount.id]))
+
+        // Inside a bank view, regular promos and card-apply promos remain strictly separated.
+        store.openInstitution("abc")
+        store.discoveryScope = .discovery
+        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [regular.id])
+        store.discoveryScope = .cardApply
+        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [cardApply.id])
+
+        // Opening a card-apply offer routes directly to `.cardApply`.
+        store.openOffer(id: cardApply.id)
+        XCTAssertEqual(store.discoveryScope, .cardApply)
+        XCTAssertEqual(store.selectedOfferId, cardApply.id)
+    }
 }
