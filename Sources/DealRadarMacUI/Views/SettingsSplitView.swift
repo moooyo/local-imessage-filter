@@ -143,6 +143,7 @@ public struct SettingsSplitView: View {
                 }
             }
             .formStyle(.grouped)
+            .contentMargins(.top, 0, for: .scrollContent)
             .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
@@ -152,7 +153,8 @@ public struct SettingsSplitView: View {
                     .accessibilityIdentifier("settings.pane.title")
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 22)
-                    .padding(.vertical, 10)
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
                     .background(.background)
             }
         }
