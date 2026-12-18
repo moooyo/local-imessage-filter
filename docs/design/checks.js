@@ -52,6 +52,26 @@ assert(pending().some((r) => r[0] === 0 && r[4] === "bind"), "Mac receipt confir
 assert(pending().some((r) => r[0] === 0 && r[4] === "bindDebit"), "multi-pool debit receipt included");
 assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
 
+{
+  find(".master").style.width = "320px";
+  const listing = find(".listing");
+  const bounds = listing.getBoundingClientRect();
+  const selected = find(".offer.selected").getBoundingClientRect();
+  const scale = bounds.width / listing.offsetWidth;
+  assert(
+    Math.abs((selected.left - bounds.left) / scale - 10) < 1 &&
+      Math.abs((bounds.right - selected.right) / scale - 18) < 1,
+    "narrow Discovery keeps the leading inset and adds an 8px trailing gutter",
+  );
+  listing.scrollTop = listing.scrollHeight;
+  assert(
+    listing.scrollTop > 0 && Math.abs((bounds.bottom - listing.lastElementChild.getBoundingClientRect().bottom) / scale - 28) < 1,
+    "narrow Discovery retains its bottom inset at the end of scrolling",
+  );
+  find(".master").style.width = "";
+  listing.scrollTop = 0;
+}
+
 // Visual / CSS bug fixes: actiondock non-occlusion (D3=A), sidebar/health scoping, 9 payment platforms
 {
   const artRect = find(".article").getBoundingClientRect();

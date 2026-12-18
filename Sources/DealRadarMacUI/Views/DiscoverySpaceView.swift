@@ -109,9 +109,15 @@ public struct DiscoveryOfferRowView: View {
                         Text("\(summary.fitStatus.rawValue) · ")
                             .foregroundStyle(DRColor.gold)
                             .fontWeight(.medium)
+                            .layoutPriority(1)
                     }
-                    Text(contextLine)
+                    Text(summary.conditionSummary.isEmpty ? summary.offer.title : summary.conditionSummary)
                         .foregroundStyle(DRColor.dim)
+                    if !summary.deadlineDisplay.isEmpty && summary.deadlineDisplay != "长期有效" {
+                        Text(" · \(summary.deadlineDisplay)")
+                            .foregroundStyle(DRColor.dim)
+                            .layoutPriority(1)
+                    }
                 }
                 .font(.system(size: 12.5))
                 .lineLimit(1)
@@ -228,14 +234,6 @@ public struct DiscoveryOfferRowView: View {
 
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { errorMessage = error.localizedDescription }
-    }
-
-    private var contextLine: String {
-        let base = summary.conditionSummary.isEmpty ? summary.offer.title : summary.conditionSummary
-        if !summary.deadlineDisplay.isEmpty && summary.deadlineDisplay != "长期有效" {
-            return "\(base) · \(summary.deadlineDisplay)"
-        }
-        return base
     }
 
     private func shortDate(_ iso: String) -> String {

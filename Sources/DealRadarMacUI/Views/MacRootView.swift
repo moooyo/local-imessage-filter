@@ -710,7 +710,7 @@ public struct MacRootView: View {
         }
     }
 
-    private var discoveryListColumn: some View {
+    var discoveryListColumn: some View {
         let groups = store.groupedDiscoveryOffers()
         let hasFilters = store.hasActiveDiscoveryFilters
 
@@ -781,6 +781,8 @@ public struct MacRootView: View {
                         }
                         .padding(.bottom, 24)
                     }
+                    // Reserve space for the system's overlay scrollbar even when it is hidden.
+                    .contentMargins(.trailing, 8, for: .scrollContent)
                 }
 
                 // Floating new-arrival pill (does not displace scroll position!)
