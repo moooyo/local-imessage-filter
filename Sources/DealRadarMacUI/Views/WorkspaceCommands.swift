@@ -22,7 +22,7 @@ public struct WorkspaceCommands: Commands {
 
             Button("新建菜单…") {
                 ui.closeAllModals()
-                ui.showAddPopover = true
+                ui.toolbarPanel = .add
             }
             .keyboardShortcut("n", modifiers: .command)
 

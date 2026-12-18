@@ -213,7 +213,7 @@ private struct ToolbarContentSnapshot: View {
             root.workspaceToolbarTitle
             Spacer()
             if showsActions {
-                root.workspaceToolbarControls(pendingIsPresented: .constant(false))
+                root.workspaceToolbarControls
             } else {
                 root.inlineSearchToolbarControl
             }

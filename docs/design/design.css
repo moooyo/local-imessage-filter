@@ -643,9 +643,16 @@ aside.sidebar .issuer {
   padding: 0 5px 0 11px;
   font-size: 13px;
   border-radius: 24px;
+  cursor: text;
   transition:
-    border-color 0.14s,
-    background 0.14s;
+    border-color 120ms ease-out,
+    background-color 120ms ease-out;
+}
+.searchField:not(.searchActive):not(:focus-within):hover {
+  border-color: color-mix(in srgb, var(--ink) 24%, transparent);
+}
+.searchField:not(.searchActive):not(:focus-within):active {
+  border-color: color-mix(in srgb, var(--ink) 36%, transparent);
 }
 .searchField:focus-within {
   border-color: var(--accent);
@@ -676,6 +683,39 @@ aside.sidebar .issuer {
   border-radius: 50%;
   color: var(--dim);
   flex: none;
+}
+.macbar .toolbarPanelButton {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+  filter: none;
+}
+.macbar .toolbarPanelButton::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  z-index: -1;
+  border-radius: 10px;
+  pointer-events: none;
+  transition: background-color 120ms ease-out;
+}
+.macbar .toolbarPanelButton:hover::before {
+  background-color: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+.macbar .toolbarPanelButton[aria-expanded="true"]::before {
+  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.macbar .toolbarPanelButton:active::before {
+  background-color: color-mix(in srgb, var(--ink) 18%, transparent);
+}
+/* Keep only these two triggers above their popover's click-away layer. */
+.mac:has(> .overlay.toolbarPopover) .macbar .cluster {
+  position: relative;
+  z-index: 10;
+  pointer-events: none;
+}
+.mac:has(> .overlay.toolbarPopover) .macbar .toolbarPanelButton {
+  pointer-events: auto;
 }
 .searchResultsBar {
   display: flex;
@@ -710,9 +750,6 @@ aside.sidebar .issuer {
 }
 .searchListing .stack {
   margin-bottom: 10px;
-}
-.task {
-  position: relative;
 }
 .counter {
   display: grid;
@@ -2497,7 +2534,8 @@ body.opaque .sheet.qrPopSheet {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  .macbar .toolbarPanelButton::before {
     transition: none !important;
     animation: none !important;
   }

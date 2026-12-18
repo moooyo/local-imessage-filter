@@ -33,6 +33,39 @@ final class WorkspaceHoverUITests: XCTestCase {
         XCTAssertLessThanOrEqual(colorDistance(resting, restored), 3, "Pointer exit should restore the resting background")
     }
 
+    func testToolbarHoverDoesNotOpenSearchOrPopovers() throws {
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 10))
+        let search = window.descendants(matching: .any)["workspace.search.field"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.hover()
+        XCTAssertFalse(window.staticTexts["workspace.search.results"].exists)
+
+        let outside = window.staticTexts["workspace.toolbar.title"]
+        for (id, panel) in [("workspace.pending", app.staticTexts["待办汇总"]),
+                            ("workspace.add", app.buttons["workspace.create.ai"])] {
+            let button = window.buttons[id]
+            XCTAssertTrue(button.exists)
+            outside.hover()
+            let resting = try sampleBackground(button)
+            button.hover()
+            XCTAssertTrue(waitForPixelChange(in: button, from: resting), "Each toolbar button should highlight on hover")
+            XCTAssertFalse(panel.exists, "Only clicking should show a panel")
+        }
+    }
+
+    private func waitForPixelChange(in element: XCUIElement, from baseline: [UInt8]) -> Bool {
+        let changed = NSPredicate { [self] _, _ in
+            guard let current = try? sampleBackground(element) else { return false }
+            return colorDistance(baseline, current) > 8
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: changed, object: nil)
+        return XCTWaiter.wait(for: [expectation], timeout: 2) == .completed
+    }
+
     private func sampleBackground(_ row: XCUIElement) throws -> [UInt8] {
         let png = row.screenshot().pngRepresentation
         let source = try XCTUnwrap(CGImageSourceCreateWithData(png as CFData, nil))

@@ -265,7 +265,7 @@ function panelState(d) {
 }
 
 function sheet(d, key, target = "") {
-  const isAnchoredPopover = ["add", "offerMenu", "trackMenu", "walletItemMenu", "pending", "entryQr"].includes(key);
+  const isAnchoredPopover = isToolbarPopover(key) || ["offerMenu", "trackMenu", "walletItemMenu", "entryQr"].includes(key);
   // Prevent circular panel stacks (e.g. health <-> sources).
   const existingIdx = d.panels.findIndex((p) => p.sheet === key && (p.target || "") === (target || ""));
   if (existingIdx !== -1) {
@@ -275,7 +275,11 @@ function sheet(d, key, target = "") {
     showSheet(d);
     return;
   }
-  if (d.sheet && d.sheet !== key) {
+  if (isToolbarPopover(key) && isToolbarPopover(d.sheet)) {
+    // Switching toolbar popovers replaces the current one instead of stacking it.
+    if (key === d.sheet) return close(d, true);
+    if (!d.panels.length) focusOrigin = triggerFor();
+  } else if (d.sheet && d.sheet !== key) {
     d.panels.push({ ...panelState(d), trigger: triggerFor() });
   } else if (!d.sheet) focusOrigin = triggerFor();
   if (!isAnchoredPopover) d.popoverAnchor = null;
@@ -303,7 +307,7 @@ function close(d, all = false) {
   d.trashPicked = [];
   d.airFromPeek = false;
   d.popoverAnchor = null;
-  $(".overlay", rootFor())?.remove();
+  showSheet(d);
   if (wasOpen) restoreFocus(focusOrigin);
 }
 
