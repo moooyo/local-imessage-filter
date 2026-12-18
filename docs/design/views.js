@@ -273,7 +273,7 @@ function blank(title, desc, a = "", extra = "") {
 function list(d) {
   if (d.search) {
     const { count, html } = searchResults(d.search.query);
-    return `<section class="master" aria-labelledby="searchResultsTitle"><div class="searchResultsBar"><h3 id="searchResultsTitle">搜索结果${count === null ? "" : ` <small>${count} 条</small>`}</h3>${tool("close", "exitSearch", "退出搜索", 15)}</div><div class="scroll listing searchListing">${html}</div></section>`;
+    return `<section class="master" aria-labelledby="searchResultsTitle"><div class="searchResultsBar"><h3 id="searchResultsTitle">搜索结果 <small>${count} 条</small></h3>${tool("close", "exitSearch", "退出搜索", 15)}</div><div class="scroll listing searchListing">${html}</div></section>`;
   }
   const html =
     scenario === "empty" && !db.changed
