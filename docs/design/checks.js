@@ -6,6 +6,10 @@ const assert = (ok, label) => {
 };
 const find = (s) => $(s, $("#mac"));
 const target = (a) => find(`[data-action="${a}"]`);
+const toolbarIsFocused = () =>
+  find(".macbar #inlineSearch") &&
+  $$(".macbar .cluster [data-action]", $("#mac")).map((el) => el.dataset.action).join() === "pending,add" &&
+  !find('.macbar [data-action="more"]');
 function m(...actions) {
   for (const a of actions) {
     const el =
@@ -32,6 +36,7 @@ document.head.append(noMotion);
 layout = 0;
 reset();
 assert(!$("#phone"), "no iPhone viewport in single-Mac prototype");
+assert(toolbarIsFocused(), "standard toolbar offers Search, Pending and New without More");
 assert(pending().some((r) => r[0] === 0 && r[4] === "bind"), "Mac receipt confirmation included");
 assert(pending().some((r) => r[0] === 0 && r[4] === "bindDebit"), "multi-pool debit receipt included");
 assert(find(".offer").offsetHeight < 105, "compact Discovery rows");
@@ -264,7 +269,7 @@ assert(text().includes("活动") && text().includes("权益"), "trash shows both
 m("trashToggle:offer:market", "trashToggle:benefit:unpaired", "restoreBatch");
 assert(live("market") && !!benefit("unpaired"), "batch restore restores both offer and entitlement");
 m("close", "space:2", "select:unpaired:manual", "walletItemMenu:unpaired", "deleteBenefit:unpaired", "deleteBenefitYes");
-m("more", "trash", "purgeConfirm:benefit:unpaired", "purgeYes");
+m("settings", "settingsTab:hidden", "trash", "purgeConfirm:benefit:unpaired", "purgeYes");
 assert(db.purgedBenefits.includes("unpaired") && !db.trashBenefits.includes("unpaired"), "early purge removes from trash");
 
 // Honest AI poster recognition when cinema is in trash
@@ -453,7 +458,7 @@ assert(favIds.includes("dining") && favIds.includes("fly"), "Favorites shows act
 
 // M8=B: F5 Local JSON / Markdown Export preview
 reset();
-m("more", "exportData");
+m("settings", "settingsTab:manage", "exportData");
 assert(text(".exportPreview").includes("# Rewards Filter"), "Markdown local export preview renders");
 m("exportFormat:1");
 assert(text(".exportPreview").includes('"local_readable_export_not_backup"'), "JSON local export preview renders");
@@ -502,10 +507,21 @@ find(".cardhead").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, c
 assert(mac.sheet === "card", "right-click card header opens card profile");
 m("close");
 
+// The workspace routes operations to Settings, while the review guide previews the system companion.
+reset();
+m("settings", "settingsTab:health", "reprocess");
+assert(mac.sheet === "reprocess" && find("#startDate") && find("#endDate"), "Operations Settings opens date-range reanalysis");
+m("close", "space:1");
+$('.studio [data-action="guide"]').click();
+$('#help [data-action="scene:15"]').click();
+assert(mac.sheet === "menubar" && target("pending") && target("aiRecognize") && target("consumed") && target("health"), "review guide opens the menu bar companion preview");
+m("pause", "pause", "close");
+assert(!db.paused && mac.space === 1 && !mac.sheet, "closing companion returns to the same workspace");
+
 // Split-pane Settings & Consumed Messages (已消费信息: SMS vs WeChat strict separation + error tagging + JSONL export)
 reset();
-m("more", "consumed");
-assert(mac.sheet === "settings" && mac.settingsTab === "consumed", "more -> consumed opens Settings Consumed tab");
+m("settings", "settingsTab:consumed");
+assert(mac.sheet === "settings" && mac.settingsTab === "consumed", "Settings opens the Consumed Messages tab");
 assert($$(".consumedCard", $("#mac")).every((el) => el.dataset.msg.startsWith("sms-")), "SMS tab strictly shows only SMS messages");
 assert(text(".consumedSummaryBar").includes("已标记错例 1 条"), "initial flagged SMS error counted");
 m("consumedFilter:flagged");
@@ -628,7 +644,7 @@ m("close");
 reset();
 m("select:market", "offerMenu:market", "delete:market", "deleteYes");
 m("space:2", "select:unpaired:manual", "walletItemMenu:unpaired", "deleteBenefit:unpaired", "deleteBenefitYes");
-m("more", "trash", "emptyTrashConfirm", "emptyTrashYes");
+m("settings", "settingsTab:hidden", "trash", "emptyTrashConfirm", "emptyTrashYes");
 assert(!db.trash.length && !db.trashBenefits.length, "emptyTrash clears both offers and entitlements");
 
 reset();
@@ -654,7 +670,9 @@ assert(db.quant === 3 && db.cutoff === 18, "older progress snapshot does not ove
     "compact airline macbar keeps h2 uncrushed",
   );
   assert(!find(".macbar .importBtn"), "toolbar has no redundant Import button");
-  m("more", "consumed");
+  assert(toolbarIsFocused(), "compact toolbar offers Search, Pending and New without More");
+  m("sidebar", "consumed");
+  assert(mac.settingsTab === "consumed", "compact navigation still links to Consumed Messages");
   const nav = find(".settingsNav");
   const pane = find(".settingsPane");
   assert(
@@ -701,13 +719,14 @@ assert(db.quant === 3 && db.cutoff === 18, "older progress snapshot does not ove
 
   // Large text keeps Trash bold title larger than subtitle and menu items single-line
   $('[data-action="size"]').click();
-  m("more");
+  m("add");
   assert(
     $$(".menuItem", $("#mac")).every((el) => el.scrollWidth <= el.clientWidth + 2),
-    "large-text menuSheet fits all labels without clipping",
+    "large-text New menu fits all labels without clipping",
   );
+  key("Escape");
   db.trash.push("dining");
-  m("trash");
+  m("settings", "settingsTab:hidden", "trash");
   const bSize = parseFloat(getComputedStyle(find(".trashRow b")).fontSize);
   const sSize = parseFloat(getComputedStyle(find(".trashRow small")).fontSize);
   assert(bSize > sSize, "large-text trash title stays larger than subtitle");

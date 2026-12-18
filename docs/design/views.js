@@ -86,7 +86,7 @@ function sidebar(d) {
 function macbar(d) {
   const noSide = !d.showSide || layout === 1;
   const query = d.search?.query || "";
-  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${!d.search && (d.org || d.last || (narrow() && d.detail)) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div><div class="searchField"><label for="inlineSearch" title="搜索 (⌘K)">${icon("search", 15)}</label><input id="inlineSearch" type="search" value="${esc(query)}" placeholder="搜索全部空间…" aria-label="搜索" aria-keyshortcuts="Meta+K" autocomplete="off">${query ? button("clearSearch", icon("close", 12), "searchClear", "清除搜索") : ""}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "新建")}${tool("dots", "more", "更多")}</div></div>`;
+  return `<div class="macbar">${noSide ? `<div class="traffic inlineTraffic" aria-hidden="true"><i></i><i></i><i></i></div>${tool("panel", "sidebar", layout === 1 ? "导航" : "展开侧栏")}` : ""}${!d.search && (d.org || d.last || (narrow() && d.detail)) ? tool("left", "back", backLabel(d)) : ""}<h2>${screenTitle(d)}</h2>${accountButton(d)}<div class="grow"></div><div class="searchField"><label for="inlineSearch" title="搜索 (⌘K)">${icon("search", 15)}</label><input id="inlineSearch" type="search" value="${esc(query)}" placeholder="搜索全部空间…" aria-label="搜索" aria-keyshortcuts="Meta+K" autocomplete="off">${query ? button("clearSearch", icon("close", 12), "searchClear", "清除搜索") : ""}</div><div class="glass cluster">${taskButton()}${tool("plus", "add", "新建")}</div></div>`;
 }
 function banner(d) {
   if (!d.warning) return "";

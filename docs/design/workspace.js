@@ -265,7 +265,7 @@ function panelState(d) {
 }
 
 function sheet(d, key, target = "") {
-  const isAnchoredPopover = ["more", "add", "offerMenu", "trackMenu", "walletItemMenu", "pending", "entryQr"].includes(key);
+  const isAnchoredPopover = ["add", "offerMenu", "trackMenu", "walletItemMenu", "pending", "entryQr"].includes(key);
   // Prevent circular panel stacks (e.g. health <-> sources).
   const existingIdx = d.panels.findIndex((p) => p.sheet === key && (p.target || "") === (target || ""));
   if (existingIdx !== -1) {
