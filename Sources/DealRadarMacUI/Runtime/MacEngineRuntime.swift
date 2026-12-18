@@ -796,12 +796,10 @@ public final class MacEngineRuntime {
                     }
                 }
             } catch {
-                oneTimeBackfill.phase = .failed
-                oneTimeBackfill.finishedAt = Date()
-                oneTimeBackfill.errorMessage = "拉取微信历史记录失败：\(error.localizedDescription)"
+                // Non-fatal: keep already-captured SMS/WeChat rows moving into Phase 2 AI recognition.
+                oneTimeBackfill.errorMessage = "部分微信历史拉取失败（将继续识别已拉取消息）：\(error.localizedDescription)"
                 lastRuntimeNote = oneTimeBackfill.errorMessage!
                 onDataChanged?()
-                return oneTimeBackfill
             }
         }
 
@@ -816,6 +814,14 @@ public final class MacEngineRuntime {
 
         // Phase 2: Concurrently drain ALL pending sources with bounded worker pool.
         oneTimeBackfill.phase = .processingAI
+        while isProcessingQueue && !Task.isCancelled && !isPaused {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard !Task.isCancelled && !isPaused else {
+            oneTimeBackfill.phase = .cancelled
+            oneTimeBackfill.finishedAt = Date()
+            return oneTimeBackfill
+        }
         isProcessingQueue = true
         defer { isProcessingQueue = false }
 
@@ -1020,7 +1026,7 @@ public final class MacEngineRuntime {
     }
 
     public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20) async {
-        guard !isPaused, !isProcessingQueue else { return }
+        guard !isPaused, !isProcessingQueue, !oneTimeBackfill.isRunning else { return }
         if let omlxClient {
             let health = await omlxClient.probeHealth()
             aiHealth = health
@@ -1029,30 +1035,106 @@ public final class MacEngineRuntime {
         isProcessingQueue = true
         defer { isProcessingQueue = false }
         do {
-            let pending = try sourceRepo.fetchPendingSources(limit: limit)
-            guard !pending.isEmpty else { return }
+            let useRemoteBatchGate = aiPreferences.isRemoteBackfillActive
             let chatConcurrency = aiPreferences.effectiveChatConcurrency
             await orchestrator.setChatConcurrency(chatConcurrency)
+            let fetchLimit = useRemoteBatchGate ? max(limit, chatConcurrency * BatchGateCodec.defaultBatchSize) : limit
+            let pending = try sourceRepo.fetchPendingSources(limit: fetchLimit)
+            guard !pending.isEmpty else { return }
+
             let workerLimit = max(1, chatConcurrency)
             let orchestrator = self.orchestrator
             var processedCount = 0
 
-            await withTaskGroup(of: Void.self) { group in
-                var iterator = pending.makeIterator()
-                var inFlight = 0
-                while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
-                    inFlight += 1
-                    group.addTask {
-                        _ = try? await orchestrator.processSource(next, priority: priority)
+            // Step A: Zero-AI instant bypass for trivial WeChat group noise.
+            var trivialTargets: [(id: String, expectedRevision: Int)] = []
+            var nonTrivial: [SourceRecord] = []
+            nonTrivial.reserveCapacity(pending.count)
+            for src in pending {
+                if TrivialGroupNoiseFilter.shouldSkip(src) {
+                    trivialTargets.append((src.id, src.revision))
+                } else {
+                    nonTrivial.append(src)
+                }
+            }
+            if !trivialTargets.isEmpty {
+                processedCount += try sourceRepo.markSourcesDoneBatch(trivialTargets)
+            }
+
+            // Step B: When temporary remote backfill API is active, batch-20 screen text-only sources on the
+            // remote GPU instead of stalling on single-sequence local oMLX Decision API.
+            var workItems: [(source: SourceRecord, gate: JointGateDecision?)] = []
+            if useRemoteBatchGate {
+                let textOnly = nonTrivial.filter { $0.assetHashes.isEmpty && $0.attachmentRetryAttempts == 0 }
+                let withMedia = nonTrivial.filter { !$0.assetHashes.isEmpty || $0.attachmentRetryAttempts > 0 }
+                let chunks = BatchGateCodec.makeChunks(from: textOnly)
+                var batchDecisions: [String: JointGateDecision] = [:]
+                if !chunks.isEmpty {
+                    await withTaskGroup(of: [String: JointGateDecision].self) { group in
+                        var chunkIter = chunks.makeIterator()
+                        var inFlight = 0
+                        while inFlight < workerLimit, !isPaused, !Task.isCancelled, let chunk = chunkIter.next() {
+                            inFlight += 1
+                            group.addTask {
+                                await orchestrator.runBatchGate(for: chunk, priority: priority)
+                            }
+                        }
+                        while let partial = await group.next() {
+                            inFlight -= 1
+                            for (k, v) in partial { batchDecisions[k] = v }
+                            if !isPaused, !Task.isCancelled, let chunk = chunkIter.next() {
+                                inFlight += 1
+                                group.addTask {
+                                    await orchestrator.runBatchGate(for: chunk, priority: priority)
+                                }
+                            }
+                        }
                     }
                 }
-                while await group.next() != nil {
-                    inFlight -= 1
-                    processedCount += 1
-                    if !isPaused, !Task.isCancelled, let next = iterator.next() {
+                var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
+                for src in textOnly {
+                    if let decision = batchDecisions[src.id], !decision.hasOffer, !decision.hasFact {
+                        gatedNoiseTargets.append((src.id, src.revision))
+                    } else {
+                        workItems.append((src, batchDecisions[src.id]))
+                    }
+                }
+                if !gatedNoiseTargets.isEmpty {
+                    processedCount += try sourceRepo.markSourcesDoneBatch(gatedNoiseTargets)
+                }
+                for src in withMedia {
+                    workItems.append((src, nil))
+                }
+            } else {
+                workItems = nonTrivial.map { ($0, nil) }
+            }
+
+            if !workItems.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    var iterator = workItems.makeIterator()
+                    var inFlight = 0
+                    while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
                         inFlight += 1
                         group.addTask {
-                            _ = try? await orchestrator.processSource(next, priority: priority)
+                            _ = try? await orchestrator.processSource(
+                                next.source,
+                                priority: priority,
+                                precomputedGate: next.gate
+                            )
+                        }
+                    }
+                    while await group.next() != nil {
+                        inFlight -= 1
+                        processedCount += 1
+                        if !isPaused, !Task.isCancelled, let next = iterator.next() {
+                            inFlight += 1
+                            group.addTask {
+                                _ = try? await orchestrator.processSource(
+                                    next.source,
+                                    priority: priority,
+                                    precomputedGate: next.gate
+                                )
+                            }
                         }
                     }
                 }

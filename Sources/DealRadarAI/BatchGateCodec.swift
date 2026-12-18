@@ -108,7 +108,7 @@ public enum BatchGateCodec {
             jsonSchema: schemaJSON,
             schemaName: "batch_joint_gate",
             thinkingBudget: nil,
-            maxTokens: max(256, sources.count * 32)
+            maxTokens: max(512, sources.count * 40)
         )
 
         do {
