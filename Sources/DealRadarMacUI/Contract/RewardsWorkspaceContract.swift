@@ -3,9 +3,10 @@ import Foundation
 
 // MARK: - Navigation & Device Capabilities
 
-/// The three approved primary product spaces (Discovery-first).
+/// Primary product spaces in the Mac sidebar.
 public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable {
     case discovery
+    case cardApply
     case tracking
     case wallet
 
@@ -14,6 +15,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
     public var title: String {
         switch self {
         case .discovery: return "发现"
+        case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
         case .wallet: return "卡包"
         }
@@ -22,6 +24,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
     public var institutionTabTitle: String {
         switch self {
         case .discovery: return "优惠"
+        case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
         case .wallet: return "卡片权益"
         }
@@ -30,6 +33,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
     public var systemImage: String {
         switch self {
         case .discovery: return "safari"
+        case .cardApply: return "creditcard.and.123"
         case .tracking: return "calendar.badge.checkmark"
         case .wallet: return "wallet.bifold"
         }
@@ -38,10 +42,9 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
 
 public typealias WorkspaceSpace = PrimarySpace
 
-/// Three peer scopes inside Discovery separating regular promos from new-card / new-member acquisition offers.
+/// Two peer scopes inside Discovery.
 public enum DiscoveryScope: String, CaseIterable, Identifiable, Hashable, Sendable {
     case discovery
-    case cardApply
     case favorites
 
     public var id: String { rawValue }
@@ -49,15 +52,6 @@ public enum DiscoveryScope: String, CaseIterable, Identifiable, Hashable, Sendab
     public var title: String {
         switch self {
         case .discovery: return "发现"
-        case .cardApply: return "开卡礼"
-        case .favorites: return "收藏"
-        }
-    }
-
-    public func title(inInstitution: Bool) -> String {
-        switch self {
-        case .discovery: return inInstitution ? "活动" : "发现"
-        case .cardApply: return "开卡礼"
         case .favorites: return "收藏"
         }
     }

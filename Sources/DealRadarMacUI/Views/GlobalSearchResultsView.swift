@@ -71,7 +71,8 @@ public struct GlobalSearchResultsView: View {
                                     holdings: store.holdings,
                                     catalogInitialized: store.userProfile.catalogInitialized
                                 )
-                                let isSelected = store.activeSpace == .discovery && store.selectedOfferId == hit.offer.id
+                                let isSelected = (store.activeSpace == .discovery || store.activeSpace == .cardApply)
+                                    && store.selectedOfferId == hit.offer.id
                                 GlobalResultRow(
                                     issuer: hit.offer.issuer,
                                     title: hit.offer.benefit,

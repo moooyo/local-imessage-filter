@@ -648,7 +648,7 @@ public struct MacRootView: View {
             }
 
             switch store.activeSpace {
-            case .discovery:
+            case .discovery, .cardApply:
                 discoveryListColumn
             case .tracking:
                 trackingListColumn
@@ -704,10 +704,9 @@ public struct MacRootView: View {
                             actionTitle: "清除筛选",
                             action: store.resetDiscoveryFilters
                         )
-                    } else if store.discoveryScope == .cardApply {
-                        let prefix = store.selectedInstitutionName.map { "\($0) · " } ?? ""
+                    } else if store.activeSpace == .cardApply {
                         WorkspaceEmptyStateView(
-                            title: "\(prefix)暂无开卡礼活动",
+                            title: "暂无开卡礼活动",
                             message: "新办卡、新开户或新注册会员可参与的活动会单独归类在这里。",
                             systemImage: "creditcard.and.123"
                         )
@@ -1061,7 +1060,7 @@ public struct MacRootView: View {
     @ViewBuilder
     private var detailColumnView: some View {
         switch store.activeSpace {
-        case .discovery:
+        case .discovery, .cardApply:
             if let offerId = store.selectedOfferId {
                 OfferDetailView(store: store, offerId: offerId)
                     .id(offerId)

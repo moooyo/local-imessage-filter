@@ -362,6 +362,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         switch selectedSpace {
         case .discovery: return "发现"
+        case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
         case .wallet: return "卡包"
         }
@@ -411,6 +412,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedInstitutionKey = nil
         selectedSpace = space
         endGlobalSearch()
+        if space == .discovery || space == .cardApply {
+            let visible = filteredDiscoveryOffers()
+            if let current = selectedOfferId, visible.contains(where: { $0.id == current }) {
+                // keep current selection
+            } else {
+                selectedOfferId = visible.first?.id
+            }
+        }
     }
 
     public func openInstitution(_ key: String) {
@@ -430,9 +439,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         pushNavigationSnapshot(title: fromTitle)
         endGlobalSearch()
         selectedInstitutionKey = nil
-        selectedSpace = .discovery
-        if let target = offers.first(where: { $0.id == id && $0.deletedAt == nil }) {
-            discoveryScope = target.isCardApplyOrNewMember ? .cardApply : .discovery
+        if let target = offers.first(where: { $0.id == id && $0.deletedAt == nil }),
+           target.isCardApplyOrNewMember {
+            selectedSpace = .cardApply
+        } else {
+            selectedSpace = .discovery
         }
         selectedOfferId = id
     }
@@ -485,7 +496,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func institutionGroups() -> [InstitutionSidebarGroup] {
         let ignored = Set(userProfile.ignoredSeriesKeys)
         let visibleOffers = offers.filter {
-            OfferVisibility.includes(
+            !$0.isCardApplyOrNewMember && OfferVisibility.includes(
                 $0,
                 scope: .discovery,
                 holdings: holdings,
@@ -613,18 +624,22 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
-    /// Full 4-dimension filtered and sorted Discovery query for the Mac workspace (supports multi-select issuers & categories).
+    /// Full 4-dimension filtered and sorted Discovery / Card-Apply query for the Mac workspace.
     public func filteredDiscoveryOffers() -> [OfferSummary] {
+        let isCardApplyTab = (activeSpace == .cardApply)
         var list = discoveryOffers(
-            scope: discoveryScope,
+            scope: isCardApplyTab ? .discovery : discoveryScope,
             institutionKey: selectedInstitutionKey,
-            includeIneligible: discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all,
+            includeIneligible: isCardApplyTab
+                ? (selectedFitFilter == nil || discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all)
+                : (discoveryFitMode == .ineligibleOnly || discoveryFitMode == .all),
             searchQuery: "",
             issuerFilter: nil,
             categoryFilter: nil,
             favoriteOnly: false,
             fitFilter: selectedFitFilter,
-            sortOrder: sortOrder
+            sortOrder: sortOrder,
+            cardApplyOnly: isCardApplyTab
         )
         if !selectedIssuerFilters.isEmpty {
             list = list.filter { summary in
@@ -690,7 +705,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         categoryFilter: OfferCategory?,
         favoriteOnly: Bool,
         fitFilter: FitStatus?,
-        sortOrder: DiscoverySortOrder
+        sortOrder: DiscoverySortOrder,
+        cardApplyOnly: Bool = false
     ) -> [OfferSummary] {
         var tokens: [SearchTokenFilter] = []
         var aggregateKeys: [String] = []
@@ -721,7 +737,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         let effectiveScope: OfferScope = (scope == .favorites) ? .favorites : .discovery
-        let effectiveIncludeIneligible = includeIneligible || fitFilter == .ineligible || (scope == .cardApply && fitFilter == nil)
+        let effectiveIncludeIneligible = includeIneligible || fitFilter == .ineligible || (cardApplyOnly && fitFilter == nil)
 
         let rawHits = searchEngine.search(
             query: searchQuery,
@@ -733,13 +749,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             ignoredSeriesKeys: Set(userProfile.ignoredSeriesKeys),
             now: previewInstant
         )
-        let scopeFilteredHits: [SearchHit] = switch scope {
-        case .discovery:
-            rawHits.filter { !$0.offer.isCardApplyOrNewMember }
-        case .cardApply:
+        let scopeFilteredHits: [SearchHit] = if cardApplyOnly {
             rawHits.filter { $0.offer.isCardApplyOrNewMember }
-        case .favorites:
+        } else if scope == .favorites {
             rawHits
+        } else {
+            // Card-apply / new-member acquisition offers live strictly in the sidebar 「开卡礼」 tab, never in 「发现」.
+            rawHits.filter { !$0.offer.isCardApplyOrNewMember }
         }
         let hits = aggregateKeys.isEmpty
             ? scopeFilteredHits

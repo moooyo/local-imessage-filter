@@ -352,23 +352,20 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         ))
 
         let store = WorkspaceStore(container: container)
-        store.discoveryScope = .discovery
+        store.openSpace(.discovery)
         XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [regular.id])
 
-        store.discoveryScope = .cardApply
+        store.openSpace(.cardApply)
         let cardApplyIds = Set(store.filteredDiscoveryOffers().map(\.id))
         XCTAssertEqual(cardApplyIds, Set([cardApply.id, newAccount.id]))
 
-        // Inside a bank view, regular promos and card-apply promos remain strictly separated.
+        // Inside a bank view, regular promos exclude card-apply offers completely.
         store.openInstitution("abc")
-        store.discoveryScope = .discovery
         XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [regular.id])
-        store.discoveryScope = .cardApply
-        XCTAssertEqual(store.filteredDiscoveryOffers().map(\.id), [cardApply.id])
 
-        // Opening a card-apply offer routes directly to `.cardApply`.
+        // Opening a card-apply offer routes directly to the sidebar `.cardApply` tab.
         store.openOffer(id: cardApply.id)
-        XCTAssertEqual(store.discoveryScope, .cardApply)
+        XCTAssertEqual(store.selectedSpace, .cardApply)
         XCTAssertEqual(store.selectedOfferId, cardApply.id)
     }
 }

@@ -53,17 +53,23 @@ public struct WorkspaceCommands: Commands {
             }
             .keyboardShortcut("1", modifiers: .command)
 
+            Button("开卡礼") {
+                ui.closeAllModals()
+                store.openSpace(.cardApply)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+
             Button("跟踪") {
                 ui.closeAllModals()
                 store.openSpace(.tracking)
             }
-            .keyboardShortcut("2", modifiers: .command)
+            .keyboardShortcut("3", modifiers: .command)
 
             Button("卡包") {
                 ui.closeAllModals()
                 store.openSpace(.wallet)
             }
-            .keyboardShortcut("3", modifiers: .command)
+            .keyboardShortcut("4", modifiers: .command)
 
             Divider()
 
