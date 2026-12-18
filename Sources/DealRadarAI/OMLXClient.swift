@@ -332,8 +332,18 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             }
         }
 
-        let data = try await postJSON(to: endpoint, body: body, config: cfg)
-        return try parseChatCompletion(data)
+        do {
+            let data = try await postJSON(to: endpoint, body: body, config: cfg)
+            return try parseChatCompletion(data)
+        } catch OMLXClientError.httpError(let code, let snippet)
+            where code == 502 && snippet.contains("structured_output_failed") && request.temperature == 0.0 {
+            // Greedy temperature=0 can deterministically repeat a grammar-constrained JSON error;
+            // one low-temperature retry resolves transient structured-output failures cleanly.
+            var retryBody = body
+            retryBody["temperature"] = 0.15
+            let data = try await postJSON(to: endpoint, body: retryBody, config: cfg)
+            return try parseChatCompletion(data)
+        }
     }
 
     public func decide(_ request: AIDecisionRequest) async throws -> AIDecisionResponse {

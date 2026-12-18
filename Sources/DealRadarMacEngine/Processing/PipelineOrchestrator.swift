@@ -303,9 +303,27 @@ public final class PipelineOrchestrator: Sendable {
                         plans.append(.init(card: card, target: match, fit: fit, scopedEntries: cardEntries))
                     }
                     try Task.checkCancellation()
-                    (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
-                        plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
-                    )
+                    do {
+                        (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
+                            plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
+                        )
+                    } catch WriteConflict.stale("match") {
+                        // Another concurrent backfill worker updated a matched offer between read and commit.
+                        // Refresh each matched target snapshot and retry commit once without re-running inference.
+                        let refreshedPlans: [OfferRepository.DiscoveryPlan] = try plans.map { plan in
+                            let freshTarget: OfferRecord? = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }
+                            return .init(
+                                card: plan.card,
+                                target: freshTarget,
+                                fit: plan.fit,
+                                scopedEntries: plan.scopedEntries
+                            )
+                        }
+                        try Task.checkCancellation()
+                        (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
+                            refreshedPlans, source: source, entries: sharedTextEntries, attachments: posterAttachments
+                        )
+                    }
                 }
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,

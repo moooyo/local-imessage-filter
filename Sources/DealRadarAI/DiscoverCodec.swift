@@ -97,7 +97,7 @@ public enum DiscoverCodec {
                 jsonSchema: schemaJSON,
                 schemaName: "discover_offers",
                 thinkingBudget: nil,
-                maxTokens: 1024
+                maxTokens: 2048
             )
             let resp = try await transport.send(req)
             return try decodeValidatedCards(from: resp)
@@ -123,7 +123,7 @@ public enum DiscoverCodec {
                 jsonSchema: schemaJSON,
                 schemaName: "discover_offers",
                 thinkingBudget: nil,
-                maxTokens: 1024
+                maxTokens: 2048
             )
             let resp = try await transport.send(req)
             let cards = try decodeValidatedCards(from: resp)
