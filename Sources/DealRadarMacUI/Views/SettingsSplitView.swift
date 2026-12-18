@@ -1,6 +1,12 @@
 import DealRadarAI
 import DealRadarCore
 import DealRadarMacEngine
+#if canImport(ServiceManagement)
+import ServiceManagement
+#endif
+#if canImport(AppKit)
+import AppKit
+#endif
 import SwiftUI
 import UserNotifications
 
@@ -21,7 +27,8 @@ public struct SettingsSplitView: View {
     @State private var draftErrorNote: String = ""
     @State private var showJSONLPreview = false
     @State private var jsonlExportScope: ConsumedSourceChannel? = nil
-    @State private var launchAtLogin: Bool = true
+    @State private var launchAtLogin: Bool = false
+    @State private var isSyncingLaunchAtLogin: Bool = false
 
     // Export F5 state
     @State private var exportFormat: ExportFormat = .markdown
@@ -34,6 +41,7 @@ public struct SettingsSplitView: View {
     @State private var purgeCandidate: PurgeCandidate?
 
     // Notification settings state
+    @State private var hasLoadedNotificationPrefs: Bool = false
     @State private var quietHoursEnabled: Bool = true
     @State private var quietStartHour: Int = 23
     @State private var quietEndHour: Int = 8
@@ -43,6 +51,7 @@ public struct SettingsSplitView: View {
     @State private var aiPrefs: AIRuntimePreferences = .defaultLocal
     @State private var remoteAPIKeyInput: String = ""
     @State private var isStartingBackfill: Bool = false
+    @State private var confirmClearRemoteKey: Bool = false
 
     // wx-db WeChat pull API config & room selection state
     @State private var wxDBPrefs: WxDBRuntimePreferences = .defaultUnconfigured
@@ -50,6 +59,7 @@ public struct SettingsSplitView: View {
     @State private var wxDBRoomSearch: String = ""
     @State private var wxDBRoomKindFilter: WxDBRoomKind? = nil
     @State private var isWxDBRoomPickerExpanded: Bool = true
+    @State private var confirmClearWxDBToken: Bool = false
 
     @State private var errorMessage: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -155,7 +165,7 @@ public struct SettingsSplitView: View {
                     ScrollView {
                         operationsDashboardPane
                             .padding(.top, 22)
-                            .padding(.horizontal, 32)
+                            .padding(.horizontal, 30)
                             .padding(.bottom, 24)
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
@@ -171,6 +181,19 @@ public struct SettingsSplitView: View {
                     .background(DRColor.paper)
                 } else {
                     Form {
+                        Section {
+                            EmptyView()
+                        } header: {
+                            Text(activeTab.title)
+                                .font(DRFont.metric)
+                                .foregroundStyle(DRColor.ink)
+                                .textCase(nil)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityIdentifier("settings.pane.title")
+                                .padding(.top, 4)
+                                .padding(.bottom, 2)
+                        }
+
                         switch activeTab {
                         case .sources:
                             sourcesPane
@@ -186,19 +209,6 @@ public struct SettingsSplitView: View {
                     }
                     .formStyle(.grouped)
                     .scrollEdgeEffectStyle(.soft, for: .top)
-                    .contentMargins(.top, 0, for: .scrollContent)
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        Text(activeTab.title)
-                            .font(DRFont.metric)
-                            .foregroundStyle(DRColor.ink)
-                            .accessibilityAddTraits(.isHeader)
-                            .accessibilityIdentifier("settings.pane.title")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 20)
-                            .padding(.top, 16)
-                            .padding(.bottom, 8)
-                            .background(DRColor.paper)
-                    }
                 }
             }
             .id(activeTab)
@@ -209,10 +219,20 @@ public struct SettingsSplitView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .frame(minWidth: 760, idealWidth: 1080, minHeight: 630, idealHeight: 760)
         .onAppear {
-            quietStartHour = store.userProfile.quietStartHour
-            quietEndHour = store.userProfile.quietEndHour
-            quietHoursEnabled = (quietStartHour != quietEndHour)
+            hasLoadedNotificationPrefs = false
+            let storedStart = store.userProfile.quietStartHour
+            let storedEnd = store.userProfile.quietEndHour
+            quietHoursEnabled = (storedStart != storedEnd)
+            quietStartHour = quietHoursEnabled ? storedStart : 23
+            quietEndHour = quietHoursEnabled ? storedEnd : 8
             daytimeReminderHour = store.userProfile.daytimeReminderHour
+            #if canImport(ServiceManagement)
+            if store.runtime != nil {
+                isSyncingLaunchAtLogin = true
+                launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                isSyncingLaunchAtLogin = false
+            }
+            #endif
             if let runtime = store.runtime {
                 aiPrefs = runtime.aiPreferences
                 wxDBPrefs = runtime.wxDBPreferences
@@ -223,13 +243,45 @@ public struct SettingsSplitView: View {
                     }
                 }
             }
+            DispatchQueue.main.async {
+                hasLoadedNotificationPrefs = true
+            }
         }
         .onChange(of: store.runtime?.aiPreferences) { _, next in
             if let next { aiPrefs = next }
         }
+        .onChange(of: store.runtime?.wxDBPreferences) { _, next in
+            if let next { wxDBPrefs = next }
+        }
         .onChange(of: store.consumedChannel) { editingErrorSourceId = nil }
         .onChange(of: store.consumedOutcomeFilter) { editingErrorSourceId = nil }
         .onChange(of: store.consumedFlaggedOnly) { editingErrorSourceId = nil }
+        .confirmationDialog("确定清除已保存的远程 API Key？", isPresented: $confirmClearRemoteKey, titleVisibility: .visible) {
+            Button("清除 Key", role: .destructive) {
+                if let runtime = store.runtime {
+                    Task {
+                        await runtime.clearRemoteAPIKey()
+                        store.showToast("已清除远程 API Key")
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从本机钥匙串移除远程回扫 API Key。")
+        }
+        .confirmationDialog("确定清除已保存的 wx-db Token？", isPresented: $confirmClearWxDBToken, titleVisibility: .visible) {
+            Button("清除 Token", role: .destructive) {
+                if let runtime = store.runtime {
+                    Task {
+                        await runtime.clearWxDBToken()
+                        store.showToast("已清除 wx-db API Token")
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从本机钥匙串移除 wx-db 鉴权 Token。")
+        }
         .confirmationDialog(
             "确定要清空回收站吗？",
             isPresented: $confirmEmptyTrash,
@@ -332,12 +384,13 @@ public struct SettingsSplitView: View {
                     .padding(.leading, 4)
 
                 VStack(spacing: 0) {
-                    let smsOK = store.runtime == nil || store.runtime?.messagesPermission == .authorized
+                    let paused = store.isRecognitionPaused
+                    let smsOK = !paused && (store.runtime == nil || store.runtime?.messagesPermission == .authorized)
                     let smsCountText = store.consumedChannelCounts().sms.formatted(.number.grouping(.automatic))
                     statusRow(
                         title: "短信与 iMessage",
-                        subtitle: smsOK ? "实时监听 · 已采集 \(smsCountText) 条" : "需要“完全磁盘访问权限”",
-                        status: smsOK ? "正常" : "暂停",
+                        subtitle: paused ? "已手动暂停 · 已采集 \(smsCountText) 条" : (smsOK ? "实时监听 · 已采集 \(smsCountText) 条" : "需要“完全磁盘访问权限”"),
+                        status: paused ? "已暂停" : (smsOK ? "正常" : "暂停"),
                         isHealthy: smsOK
                     )
                     Rectangle().fill(DRColor.line).frame(height: 1)
@@ -348,15 +401,15 @@ public struct SettingsSplitView: View {
                     statusRow(
                         title: "微信（wx-db）",
                         subtitle: wxRooms > 0 ? "\(wxRooms) 个已选会话 · 已拉取 \(wxCountText) 条" : "经 wx-db API 拉取已选群聊与公众号",
-                        status: wxConnected ? "正常" : "未连接",
-                        isHealthy: wxConnected
+                        status: paused ? "已暂停" : (wxConnected ? "正常" : "未连接"),
+                        isHealthy: !paused && wxConnected
                     )
                     Rectangle().fill(DRColor.line).frame(height: 1)
 
                     let aiReady = store.runtime?.aiHealth.isReady ?? true
                     statusRow(
                         title: "本机推理 oMLX",
-                        subtitle: "d3-flash-oQ4e 判定 · Qwen3.5-4B-8bit 抽取与看图",
+                        subtitle: "\(aiPrefs.localDecisionModel) 判定 · \(aiPrefs.localChatModel) 抽取与看图",
                         status: aiReady ? "就绪" : "离线",
                         isHealthy: aiReady
                     )
@@ -367,8 +420,8 @@ public struct SettingsSplitView: View {
                     statusRow(
                         title: "AI 识别队列",
                         subtitle: "\(pendingTotal.formatted(.number.grouping(.automatic))) 项排队 · 已处理 \(doneTotal.formatted(.number.grouping(.automatic))) 条",
-                        status: pendingTotal == 0 ? "空闲" : "处理中",
-                        isHealthy: true
+                        status: paused ? "已暂停" : (pendingTotal == 0 ? "空闲" : "处理中"),
+                        isHealthy: !paused
                     )
                 }
                 .drElevatedCard(cornerRadius: 14)
@@ -416,12 +469,14 @@ public struct SettingsSplitView: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             } else {
-                                Button("开始回扫") { store.startOneTimeInitialBackfill() }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
+                                Button(runtime.oneTimeBackfillCompletedAt != nil ? "重新回扫" : "开始回扫") {
+                                    store.startOneTimeInitialBackfill()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         } else {
-                            Button("暂停") { store.toggleRecognitionPaused() }
+                            Button(store.isRecognitionPaused ? "继续" : "暂停") { store.toggleRecognitionPaused() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                         }
@@ -485,22 +540,38 @@ public struct SettingsSplitView: View {
                                 title: "\(acc.entitlement.issuer)需要重新登录",
                                 subtitle: acc.entitlement.airlineMetadata.lastRefreshedAt.map { "余额停在 \(String($0.prefix(10)))" } ?? "历史快照"
                             ) {
-                                Button("重新登录…") { activeTab = .sources }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
+                                Button("查看账户") {
+                                    store.openEntitlement(id: acc.entitlement.id, fromTitle: "设置")
+                                    store.showToast("可在卡包或航司「会员账户」中重新登录或手动校准")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
                         }
 
-                        if stats.failedCount > 0 || stats.pendingAttachmentRetryCount > 0 {
-                            let failedWx = store.consumedSources(channel: .wechat).first(where: { $0.outcome == .failed })
+                        if stats.pendingAttachmentRetryCount > 0 {
                             if !staleAirlines.isEmpty || permissionDenied {
                                 Rectangle().fill(DRColor.line).frame(height: 1)
                             }
                             attentionRow(
-                                icon: stats.pendingAttachmentRetryCount > 0 ? "photo" : "exclamationmark.triangle",
-                                title: stats.pendingAttachmentRetryCount > 0
-                                    ? "\(stats.pendingAttachmentRetryCount) 张附件待重试"
-                                    : "\(stats.failedCount) 条识别失败",
+                                icon: "photo",
+                                title: "\(stats.pendingAttachmentRetryCount) 张附件待重试",
+                                subtitle: "等待 iCloud 图片附件就绪后自动重扫"
+                            ) {
+                                Button("立即重试") { store.retryFailedSources() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+
+                        if stats.failedCount > 0 {
+                            let failedWx = store.consumedSources(channel: .wechat).first(where: { $0.outcome == .failed })
+                            if !staleAirlines.isEmpty || permissionDenied || stats.pendingAttachmentRetryCount > 0 {
+                                Rectangle().fill(DRColor.line).frame(height: 1)
+                            }
+                            attentionRow(
+                                icon: "exclamationmark.triangle",
+                                title: "\(stats.failedCount) 条识别失败",
                                 subtitle: failedWx.map { "\($0.source.senderId ?? $0.source.streamKey) · 可重试或核对" } ?? "可在重试后自动恢复"
                             ) {
                                 HStack(spacing: 8) {
@@ -532,14 +603,38 @@ public struct SettingsSplitView: View {
 
             // 4. 登录时启动
             HStack(spacing: 12) {
-                Text("登录时启动")
-                    .font(DRFont.body)
-                    .foregroundStyle(DRColor.ink)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("登录时启动")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.ink)
+                    Text("随 macOS 登录自动在后台监听新短信与微信消息")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
                 Spacer()
                 Toggle("", isOn: $launchAtLogin)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .onChange(of: launchAtLogin) { _, enabled in
+                        guard !isSyncingLaunchAtLogin, store.runtime != nil else { return }
+                        #if canImport(ServiceManagement)
+                        do {
+                            if enabled {
+                                try SMAppService.mainApp.register()
+                                store.showToast("已开启登录时自动启动")
+                            } else {
+                                try SMAppService.mainApp.unregister()
+                                store.showToast("已关闭登录时自动启动")
+                            }
+                        } catch {
+                            isSyncingLaunchAtLogin = true
+                            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                            isSyncingLaunchAtLogin = false
+                            errorMessage = "无法更新登录项设置：\(error.localizedDescription)"
+                        }
+                        #endif
+                    }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -614,19 +709,19 @@ public struct SettingsSplitView: View {
                     .accessibilityIdentifier("settings.pane.title")
                 Spacer()
                 Button {
-                    if store.runtime != nil {
-                        store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
-                    } else {
-                        jsonlExportScope = nil
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                         showJSONLPreview.toggle()
                     }
                 } label: {
-                    Label("导出错例 JSONL · \(flagCounts.total)", systemImage: "arrow.down.to.line")
-                        .monospacedDigit()
+                    Label(
+                        showJSONLPreview ? "收起 JSONL 预览" : "导出错例 JSONL · \(flagCounts.total)",
+                        systemImage: showJSONLPreview ? "chevron.up" : "arrow.down.to.line"
+                    )
+                    .monospacedDigit()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(flagCounts.total == 0)
+                .disabled(flagCounts.total == 0 && !showJSONLPreview)
             }
 
             // Filter bar
@@ -681,7 +776,7 @@ public struct SettingsSplitView: View {
                     HStack(spacing: 10) {
                         Text("接收时间").frame(width: 92, alignment: .leading)
                         Text(store.consumedChannel == .wechat ? "会话" : "发送方").frame(width: 150, alignment: .leading)
-                        Text("结果").frame(width: 66, alignment: .leading)
+                        Text("结果").frame(width: 72, alignment: .leading)
                         Text("处理摘要").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .font(DRFont.captionStrong)
@@ -689,45 +784,50 @@ public struct SettingsSplitView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
 
-                    ForEach(items, id: \.source.id) { summary in
-                        let src = summary.source
-                        let isSelected = activeSelection?.source.id == src.id
-                        let outcome = src.errorFlag ? (label: "已标错例", tone: SemanticTag.Tone.destructive) : sourceOutcomeDisplay(summary.outcome)
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(items, id: \.source.id) { summary in
+                                let src = summary.source
+                                let isSelected = activeSelection?.source.id == src.id
+                                let outcome = src.errorFlag ? (label: "已标错例", tone: SemanticTag.Tone.destructive) : sourceOutcomeDisplay(summary.outcome)
 
-                        Rectangle().fill(DRColor.line).frame(height: 1)
+                                Rectangle().fill(DRColor.line).frame(height: 1)
 
-                        Button {
-                            selectedConsumedSourceId = src.id
-                            if editingErrorSourceId != src.id {
-                                editingErrorSourceId = nil
+                                Button {
+                                    selectedConsumedSourceId = src.id
+                                    if editingErrorSourceId != src.id {
+                                        editingErrorSourceId = nil
+                                    }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(shortConsumedTimestamp(src.receivedAt))
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                            .frame(width: 92, alignment: .leading)
+                                        Text(src.senderId ?? src.streamKey)
+                                            .foregroundStyle(DRColor.ink)
+                                            .lineLimit(1)
+                                            .frame(width: 150, alignment: .leading)
+                                        SemanticTag(outcome.label, tone: outcome.tone)
+                                            .frame(width: 72, alignment: .leading)
+                                        Text(verdictSummaryLine(summary))
+                                            .font(isSelected ? DRFont.bodyStrong : DRFont.body)
+                                            .foregroundStyle(summary.outcome == .filteredOut || summary.outcome == .failed ? DRColor.dim : DRColor.ink)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .font(DRFont.body)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(isSelected ? DRColor.tint : .clear)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(shortConsumedTimestamp(src.receivedAt))
-                                    .foregroundStyle(DRColor.dim)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .frame(width: 92, alignment: .leading)
-                                Text(src.senderId ?? src.streamKey)
-                                    .foregroundStyle(DRColor.ink)
-                                    .lineLimit(1)
-                                    .frame(width: 150, alignment: .leading)
-                                SemanticTag(outcome.label, tone: outcome.tone)
-                                    .frame(width: 66, alignment: .leading)
-                                Text(verdictSummaryLine(summary))
-                                    .font(isSelected ? DRFont.bodyStrong : DRFont.body)
-                                    .foregroundStyle(summary.outcome == .filteredOut || summary.outcome == .failed ? DRColor.dim : DRColor.ink)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .font(DRFont.body)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(isSelected ? DRColor.tint : .clear)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                     }
+                    .frame(minHeight: min(CGFloat(items.count) * 38, 160), maxHeight: 280)
                 }
                 .drElevatedCard(cornerRadius: 14)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -804,26 +904,7 @@ public struct SettingsSplitView: View {
                         HStack(spacing: 6) {
                             ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
                                 let isActive = src.errorFlag && src.errorCategory == cat
-                                Toggle(isOn: Binding(
-                                    get: { isActive },
-                                    set: { _ in
-                                        draftErrorCategory = cat
-                                        draftErrorNote = src.errorNote ?? ""
-                                        editingErrorSourceId = src.id
-                                        do {
-                                            _ = try store.flagSourceError(id: src.id, category: cat, note: draftErrorNote)
-                                        } catch {
-                                            errorMessage = error.localizedDescription
-                                        }
-                                    }
-                                )) {
-                                    Text(sourceErrorCategoryShortDisplay(cat))
-                                        .fixedSize()
-                                }
-                                .toggleStyle(.button)
-                                .buttonBorderShape(.capsule)
-                                .controlSize(.small)
-                                .tint(isActive ? DRColor.danger : nil)
+                                errorCategoryPill(cat: cat, src: src, isActive: isActive)
                             }
                         }
                     }
@@ -879,10 +960,53 @@ public struct SettingsSplitView: View {
         .drElevatedCard(cornerRadius: 14)
     }
 
+    @ViewBuilder
+    private func errorCategoryPill(cat: SourceErrorCategory, src: SourceRecord, isActive: Bool) -> some View {
+        let btn = Button {
+            if isActive {
+                do {
+                    _ = try store.clearSourceError(id: src.id)
+                    if editingErrorSourceId == src.id { editingErrorSourceId = nil }
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            } else {
+                if editingErrorSourceId != src.id {
+                    draftErrorNote = src.errorNote ?? ""
+                }
+                draftErrorCategory = cat
+                editingErrorSourceId = src.id
+                do {
+                    _ = try store.flagSourceError(id: src.id, category: cat, note: draftErrorNote)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                Text(sourceErrorCategoryShortDisplay(cat))
+            }
+            .fixedSize()
+        }
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+
+        if isActive {
+            btn.buttonStyle(.borderedProminent).tint(DRColor.danger)
+        } else {
+            btn.buttonStyle(.bordered)
+        }
+    }
+
     private var jsonlPreviewCard: some View {
         let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("错例 JSONL 预览")
                     .font(DRFont.bodyStrong)
                 Spacer()
@@ -894,10 +1018,34 @@ public struct SettingsSplitView: View {
                 .labelsHidden()
                 .controlSize(.small)
                 .fixedSize()
-                Button("复制 JSONL") { copyTextToPasteboard(payload) }
-                    .buttonStyle(.borderedProminent)
+
+                if store.runtime != nil {
+                    Button("保存文件…") {
+                        store.exportFlaggedErrorsToFile(channel: jsonlExportScope)
+                    }
+                    .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(payload.isEmpty)
+                }
+
+                Button("复制 JSONL") {
+                    copyTextToPasteboard(payload)
+                    store.showToast("已复制 JSONL 到剪贴板")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(payload.isEmpty)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                        showJSONLPreview = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("关闭预览")
             }
 
             ScrollView {
@@ -906,9 +1054,14 @@ public struct SettingsSplitView: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 130)
+            .frame(height: 130)
             .padding(10)
             .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
         }
         .padding(14)
         .drElevatedCard(cornerRadius: 14)
@@ -1012,8 +1165,11 @@ public struct SettingsSplitView: View {
                 if aiPrefs.remoteBackfillEnabled {
                     TextField("远程 OpenAI 兼容 Base URL", text: $aiPrefs.remoteBaseURLString)
                     TextField("远程模型 ID", text: $aiPrefs.remoteModel)
-                    Stepper("并发 \(aiPrefs.remoteConcurrency)", value: $aiPrefs.remoteConcurrency, in: 1...16)
-                        .monospacedDigit()
+                    LabeledContent("并发提取数") {
+                        Stepper("\(aiPrefs.remoteConcurrency)", value: $aiPrefs.remoteConcurrency, in: 1...16)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
 
                     SecureField(
                         "API Key",
@@ -1029,7 +1185,7 @@ public struct SettingsSplitView: View {
 
                     if let runtime = store.runtime, runtime.hasStoredRemoteAPIKey {
                         Button("清除 Key", role: .destructive) {
-                            Task { await runtime.clearRemoteAPIKey() }
+                            confirmClearRemoteKey = true
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -1055,6 +1211,7 @@ public struct SettingsSplitView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
             }
 
@@ -1063,6 +1220,7 @@ public struct SettingsSplitView: View {
                     LabeledContent {
                         Button("打开引导…", action: onOpenOnboarding)
                             .buttonStyle(.bordered)
+                            .controlSize(.small)
                     } label: {
                         Text("首次使用引导")
                         Text("初始化数据源与扫描流程")
@@ -1202,6 +1360,15 @@ public struct SettingsSplitView: View {
     private func wxDBConfigControls(_ runtime: MacEngineRuntime) -> some View {
         Toggle("启用 wx-db 微信数据源", isOn: $wxDBPrefs.enabled)
             .toggleStyle(.switch)
+            .onChange(of: wxDBPrefs.enabled) { _, enabled in
+                if !enabled && runtime.wxDBPreferences.enabled {
+                    let nextPrefs = wxDBPrefs
+                    Task {
+                        await runtime.saveWxDBPreferences(nextPrefs, newAPIToken: nil)
+                        store.showToast("已关闭 wx-db 微信数据源")
+                    }
+                }
+            }
 
         if wxDBPrefs.enabled {
             TextField("wx-db 服务地址", text: $wxDBPrefs.baseURLString, prompt: Text("http://127.0.0.1:8787"))
@@ -1250,7 +1417,7 @@ public struct SettingsSplitView: View {
 
                 if runtime.hasStoredWxDBToken {
                     Button("清除 Token", role: .destructive) {
-                        Task { await runtime.clearWxDBToken() }
+                        confirmClearWxDBToken = true
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -1368,15 +1535,6 @@ public struct SettingsSplitView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-        } else if runtime.wxDBPreferences.enabled {
-            Button("保存关闭状态") {
-                Task {
-                    await runtime.saveWxDBPreferences(wxDBPrefs, newAPIToken: nil)
-                    store.showToast(runtime.lastRuntimeNote)
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
     }
 
@@ -1391,7 +1549,18 @@ public struct SettingsSplitView: View {
                         case .authorized, .provisional:
                             SemanticTag("Mac 系统通知 · 已授权", tone: .positive)
                         case .denied:
-                            SemanticTag("系统通知已关闭", tone: .warning)
+                            HStack(spacing: 8) {
+                                SemanticTag("系统通知已关闭", tone: .warning)
+                                #if canImport(AppKit)
+                                Button("打开通知设置…") {
+                                    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                        NSWorkspace.shared.open(url)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                #endif
+                            }
                         default:
                             Button("开启系统通知") {
                                 Task {
@@ -1422,8 +1591,12 @@ public struct SettingsSplitView: View {
                 Stepper("纯日期白天提醒时刻：\(String(format: "%02d:00", daytimeReminderHour))", value: $daytimeReminderHour, in: 6...21)
                     .monospacedDigit()
 
-                HStack {
-                    if let runtime = store.runtime {
+                if let runtime = store.runtime {
+                    HStack {
+                        Text("更改后自动保存并同步系统定时提醒")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
                         Button("立即同步系统提醒") {
                             Task {
                                 if let sum = await runtime.reconcileNotifications() {
@@ -1434,48 +1607,27 @@ public struct SettingsSplitView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
-                    Spacer()
-                    Button("保存提醒设置") {
-                        store.updateNotificationSettings(
-                            quietStartHour: quietHoursEnabled ? quietStartHour : 0,
-                            quietEndHour: quietHoursEnabled ? quietEndHour : 0,
-                            daytimeReminderHour: daytimeReminderHour
-                        )
-                        store.scheduleNotificationReconcile()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
             }
-            .onChange(of: quietHoursEnabled) { _, _ in
-                store.updateNotificationSettings(
-                    quietStartHour: quietHoursEnabled ? quietStartHour : 0,
-                    quietEndHour: quietHoursEnabled ? quietEndHour : 0,
-                    daytimeReminderHour: daytimeReminderHour
-                )
+            .onChange(of: quietHoursEnabled) { _, enabled in
+                guard hasLoadedNotificationPrefs else { return }
+                if enabled && quietStartHour == quietEndHour {
+                    quietStartHour = 23
+                    quietEndHour = 8
+                }
+                persistNotificationSettings()
             }
             .onChange(of: quietStartHour) { _, _ in
-                guard quietHoursEnabled else { return }
-                store.updateNotificationSettings(
-                    quietStartHour: quietStartHour,
-                    quietEndHour: quietEndHour,
-                    daytimeReminderHour: daytimeReminderHour
-                )
+                guard hasLoadedNotificationPrefs, quietHoursEnabled else { return }
+                persistNotificationSettings()
             }
             .onChange(of: quietEndHour) { _, _ in
-                guard quietHoursEnabled else { return }
-                store.updateNotificationSettings(
-                    quietStartHour: quietStartHour,
-                    quietEndHour: quietEndHour,
-                    daytimeReminderHour: daytimeReminderHour
-                )
+                guard hasLoadedNotificationPrefs, quietHoursEnabled else { return }
+                persistNotificationSettings()
             }
             .onChange(of: daytimeReminderHour) { _, _ in
-                store.updateNotificationSettings(
-                    quietStartHour: quietHoursEnabled ? quietStartHour : 0,
-                    quietEndHour: quietHoursEnabled ? quietEndHour : 0,
-                    daytimeReminderHour: daytimeReminderHour
-                )
+                guard hasLoadedNotificationPrefs else { return }
+                persistNotificationSettings()
             }
 
             Section("默认提醒") {
@@ -1501,10 +1653,12 @@ public struct SettingsSplitView: View {
                 )
                 .toggleStyle(.switch)
 
-                Text("活动 \(store.activeOffers.count) · 跟踪 \(store.trackedCampaigns(filter: .all).count) · 卡片与账户 \(store.holdings.count)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                LabeledContent("当前资料库") {
+                    Text("活动 \(store.activeOffers.count.formatted(.number.grouping(.automatic))) · 跟踪 \(store.trackedCampaigns(filter: .all).count.formatted(.number.grouping(.automatic))) · 卡片与账户 \(store.holdings.count.formatted(.number.grouping(.automatic)))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
 
                 if onOpenManualCreate != nil || onOpenAI != nil {
                     HStack(spacing: 8) {
@@ -1561,11 +1715,12 @@ public struct SettingsSplitView: View {
 
             if showExportPreview {
                 Section("\(exportFormat.rawValue) 预览") {
-                    ScrollView {
+                    ScrollView(showsIndicators: true) {
                         Text(exportedLibraryText())
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, 4)
                     }
                     .frame(height: 180)
                 }
@@ -1618,8 +1773,13 @@ public struct SettingsSplitView: View {
                         HStack {
                             Image(systemName: "nosign")
                                 .foregroundStyle(.secondary)
-                            Text(key)
-                                .font(.footnote.monospaced())
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(friendlySeriesDisplayName(key))
+                                    .font(.footnote.weight(.medium))
+                                Text(key)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
                             Spacer()
                             Button("恢复系列") {
                                 performSettingsChange { try store.unignoreSeries(key: key) }
@@ -1637,10 +1797,10 @@ public struct SettingsSplitView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    let totalTrashCount = store.trashedOffers.count + store.trashedEntitlements.count
+                    let allSelected = totalTrashCount > 0 && totalPicked == totalTrashCount
+
                     if !store.trashedOffers.isEmpty {
-                        Text("活动（\(store.trashedOffers.count)）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                         ForEach(store.trashedOffers, id: \.id) { offer in
                             HStack(spacing: 8) {
                                 Toggle("选择\(offer.title)", isOn: Binding(
@@ -1654,7 +1814,9 @@ public struct SettingsSplitView: View {
                                 IssuerMarkView(issuer: offer.issuer, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(offer.title).font(.footnote.weight(.medium))
-                                    Text("\(offer.issuer) · \(offer.benefit) · 30 天内可恢复").font(.caption2).foregroundStyle(.secondary)
+                                    Text("活动 · \(offer.issuer) · \(offer.benefit) · \(trashRetentionText(deletedAt: offer.deletedAt))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Button("恢复") {
@@ -1669,17 +1831,13 @@ public struct SettingsSplitView: View {
                                 Button("彻底删除", role: .destructive) {
                                     purgeCandidate = PurgeCandidate(kind: .offer, id: offer.id, title: offer.title)
                                 }
-                                .buttonStyle(.borderless)
-                                .foregroundStyle(DRColor.danger)
-                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                     }
 
                     if !store.trashedEntitlements.isEmpty {
-                        Text("独立权益（\(store.trashedEntitlements.count)）")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
                         ForEach(store.trashedEntitlements, id: \.id) { ent in
                             HStack(spacing: 8) {
                                 Toggle("选择\(ent.title)", isOn: Binding(
@@ -1693,7 +1851,9 @@ public struct SettingsSplitView: View {
                                 IssuerMarkView(issuer: ent.issuer, size: 20)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(ent.title).font(.footnote.weight(.medium))
-                                    Text("\(ent.issuer) · \(ent.valueDisplay) · 30 天内可恢复").font(.caption2).foregroundStyle(.secondary)
+                                    Text("独立权益 · \(ent.issuer) · \(ent.valueDisplay) · \(trashRetentionText(deletedAt: ent.deletedAt))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Button("恢复") {
@@ -1708,14 +1868,25 @@ public struct SettingsSplitView: View {
                                 Button("彻底删除", role: .destructive) {
                                     purgeCandidate = PurgeCandidate(kind: .entitlement, id: ent.id, title: ent.title)
                                 }
-                                .buttonStyle(.borderless)
-                                .foregroundStyle(DRColor.danger)
-                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                     }
 
-                    HStack {
+                    HStack(spacing: 8) {
+                        Button(allSelected ? "取消全选" : "全选（\(totalTrashCount)）") {
+                            if allSelected {
+                                selectedTrashOfferIds.removeAll()
+                                selectedTrashEntitlementIds.removeAll()
+                            } else {
+                                selectedTrashOfferIds = Set(store.trashedOffers.map(\.id))
+                                selectedTrashEntitlementIds = Set(store.trashedEntitlements.map(\.id))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
                         Button("批量恢复所选（\(totalPicked)）") {
                             performSettingsChange {
                                 if !selectedTrashOfferIds.isEmpty {
@@ -1738,13 +1909,44 @@ public struct SettingsSplitView: View {
                             confirmEmptyTrash = true
                         }
                         .buttonStyle(.bordered)
-                        .tint(.red)
-                        .foregroundStyle(DRColor.danger)
                         .controlSize(.small)
                     }
                 }
             }
         }
+    }
+
+    private func persistNotificationSettings() {
+        store.updateNotificationSettings(
+            quietStartHour: quietHoursEnabled ? quietStartHour : 0,
+            quietEndHour: quietHoursEnabled ? quietEndHour : 0,
+            daytimeReminderHour: daytimeReminderHour
+        )
+        store.scheduleNotificationReconcile()
+    }
+
+    private func friendlySeriesDisplayName(_ key: String) -> String {
+        let parts = key.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+        guard let first = parts.first else { return key }
+        let issuerName = IssuerRegistry.matchKnownIssuer(rawIssuer: first)?.canonicalName
+        let rest = parts.dropFirst().joined(separator: " ")
+        if let issuerName, !rest.isEmpty {
+            return "\(issuerName) · \(rest)"
+        }
+        return issuerName ?? key
+    }
+
+    private func trashRetentionText(deletedAt: String?) -> String {
+        guard let deletedAt, let deletedDate = ISO8601Timestamp.date(from: deletedAt) else {
+            return "30 天内可恢复"
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let refComps = DateComponents(year: store.referenceDate.year, month: store.referenceDate.month, day: store.referenceDate.day)
+        let refDate = cal.date(from: refComps) ?? Date()
+        let elapsedDays = cal.dateComponents([.day], from: cal.startOfDay(for: deletedDate), to: refDate).day ?? 0
+        let remaining = max(0, 30 - max(0, elapsedDays))
+        return remaining == 0 ? "今天到期清理" : "剩余 \(remaining) 天可恢复"
     }
 
     private func performSettingsChange(_ action: () throws -> Void) {
@@ -1767,7 +1969,7 @@ public struct SettingsSplitView: View {
             }
             return "已完成识别并入库"
         case .filteredOut:
-            return "JointGate / 规则预过滤 · 判为非优惠或营销广告"
+            return "本地规则预过滤 · 判为非优惠或营销广告"
         case .failed:
             return "识别失败 · 可在运行状态重新排队或标记错例"
         case .pending:
