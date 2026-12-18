@@ -4,7 +4,7 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Compact 6pt-corner semantic tag matching `.tag` in `docs/design/design.css`.
+/// Compact 6pt-corner semantic tag with subtle separation stroke so badges stay legible even on tinted banners.
 public struct SemanticTag: View {
     public enum Tone {
         case positive
@@ -18,6 +18,7 @@ public struct SemanticTag: View {
     let text: String
     let systemImage: String?
     let tone: Tone
+    @Environment(\.colorSchemeContrast) private var contrast
 
     public init(_ text: String, systemImage: String? = nil, tone: Tone = .neutral) {
         self.text = text
@@ -29,15 +30,20 @@ public struct SemanticTag: View {
         HStack(spacing: 3) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(DRFont.micro.weight(.semibold))
             }
             Text(text)
         }
-        .font(.system(size: 11.5, weight: .medium))
+        .font(DRFont.caption.weight(.medium))
         .padding(.horizontal, 6)
-        .padding(.vertical, 3)
+        .padding(.vertical, 2.5)
         .foregroundStyle(foregroundColor)
         .background(backgroundColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: contrast == .increased ? 1 : 0.6)
+                .allowsHitTesting(false)
+        }
     }
 
     private var foregroundColor: Color {
@@ -59,6 +65,18 @@ public struct SemanticTag: View {
         case .accent: return DRColor.tint
         case .plum: return DRColor.lav
         case .destructive: return DRColor.dangerTint
+        }
+    }
+
+    private var borderColor: Color {
+        let opacity: Double = contrast == .increased ? 0.55 : 0.24
+        switch tone {
+        case .positive: return DRColor.good.opacity(opacity)
+        case .warning: return DRColor.gold.opacity(contrast == .increased ? 0.65 : 0.34)
+        case .neutral: return DRColor.line.opacity(contrast == .increased ? 2.0 : 1.0)
+        case .accent: return DRColor.accent.opacity(opacity)
+        case .plum: return DRColor.plum.opacity(opacity)
+        case .destructive: return DRColor.danger.opacity(opacity)
         }
     }
 }
@@ -83,7 +101,7 @@ public struct FitStatusBadge: View {
     }
 }
 
-/// Visual badge for EntitlementState (M6: `.fulfilled` -> `已兑现`).
+/// Visual badge for EntitlementState (`已兑现` / `已入账` / etc.).
 public struct EntitlementStateBadge: View {
     let state: EntitlementState
 
@@ -112,7 +130,7 @@ public struct EntitlementStateBadge: View {
 }
 
 /// Loads real bundled PNG logos from `IssuerLogoResources`.
-/// Light mode renders crisp unboxed artwork; Dark mode adds a clean circular white backing (matching `.logo` / `.night .logo`).
+/// Uniform circular silhouette across issuers; Dark mode uses a calm softened neutral backing plate (D5A).
 public struct IssuerMarkView: View {
     let issuer: String
     let size: CGFloat
@@ -133,15 +151,21 @@ public struct IssuerMarkView: View {
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
-                        .padding(max(1.5, size * 0.08))
+                        .padding(max(2, size * 0.10))
                         .frame(width: size, height: size)
-                        .background(Color.white.opacity(0.94), in: Circle())
+                        .background(Color(white: 0.88, opacity: 0.84), in: Circle())
+                        .overlay {
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                        }
+                        .clipShape(Circle())
                 } else {
                     Image(nsImage: nsImage)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
                         .frame(width: size, height: size)
+                        .clipShape(Circle())
                 }
             } else {
                 fallbackBadge
@@ -170,7 +194,7 @@ public struct IssuerMarkView: View {
             }
         }()
         return Image(systemName: symbol)
-            .font(.system(size: size * 0.56, weight: .medium))
+            .font(.system(size: size * 0.54, weight: .medium))
             .foregroundStyle(DRColor.dim)
             .frame(width: size, height: size)
     }
@@ -190,7 +214,6 @@ public struct IssuerMarkView: View {
 
 /// Quiet reading card surface for Chinese text, quantities, and source evidence.
 public struct QuietCard<Content: View>: View {
-    @Environment(\.colorSchemeContrast) private var contrast
     let content: Content
 
     public init(@ViewBuilder content: () -> Content) {
@@ -203,13 +226,7 @@ public struct QuietCard<Content: View>: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.065), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay {
-            if contrast == .increased {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
-            }
-        }
+        .drElevatedCard(cornerRadius: 11)
     }
 }
 
@@ -251,7 +268,7 @@ public enum EntryPresentationMode: Equatable, Sendable {
 }
 
 /// Type-aware entry control (Decision A + 2B):
-/// - Web URL: split `[ label | QR ]` pill; left copies immediately (with optional browser action), right opens click-anchored QR-only popover.
+/// - Web URL: split `[ label | QR ]` pill; left copies immediately, right opens click-anchored QR-only popover.
 /// - Poster sun-code: `[ 扫码报名 ]` opening click-anchored original poster sun-code popover + View Full Poster.
 /// - `#小程序://` jump code or App passphrase: single 1-click copy pill (never fabricates an invalid QR code).
 public struct EntrySplitActionControl: View {
@@ -295,8 +312,8 @@ public struct EntrySplitActionControl: View {
             HStack(spacing: 0) {
                 Button(action: copyPrimary) {
                     Text(titleOverride ?? entry.label)
-                        .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
-                        .padding(.leading, compact ? 12 : 17)
+                        .font(compact ? DRFont.footnoteStrong : DRFont.calloutStrong)
+                        .padding(.leading, compact ? 12 : 16)
                         .padding(.trailing, compact ? 9 : 12)
                         .frame(minHeight: compact ? 32 : 36)
                         .background(isMainHovered ? segmentHighlight : .clear)
@@ -309,9 +326,9 @@ public struct EntrySplitActionControl: View {
                     showQRPopover.toggle()
                 } label: {
                     Image(systemName: "qrcode")
-                        .font(.system(size: compact ? 12.5 : 13.5, weight: .semibold))
-                        .padding(.leading, compact ? 8 : 10)
-                        .padding(.trailing, compact ? 10 : 13)
+                        .font(compact ? DRFont.calloutStrong : DRFont.bodyStrong)
+                        .padding(.leading, compact ? 9 : 11)
+                        .padding(.trailing, compact ? 11 : 13)
                         .frame(minHeight: compact ? 32 : 36)
                         .background(isQRHovered || showQRPopover ? segmentHighlight : .clear)
                         .contentShape(Rectangle())
@@ -322,7 +339,7 @@ public struct EntrySplitActionControl: View {
                 // An overlay follows the button height without competing for the dock's height.
                 .overlay(alignment: .leading) {
                     Rectangle()
-                        .fill(prominent ? Color.white.opacity(0.28) : DRColor.accent.opacity(0.24))
+                        .fill(prominent ? Color.white.opacity(0.38) : DRColor.accent.opacity(0.32))
                         .frame(width: 1)
                         .padding(.vertical, 6)
                         .allowsHitTesting(false)
@@ -334,10 +351,7 @@ public struct EntrySplitActionControl: View {
                 }
             }
             .foregroundStyle(prominent ? Color.white : DRColor.accent)
-            .background(
-                prominent ? DRColor.solid : DRColor.tint,
-                in: Capsule()
-            )
+            .background(prominent ? DRColor.solid : DRColor.tint, in: Capsule())
             .clipShape(Capsule())
 
         case .posterSunCode:
@@ -363,7 +377,7 @@ public struct EntrySplitActionControl: View {
     }
 
     private var segmentHighlight: Color {
-        prominent ? Color.white.opacity(0.13) : DRColor.accent.opacity(0.12)
+        prominent ? Color.white.opacity(0.15) : DRColor.accent.opacity(0.13)
     }
 
     private func actionPill(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
@@ -388,6 +402,7 @@ public struct EntrySplitActionControl: View {
     }
 }
 
+/// Pure QR-only popover with concentric rounded scan-safe white quiet zone (F2).
 struct EntryWebQRContent: View {
     let value: String
 
@@ -402,7 +417,8 @@ struct EntryWebQRContent: View {
             }
         }
         .padding(14)
-        .background(Color.white)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(6)
     }
 }
 
@@ -415,20 +431,21 @@ struct EntryPosterCodeContent: View {
             Image(nsImage: poster)
                 .resizable()
                 .scaledToFit()
-                .frame(maxWidth: 244, maxHeight: 420)
+                .frame(maxWidth: 236, maxHeight: 380)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityLabel("原始报名海报")
 
             if let onOpenPoster {
                 Button("查看完整海报", action: onOpenPoster)
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
             }
         }
-        .padding(14)
+        .padding(12)
     }
 }
 
-/// Sheet shown when inspecting an entry directly: adapts cleanly to the 4 real entry modes without fabricating invalid QR codes.
+/// Native macOS 26 sheet shown when inspecting an entry directly (D4A).
 public struct EntryLinkSheet: View {
     let entry: OfferEntry
     let campaignTitle: String?
@@ -446,56 +463,57 @@ public struct EntryLinkSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(entry.label)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text(entry.label)
+                .font(DRFont.sheetTitle)
+                .foregroundStyle(DRColor.ink)
 
             if let campaignTitle, !campaignTitle.isEmpty {
                 Text(campaignTitle)
-                    .font(.subheadline.weight(.medium))
+                    .font(DRFont.subheadlineStrong)
                     .foregroundStyle(DRColor.dim)
             }
 
             if let copyTitle = mode.copyTitle(for: entry) {
                 if mode == .webURL {
                     EntryWebQRContent(value: entry.value)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
                         .frame(maxWidth: .infinity)
                 }
 
                 Text(entry.value)
-                    .font(.system(.footnote, design: .monospaced))
+                    .font(DRFont.monoFootnote)
                     .foregroundStyle(DRColor.ink)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 9))
+                    .drElevatedCard(cornerRadius: 10)
 
-                HStack(spacing: 10) {
+                SheetFooterBar {
                     Button("关闭") { dismiss() }
-                        .buttonStyle(.drNeutral)
-                    Spacer()
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
                     Button {
                         copyTextToPasteboard(entry.value)
                         copied = true
                     } label: {
                         Label(copied ? "已复制" : copyTitle, systemImage: copied ? "checkmark" : "doc.on.doc")
                     }
-                    .buttonStyle(.drPrimary)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
             } else {
                 Text("此报名码来自原始海报，请在活动详情中查看原图。")
-                    .font(.system(size: 13))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.dim)
+
+                SheetFooterBar {
+                    Button("关闭") { dismiss() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.cancelAction)
+                }
             }
         }
         .padding(20)
         .frame(width: 380)
-        .background(DRColor.paper)
     }
 }
 
@@ -506,6 +524,41 @@ public func copyTextToPasteboard(_ text: String) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
     #endif
+}
+
+/// Formats a quantity with thousands grouping and consistent spacing (e.g., `32,500 里程`).
+public func formattedGroupedQuantity(_ quantity: ScaledQuantity) -> String {
+    let number = quantity.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+    switch quantity.unit {
+    case .miles: return "\(number) 里程"
+    case .points: return "\(number) 点"
+    case .count: return "\(number) 次"
+    case .cny: return "¥\(number)"
+    case .usd: return "$\(number)"
+    case .hkd: return "HK$\(number)"
+    case .percent: return "\(number)%"
+    }
+}
+
+/// Formats qualifying airline segments with thousands grouping (e.g., `24 航段`).
+public func formattedSegments(_ quantity: ScaledQuantity) -> String {
+    let number = quantity.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+    return "\(number) 航段"
+}
+
+/// Maps internal offer field keys to user-facing Chinese labels (F6).
+public func offerFieldDisplayName(_ fieldKey: String) -> String {
+    switch fieldKey {
+    case "title": return "活动名称"
+    case "benefit": return "优惠与门槛"
+    case "deadline": return "截止时间"
+    case "path": return "参与路径"
+    case "cadence": return "活动频次"
+    case "category": return "类别"
+    case "issuer": return "机构"
+    case "audience": return "适用对象"
+    default: return fieldKey
+    }
 }
 
 /// Displays a human-readable Chinese label for `ReminderLevel`.

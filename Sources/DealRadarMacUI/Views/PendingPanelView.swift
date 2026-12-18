@@ -1,9 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// Pending Actions popover (`待办汇总`) matching `pendingSheet()` + `bind`/`bindDebit` drill-down in `docs/design/panels.js`.
-/// Level 1 shows 4 compact sections (3 counted + 4th non-counted `进行中`) with issuer logos and right accent links.
-/// Clicking a receipt row pushes Level 2 (focused receipt resolution with `<` back button) so forms never blow up the list.
+/// Pending Actions popover (`待办汇总`): native Liquid Glass popover without redundant close chrome (D4A, D6A).
 public struct PendingPanelView: View {
     let store: WorkspaceStore
     let onSelectOffer: (String) -> Void
@@ -62,52 +60,40 @@ public struct PendingPanelView: View {
         let focusedReceipt = activeReceiptId.flatMap { id in projection.receipts.first(where: { $0.id == id }) }
 
         VStack(spacing: 0) {
-            // Header
             HStack(spacing: 8) {
                 if focusedReceipt != nil {
-                    Button {
+                    CircularIconButton(systemImage: "chevron.left", help: "返回待办汇总", size: 28) {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = nil }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(DRColor.ink)
-                            .frame(width: 28, height: 28)
-                            .background(DRColor.hover, in: Circle())
                     }
-                    .buttonStyle(.plain)
-                    .help("返回待办汇总")
-                    .accessibilityLabel("返回待办汇总")
                     .accessibilityIdentifier("pending.back")
                 }
 
                 Text(focusedReceipt != nil ? "核对回执归属" : "待办汇总")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(DRFont.rowTitle)
                     .foregroundStyle(DRColor.ink)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("pending.title")
 
                 Spacer()
-
-                if let onClose {
-                    CircularIconButton(systemImage: "xmark", help: "关闭", action: onClose)
-                }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-
-            Rectangle().fill(DRColor.line).frame(height: 1)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
             if let receipt = focusedReceipt {
                 ScrollView {
                     receiptReviewPage(receipt)
-                        .padding(16)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
             } else if projection.isEmpty {
                 WorkspaceEmptyStateView(
                     title: "现在没有待办",
                     message: "临近的权益和已跟踪场次会在这里出现。",
                     systemImage: "checkmark.circle"
                 )
+                .frame(minHeight: 180)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -206,8 +192,10 @@ public struct PendingPanelView: View {
                             }
                         }
                     }
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 14)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
         .alert("操作提示", isPresented: Binding(
@@ -223,12 +211,12 @@ public struct PendingPanelView: View {
     private func sectionHeader(_ title: String, trailing: String? = nil) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(DRFont.captionStrong)
                 .foregroundStyle(DRColor.dim)
             Spacer()
             if let trailing {
                 Text(trailing)
-                    .font(.system(size: 11.5))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             }
         }
@@ -257,20 +245,20 @@ public struct PendingPanelView: View {
                 IssuerMarkView(issuer: receipt.pendingFact.fact.issuer, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(receipt.headline)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(DRFont.subheadlineStrong)
                         .foregroundStyle(DRColor.ink)
                     Text(receipt.receivedDisplay)
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
             }
 
             Text(receipt.rawExcerpt)
-                .font(.system(size: 12.5))
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.ink)
                 .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .drElevatedCard(cornerRadius: 11)
                 .textSelection(.enabled)
 
             receiptActionButtons(for: receipt)
@@ -344,11 +332,11 @@ public struct PendingPanelView: View {
         VStack(alignment: .leading, spacing: 8) {
             if receipt.pendingFact.candidateEntitlementIds.isEmpty {
                 Text("当前暂无符合条件的共享权益池，绑定有效卡片后可刷新候选，或忽略该回执。")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             } else {
                 Text("请选择这条回执对应的权益池。")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                 ForEach(receipt.pendingFact.candidateEntitlementIds, id: \.self) { id in
                     if let detail = store.entitlementDetail(entitlementId: id, contextHoldingId: nil) {
@@ -366,9 +354,8 @@ public struct PendingPanelView: View {
             Button("忽略这条回执") {
                 confirm(receiptId: receipt.id, choice: .ignore)
             }
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(DRColor.dim)
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
             .padding(.top, 4)
         }
     }
@@ -411,7 +398,7 @@ public struct PendingPanelView: View {
             if needsManualPeriod {
                 if let invalidPeriod = invalidModelPeriod {
                     Text("原提取期次「\(invalidPeriod)」对候选活动无效，请手动填写有效期次。")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.gold)
                 }
                 TextField(activePlaceholder, text: selection($periods, for: receipt.id))
@@ -419,11 +406,12 @@ public struct PendingPanelView: View {
                 if !item.candidatePeriodKeys.isEmpty {
                     HStack(spacing: 6) {
                         Text("已有期次：")
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                         ForEach(item.candidatePeriodKeys, id: \.self) { periodKey in
                             Button(periodKey) { periods[receipt.id] = periodKey }
-                                .buttonStyle(.drCompactSecondary)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                         }
                     }
                 }
@@ -433,7 +421,7 @@ public struct PendingPanelView: View {
                     store.entitlementDetail(entitlementId: id, contextHoldingId: nil).map { $0.entitlement.credentialCode == nil } == true
                 }
                 Text(hasPlaceholder ? "补出的券码与已有券相同。若不是同一张，请保留两张。" : "请核对这条回执对应哪张同码券，不会新增券。")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                 ForEach(item.candidateEntitlementIds, id: \.self) { id in
                     if let detail = store.entitlementDetail(entitlementId: id, contextHoldingId: nil) {
@@ -451,7 +439,7 @@ public struct PendingPanelView: View {
                 }
             } else if item.conflictsWithSelection {
                 Text("新证据与先前确认的归属不同。已保留原选择，请在活动中核对；忽略本次冲突不会撤销原记录。")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             } else if !cards.isEmpty {
                 Picker("关联卡片", selection: selection($holdings, for: receipt.id)) {
@@ -476,7 +464,7 @@ public struct PendingPanelView: View {
                 let needsSlot = choices.count > 1 && slot == nil
                 if state.needsCycleVerification {
                     Text("活动频率不一定是报名周期，请先核实报名规则。")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.gold)
                     Picker("\(detail.offer.title) · 核实报名周期", selection: cycleSelection(for: cycleKey)) {
                         Text("请选择真实周期").tag(EnrollmentCycle?.none)
@@ -486,7 +474,7 @@ public struct PendingPanelView: View {
                     }
                 } else if let verified = state.activeCycle, state.needsManualInput {
                     Text("已核实周期：\(Self.cycleLabel(verified))")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
                 if choices.count > 1 {
@@ -511,9 +499,8 @@ public struct PendingPanelView: View {
             Button(item.conflictsWithSelection ? "保留原选择，忽略冲突" : "忽略这条回执") {
                 confirm(receiptId: receipt.id, choice: .ignore)
             }
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(DRColor.dim)
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
             .padding(.top, 4)
         }
     }
@@ -554,17 +541,17 @@ private struct ReceiptChoiceRow: View {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(DRFont.calloutStrong)
                         .foregroundStyle(DRColor.ink)
                     if let subtitle {
                         Text(subtitle)
-                            .font(.system(size: 12))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                     }
                 }
                 Spacer(minLength: 8)
                 Text(trailing)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(isEnabled ? DRColor.accent : DRColor.dim)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -572,6 +559,11 @@ private struct ReceiptChoiceRow: View {
             .padding(.vertical, 9)
             .background(isEnabled && isHovered ? DRColor.hover : DRColor.page,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(DRColor.cardBorder, lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -593,18 +585,18 @@ private struct PendingMenuRow: View {
                 IssuerMarkView(issuer: issuer.isEmpty ? "other" : issuer, size: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(DRFont.callout.weight(.medium))
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
                         .monospacedDigit()
                 }
                 Spacer(minLength: 6)
                 Text(actionWord)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.accent)
             }
             .padding(.horizontal, 10)

@@ -5,8 +5,7 @@ import UniformTypeIdentifiers
 import AppKit
 #endif
 
-/// `AI 识别` intake sheet for pasted text and pasted, dropped, or selected images.
-/// Production submits directly to the recognition pipeline; the synthetic preview has its own draft flow.
+/// `AI 识别` intake sheet with native Liquid Glass sheet chrome, inline error status card (F9), and adaptive height (D4A).
 public struct AIRecognizeSheetView: View {
     let store: WorkspaceStore
     let onOpenSettingsTab: (SettingsTab) -> Void
@@ -48,81 +47,99 @@ public struct AIRecognizeSheetView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("AI 识别", systemImage: "sparkles")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-                    .accessibilityIdentifier("ai-recognize.close")
-            }
+            Label("AI 识别", systemImage: "sparkles")
+                .font(DRFont.sheetTitle)
+                .foregroundStyle(DRColor.ink)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     inputArea
+
                     if isRunningRealAI {
                         HStack(spacing: 10) {
                             ProgressView().controlSize(.small)
                             Text("正在识别…")
-                                .font(.system(size: 12.5))
+                                .font(DRFont.footnote)
                                 .foregroundStyle(DRColor.dim)
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .drElevatedCard(cornerRadius: 11)
                     }
+
+                    if let errorMessage {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(DRColor.danger)
+                            Text(errorMessage)
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DRColor.dangerTint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(DRColor.danger.opacity(0.28), lineWidth: 0.75)
+                        }
+                    }
+
                     if let realOutcome {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 Image(systemName: realOutcome.queuedOffline ? "clock.badge.exclamationmark" : "checkmark.circle.fill")
                                     .foregroundStyle(realOutcome.queuedOffline ? DRColor.gold : DRColor.good)
                                 Text(realOutcome.statusMessage)
-                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .font(DRFont.calloutStrong)
                             }
                             if realOutcome.queuedOffline {
                                 Button("检查本机 oMLX 设置…") {
                                     dismiss()
                                     onOpenSettingsTab(.sources)
                                 }
-                                .buttonStyle(.drCompactSecondary)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             } else if let id = (realOutcome.discoveredOfferIds + realOutcome.mergedOfferIds).first {
                                 Button("查看活动") {
                                     store.openOffer(id: id)
                                     dismiss()
                                 }
-                                .buttonStyle(.drCompactSecondary)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(realOutcome.queuedOffline ? DRColor.sand : DRColor.mint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder((realOutcome.queuedOffline ? DRColor.gold : DRColor.good).opacity(0.25), lineWidth: 0.75)
+                        }
                     }
+
                     if let result = Binding($draft.result) {
                         pipelineBar(result.wrappedValue.steps)
                         reviewCard(result)
                     }
                 }
             }
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
 
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.system(size: 12))
-                    .foregroundStyle(DRColor.danger)
-            }
+            SheetFooterBar {
+                Button(draft.result == nil ? "关闭" : "取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("ai-recognize.close")
 
-            if let result = draft.result {
-                Rectangle().fill(DRColor.line).frame(height: 1)
-                HStack {
-                    Button("取消") { dismiss() }
-                        .buttonStyle(.drNeutral)
-                    Spacer()
+                if let result = draft.result {
                     commitActionButton(for: result)
                 }
             }
         }
         .padding(20)
-        .frame(width: 560, height: 540)
-        .background(DRColor.paper)
+        .frame(width: 560)
+        .frame(minHeight: 320, maxHeight: 560)
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: [.image]
@@ -150,7 +167,7 @@ public struct AIRecognizeSheetView: View {
 
                 if draft.text.isEmpty {
                     Text("粘贴或输入活动文案、短信、链接，或用 ⌘V 粘贴截图 / 拖入图片…")
-                        .font(.system(size: 13))
+                        .font(DRFont.callout)
                         .foregroundStyle(DRColor.dim)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 7)
@@ -176,7 +193,7 @@ public struct AIRecognizeSheetView: View {
                     #endif
                     VStack(alignment: .leading, spacing: 2) {
                         Text(imageName)
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(DRFont.footnote.weight(.medium))
                             .lineLimit(1)
                     }
                     Spacer()
@@ -187,9 +204,8 @@ public struct AIRecognizeSheetView: View {
                     } label: {
                         Label("移除图片", systemImage: "xmark")
                     }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(DRColor.dim)
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -200,7 +216,7 @@ public struct AIRecognizeSheetView: View {
             if store.isSyntheticPreview {
                 HStack(spacing: 6) {
                     Text("示例：")
-                        .font(.system(size: 11.5))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                     ForEach(AIRecognitionSampleKind.allCases) { kind in
                         Button(kind.title) {
@@ -212,7 +228,9 @@ public struct AIRecognizeSheetView: View {
                                 sampleKind: kind
                             )
                         }
-                        .buttonStyle(DRPillButtonStyle(draft.sampleKind == kind ? .secondary : .neutral, compact: true))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(draft.sampleKind == kind ? DRColor.accent : nil)
                     }
                     Spacer()
                 }
@@ -224,14 +242,16 @@ public struct AIRecognizeSheetView: View {
                 } label: {
                     Label("粘贴图片", systemImage: "doc.on.clipboard")
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Button {
                     showFileImporter = true
                 } label: {
                     Label("选择图片…", systemImage: "photo.badge.plus")
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 Spacer()
 
@@ -241,7 +261,8 @@ public struct AIRecognizeSheetView: View {
                         realOutcome = nil
                         errorMessage = nil
                     }
-                    .buttonStyle(.drCompactNeutral)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 Button {
@@ -275,7 +296,8 @@ public struct AIRecognizeSheetView: View {
                 } label: {
                     Label(isRunningRealAI ? "识别中…" : "开始 AI 识别", systemImage: "sparkles")
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
                 .disabled(!draft.hasInput || realOutcome != nil)
             }
         }
@@ -286,6 +308,10 @@ public struct AIRecognizeSheetView: View {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(DRColor.accent, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                    .allowsHitTesting(false)
+            } else {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(DRColor.cardBorder, lineWidth: 0.75)
                     .allowsHitTesting(false)
             }
         }
@@ -309,10 +335,10 @@ public struct AIRecognizeSheetView: View {
             ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
                 HStack(spacing: 4) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11))
+                        .font(DRFont.micro)
                         .foregroundStyle(DRColor.good)
                     Text(step)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(DRFont.caption.weight(.medium))
                         .foregroundStyle(DRColor.good)
                 }
                 .padding(.horizontal, 8)
@@ -321,7 +347,7 @@ public struct AIRecognizeSheetView: View {
 
                 if idx < steps.count - 1 {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10))
+                        .font(DRFont.micro)
                         .foregroundStyle(DRColor.dim)
                 }
             }
@@ -335,7 +361,7 @@ public struct AIRecognizeSheetView: View {
             HStack {
                 IssuerMarkView(issuer: snapshot.issuerKey, size: 24)
                 Text(snapshot.kind == .card ? "识别到银行卡" : "识别到优惠活动")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(DRFont.subheadlineStrong)
                 Spacer()
                 SemanticTag(dedupLabel(snapshot.dedupStatus), tone: dedupTone(snapshot.dedupStatus))
             }
@@ -380,7 +406,7 @@ public struct AIRecognizeSheetView: View {
             }
         }
         .padding(14)
-        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .drElevatedCard(cornerRadius: 12)
     }
 
     @ViewBuilder
@@ -391,26 +417,30 @@ public struct AIRecognizeSheetView: View {
                 dismiss()
                 onOpenSettingsTab(.hiddenTrash)
             }
-            .buttonStyle(.drPrimary)
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
 
         case .dismissed:
             Button("前往不感兴趣恢复") {
                 dismiss()
                 onOpenSettingsTab(.hiddenTrash)
             }
-            .buttonStyle(.drPrimary)
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
 
         case .existingCard:
             Button("查看已有卡片") { commit(result) }
-            .buttonStyle(.drSecondary)
+                .buttonStyle(.bordered)
 
         case .merge:
             Button("确认合并来源") { commit(result) }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
 
         case .new:
             Button(result.kind == .card ? "确认录入卡片" : "确认入库") { commit(result) }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
         }
     }
 
@@ -508,7 +538,7 @@ public struct AIRecognizeSheetView: View {
     }
 }
 
-// MARK: - Manual Creation Sheet (5 Entry Types — Fixed Tracking + Real Issuer Pickers)
+// MARK: - Manual Creation Sheet (F5, D4A, D6A)
 
 public enum ManualCreateKind: String, CaseIterable, Identifiable, Hashable, Sendable {
     case offer
@@ -555,7 +585,7 @@ public struct ManualCreateSheetView: View {
     let kind: ManualCreateKind
     @Environment(\.dismiss) private var dismiss
 
-    @State private var issuer = "招商银行"
+    @State private var issuer: String
     @State private var title = ""
     @State private var benefit = ""
     @State private var category: OfferCategory = .directDiscount
@@ -583,7 +613,7 @@ public struct ManualCreateSheetView: View {
         IssuerRegistry.allIssuers.filter { issuer in
             switch kind {
             case .card: return issuer.domain == .bank
-            case .account: return issuer.domain == .bank || issuer.domain == .payment || issuer.domain == .airline
+            case .account: return issuer.domain == .airline || issuer.domain == .payment || issuer.domain == .bank
             default: return true
             }
         }
@@ -594,6 +624,13 @@ public struct ManualCreateSheetView: View {
         return store.activeOffers.filter { !tracked.contains($0.id) }
     }
 
+    private var canSubmit: Bool {
+        if kind == .tracking && trackingMode == .existing {
+            return !selectedOfferIdForTracking.isEmpty
+        }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public init(store: WorkspaceStore, kind: ManualCreateKind) {
         self.init(store: store, kind: kind, tracksExistingOffer: false, entitlementFamily: .voucherInstance)
     }
@@ -602,138 +639,261 @@ public struct ManualCreateSheetView: View {
          entitlementFamily: WalletFamily = .voucherInstance) {
         self.store = store
         self.kind = kind
+        let defaultIssuer = kind == .account ? "中国国航" : "招商银行"
+        _issuer = State(initialValue: defaultIssuer)
         _trackingMode = State(initialValue: tracksExistingOffer ? .existing : .manual)
         _family = State(initialValue: entitlementFamily)
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(kind.title)
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text(kind.title)
+                .font(DRFont.sheetTitle)
+                .foregroundStyle(DRColor.ink)
 
-            Form {
+            VStack(alignment: .leading, spacing: 10) {
                 switch kind {
                 case .offer:
-                    Picker("机构", selection: $issuer) {
-                        ForEach(selectableIssuers, id: \.canonicalName) { iss in
-                            Text(iss.canonicalName).tag(iss.canonicalName)
-                        }
+                    formRow("机构") { issuerPicker }
+                    formRow("活动名称") {
+                        TextField("活动名称", text: $title, prompt: Text("必填，如：周末餐饮满减"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
                     }
-                    TextField("活动名称", text: $title)
-                    TextField("优惠与门槛（如：满 100 减 20）", text: $benefit)
-                    Picker("类别", selection: $category) {
-                        ForEach(OfferCategory.allCases, id: \.self) { cat in
-                            Text(offerCategoryDisplay(cat)).tag(cat)
-                        }
+                    formRow("优惠与门槛") {
+                        TextField("优惠与门槛", text: $benefit, prompt: Text("如：满 100 减 20"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
                     }
-                    TextField("截止时间（选填，如 2026-12-31）", text: $deadline)
-                    TextField("活动频次（选填）", text: $cadence)
-                    TextField("参与路径（选填）", text: $path)
-                    TextField("备注（选填）", text: $notes)
+                    formRow("类别") { categoryPicker }
+                    formRow("截止时间") {
+                        TextField("截止时间", text: $deadline, prompt: Text("选填，如 2026-12-31"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    formRow("活动频次") {
+                        TextField("活动频次", text: $cadence, prompt: Text("选填，如每月限 2 次"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    formRow("参与路径") {
+                        TextField("参与路径", text: $path, prompt: Text("选填，如掌上生活 App 报名"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    formRow("备注") {
+                        TextField("备注", text: $notes, prompt: Text("选填"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
 
                 case .tracking:
                     let candidates = untrackedOffers
                     if !candidates.isEmpty {
-                        Picker("方式", selection: $trackingMode) {
-                            Text("手动新建跟踪").tag(TrackingMode.manual)
-                            Text("从已有活动加入").tag(TrackingMode.existing)
+                        formRow("方式") {
+                            Picker("方式", selection: $trackingMode) {
+                                Text("手动新建跟踪").tag(TrackingMode.manual)
+                                Text("从已有活动加入").tag(TrackingMode.existing)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
                         }
-                        .pickerStyle(.segmented)
                     }
                     if trackingMode == .existing {
-                        Picker("选择活动", selection: $selectedOfferIdForTracking) {
-                            Text("请选择…").tag("")
-                            ForEach(candidates, id: \.id) { offer in
-                                Text("\(offer.issuer) · \(offer.title)").tag(offer.id)
+                        formRow("选择活动") {
+                            Picker("选择活动", selection: $selectedOfferIdForTracking) {
+                                Text("请选择…").tag("")
+                                ForEach(candidates, id: \.id) { offer in
+                                    Text("\(offer.issuer) · \(offer.title)").tag(offer.id)
+                                }
                             }
+                            .labelsHidden()
                         }
                     } else {
-                        Picker("机构", selection: $issuer) {
-                            ForEach(selectableIssuers, id: \.canonicalName) { iss in
-                                Text(iss.canonicalName).tag(iss.canonicalName)
-                            }
+                        formRow("机构") { issuerPicker }
+                        formRow("跟踪名称") {
+                            TextField("跟踪名称", text: $title, prompt: Text("必填，如：12 月月度消费挑战"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
                         }
-                        TextField("跟踪名称", text: $title)
-                        Picker("类别", selection: $category) {
-                            ForEach(OfferCategory.allCases, id: \.self) { cat in
-                                Text(offerCategoryDisplay(cat)).tag(cat)
-                            }
+                        formRow("类别") { categoryPicker }
+                        formRow("截止时间") {
+                            TextField("截止时间", text: $deadline, prompt: Text("选填，如 2026-12-31"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
                         }
-                        TextField("截止时间（选填）", text: $deadline)
-                        TextField("活动频次（选填）", text: $cadence)
-                        TextField("说明（选填）", text: $notes)
+                        formRow("活动频次") {
+                            TextField("活动频次", text: $cadence, prompt: Text("选填"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
+                        formRow("说明") {
+                            TextField("说明", text: $notes, prompt: Text("选填"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
 
                 case .entitlement:
-                    Picker("机构", selection: $issuer) {
-                        ForEach(selectableIssuers, id: \.canonicalName) { iss in
-                            Text(iss.canonicalName).tag(iss.canonicalName)
-                        }
+                    formRow("机构") { issuerPicker }
+                    formRow("权益名称") {
+                        TextField("权益名称", text: $title, prompt: Text("必填，如：星巴克满 30 减 15"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
                     }
-                    TextField("权益名称（如：星巴克满 30 减 15）", text: $title)
-                    TextField("面额或次数（如：¥15 / 1 张）", text: $valueDisplay)
-                    Picker("类型", selection: $family) {
-                        Text("单张券").tag(WalletFamily.voucherInstance)
-                        Text("共享点数池").tag(WalletFamily.allowancePool)
-                        Text("领取资格").tag(WalletFamily.recurringClaimRight)
-                        Text("积分里程").tag(WalletFamily.pointsMilesAccount)
+                    formRow("面额 / 次数") {
+                        TextField("面额或次数", text: $valueDisplay, prompt: Text("如：¥15 / 1 张"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
                     }
-                    Picker("绑定卡片 / 账户", selection: $holdingId) {
-                        Text("独立权益（不绑定）").tag("")
-                        ForEach(store.holdings, id: \.id) { holding in
-                            Text("\(holding.canonicalInstitution) · \(holding.name)").tag(holding.id)
+                    formRow("类型") {
+                        Picker("类型", selection: $family) {
+                            Text("单张券").tag(WalletFamily.voucherInstance)
+                            Text("共享点数池").tag(WalletFamily.allowancePool)
+                            Text("领取资格").tag(WalletFamily.recurringClaimRight)
+                            Text("积分里程").tag(WalletFamily.pointsMilesAccount)
                         }
+                        .labelsHidden()
+                    }
+                    formRow("绑定卡片") {
+                        Picker("绑定卡片 / 账户", selection: $holdingId) {
+                            Text("独立权益（不绑定）").tag("")
+                            ForEach(store.holdings, id: \.id) { holding in
+                                Text("\(holding.canonicalInstitution) · \(holding.name)").tag(holding.id)
+                            }
+                        }
+                        .labelsHidden()
                     }
                     if family == .allowancePool || family == .pointsMilesAccount {
-                        TextField(family == .pointsMilesAccount ? "初始里程数" : "初始点数", text: $initialBalance)
-                    }
-                    if family == .voucherInstance {
-                        TextField("券码（选填）", text: $credentialCode)
-                    }
-                    TextField("有效期（选填，如 2026-12-31）", text: $deadline)
-
-                case .card, .account:
-                    Picker("机构", selection: $issuer) {
-                        ForEach(selectableIssuers, id: \.canonicalName) { iss in
-                            Text(iss.canonicalName).tag(iss.canonicalName)
+                        formRow(family == .pointsMilesAccount ? "初始里程" : "初始点数") {
+                            TextField("初始余额", text: $initialBalance, prompt: Text("如：6"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
                         }
                     }
-                    TextField(kind == .card ? "卡片名称（如：经典白金卡）" : "账户 / 会籍名称（如：凤凰知音金卡）", text: $title)
-                    if kind == .card {
-                        CardClassificationFields(network: $cardNetwork, tier: $cardTier, type: $cardType)
+                    if family == .voucherInstance {
+                        formRow("券码") {
+                            TextField("券码", text: $credentialCode, prompt: Text("选填"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
-                    TextField(kind == .card ? "尾号（选填，4 位数字）" : "会员号 / 账号尾号（选填，支持字母数字）", text: $last4)
-                    TextField("地区（选填）", text: $region)
+                    formRow("有效期") {
+                        TextField("有效期", text: $deadline, prompt: Text("选填，如 2026-12-31"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                case .card, .account:
+                    formRow("机构") { issuerPicker }
+                    formRow(kind == .card ? "卡片名称" : "账户名称") {
+                        TextField(
+                            kind == .card ? "卡片名称" : "账户 / 会籍名称",
+                            text: $title,
+                            prompt: Text(kind == .card ? "必填，如：经典白金卡" : "必填，如：凤凰知音金卡")
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    }
+                    if kind == .card {
+                        formRow("卡类型") {
+                            Picker("卡类型", selection: $cardType) {
+                                Text("信用卡").tag(CardType.credit)
+                                Text("借记卡").tag(CardType.debit)
+                            }
+                            .labelsHidden()
+                        }
+                        formRow("卡组织") {
+                            Picker("卡组织", selection: $cardNetwork) {
+                                Text("银联").tag(CardNetwork.unionpay)
+                                Text("Visa").tag(CardNetwork.visa)
+                                Text("万事达").tag(CardNetwork.mastercard)
+                                Text("美国运通").tag(CardNetwork.amex)
+                                Text("JCB").tag(CardNetwork.jcb)
+                            }
+                            .labelsHidden()
+                        }
+                        formRow("等级") {
+                            Picker("等级", selection: $cardTier) {
+                                Text("普卡").tag(CardTier.classic)
+                                Text("金卡").tag(CardTier.gold)
+                                Text("白金卡").tag(CardTier.platinum)
+                                Text("无限 / 钻石").tag(CardTier.infinite)
+                            }
+                            .labelsHidden()
+                        }
+                    }
+                    formRow(kind == .card ? "尾号" : "会员号") {
+                        TextField(
+                            kind == .card ? "尾号" : "会员号 / 尾号",
+                            text: $last4,
+                            prompt: Text(kind == .card ? "选填，4 位数字" : "选填，支持字母与数字")
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                    }
+                    formRow("地区") {
+                        TextField("地区", text: $region, prompt: Text("选填，如中国内地"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
             }
-            .formStyle(.grouped)
+            .padding(14)
+            .drElevatedCard(cornerRadius: 12)
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
 
-            HStack {
-                Button("取消") { dismiss() }.buttonStyle(.drNeutral)
-                Spacer()
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存") { submit() }
-                    .buttonStyle(.drPrimary)
-                    .disabled(kind == .tracking && trackingMode == .existing && selectedOfferIdForTracking.isEmpty)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSubmit)
             }
         }
         .padding(20)
         .frame(width: 450)
-        .background(DRColor.paper)
         .onAppear {
             if let key = store.selectedInstitutionKey,
                let known = selectableIssuers.first(where: { $0.key == key }) {
                 issuer = known.canonicalName
             }
+        }
+    }
+
+    private var issuerPicker: some View {
+        Picker("机构", selection: $issuer) {
+            ForEach(selectableIssuers, id: \.canonicalName) { iss in
+                Text(iss.canonicalName).tag(iss.canonicalName)
+            }
+        }
+        .labelsHidden()
+    }
+
+    private var categoryPicker: some View {
+        Picker("类别", selection: $category) {
+            ForEach(OfferCategory.allCases, id: \.self) { cat in
+                Text(offerCategoryDisplay(cat)).tag(cat)
+            }
+        }
+        .labelsHidden()
+    }
+
+    private func formRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(DRFont.callout)
+                .foregroundStyle(DRColor.dim)
+                .frame(width: 80, alignment: .trailing)
+            control()
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

@@ -37,14 +37,20 @@ public final class PreviewUIActions {
     }
 }
 
-/// Three-column adaptive single-Mac workspace shell aligned 1:1 with `docs/design/index.html`.
+/// Three-column adaptive single-Mac workspace shell using native macOS 26 Liquid Glass chrome (D1A).
 public struct MacRootView: View {
     private static let listScrollbarGutter: CGFloat = 8
+
+    private enum SidebarDestination: Hashable {
+        case space(PrimarySpace)
+        case institution(String)
+    }
 
     @Bindable var store: WorkspaceStore
     @Bindable var ui: PreviewUIActions
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @State private var showAirlinePopover = false
     @State private var airlinePopoverAccountId: String?
@@ -73,7 +79,6 @@ public struct MacRootView: View {
             sidebarView
         } content: {
             contentColumnView
-                .overlay(alignment: .top) { workspaceHeaderSeparator }
                 .navigationSplitViewColumnWidth(
                     min: isCalendarWideMode ? (isCompactWorkspace ? 310 : 430) : (isCompactWorkspace ? 260 : 330),
                     ideal: isCalendarWideMode ? (isCompactWorkspace ? 330 : 500) : (isCompactWorkspace ? 280 : 400),
@@ -83,7 +88,6 @@ public struct MacRootView: View {
             detailColumnView
                 .adaptiveDetailLayout()
                 .background(DRColor.paper)
-                .overlay(alignment: .top) { workspaceHeaderSeparator }
         }
         .onGeometryChange(for: Bool.self, of: { $0.size.width < 950 }) {
             isCompactWorkspace = $0
@@ -184,17 +188,36 @@ public struct MacRootView: View {
         openSettings()
     }
 
-    private var workspaceHeaderSeparator: some View {
-        Rectangle().fill(DRColor.line).frame(height: 1).allowsHitTesting(false)
-    }
-
     @ToolbarContentBuilder
     private var workspaceToolbar: some ToolbarContent {
+        if store.canNavigateBack && !store.isGlobalSearch {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    store.navigateBack()
+                } label: {
+                    Label(store.backButtonTitle, systemImage: "chevron.left")
+                        .labelStyle(.iconOnly)
+                }
+                .help(store.backButtonTitle)
+                .accessibilityLabel(store.backButtonTitle)
+            }
+        }
+
         ToolbarItem(placement: .navigation) {
-            workspaceToolbarTitle
-                .padding(.leading, isCompactWorkspace ? 0 : 14)
+            Text(store.currentNavigationTitle())
+                .accessibilityIdentifier("workspace.toolbar.title")
+                .font(DRFont.sheetTitle)
+                .foregroundStyle(DRColor.ink)
+                .lineLimit(1)
+                .padding(.leading, isCompactWorkspace ? 0 : 8)
         }
         .sharedBackgroundVisibility(.hidden)
+
+        if store.isSelectedInstitutionAirline && !isCompactWorkspace {
+            ToolbarItem(placement: .navigation) {
+                airlineAccountButton
+            }
+        }
 
         ToolbarItemGroup(placement: .primaryAction) {
             pendingToolbarButton
@@ -205,36 +228,6 @@ public struct MacRootView: View {
             inlineSearchToolbarControl
         }
         .sharedBackgroundVisibility(.hidden)
-    }
-
-    private var workspaceToolbarTitle: some View {
-        HStack(spacing: 12) {
-            if store.canNavigateBack && !store.isGlobalSearch {
-                Button {
-                    store.navigateBack()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(DRColor.dim)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help(store.backButtonTitle)
-                .accessibilityLabel(store.backButtonTitle)
-            }
-
-            Text(store.currentNavigationTitle())
-                .accessibilityIdentifier("workspace.toolbar.title")
-                .font(.system(size: 19, weight: .semibold))
-                .tracking(-0.4)
-                .foregroundStyle(DRColor.ink)
-                .lineLimit(1)
-
-            if store.isSelectedInstitutionAirline && !isCompactWorkspace {
-                airlineAccountButton
-            }
-        }
     }
 
     private func toolbarPanelBinding(_ panel: PreviewUIActions.ToolbarPanel) -> Binding<Bool> {
@@ -271,14 +264,13 @@ public struct MacRootView: View {
                 .overlay(alignment: .topTrailing) {
                     if count > 0 {
                         Text("\(count)")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(DRFont.micro.weight(.bold))
                             .foregroundStyle(.white)
                             .monospacedDigit()
                             .padding(.horizontal, 4)
                             .frame(minWidth: 16, minHeight: 16)
                             .background(DRColor.solid, in: Capsule())
-                            .overlay(Capsule().strokeBorder(DRColor.paper, lineWidth: 1))
-                            .offset(x: 2, y: -1)
+                            .offset(x: 3, y: -2)
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
@@ -310,7 +302,8 @@ public struct MacRootView: View {
                 },
                 onClose: { isPresented.wrappedValue = false }
             )
-            .frame(width: 400, height: 520)
+            .frame(width: 400)
+            .frame(minHeight: 220, idealHeight: 420, maxHeight: 520)
         }
     }
 
@@ -331,43 +324,27 @@ public struct MacRootView: View {
                 Divider()
                 Button("添加会籍") { ui.manualCreateKind = .account }
             }
-            .menuStyle(.borderlessButton)
+            .controlSize(.regular)
         } else if accounts.isEmpty {
             Button {
                 ui.manualCreateKind = .account
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("添加会籍")
-                        .font(.system(size: 12.5, weight: .medium))
-                }
-                .foregroundStyle(DRColor.accent)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(DRColor.tint, in: Capsule())
+                Label("添加会籍", systemImage: "plus")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
         } else {
             Button {
                 airlinePopoverAccountId = nil
                 airlinePopoverFocus = nil
                 showAirlinePopover.toggle()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "person.crop.circle")
-                        .font(.system(size: 13.5, weight: .medium))
-                    Text("会员账户")
-                        .font(.system(size: 12.5, weight: .medium))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
-                }
-                .foregroundStyle(DRColor.accent)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
-                .background(showAirlinePopover ? DRColor.tint : DRColor.hover, in: Capsule())
+                Label("会员账户", systemImage: "person.crop.circle")
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
             .accessibilityLabel("会员账户")
             .help("会员账户")
             .popover(isPresented: $showAirlinePopover, arrowEdge: .bottom) {
@@ -386,7 +363,8 @@ public struct MacRootView: View {
                     },
                     onClose: { showAirlinePopover = false }
                 )
-                .frame(width: 404, height: 500)
+                .frame(width: 404)
+                .frame(minHeight: 280, idealHeight: 430, maxHeight: 520)
             }
         }
     }
@@ -418,25 +396,26 @@ public struct MacRootView: View {
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.accent)
                         .frame(width: 24)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("AI 识别")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(DRFont.calloutStrong)
                             .foregroundStyle(DRColor.ink)
-                        Text("粘贴文字、链接或活动截图")
-                            .font(.system(size: 11.5))
+                        Text("粘贴文字、链接或截图")
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
+                            .lineLimit(1)
                     }
                     Spacer()
                     Text("⌘I")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(DRFont.caption.weight(.medium))
                         .foregroundStyle(DRColor.dim)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
-                .background(DRColor.tint.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(DRColor.tint.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("workspace.create.ai")
@@ -451,126 +430,99 @@ public struct MacRootView: View {
             }
         }
         .padding(10)
-        .frame(width: 246)
+        .frame(width: 268)
     }
 
-    // MARK: - Sidebar (Clean Design-Parity Layout)
+    // MARK: - Native Liquid Glass Sidebar (D1A)
 
-    private var sidebarView: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    // Primary spaces (NO section header, NO counts, accent icons, 11pt rounded active pill)
-                    ForEach(PrimarySpace.allCases) { space in
-                        let isSelected = store.selectedSpace == space && store.selectedInstitutionKey == nil
-                        SidebarNavButton(
-                            isSelected: isSelected,
-                            height: 36
-                        ) {
-                            store.openSpace(space)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: space.systemImage)
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(DRColor.accent)
-                                    .frame(width: 20)
-                                Text(space.title)
-                                    .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? DRColor.accent : DRColor.ink)
-                                Spacer()
-                            }
-                        }
-                        .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
-                    }
+    private var sidebarSelection: Binding<SidebarDestination?> {
+        Binding(
+            get: {
+                if let key = store.selectedInstitutionKey {
+                    return .institution(key)
+                }
+                return .space(store.selectedSpace)
+            },
+            set: { next in
+                guard let next else { return }
+                switch next {
+                case .space(let space):
+                    store.openSpace(space)
+                case .institution(let key):
+                    store.openInstitution(key)
+                }
+            }
+        )
+    }
 
-                    // Collapsible institution groups (right-aligned chevron, 19pt logos, NO counts)
-                    ForEach(store.institutionGroups()) { group in
-                        let isExpanded = expandedGroups.contains(group.id)
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                if isExpanded {
-                                    expandedGroups.remove(group.id)
-                                } else {
-                                    expandedGroups.insert(group.id)
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                Text(group.title)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(DRColor.dim)
-                                Spacer()
-                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(DRColor.dim)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.top, 16)
-                            .padding(.bottom, 5)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if isExpanded {
-                            ForEach(group.items) { item in
-                                let isSelected = store.selectedInstitutionKey == item.key
-                                SidebarNavButton(
-                                    isSelected: isSelected,
-                                    height: 32
-                                ) {
-                                    store.openInstitution(item.key)
-                                } label: {
-                                    HStack(spacing: 9) {
-                                        IssuerMarkView(issuer: item.key, size: 19)
-                                        Text(item.name)
-                                            .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
-                                            .foregroundStyle(isSelected ? DRColor.accent : DRColor.ink)
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
-                                }
-                            }
-                        }
+    private func groupExpandedBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedGroups.contains(id) },
+            set: { isExpanded in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                    if isExpanded {
+                        expandedGroups.insert(id)
+                    } else {
+                        expandedGroups.remove(id)
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+            }
+        )
+    }
+
+    private var sidebarView: some View {
+        List(selection: sidebarSelection) {
+            ForEach(PrimarySpace.allCases) { space in
+                Label(space.title, systemImage: space.systemImage)
+                    .tag(SidebarDestination.space(space))
+                    .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
             }
 
-            // Vertical .sidefoot: full-width Settings row + hairline + full-width Health status row
-            VStack(spacing: 0) {
-                SidebarNavButton(isSelected: false, height: 35) {
+            ForEach(store.institutionGroups()) { group in
+                Section(isExpanded: groupExpandedBinding(for: group.id)) {
+                    ForEach(group.items) { item in
+                        HStack(spacing: 8) {
+                            IssuerMarkView(issuer: item.key, size: 18)
+                            Text(item.name)
+                                .lineLimit(1)
+                        }
+                        .tag(SidebarDestination.institution(item.key))
+                        .accessibilityLabel(item.name)
+                    }
+                } header: {
+                    Text(group.title)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 2) {
+                SidebarFooterButton {
                     showSettings(.operations)
                 } label: {
-                    HStack(spacing: 9) {
+                    HStack(spacing: 8) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(DRFont.callout.weight(.medium))
                             .foregroundStyle(DRColor.accent)
-                            .frame(width: 20)
+                            .frame(width: 18)
                         Text("设置")
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(DRFont.callout.weight(.medium))
                             .foregroundStyle(DRColor.ink)
                         Spacer()
                     }
                 }
                 .help("打开设置 (⌘,)")
 
-                Rectangle()
-                    .fill(DRColor.line)
-                    .frame(height: 1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-
-                SidebarNavButton(isSelected: false, height: 33) {
+                SidebarFooterButton {
                     showSettings(.operations)
                 } label: {
-                    HStack(spacing: 7) {
+                    HStack(spacing: 8) {
                         Image(systemName: healthSymbolName)
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(DRFont.footnote.weight(.medium))
                             .foregroundStyle(healthSymbolColor)
-                            .frame(width: 20)
+                            .frame(width: 18)
                         Text(store.runtime?.sidebarHealthHeadline ?? store.healthStatus.label)
-                            .font(.system(size: 12))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .lineLimit(1)
                         Spacer()
@@ -579,8 +531,7 @@ public struct MacRootView: View {
                 .help("查看 Mac 运行状态")
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 10)
-            .padding(.top, 4)
+            .padding(.vertical, 8)
         }
         .navigationSplitViewColumnWidth(min: 200, ideal: 214, max: 250)
     }
@@ -636,33 +587,42 @@ public struct MacRootView: View {
 
     func discoveryWarningContent(message: String) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 13))
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.gold)
             Text(message)
-                .font(.system(size: 12.5))
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.gold)
-                .lineLimit(1)
-            Spacer()
+                .lineLimit(2)
+            Spacer(minLength: 6)
             Button("查看") {
                 showSettings(.operations)
             }
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(DRColor.gold)
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
 
             Button {
                 warningBannerDismissed = true
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DRFont.micro.weight(.bold))
                     .foregroundStyle(DRColor.gold)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(DRColor.sand)
+        .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(DRColor.gold.opacity(0.25), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
     }
 
     // MARK: - Content Column
@@ -672,11 +632,11 @@ public struct MacRootView: View {
             discoveryWarningBanner
 
             if store.selectedInstitutionKey != nil {
-                HStack(spacing: 0) {
+                HStack(spacing: 8) {
                     InstitutionSpaceSwitcherView(store: store)
                     if store.isSelectedInstitutionAirline && isCompactWorkspace {
                         airlineAccountButton
-                            .padding(.trailing, 16)
+                            .padding(.trailing, 14)
                             .padding(.top, 10)
                     }
                 }
@@ -750,6 +710,7 @@ public struct MacRootView: View {
                         WorkspaceEmptyStateView(
                             title: "\(prefix)暂无相关优惠",
                             message: "有新记录时会显示在这里。",
+                            systemImage: "sparkles",
                             actionTitle: "新建",
                             action: { ui.toolbarPanel = .add }
                         )
@@ -759,7 +720,7 @@ public struct MacRootView: View {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(groups) { group in
                                 Text(group.title)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(DRFont.footnoteStrong)
                                     .foregroundStyle(DRColor.dim)
                                     .padding(.horizontal, 18)
                                     .padding(.top, 12)
@@ -787,28 +748,39 @@ public struct MacRootView: View {
                         }
                         .padding(.bottom, 24)
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
                     // Reserve space for the system's overlay scrollbar even when it is hidden.
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
                 }
 
-                // Floating new-arrival pill (does not displace scroll position!)
+                // Floating Liquid Glass new-arrival pill (F1, does not displace scroll position)
                 if let arrivalId = store.pendingNewArrivalOfferId {
-                    Button {
+                    let pill = Button {
                         store.acknowledgeNewArrival()
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.up")
-                                .font(.system(size: 12, weight: .bold))
+                                .font(DRFont.captionStrong)
                             Text("1 条新活动")
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(DRFont.footnoteStrong)
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
-                        .background(DRColor.solid, in: Capsule())
-                        .shadow(color: DRColor.solid.opacity(0.32), radius: 10, y: 4)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+
+                    Group {
+                        if reduceTransparency {
+                            pill
+                                .background(DRColor.solid, in: Capsule())
+                                .shadow(color: DRColor.solid.opacity(0.30), radius: 10, y: 4)
+                        } else {
+                            pill
+                                .glassEffect(.regular.tint(DRColor.solid).interactive(), in: .capsule)
+                        }
+                    }
                     .padding(.top, 8)
                     .id(arrivalId)
                 }
@@ -819,13 +791,13 @@ public struct MacRootView: View {
     private var emptyLibraryOnboardingView: some View {
         VStack(spacing: 12) {
             Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 28, weight: .light))
+                .font(.largeTitle.weight(.light))
                 .foregroundStyle(DRColor.dim)
             Text("还没有记录")
-                .font(.system(size: 18, weight: .semibold))
+                .font(DRFont.sheetTitle)
                 .foregroundStyle(DRColor.ink)
             Text("从本机设置数据源，或先手动记录。")
-                .font(.system(size: 13))
+                .font(DRFont.callout)
                 .foregroundStyle(DRColor.dim)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 260)
@@ -834,18 +806,21 @@ public struct MacRootView: View {
                 Button("配置来源并开始扫描") {
                     ui.showOnboardingSheet = true
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
 
                 HStack(spacing: 8) {
                     Button("AI 识别") {
                         ui.showAIRecognize = true
                     }
-                    .buttonStyle(.drSecondary)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
 
                     Button("添加卡片") {
                         ui.manualCreateKind = .card
                     }
-                    .buttonStyle(.drSecondary)
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
                 }
             }
             .padding(.top, 4)
@@ -878,6 +853,7 @@ public struct MacRootView: View {
                     WorkspaceEmptyStateView(
                         title: "\(prefix)暂无跟踪记录",
                         message: "在优惠详情中加入跟踪，或手动记录。",
+                        systemImage: "calendar.badge.checkmark",
                         actionTitle: "新建",
                         action: { ui.manualCreateKind = .tracking }
                     )
@@ -912,6 +888,7 @@ public struct MacRootView: View {
                     .padding(.vertical, 6)
                     .padding(.bottom, 20)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
                 .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
             }
         }
@@ -935,7 +912,7 @@ public struct MacRootView: View {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(buckets) { bucket in
                                 Text(bucket.title)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(DRFont.footnoteStrong)
                                     .foregroundStyle(DRColor.dim)
                                     .padding(.horizontal, 18)
                                     .padding(.top, 12)
@@ -961,13 +938,14 @@ public struct MacRootView: View {
                             }
 
                             Text("仅列有明确日期的权益与已核实航司日程。随卡有效、待核实日期及登录失效快照请在「按卡片 / 账户」查看。")
-                                .font(.system(size: 12))
+                                .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
                                 .padding(.horizontal, 18)
                                 .padding(.top, 12)
                                 .padding(.bottom, 20)
                         }
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
                 }
             } else {
@@ -1004,7 +982,7 @@ public struct MacRootView: View {
                                     .padding(.top, 6)
                                 } else {
                                     Text(group.title)
-                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .font(DRFont.footnoteStrong)
                                         .foregroundStyle(DRColor.dim)
                                         .padding(.horizontal, 18)
                                         .padding(.top, 12)
@@ -1035,6 +1013,7 @@ public struct MacRootView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 24)
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
                 }
             }
@@ -1058,6 +1037,7 @@ public struct MacRootView: View {
             WorkspaceEmptyStateView(
                 title: "\(prefix)暂无卡片或权益",
                 message: "有新记录时会显示在这里。",
+                systemImage: "creditcard",
                 actionTitle: "新建",
                 action: { ui.manualCreateKind = .card }
             )
@@ -1077,7 +1057,7 @@ public struct MacRootView: View {
                 DRColor.paper
             } else {
                 Text("未选择项目")
-                    .font(.system(size: 14))
+                    .font(DRFont.body)
                     .foregroundStyle(DRColor.dim)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1098,7 +1078,7 @@ public struct MacRootView: View {
                 DRColor.paper
             } else {
                 Text("未选择项目")
-                    .font(.system(size: 14))
+                    .font(DRFont.body)
                     .foregroundStyle(DRColor.dim)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1120,7 +1100,7 @@ public struct MacRootView: View {
                 DRColor.paper
             } else {
                 Text("未选择项目")
-                    .font(.system(size: 14))
+                    .font(DRFont.body)
                     .foregroundStyle(DRColor.dim)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1146,16 +1126,12 @@ private struct IdentifiableID: Identifiable {
     let id: String
 }
 
-private struct SidebarNavButton<Label: View>: View {
-    let isSelected: Bool
-    let height: CGFloat
+private struct SidebarFooterButton<Label: View>: View {
     let action: () -> Void
     let label: Label
     @State private var isHovered = false
 
-    init(isSelected: Bool, height: CGFloat, action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
-        self.isSelected = isSelected
-        self.height = height
+    init(action: @escaping () -> Void, @ViewBuilder label: () -> Label) {
         self.action = action
         self.label = label()
     }
@@ -1163,16 +1139,12 @@ private struct SidebarNavButton<Label: View>: View {
     var body: some View {
         Button(action: action) {
             label
-                .padding(.horizontal, 11)
-                .frame(maxWidth: .infinity, minHeight: height, alignment: .leading)
-                .background(
-                    isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                )
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+                .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { isHovered = $0 }
     }
 }
@@ -1187,11 +1159,11 @@ private struct AddMenuRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 14))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.dim)
                     .frame(width: 24)
                 Text(title)
-                    .font(.system(size: 13.5))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.ink)
                 Spacer()
             }
@@ -1222,18 +1194,18 @@ private struct WalletCardGroupHeaderBar: View {
                     IssuerMarkView(issuer: holding.institution, size: 26)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(title)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(DRFont.calloutStrong)
                             .foregroundStyle(DRColor.ink)
                             .lineLimit(1)
                         Text(subtitle)
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if hasRows {
                         Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(DRFont.captionStrong)
                             .foregroundStyle(DRColor.dim)
                     }
                 }
@@ -1242,18 +1214,17 @@ private struct WalletCardGroupHeaderBar: View {
             .buttonStyle(.plain)
 
             Button("资料", action: onEditProfile)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(DRColor.accent)
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
-        .background(isHovered ? DRColor.line : DRColor.hover, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .background(isHovered ? DRColor.line : DRColor.hover, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onHover { isHovered = $0 }
     }
 }
 
-/// Date-range batch reanalysis sheet matching `reprocess` in `docs/design/panels.js`.
+/// Date-range batch reanalysis sheet (D4A, F13).
 public struct ReprocessDateRangeSheet: View {
     let store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -1275,34 +1246,31 @@ public struct ReprocessDateRangeSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("按日期重新分析")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("按日期重新分析")
+                .font(DRFont.sheetTitle)
 
             Text("对选定日期范围内已采集的原始来源重新排队解析，已手动锁定的字段将保持不变。")
-                .font(.system(size: 12.5))
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.dim)
 
-            VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
                 DatePicker("开始日期", selection: $startDate, displayedComponents: .date)
                 DatePicker("结束日期", selection: $endDate, displayedComponents: .date)
             }
             .padding(12)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drElevatedCard(cornerRadius: 12)
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
 
-            HStack {
+            SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.drNeutral)
-                Spacer()
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("重新排队分析") {
                     do {
                         let count = try store.requeueSourcesInDateRange(from: startDate, to: endDate)
@@ -1312,17 +1280,17 @@ public struct ReprocessDateRangeSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(Calendar.current.compare(startDate, to: endDate, toGranularity: .day) == .orderedDescending)
             }
         }
         .padding(20)
         .frame(width: 400)
-        .background(DRColor.paper)
     }
 }
 
-/// Unified Wallet management sheet matching `manage` in `docs/design/panels.js`.
+/// Unified Wallet management sheet (D4A, F16).
 public struct WalletManageSheet: View {
     @Bindable var store: WorkspaceStore
     let onOpenCreate: (ManualCreateKind) -> Void
@@ -1332,23 +1300,20 @@ public struct WalletManageSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("管理卡包")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("管理卡包")
+                .font(DRFont.sheetTitle)
 
             Toggle(
-                "已完成初始持卡录入（用于自动判断「不适用」与「待定」）",
+                "已完成初始持卡录入（用于判断「不适用」与「待定」）",
                 isOn: Binding(
                     get: { store.userProfile.catalogInitialized },
                     set: { store.setCatalogInitialized($0) }
                 )
             )
-            .font(.system(size: 13))
+            .font(DRFont.callout)
             .padding(12)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drElevatedCard(cornerRadius: 12)
 
             VStack(spacing: 4) {
                 AddMenuRow(title: "AI 识别银行卡 / 权益截图", systemImage: "sparkles") { onOpenAI() }
@@ -1357,14 +1322,19 @@ public struct WalletManageSheet: View {
                 AddMenuRow(title: "手动添加独立权益 / 券码", systemImage: "wallet.bifold") { onOpenCreate(.entitlement) }
                 AddMenuRow(title: "导出本地资料库（JSON / Markdown）", systemImage: "square.and.arrow.up") { onOpenExport() }
             }
+
+            SheetFooterBar {
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+            }
         }
         .padding(20)
-        .frame(width: 390)
-        .background(DRColor.paper)
+        .frame(width: 400)
     }
 }
 
-/// Two-step progressive onboarding setup sheet matching `setup` / `setupNext` in `docs/design/panels.js`.
+/// Two-step progressive onboarding setup sheet (D4A, F16).
 public struct OnboardingSetupSheet: View {
     let store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -1377,33 +1347,30 @@ public struct OnboardingSetupSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(step == 1 ? "开始使用 Rewards Filter" : "配置本机数据源与模型")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text(step == 1 ? "开始使用 Rewards Filter" : "配置本机数据源与模型")
+                .font(DRFont.sheetTitle)
 
             if step == 1 {
                 Text("所有数据与识别均在你的 Mac 本机运行。可立即授权短信全量扫描，或先进入工作区手动录入卡片与活动。")
-                    .font(.system(size: 13))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.dim)
 
-                HStack(spacing: 10) {
+                SheetFooterBar {
                     Button("先进入工作区") { dismiss() }
-                        .buttonStyle(.drNeutral)
-                    Spacer()
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
                     Button("配置数据源并扫描") { step = 2 }
-                        .buttonStyle(.drPrimary)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("macOS 信息（SMS / iMessage）")
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(DRFont.calloutStrong)
                             Text("本地只读 ~/Library/Messages/chat.db")
-                                .font(.system(size: 12))
+                                .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
                         }
                         Spacer()
@@ -1411,20 +1378,21 @@ public struct OnboardingSetupSheet: View {
                             Button("打开系统设置") {
                                 runtime.openFullDiskAccessSettings()
                             }
-                            .buttonStyle(.drCompactSecondary)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         } else {
                             SemanticTag("已授权", tone: .positive)
                         }
                     }
                     .padding(12)
-                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .drElevatedCard(cornerRadius: 12)
 
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("本机 oMLX 混合模型")
-                                .font(.system(size: 13.5, weight: .semibold))
-                            Text("d3-flash-oQ4e + Qwen3.5-4B-8bit · 可在设置中临时配置高速远程回扫")
-                                .font(.system(size: 12))
+                                .font(DRFont.calloutStrong)
+                            Text("d3-flash-oQ4e + Qwen3.5-4B-8bit · 可在设置启用高速回扫")
+                                .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
                         }
                         Spacer()
@@ -1433,28 +1401,31 @@ public struct OnboardingSetupSheet: View {
                         }
                     }
                     .padding(12)
-                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .drElevatedCard(cornerRadius: 12)
                 }
 
-                HStack(spacing: 10) {
+                SheetFooterBar(leading: {
+                    Button("取消") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
+                }) {
                     Button("上一步") { step = 1 }
-                        .buttonStyle(.drNeutral)
-                    Spacer()
+                        .buttonStyle(.bordered)
                     Button("开始扫描") {
                         Task { await store.triggerHistoricalBackfillStep() }
                         dismiss()
                     }
-                    .buttonStyle(.drPrimary)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                 }
             }
         }
         .padding(20)
-        .frame(width: 440)
-        .background(DRColor.paper)
+        .frame(width: 460)
     }
 }
 
-/// Content of the system menu bar companion window.
+/// Content of the system menu bar companion window (F13, F16).
 public struct MenuBarCompanionContentView: View {
     let store: WorkspaceStore
     let onOpenAI: () -> Void
@@ -1476,6 +1447,30 @@ public struct MenuBarCompanionContentView: View {
         self.onSelectEntitlement = onSelectEntitlement
     }
 
+    private var healthSymbolName: String {
+        if let runtime = store.runtime {
+            if runtime.isPaused { return "pause.circle" }
+            return runtime.isHealthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+        }
+        switch store.healthStatus {
+        case .healthy: return "checkmark.circle.fill"
+        case .paused: return "pause.circle"
+        case .warning: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var healthSymbolColor: Color {
+        if let runtime = store.runtime {
+            if runtime.isPaused { return DRColor.dim }
+            return runtime.isHealthy ? DRColor.good : DRColor.gold
+        }
+        switch store.healthStatus {
+        case .healthy: return DRColor.good
+        case .paused: return DRColor.dim
+        case .warning: return DRColor.gold
+        }
+    }
+
     public var body: some View {
         let pending = store.pendingProjection()
         let flags = store.flaggedErrorCounts()
@@ -1484,19 +1479,18 @@ public struct MenuBarCompanionContentView: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Rewards Filter")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(DRFont.subheadlineStrong)
                         .foregroundStyle(DRColor.ink)
                     Text("关闭主窗口后仍在后台运行")
-                        .font(.system(size: 11.5))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
                 Spacer()
                 Button(store.isRecognitionPaused ? "继续" : "暂停") {
                     store.toggleRecognitionPaused()
                 }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(DRColor.accent)
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             HStack(spacing: 8) {
@@ -1506,7 +1500,8 @@ public struct MenuBarCompanionContentView: View {
                     Label("AI 识别", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
 
                 Button {
                     onOpenSettings(.consumed)
@@ -1514,25 +1509,26 @@ public struct MenuBarCompanionContentView: View {
                     Label(flags.total > 0 ? "错例 \(flags.total)" : "已消费", systemImage: "flag")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.drSecondary)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
             }
 
-            Rectangle().fill(DRColor.line).frame(height: 1)
+            Divider()
 
             if pending.isEmpty {
                 Text("未来 7 天暂无待办行动项。")
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 4)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("近期行动")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(DRFont.captionStrong)
                             .foregroundStyle(DRColor.dim)
                         Spacer()
                         Text("\(pending.badgeCount) 项")
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                     }
@@ -1543,16 +1539,17 @@ public struct MenuBarCompanionContentView: View {
                             HStack(spacing: 8) {
                                 IssuerMarkView(issuer: item.issuer, size: 20)
                                 Text(item.title)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(DRFont.footnote.weight(.medium))
                                     .foregroundStyle(DRColor.ink)
                                     .lineLimit(1)
                                 Spacer()
                                 Text(item.dueDisplay)
-                                    .font(.system(size: 11.5))
+                                    .font(DRFont.caption)
                                     .foregroundStyle(DRColor.gold)
                                     .monospacedDigit()
                             }
                             .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1563,32 +1560,43 @@ public struct MenuBarCompanionContentView: View {
                             HStack(spacing: 8) {
                                 IssuerMarkView(issuer: item.issuer, size: 20)
                                 Text(item.title)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(DRFont.footnote.weight(.medium))
                                     .foregroundStyle(DRColor.ink)
                                     .lineLimit(1)
                                 Spacer()
                                 Text(item.dueDisplay)
-                                    .font(.system(size: 11.5))
+                                    .font(DRFont.caption)
                                     .foregroundStyle(DRColor.accent)
                                     .monospacedDigit()
                             }
                             .padding(.vertical, 3)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
-            Rectangle().fill(DRColor.line).frame(height: 1)
+            Divider()
 
             HStack {
-                Button("运行状态") { onOpenSettings(.operations) }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(DRColor.dim)
-                    .buttonStyle(.plain)
+                Button {
+                    onOpenSettings(.operations)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: healthSymbolName)
+                            .font(DRFont.caption)
+                            .foregroundStyle(healthSymbolColor)
+                        Text(store.runtime?.sidebarHealthHeadline ?? store.healthStatus.label)
+                            .font(DRFont.caption.weight(.medium))
+                            .foregroundStyle(DRColor.dim)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Button("设置…") { onOpenSettings(.operations) }
-                    .font(.system(size: 12, weight: .medium))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.accent)
                     .buttonStyle(.plain)
             }

@@ -1,7 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// Unified Wallet mode switcher (`按卡片 / 账户 | 按到期`) + `管理` button + single-row borderless 8-state status pills.
+/// Unified Wallet mode switcher (`按卡片 / 账户 | 按到期`) + `管理` button + soft-fading horizontal 8-state status bar (F11).
 public struct WalletHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
     let onOpenManage: (() -> Void)?
@@ -15,15 +15,15 @@ public struct WalletHeaderControlsView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 DRSegmentedControl(selection: $store.walletDisplayMode, options: WalletDisplayMode.allCases, title: \.title)
+                    .fixedSize()
                     .accessibilityLabel("卡包视图")
 
                 Spacer()
 
                 if let onOpenManage {
                     Button("管理", action: onOpenManage)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(DRColor.accent)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
             }
 
@@ -35,16 +35,25 @@ public struct WalletHeaderControlsView: View {
                             store.selectedWalletStatus = filter
                         } label: {
                             Text(filter.title)
-                                .font(.system(size: 12, weight: on ? .semibold : .regular))
+                                .font(DRFont.caption.weight(on ? .semibold : .regular))
                                 .foregroundStyle(on ? DRColor.accent : DRColor.dim)
-                                .padding(.horizontal, 9)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                                 .background(on ? DRColor.tint : .clear, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
+                .padding(.trailing, 16)
             }
+            .mask(
+                HStack(spacing: 0) {
+                    Rectangle().fill(.black)
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 18)
+                }
+            )
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
@@ -52,7 +61,7 @@ public struct WalletHeaderControlsView: View {
     }
 }
 
-/// Compact Wallet row with 32pt soft-blue symbol box matching `walletRow()` in `docs/design/views.js`.
+/// Compact Wallet row with 32pt soft-blue symbol box.
 public struct WalletEntitlementRowView: View {
     let row: WalletEntitlementRow
     let store: WorkspaceStore?
@@ -86,34 +95,38 @@ public struct WalletEntitlementRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(row.entitlement.title)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(DRFont.subheadlineStrong)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     if row.entitlement.muted {
                         Image(systemName: "bell.slash")
-                            .font(.system(size: 11))
+                            .font(DRFont.micro)
                             .foregroundStyle(DRColor.dim)
                     }
                     Spacer(minLength: 4)
-                    Text(row.displayValue)
-                        .font(.system(size: 13.5, weight: .bold))
+                    Text(formattedRowValue)
+                        .font(DRFont.calloutStrong)
                         .foregroundStyle(DRColor.ink)
                         .monospacedDigit()
                 }
 
                 if let desc = subtitleLine {
                     Text(desc)
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
                         .monospacedDigit()
                 }
 
                 HStack(spacing: 6) {
-                    EntitlementStateBadge(state: row.entitlement.state)
+                    if row.entitlement.family == .pointsMilesAccount && row.entitlement.airlineMetadata.sessionNeedsReauth {
+                        SemanticTag("需重新登录", tone: .warning)
+                    } else {
+                        EntitlementStateBadge(state: row.entitlement.state)
+                    }
                     if let expiry = row.expiryDisplay {
                         Text(expiry)
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                             .lineLimit(1)
@@ -199,6 +212,13 @@ public struct WalletEntitlementRowView: View {
         }
     }
 
+    private var formattedRowValue: String {
+        if let balance = row.balance, balance.unit == .miles {
+            return formattedGroupedQuantity(balance)
+        }
+        return row.displayValue
+    }
+
     private func performWalletRowWrite(_ store: WorkspaceStore, write: () throws -> Void) {
         do {
             try write()
@@ -220,10 +240,10 @@ public struct WalletEntitlementRowView: View {
             }
         }()
         return Image(systemName: symbol)
-            .font(.system(size: 14, weight: .medium))
+            .font(DRFont.callout.weight(.medium))
             .foregroundStyle(DRColor.accent)
             .frame(width: 32, height: 32)
-            .background(isSelected ? DRColor.paper : DRColor.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(isSelected ? DRColor.page : DRColor.tint, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     private var subtitleLine: String? {
@@ -238,7 +258,7 @@ public struct WalletEntitlementRowView: View {
     }
 }
 
-/// Strictly dated row for Wallet `按到期` view (with selection highlight & context menu).
+/// Strictly dated row for Wallet `按到期` view with grouped mileage numbers and consistent expiry phrasing (F14, F16).
 public struct WalletExpiryRowView: View {
     let row: WalletExpiryRow
     let store: WorkspaceStore?
@@ -269,12 +289,12 @@ public struct WalletExpiryRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(expiryTitle)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(DRFont.subheadlineStrong)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text(expiryAmount)
-                        .font(.system(size: 13, weight: .bold))
+                        .font(DRFont.calloutStrong)
                         .foregroundStyle(DRColor.ink)
                         .monospacedDigit()
                         .lineLimit(1)
@@ -283,7 +303,7 @@ public struct WalletExpiryRowView: View {
 
                 if case .airlineValidity(let event) = row.source {
                     Text(event.kind == .redeemableExpiry ? "可兑换里程批次" : row.detail)
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
                 }
@@ -294,13 +314,13 @@ public struct WalletExpiryRowView: View {
                     } else if let st = row.state {
                         EntitlementStateBadge(state: st)
                     }
-                    Text(row.localDate.isoString)
-                        .font(.system(size: 11.5))
+                    Text("\(row.localDate.isoString) 到期")
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                         .monospacedDigit()
                     if row.isMuted {
                         Text("· 已静音")
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                     }
                 }
@@ -351,13 +371,14 @@ public struct WalletExpiryRowView: View {
 
     private var expiryAmount: String {
         guard case .airlineValidity(let event) = row.source else { return row.detail }
-        if let miles = event.redeemableMiles { return "\(miles.formattedString)到期" }
+        if let miles = event.redeemableMiles { return "\(formattedGroupedQuantity(miles))到期" }
         let count = [event.qualifyingMilesRolloff, event.qualifyingSegmentsRolloff].compactMap { $0 }.count
         return count == 0 ? "本期考核截止" : "定级变化 \(count) 项"
     }
 }
 
-/// Editorial Wallet Detail view matching `benefitDetail()` in `docs/design/views.js` + `airlineDetail()` in `airline.js`.
+/// Editorial Wallet Detail view with floating Liquid Glass dock (D2A), honest stale-login badge (F14),
+/// deduplicated airline schedule copy (F14), and interactive mute switch (F16).
 public struct WalletDetailView: View {
     let store: WorkspaceStore
     let entitlementId: String
@@ -393,6 +414,9 @@ public struct WalletDetailView: View {
     public var body: some View {
         Group {
             if let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: contextHoldingId) {
+                let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
+                    && detail.entitlement.airlineMetadata.sessionNeedsReauth
+
                 VStack(spacing: 0) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
@@ -404,25 +428,34 @@ public struct WalletDetailView: View {
                                 }
                             ) {
                                 HStack(spacing: 8) {
-                                    EntitlementStateBadge(state: detail.entitlement.state)
+                                    // F14: Never show green "可用" alongside an expired-login warning banner.
+                                    if isStaleAirline {
+                                        SemanticTag("需重新登录", tone: .warning)
+                                    } else {
+                                        EntitlementStateBadge(state: detail.entitlement.state)
+                                    }
                                     walletItemMenu(detail.entitlement)
                                 }
                             }
 
                             Text(detail.entitlement.title)
-                                .font(.system(size: 25, weight: .bold))
-                                .tracking(-0.5)
+                                .font(DRFont.detailTitle)
                                 .foregroundStyle(DRColor.ink)
                                 .padding(.top, 18)
 
-                            // Prominent balance hero for pools & airline miles
                             if detail.entitlement.family == .allowancePool || detail.entitlement.family == .pointsMilesAccount {
                                 let balanceLayout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
                                     : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                                let balanceText: String = {
+                                    if let rem = detail.remainingBalance {
+                                        return rem.unit == .miles ? formattedGroupedQuantity(rem) : rem.formattedString
+                                    }
+                                    return detail.entitlement.valueDisplay
+                                }()
                                 balanceLayout {
-                                    Text(detail.remainingBalance?.formattedString ?? detail.entitlement.valueDisplay)
+                                    Text(balanceText)
                                         .accessibilityIdentifier("wallet.detail.balance")
-                                        .font(.system(size: 31, weight: .bold))
+                                        .font(DRFont.heroMetric)
                                         .foregroundStyle(DRColor.ink)
                                         .monospacedDigit()
                                     if detail.entitlement.family == .allowancePool && detail.linkedHoldings.count > 1 {
@@ -432,7 +465,7 @@ public struct WalletDetailView: View {
                                 .padding(.top, 8)
                             } else {
                                 Text(detail.entitlement.valueDisplay)
-                                    .font(.system(size: 18, weight: .semibold))
+                                    .font(DRFont.sheetTitle)
                                     .foregroundStyle(DRColor.dim)
                                     .monospacedDigit()
                                     .padding(.top, 6)
@@ -440,18 +473,16 @@ public struct WalletDetailView: View {
 
                             if detail.entitlement.family == .allowancePool, detail.remainingBalance?.minorUnits == 0 {
                                 Label("余额已用完，可随时校准或查看流水。", systemImage: "info.circle")
-                                    .font(.system(size: 12.5))
+                                    .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.dim)
                                     .padding(.top, 12)
                             }
 
-                            // Airline stale-login warning + verified timeline
                             if detail.entitlement.family == .pointsMilesAccount {
                                 airlineDetailSection(detail)
                                     .padding(.top, 14)
                             }
 
-                            // Flat KV rows
                             VStack(spacing: 0) {
                                 if detail.entitlement.family == .pointsMilesAccount {
                                     airlineMetadataRows(detail.entitlement.airlineMetadata)
@@ -479,10 +510,9 @@ public struct WalletDetailView: View {
 
                             if let offerId = detail.entitlement.linkedOfferId, store.trackedCampaign(offerId: offerId) != nil {
                                 Button("查看跟踪") { store.openTrackedOffer(id: offerId, fromTitle: "卡包") }
-                                    .buttonStyle(.plain)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(DRColor.accent)
-                                    .padding(.top, 8)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .padding(.top, 10)
                             }
 
                             if detail.entitlement.family == .voucherInstance,
@@ -490,7 +520,7 @@ public struct WalletDetailView: View {
                                 EditorialSectionHeading("核对券码")
                                     .padding(.top, 12)
                                 Text(detail.entitlement.state == .used ? "请选择已使用的券码。" : "请选择属于这张券的券码。")
-                                    .font(.system(size: 12.5))
+                                    .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.dim)
                                 Menu("确认本券对应的码") {
                                     ForEach(pairing.codes, id: \.self) { code in
@@ -499,6 +529,7 @@ public struct WalletDetailView: View {
                                         }
                                     }
                                 }
+                                .padding(.top, 4)
                             }
 
                             if detail.entitlement.family == .allowancePool {
@@ -511,29 +542,31 @@ public struct WalletDetailView: View {
                                 linkedHoldingsSection(detail)
                             }
 
-                            // Bottom mute toggle link (only when reminder is schedulable)
+                            // F16: Explicit interactive Toggle so mute state and affordance are unmistakable.
                             if canToggleWalletMute(detail.entitlement) {
-                                Button {
-                                    performWalletWrite { try store.toggleEntitlementMute(id: detail.id) }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: detail.entitlement.muted ? "bell.slash" : "bell")
-                                            .font(.system(size: 12.5))
-                                        Text(detail.entitlement.muted ? "到期提醒已静音 · 点击恢复" : "静音此权益到期提醒")
-                                            .font(.system(size: 12.5, weight: .medium))
-                                    }
-                                    .foregroundStyle(DRColor.dim)
+                                Toggle(isOn: Binding(
+                                    get: { detail.entitlement.muted },
+                                    set: { _ in performWalletWrite { try store.toggleEntitlementMute(id: detail.id) } }
+                                )) {
+                                    Label("静音此权益到期提醒", systemImage: detail.entitlement.muted ? "bell.slash" : "bell")
+                                        .font(DRFont.footnote.weight(.medium))
+                                        .foregroundStyle(DRColor.ink)
                                 }
-                                .buttonStyle(.plain)
-                                .padding(.top, 20)
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .drElevatedCard(cornerRadius: 11)
+                                .padding(.top, 18)
                             }
                         }
                         .padding(.horizontal, isCompact ? 16 : 30)
-                        .padding(.top, 24)
-                        .padding(.bottom, 32)
+                        .padding(.top, 20)
+                        .padding(.bottom, 28)
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollEdgeEffectStyle(.soft, for: .bottom)
 
-                    // Fixed bottom ActionDockBar
                     walletBottomDock(detail)
                 }
                 .background(DRColor.paper)
@@ -583,7 +616,7 @@ public struct WalletDetailView: View {
     @ViewBuilder
     private func walletItemMenu(_ entitlement: EntitlementRecord) -> some View {
         if entitlement.family != .pointsMilesAccount || canToggleWalletMute(entitlement) || onOpenAirlineMember != nil {
-            Menu {
+            CircularMenuButton(help: "权益操作") {
                 if canMarkWalletVoucherUsed(entitlement) {
                     if entitlement.credentialCode != nil {
                         Button("查看券码") { showCredentialSheet = true }
@@ -605,16 +638,7 @@ public struct WalletDetailView: View {
                 } else {
                     Button("移入回收站…", role: .destructive) { confirmDelete = true }
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(DRColor.ink)
-                    .frame(width: 34, height: 34)
-                    .background(DRColor.hover, in: Circle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel("权益操作")
         }
     }
 
@@ -622,33 +646,47 @@ public struct WalletDetailView: View {
         VStack(spacing: 0) {
             HStack {
                 Text("最近变动")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.dim)
                 Spacer()
                 Button { showLedgerSheet = true } label: {
                     HStack(spacing: 4) {
                         Text("全部流水")
-                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "chevron.right").font(DRFont.micro.weight(.semibold))
                     }
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.accent)
                 }
                 .buttonStyle(.plain)
             }
             .padding(.bottom, 6)
-            HStack {
-                Text(logKindTitle(latest))
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(DRColor.ink)
-                Text(walletDateDisplay(latest.effectiveAt))
-                    .font(.system(size: 12))
-                    .foregroundStyle(DRColor.dim)
-                    .monospacedDigit()
+
+            HStack(alignment: .center, spacing: 8) {
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(logKindTitle(latest))
+                            .font(DRFont.callout.weight(.medium))
+                            .foregroundStyle(DRColor.ink)
+                        Text(walletDateDisplay(latest.effectiveAt))
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
+                } else {
+                    Text(logKindTitle(latest))
+                        .font(DRFont.callout.weight(.medium))
+                        .foregroundStyle(DRColor.ink)
+                    Text(walletDateDisplay(latest.effectiveAt))
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                }
                 Spacer()
                 Text(logDeltaDisplay(latest))
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(DRFont.calloutStrong)
                     .foregroundStyle(latest.kind == .use ? DRColor.gold : DRColor.ink)
                     .monospacedDigit()
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.top, 14)
@@ -662,16 +700,16 @@ public struct WalletDetailView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text(isAirline ? "归属与账户" : detail.entitlement.family == .allowancePool ? "关联卡片" : "归属")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.dim)
                     Spacer()
                     if let airlineAction {
                         Button { airlineAction(detail.id) } label: {
                             HStack(spacing: 4) {
                                 Text("账户速览")
-                                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                                Image(systemName: "chevron.right").font(DRFont.micro.weight(.semibold))
                             }
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(DRFont.footnoteStrong)
                             .foregroundStyle(DRColor.accent)
                         }
                         .buttonStyle(.plain)
@@ -698,16 +736,16 @@ public struct WalletDetailView: View {
             IssuerMarkView(issuer: holding.institution, size: 24)
             VStack(alignment: .leading, spacing: 1) {
                 Text("\(holding.name)\(holding.last4.map { " · \($0)" } ?? "")")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(DRFont.callout.weight(.medium))
                     .foregroundStyle(DRColor.ink)
                 Text(holding.institution)
-                    .font(.system(size: 11.5))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             }
             Spacer()
             if isInteractive {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.dim)
             }
         }
@@ -722,8 +760,8 @@ public struct WalletDetailView: View {
         if let tierExpiry = meta.tierExpiresAt {
             EditorialKVRow("等级有效期", value: tierExpiry.isoString)
         }
-        EditorialKVRow("定级里程", value: meta.qualifyingMiles?.formattedString ?? "未刷新")
-        EditorialKVRow("定级航段", value: meta.qualifyingSegments.map { "\($0.decimalValue.formatted()) 航段" } ?? "未刷新")
+        EditorialKVRow("定级里程", value: meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新")
+        EditorialKVRow("定级航段", value: meta.qualifyingSegments.map(formattedSegments) ?? "未刷新")
         if let calibration = meta.calibratedAt {
             EditorialKVRow("手动校准", value: walletDateDisplay(calibration))
         }
@@ -740,16 +778,25 @@ public struct WalletDetailView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(DRColor.gold)
                 Text("官方登录已失效 · 当前为历史快照，到期日程已暂停核对。")
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.gold)
-                Spacer()
+                Spacer(minLength: 6)
+                if let onOpenAirlineMember {
+                    Button("查看账户") { onOpenAirlineMember(detail.id) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                }
             }
             .padding(12)
             .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(DRColor.gold.opacity(0.28), lineWidth: 0.75)
+            }
         } else {
             if meta.redeemableBatchesPendingVerification {
                 Text("可兑换里程已更新，兑换批次待官方核实。")
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
             }
             let events = store.airlineAccounts(forInstitutionKey: IssuerRegistry.canonicalKey(for: detail.entitlement.issuer))
@@ -757,30 +804,52 @@ public struct WalletDetailView: View {
             if !events.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("已核实到期与考核日程")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.dim)
                     ForEach(events, id: \.identity.stableID) { ev in
                         HStack(spacing: 12) {
                             Text(ev.localDate.isoString)
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(DRFont.footnoteStrong)
                                 .foregroundStyle(DRColor.ink)
                                 .monospacedDigit()
-                                .frame(width: 86, alignment: .leading)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(ev.title)
-                                    .font(.system(size: 13, weight: .medium))
-                                Text(ev.detailSummary)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(DRColor.dim)
+                                .frame(width: 88, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                // F14: Clean deduplicated event title + grouped mileage subtitle.
+                                Text(airlineEventShortTitle(ev))
+                                    .font(DRFont.callout.weight(.medium))
+                                    .foregroundStyle(DRColor.ink)
+                                if let detailLine = airlineEventSubtitle(ev) {
+                                    Text(detailLine)
+                                        .font(DRFont.caption)
+                                        .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
+                                }
                             }
                             Spacer()
                         }
-                        .padding(10)
-                        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(11)
+                        .drElevatedCard(cornerRadius: 10)
                     }
                 }
             }
         }
+    }
+
+    private func airlineEventShortTitle(_ event: AirlineValidityEvent) -> String {
+        if event.kind == .redeemableExpiry { return "可兑换里程到期" }
+        return event.hasEvaluationCutoff ? "本期考核截止" : "定级有效期变动"
+    }
+
+    private func airlineEventSubtitle(_ event: AirlineValidityEvent) -> String? {
+        if event.kind == .redeemableExpiry {
+            return event.redeemableMiles.map { "\(formattedGroupedQuantity($0))到期" }
+        }
+        let parts = [
+            event.qualifyingMilesRolloff.map { "定级里程 \(formattedGroupedQuantity($0))" },
+            event.qualifyingSegmentsRolloff.map { "定级航段 \(formattedSegments($0))" }
+        ].compactMap { $0 }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: "、") + "不再计入"
     }
 
     @ViewBuilder
@@ -837,7 +906,7 @@ public struct WalletDetailView: View {
             } else if ent.state == .promised {
                 ActionDockBar {
                     Button("确认已到账") { showDeliverySheet = true }
-                    .buttonStyle(.drPrimary)
+                        .buttonStyle(.drPrimary)
                 }
             }
         }
@@ -899,11 +968,12 @@ private func logKindTitle(_ entry: EntitlementLogEntry) -> String {
 }
 
 private func logDeltaDisplay(_ entry: EntitlementLogEntry) -> String {
-    let quantity = ScaledQuantity(minorUnits: entry.deltaMinorUnits, unit: entry.unit).formattedString
+    let scaled = ScaledQuantity(minorUnits: entry.deltaMinorUnits, unit: entry.unit)
+    let quantity = entry.unit == .miles ? formattedGroupedQuantity(scaled) : scaled.formattedString
     return entry.kind == .grant ? "+\(quantity)" : quantity
 }
 
-// MARK: - Wallet Detail Sheets (Pool Deduction, Calibration, Full Ledger, Copy-First Voucher QR, Holding Profile)
+// MARK: - Wallet Detail Sheets (D4A, F5, F16)
 
 struct PoolDeductionSheet: View {
     let store: WorkspaceStore
@@ -928,12 +998,8 @@ struct PoolDeductionSheet: View {
         }
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("记录使用")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("记录使用")
+                .font(DRFont.sheetTitle)
 
             if let balance = detail.remainingBalance {
                 HStack(spacing: 8) {
@@ -942,33 +1008,47 @@ struct PoolDeductionSheet: View {
                         Button(preset.formattedString) {
                             amountText = NSDecimalNumber(decimal: preset.decimalValue).stringValue
                         }
-                        .buttonStyle(deduction == preset ? .drCompactSecondary : .drCompactNeutral)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(deduction == preset ? DRColor.accent : nil)
                         .disabled(minorUnits > balance.minorUnits)
                     }
                     Spacer()
                 }
             }
 
-            TextField("扣减数量", text: $amountText)
-                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                Text("扣减数量")
+                    .font(DRFont.callout)
+                    .foregroundStyle(DRColor.dim)
+                TextField("扣减数量", text: $amountText, prompt: Text("输入数量"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                if let unit = detail.remainingBalance?.unit {
+                    Text(unitSuffix(unit))
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                }
+            }
 
             if let deduction, let balance = detail.remainingBalance {
                 let remaining = ScaledQuantity(minorUnits: balance.minorUnits - deduction.minorUnits, unit: balance.unit)
                 Text("扣减后预计剩余：\(remaining.formattedString)")
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .monospacedDigit()
             }
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
 
-            HStack {
-                Button("取消") { dismiss() }.buttonStyle(.drNeutral)
-                Spacer()
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("确认扣减") {
                     guard let deduction, deduction.minorUnits > 0 else {
                         errorMessage = "请输入大于 0 且不超过余额的数量。"
@@ -981,12 +1061,24 @@ struct PoolDeductionSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 390)
-        .background(DRColor.paper)
+    }
+
+    private func unitSuffix(_ unit: MeasureUnit) -> String {
+        switch unit {
+        case .points: return "点"
+        case .miles: return "里程"
+        case .count: return "次"
+        case .cny: return "元"
+        case .usd: return "美元"
+        case .hkd: return "港币"
+        case .percent: return "%"
+        }
     }
 }
 
@@ -1006,27 +1098,47 @@ struct BalanceCalibrationSheet: View {
         } ?? "")
     }
 
+    private var unitLabel: String {
+        if detail.entitlement.family == .pointsMilesAccount { return "里程" }
+        switch detail.remainingBalance?.unit {
+        case .points: return "点"
+        case .miles: return "里程"
+        case .count: return "次"
+        case .cny: return "元"
+        case .usd: return "美元"
+        case .hkd: return "港币"
+        case .percent: return "%"
+        case nil: return "点"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(detail.entitlement.family == .pointsMilesAccount ? "校准里程" : "校准余额")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text(detail.entitlement.family == .pointsMilesAccount ? "校准里程" : "校准余额")
+                .font(DRFont.sheetTitle)
 
-            TextField("输入当前实际剩余数量", text: $balanceText)
-                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 8) {
+                Text("当前剩余")
+                    .font(DRFont.callout)
+                    .foregroundStyle(DRColor.dim)
+                TextField("当前剩余数量", text: $balanceText, prompt: Text("输入最新数值"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                Text(unitLabel)
+                    .font(DRFont.callout)
+                    .foregroundStyle(DRColor.dim)
+            }
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
 
-            HStack {
-                Button("取消") { dismiss() }.buttonStyle(.drNeutral)
-                Spacer()
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存校准") {
                     guard let val = Double(balanceText.trimmingCharacters(in: .whitespacesAndNewlines)),
                           val >= 0, val < Double(Int64.max) / Double(ScaledQuantity.scaleFactor) else {
@@ -1041,12 +1153,12 @@ struct BalanceCalibrationSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 380)
-        .background(DRColor.paper)
     }
 }
 
@@ -1060,12 +1172,8 @@ struct PoolLedgerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("全部变动记录")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("全部变动记录")
+                .font(DRFont.sheetTitle)
 
             ScrollView {
                 VStack(spacing: 0) {
@@ -1073,15 +1181,15 @@ struct PoolLedgerSheet: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(logKindTitle(entry))
-                                    .font(.system(size: 13.5, weight: .medium))
-                                Text(String(entry.effectiveAt.prefix(10)))
-                                    .font(.system(size: 12))
+                                    .font(DRFont.callout.weight(.medium))
+                                Text(walletDateDisplay(entry.effectiveAt))
+                                    .font(DRFont.caption)
                                     .foregroundStyle(DRColor.dim)
                                     .monospacedDigit()
                             }
                             Spacer()
                             Text(logDeltaDisplay(entry))
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(DRFont.calloutStrong)
                                 .foregroundStyle(entry.kind == .use ? DRColor.gold : DRColor.ink)
                                 .monospacedDigit()
                         }
@@ -1090,15 +1198,21 @@ struct PoolLedgerSheet: View {
                     }
                 }
             }
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
             .frame(maxHeight: 340)
+
+            SheetFooterBar {
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+            }
         }
         .padding(20)
         .frame(width: 420)
-        .background(DRColor.paper)
     }
 }
 
-/// Copy-first Credential Sheet matching `credential` in `docs/design/panels.js` + `design.css`.
+/// Copy-first Credential Sheet with scan-safe pure white QR quiet zone, unified "标记已用" copy, and balanced controls (D4A, F16).
 struct VoucherCredentialSheet: View {
     let store: WorkspaceStore
     let entitlement: EntitlementRecord
@@ -1118,13 +1232,12 @@ struct VoucherCredentialSheet: View {
         VStack(spacing: 14) {
             HStack {
                 Text("核销券码")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(DRFont.sheetTitle)
                 Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
 
             Text("\(entitlement.title) · \(entitlement.valueDisplay)")
-                .font(.system(size: 14, weight: .semibold))
+                .font(DRFont.subheadlineStrong)
                 .foregroundStyle(DRColor.ink)
 
             if let cgImage = QRCodeRenderer.generateCGImage(from: code, dimension: 196) {
@@ -1135,43 +1248,57 @@ struct VoucherCredentialSheet: View {
                     .padding(16)
                     .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 Text("可供手机扫码核销")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             }
 
             Text(code)
-                .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                .font(DRFont.code)
                 .tracking(1.2)
                 .foregroundStyle(DRColor.ink)
                 .textSelection(.enabled)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .drElevatedCard(cornerRadius: 10)
 
-            Button {
-                copyTextToPasteboard(code)
-                copied = true
-            } label: {
-                Label(copied ? "已复制券码" : "复制券码", systemImage: copied ? "checkmark" : "doc.on.doc")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.drPrimary)
-
-            if entitlement.state == .available {
-                Button("标记已使用") {
-                    confirmMarkUsed = true
+            VStack(spacing: 8) {
+                Button {
+                    copyTextToPasteboard(code)
+                    copied = true
+                } label: {
+                    Label(copied ? "已复制券码" : "复制券码", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.drSecondary)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+
+                if entitlement.state == .available {
+                    Button {
+                        confirmMarkUsed = true
+                    } label: {
+                        Text("标记已用")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
             }
+
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
+            }
+
+            SheetFooterBar {
+                Button("完成") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
             }
         }
         .padding(20)
         .frame(width: 340)
-        .background(DRColor.paper)
         .confirmationDialog("确认将此券标记为已使用？", isPresented: $confirmMarkUsed, titleVisibility: .visible) {
             Button("确认已使用", role: .destructive) {
                 do {
@@ -1202,26 +1329,32 @@ struct ManualDeliverySheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("确认权益到账")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("确认权益到账")
+                .font(DRFont.sheetTitle)
             Text(entitlement.title)
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.dim)
-            TextField("券码（选填）", text: $code)
-                .textFieldStyle(.roundedBorder)
-            TextField("有效期（YYYY-MM-DD，选填）", text: $expiry)
-                .textFieldStyle(.roundedBorder)
+
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("券码", text: $code, prompt: Text("券码（选填）"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                TextField("有效期", text: $expiry, prompt: Text("有效期（选填，如 2026-12-31）"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
+            .padding(12)
+            .drElevatedCard(cornerRadius: 12)
+
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
-            HStack {
-                Button("取消") { dismiss() }.buttonStyle(.drNeutral)
-                Spacer()
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("确认到账") {
                     do {
                         try store.recordManualDelivery(entitlementId: entitlement.id, credentialCode: code, expiresAt: expiry)
@@ -1231,16 +1364,16 @@ struct ManualDeliverySheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 380)
-        .background(DRColor.paper)
     }
 }
 
-/// Editable Card / Account Profile Sheet matching `card` in `docs/design/panels.js` (with swap/disable impact info).
+/// Editable Card / Account Profile Sheet with aligned bordered inputs and accurate card vs account impact copy (D4A, F5).
 public struct HoldingProfileEditorSheet: View {
     let store: WorkspaceStore
     let holding: HoldingRecord
@@ -1260,49 +1393,68 @@ public struct HoldingProfileEditorSheet: View {
         _region = State(initialValue: holding.region ?? "")
     }
 
+    private var isCard: Bool { holding.kind == .card }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 10) {
                 IssuerMarkView(issuer: holding.institution, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(holding.kind == .account ? "账户资料" : "卡片资料")
-                        .font(.system(size: 17, weight: .semibold))
+                    Text(isCard ? "卡片资料" : "账户资料")
+                        .font(DRFont.sheetTitle)
                     Text(holding.institution)
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
                 Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
 
-            Form {
-                TextField("名称", text: $name)
-                TextField(holding.kind == .account ? "会员号 / 尾号（选填）" : "卡号后四位（选填）", text: $last4)
-                TextField("地区 / 备注（选填）", text: $region)
+            VStack(alignment: .leading, spacing: 10) {
+                profileRow("名称") {
+                    TextField("名称", text: $name, prompt: Text("必填"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                profileRow(isCard ? "卡号尾号" : "会员号") {
+                    TextField(
+                        isCard ? "卡号后四位" : "会员号 / 尾号",
+                        text: $last4,
+                        prompt: Text(isCard ? "选填，4 位数字" : "选填，字母或数字")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                }
+                profileRow("地区 / 备注") {
+                    TextField("地区 / 备注", text: $region, prompt: Text("选填，如中国内地"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
             }
-            .formStyle(.grouped)
+            .padding(14)
+            .drElevatedCard(cornerRadius: 12)
 
-            Button("查看换卡或停用影响 ›") {
+            Button(isCard ? "查看换卡或停用影响 ›" : "查看停用或变更账户影响 ›") {
                 showImpactAlert = true
             }
-            .font(.system(size: 12.5, weight: .medium))
+            .font(DRFont.footnote.weight(.medium))
             .foregroundStyle(DRColor.accent)
             .buttonStyle(.plain)
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
 
-            HStack {
-                Button("取消") { dismiss() }.buttonStyle(.drNeutral)
-                Spacer()
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存资料") {
                     let suffix = last4.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !suffix.isEmpty {
                         let digits = "0123456789"
-                        if holding.kind == .card {
+                        if isCard {
                             guard suffix.count == 4, suffix.allSatisfy(digits.contains) else {
                                 errorMessage = "卡号尾号须为 4 位数字。"
                                 return
@@ -1322,16 +1474,30 @@ public struct HoldingProfileEditorSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
         .frame(width: 420)
-        .background(DRColor.paper)
-        .alert("换卡或停用影响", isPresented: $showImpactAlert) {
+        .alert(isCard ? "换卡或停用影响" : "停用或变更账户影响", isPresented: $showImpactAlert) {
             Button("知道了", role: .cancel) {}
         } message: {
-            Text("修改尾号不会影响历史已记录流水；若停用此卡，共享权益池余额会在其余有效卡片下继续保留，独立券码不受影响。")
+            Text(isCard
+                 ? "修改尾号不会影响历史已记录流水；若停用此卡，共享权益池余额会在其余有效卡片下继续保留，独立券码不受影响。"
+                 : "修改会员号或备注不会影响历史里程与变动流水；独立权益与历史记录将继续保留。")
+        }
+    }
+
+    private func profileRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(DRFont.callout)
+                .foregroundStyle(DRColor.dim)
+                .frame(width: 76, alignment: .trailing)
+            control()
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

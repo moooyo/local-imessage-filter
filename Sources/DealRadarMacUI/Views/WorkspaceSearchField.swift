@@ -1,15 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Adds pointer feedback without replacing the native search bezel or keyboard focus ring.
+/// Native macOS 26 toolbar search wrapper without custom stroke rings fighting Liquid Glass.
 struct WorkspaceToolbarSearch: View {
     @Binding var query: String?
     let focusRequest: Int
     let isToolbarPanelPresented: Bool
     let isCompact: Bool
     let onActivate: () -> Void
-    @State private var isHovered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         WorkspaceSearchField(query: $query, focusRequest: focusRequest,
@@ -17,14 +15,6 @@ struct WorkspaceToolbarSearch: View {
                              placeholder: isCompact ? "全局搜索…" : "搜索活动、跟踪和卡包…", onActivate: onActivate)
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: isCompact ? 150 : 236)
-            .overlay {
-                Capsule()
-                    .strokeBorder(DRColor.ink.opacity(isHovered && query == nil ? 0.24 : 0), lineWidth: 1)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered && query == nil)
-            }
-            .onHover { isHovered = $0 }
             .frame(height: 36)
     }
 }

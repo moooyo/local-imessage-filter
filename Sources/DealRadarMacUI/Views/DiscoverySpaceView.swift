@@ -4,8 +4,7 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Full-width institution sub-space switcher (`优惠 | 跟踪 | 卡片权益`, or `优惠 | 跟踪` for airlines),
-/// matching `.orgswitch` in `docs/design/views.js` (no duplicate institution heading or hard divider).
+/// Full-width institution sub-space switcher (`优惠 | 跟踪 | 卡片权益`, or `优惠 | 跟踪` for airlines).
 public struct InstitutionSpaceSwitcherView: View {
     @Bindable var store: WorkspaceStore
 
@@ -28,8 +27,7 @@ public struct InstitutionSpaceSwitcherView: View {
     }
 }
 
-/// Clean 3-line benefit-led Discovery row matching `offerRow()` in `docs/design/views.js`.
-/// No noisy status pills, no inline hover action buttons; Save, Track, Edit and Dismiss live in context menu & detail.
+/// Clean 3-line benefit-led Discovery row (no inline hover action clutter; actions live in context menu & detail).
 public struct DiscoveryOfferRowView: View {
     let summary: OfferSummary
     let store: WorkspaceStore?
@@ -65,10 +63,9 @@ public struct DiscoveryOfferRowView: View {
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
-                // Line 1: issuer + subtle icons only (no status pill clutter)
                 HStack(spacing: 6) {
                     Text(summary.offer.issuer)
-                        .font(.system(size: 12.5))
+                        .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
 
@@ -76,34 +73,32 @@ public struct DiscoveryOfferRowView: View {
 
                     if showDateInMeta {
                         Text(shortDate(summary.offer.publishedAt))
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                     }
 
                     if summary.offer.isFavorite {
                         Image(systemName: "star.fill")
-                            .font(.system(size: 12))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.accent)
                             .accessibilityLabel("已收藏")
                     }
 
                     if summary.isTracked {
                         Image(systemName: "calendar.badge.checkmark")
-                            .font(.system(size: 12))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.accent)
                             .accessibilityLabel("已跟踪")
                     }
                 }
 
-                // Line 2: Lead benefit headline (16pt semibold)
                 Text(summary.offer.benefit)
-                    .font(.system(size: 15.5, weight: .semibold))
+                    .font(DRFont.rowTitle)
                     .foregroundStyle(DRColor.ink)
                     .lineLimit(2)
                     .monospacedDigit()
 
-                // Line 3: Decisive restriction or pending/ineligible qualifier
                 HStack(spacing: 0) {
                     if summary.fitStatus != .eligible {
                         Text("\(summary.fitStatus.rawValue) · ")
@@ -119,18 +114,17 @@ public struct DiscoveryOfferRowView: View {
                             .layoutPriority(1)
                     }
                 }
-                .font(.system(size: 12.5))
+                .font(DRFont.footnote)
                 .lineLimit(1)
 
-                // Optional Line 4: Material change annotation in plum
                 if let latestChange = summary.offer.changeHistory.last {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11))
+                            .font(DRFont.micro)
                         Text(offerFieldChangeLabel(latestChange))
                             .lineLimit(1)
                     }
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(DRFont.caption.weight(.medium))
                     .foregroundStyle(DRColor.plum)
                     .padding(.top, 2)
                 }
@@ -245,8 +239,7 @@ public struct DiscoveryOfferRowView: View {
     }
 }
 
-/// Single-row Discovery list toolbar (`[发现 | 收藏]` + `按时间 ⌄` + filter icon) + removable active tokens,
-/// matching `listTools()` in `docs/design/views.js`.
+/// Discovery list header: native segmented scope (collapses to a compact Favorites toggle inside Institution view to avoid stacked segmented bars, F15).
 public struct DiscoveryFilterHeaderView: View {
     @Bindable var store: WorkspaceStore
     @State private var showFilterSheet = false
@@ -258,10 +251,24 @@ public struct DiscoveryFilterHeaderView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                DRSegmentedControl(selection: $store.discoveryScope, options: DiscoveryScope.allCases) {
-                    $0.title
+                if store.selectedInstitutionKey == nil {
+                    DRSegmentedControl(selection: $store.discoveryScope, options: DiscoveryScope.allCases) {
+                        $0.title
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("发现范围")
+                } else {
+                    let isFav = store.discoveryScope == .favorites
+                    Button {
+                        store.discoveryScope = isFav ? .discovery : .favorites
+                    } label: {
+                        Label("仅看收藏", systemImage: isFav ? "star.fill" : "star")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(isFav ? DRColor.accent : nil)
+                    .accessibilityAddTraits(isFav ? .isSelected : [])
                 }
-                .accessibilityLabel("发现范围")
 
                 Spacer()
 
@@ -278,25 +285,16 @@ public struct DiscoveryFilterHeaderView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: store.sortOrder == .byTime ? "clock" : "building.columns")
-                            .font(.system(size: 12.5))
-                        Text(store.sortOrder.title)
-                            .font(.system(size: 12.5, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .foregroundStyle(DRColor.dim)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    Label(store.sortOrder.title, systemImage: store.sortOrder == .byTime ? "clock" : "building.columns")
+                        .font(DRFont.footnote.weight(.medium))
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
+                .controlSize(.small)
 
                 CircularIconButton(
                     systemImage: "slider.horizontal.3",
                     isActive: store.hasActiveDiscoveryFilters,
-                    help: "4 维筛选（资格、机构、类别、收藏）"
+                    help: "4 维筛选（资格、机构、类别、收藏）",
+                    size: 28
                 ) {
                     showFilterSheet = true
                 }
@@ -325,7 +323,7 @@ public struct DiscoveryFilterHeaderView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.top, 10)
         .padding(.bottom, 8)
     }
 
@@ -334,9 +332,9 @@ public struct DiscoveryFilterHeaderView: View {
             HStack(spacing: 4) {
                 Text(label)
                 Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(DRFont.micro.weight(.bold))
             }
-            .font(.system(size: 11.5, weight: .medium))
+            .font(DRFont.caption.weight(.medium))
             .foregroundStyle(DRColor.accent)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
@@ -346,7 +344,7 @@ public struct DiscoveryFilterHeaderView: View {
     }
 }
 
-/// 4-Dimension Discovery filter sheet matching `filters` in `docs/design/panels.js` (445pt modal sheet, multi-select pills).
+/// 4-Dimension Discovery filter sheet with single-line institution pills (F7) and native Liquid Glass sheet chrome (D4A).
 public struct DiscoveryFilterSheetView: View {
     @Bindable var store: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
@@ -367,15 +365,13 @@ public struct DiscoveryFilterSheetView: View {
         VStack(spacing: 0) {
             HStack {
                 Text("筛选发现")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(DRFont.sheetTitle)
                     .foregroundStyle(DRColor.ink)
                 Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-
-            Rectangle().fill(DRColor.line).frame(height: 1)
+            .padding(.top, 18)
+            .padding(.bottom, 10)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -388,12 +384,12 @@ public struct DiscoveryFilterSheetView: View {
                             } label: {
                                 HStack {
                                     Text(mode.title)
-                                        .font(.system(size: 13.5, weight: on ? .semibold : .regular))
+                                        .font(DRFont.callout.weight(on ? .semibold : .regular))
                                         .foregroundStyle(on ? DRColor.accent : DRColor.ink)
                                     Spacer()
                                     if on {
                                         Image(systemName: "checkmark")
-                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .font(DRFont.footnoteStrong)
                                             .foregroundStyle(DRColor.accent)
                                     }
                                 }
@@ -407,7 +403,7 @@ public struct DiscoveryFilterSheetView: View {
                     }
 
                     EditorialSectionHeading("机构（可多选）")
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 7)], alignment: .leading, spacing: 7) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 7)], alignment: .leading, spacing: 7) {
                         ForEach(institutionOptions, id: \.key) { inst in
                             let on = store.selectedIssuerFilters.contains(inst.key)
                             filterPill(inst.name, isSelected: on) {
@@ -421,7 +417,7 @@ public struct DiscoveryFilterSheetView: View {
                     }
 
                     EditorialSectionHeading("类别（可多选）")
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 7)], alignment: .leading, spacing: 7) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 7)], alignment: .leading, spacing: 7) {
                         ForEach(OfferCategory.allCases, id: \.self) { cat in
                             let on = store.selectedCategoryFilters.contains(cat)
                             filterPill(offerCategoryDisplay(cat), isSelected: on) {
@@ -435,81 +431,77 @@ public struct DiscoveryFilterSheetView: View {
                     }
 
                     EditorialSectionHeading("收藏范围")
-                    Button {
-                        store.discoveryScope = (store.discoveryScope == .favorites) ? .discovery : .favorites
-                    } label: {
-                        let on = store.discoveryScope == .favorites
-                        HStack(spacing: 10) {
-                            Image(systemName: on ? "checkmark.circle.fill" : "star")
-                                .foregroundStyle(on ? DRColor.accent : DRColor.dim)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("仅看收藏")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(DRColor.ink)
-                                Text(on ? "已开启 · 隐藏已过期，保留已收藏不适用项" : "当前显示全部发现活动")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(DRColor.dim)
-                            }
-                            Spacer()
-                            SemanticTag(on ? "已开启" : "关", tone: on ? .accent : .neutral)
+                    Toggle(isOn: Binding(
+                        get: { store.discoveryScope == .favorites },
+                        set: { store.discoveryScope = $0 ? .favorites : .discovery }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("仅看收藏")
+                                .font(DRFont.callout.weight(.medium))
+                                .foregroundStyle(DRColor.ink)
+                            Text(store.discoveryScope == .favorites
+                                 ? "已开启 · 隐藏已过期，保留已收藏不适用项"
+                                 : "当前显示全部发现活动")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
                         }
-                        .padding(11)
-                        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .toggleStyle(.switch)
+                    .padding(12)
+                    .drElevatedCard(cornerRadius: 11)
                 }
-                .padding(20)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 22)
             }
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
 
-            Rectangle().fill(DRColor.line).frame(height: 1)
-
-            HStack(spacing: 10) {
+            SheetFooterBar(leading: {
                 Button("重置条件") {
                     store.discoveryScope = .discovery
                     store.resetDiscoveryFilters()
                 }
-                .buttonStyle(.drNeutral)
+                .buttonStyle(.bordered)
                 .disabled(!store.hasActiveDiscoveryFilters && store.discoveryScope == .discovery)
-
-                Spacer()
-
+            }) {
                 Button("查看 \(store.filteredDiscoveryOffers().count) 项") {
                     dismiss()
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.vertical, 14)
         }
-        .frame(width: 448, height: 540)
-        .background(DRColor.paper)
+        .frame(width: 460, height: 540)
     }
 
     private func filterPill(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                .font(DRFont.footnote.weight(isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? DRColor.accent : DRColor.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 7)
                 .padding(.horizontal, 8)
                 .background(isSelected ? DRColor.tint : DRColor.page, in: Capsule())
                 .overlay(
                     Capsule()
-                        .strokeBorder(isSelected ? DRColor.accent.opacity(0.45) : .clear, lineWidth: 1)
+                        .strokeBorder(isSelected ? DRColor.accent.opacity(0.45) : DRColor.cardBorder, lineWidth: 0.75)
                 )
         }
         .buttonStyle(.plain)
     }
 }
 
-/// Editorial Offer Detail view matching `offerDetail()` in `docs/design/views.js` + `design.css`.
-/// Pure paper canvas, 26pt benefit headline, semantic matchbox, 5 clickable fact rows highlighting inline evidence,
-/// clean hairline disclosures, and a focused 2-button bottom action dock.
+/// Editorial Offer Detail view with floating Liquid Glass action dock (D2A) and elevated dark-mode cards (D5A).
 public struct OfferDetailView: View {
     let store: WorkspaceStore
     let offerId: String
     @Environment(\.isCompactDetail) private var isCompact
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showOfficialEvidence = false
     @State private var showCommunityEvidence = false
@@ -547,11 +539,9 @@ public struct OfferDetailView: View {
 
                                 offerHeadlines(detail)
 
-                                // 6. Semantic Matchbox
                                 matchboxSection(detail)
                                     .padding(.top, 16)
 
-                                // 7. Tracked quick strip (when tracked)
                                 if detail.isTracked {
                                     trackedQuickStrip(detail)
                                         .padding(.top, 10)
@@ -559,7 +549,6 @@ public struct OfferDetailView: View {
 
                                 ruleFactList(detail, proxy: proxy)
 
-                                // 9. Real poster thumbnail (ONLY when an actual stored poster image exists)
                                 if let posterURL = store.posterImageURL(for: detail.offer) {
                                     realPosterPreviewRow(detail: detail, posterURL: posterURL)
                                         .padding(.top, 12)
@@ -568,9 +557,11 @@ public struct OfferDetailView: View {
                                 detailDisclosures(detail)
                             }
                             .padding(.horizontal, isCompact ? 16 : 30)
-                            .padding(.top, 24)
-                            .padding(.bottom, 32)
+                            .padding(.top, 20)
+                            .padding(.bottom, 28)
                         }
+                        .scrollEdgeEffectStyle(.soft, for: .top)
+                        .scrollEdgeEffectStyle(.soft, for: .bottom)
                         .sheet(item: $displayedSummary, onDismiss: {
                             if inspectOriginalAfterSummary {
                                 inspectOriginalAfterSummary = false
@@ -582,10 +573,9 @@ public struct OfferDetailView: View {
                                 displayedSummary = nil
                             }
                         }
-                        .safeAreaInset(edge: .bottom, spacing: 0) {
-                            bottomActionFooter(detail) {
-                                inspectOriginal(proxy)
-                            }
+
+                        bottomActionFooter(detail) {
+                            inspectOriginal(proxy)
                         }
                     }
                 }
@@ -666,7 +656,7 @@ public struct OfferDetailView: View {
                     _ = store.toggleFavorite(offerId: detail.id)
                 }
 
-                Menu {
+                CircularMenuButton(help: "活动操作") {
                     Button("编辑收益与字段…") { showEditSheet = true }
                     Button("编辑我的笔记…") { showNotesSheet = true }
                     if store.runtime != nil || detail.offer.aiSummaryMarkdown != nil {
@@ -685,16 +675,7 @@ public struct OfferDetailView: View {
                     Button("永久忽略此系列…") { confirmIgnoreSeries = true }
                     Divider()
                     Button("移入回收站…", role: .destructive) { confirmDeleteOffer = true }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(DRColor.ink)
-                        .frame(width: 34, height: 34)
-                        .background(DRColor.hover, in: Circle())
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .help("活动操作")
             }
         }
     }
@@ -703,7 +684,7 @@ public struct OfferDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text("\(offerCategoryDisplay(detail.offer.category))  ·  \(formatPublishedAt(detail.offer.publishedAt)) 发布")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                     .monospacedDigit()
                 if !detail.lockedFieldKeys.isEmpty {
@@ -712,21 +693,18 @@ public struct OfferDetailView: View {
             }
             .padding(.top, 18)
 
-            // 3. Giant editorial H1 benefit
             Text(detail.offer.benefit)
-                .font(.system(size: 26, weight: .bold))
-                .tracking(-0.5)
+                .font(DRFont.detailTitle)
                 .foregroundStyle(DRColor.ink)
                 .monospacedDigit()
                 .padding(.top, 6)
 
-            // 4. Deadline & cadence line
             let scheduleLayout = isCompact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                 : AnyLayout(HStackLayout(spacing: 6))
             scheduleLayout {
                 HStack(spacing: 6) {
                     Image(systemName: "clock")
-                        .font(.system(size: 13.5))
+                        .font(DRFont.callout)
                         .foregroundStyle(DRColor.accent)
                         .accessibilityHidden(true)
                     Text(detail.deadlineDisplay)
@@ -739,18 +717,17 @@ public struct OfferDetailView: View {
                         .accessibilityIdentifier("offer.detail.cadence")
                 }
             }
-            .font(.system(size: 13))
+            .font(DRFont.footnote)
             .foregroundStyle(DRColor.dim)
             .padding(.top, 8)
 
-            // 5. Optional material change strip
             if let latestChange = detail.changeHistory.last {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                     Text(offerFieldChangeLabel(latestChange))
                 }
-                .font(.system(size: 12.5, weight: .medium))
+                .font(DRFont.footnote.weight(.medium))
                 .foregroundStyle(DRColor.plum)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -787,16 +764,16 @@ public struct OfferDetailView: View {
                 if let highlightedFact {
                     HStack(spacing: 6) {
                         Image(systemName: "text.magnifyingglass")
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                         Text(detail.officialEvidence.contains(where: { supports($0, fact: highlightedFact) })
                             ? "\(highlightedFact.label) · 对应原文已高亮"
                             : "\(highlightedFact.label) · 暂无精确对应的摘录")
                         Spacer()
                         Button("清除定位") { self.highlightedFact = nil }
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(DRFont.captionStrong)
                             .buttonStyle(.plain)
                     }
-                    .font(.system(size: 12, weight: .medium))
+                    .font(DRFont.caption.weight(.medium))
                     .foregroundStyle(DRColor.accent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -805,23 +782,28 @@ public struct OfferDetailView: View {
 
                 if detail.officialEvidence.isEmpty {
                     Text("当前记录暂无官方原文摘录。")
-                        .font(.system(size: 13))
+                        .font(DRFont.callout)
                         .foregroundStyle(DRColor.dim)
                 } else {
                     ForEach(detail.officialEvidence, id: \.dedupKey) { item in
+                        let isHighlighted = highlightedFact.map { supports(item, fact: $0) } == true
                         VStack(alignment: .leading, spacing: 4) {
                             Text([item.blockId, String(item.observedAt.prefix(10))].compactMap { $0 }.joined(separator: " · "))
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(DRFont.monoFootnote)
                                 .foregroundStyle(DRColor.dim)
                             Text(item.note)
-                                .font(.system(size: 13))
+                                .font(DRFont.callout)
                                 .foregroundStyle(DRColor.ink)
                                 .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
-                                    highlightedFact.map { supports(item, fact: $0) } == true ? DRColor.sand : DRColor.page,
+                                    isHighlighted ? DRColor.sand : DRColor.page,
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(isHighlighted ? DRColor.gold.opacity(0.32) : DRColor.cardBorder, lineWidth: 0.75)
+                                }
                                 .textSelection(.enabled)
                         }
                     }
@@ -833,30 +815,29 @@ public struct OfferDetailView: View {
                 EditorialDisclosure("社区反馈 · 非官方", isExpanded: $showCommunityEvidence) {
                     ForEach(detail.communityEvidence, id: \.dedupKey) { item in
                         Text(item.note)
-                            .font(.system(size: 13))
+                            .font(DRFont.callout)
                             .foregroundStyle(DRColor.dim)
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .drElevatedCard(cornerRadius: 10)
                     }
                 }
             }
 
             EditorialDisclosure("我的笔记", isExpanded: $showNotesSection) {
                 Text(detail.userNotes ?? "尚无笔记")
-                    .font(.system(size: 13))
+                    .font(DRFont.callout)
                     .foregroundStyle(detail.userNotes == nil ? DRColor.dim : DRColor.ink)
                 Button("编辑笔记") { showNotesSheet = true }
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DRColor.accent)
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
 
             EditorialDisclosure("参与入口和材料", isExpanded: $showMaterialsSection) {
                 let posterURL = store.posterImageURL(for: detail.offer)
                 if detail.offer.entries.isEmpty {
                     Text("当前记录未提取到参与入口，请按活动规则参与。")
-                        .font(.system(size: 12.5))
+                        .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 } else {
                     ForEach(detail.offer.entries, id: \.self) { entry in
@@ -873,16 +854,16 @@ public struct OfferDetailView: View {
         return VStack(alignment: .leading, spacing: 6) {
             if isPoster {
                 Text(posterURL != nil ? "原始海报 · 报名码" : "此报名码的原始海报尚未缓存。")
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
             } else {
                 Text(entry.value)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(DRFont.monoFootnote)
                     .foregroundStyle(DRColor.ink)
                     .textSelection(.enabled)
                     .padding(9)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 9))
+                    .drElevatedCard(cornerRadius: 9)
             }
 
             HStack(spacing: 12) {
@@ -896,19 +877,19 @@ public struct OfferDetailView: View {
                 )
                 if isPoster, posterURL != nil {
                     Button("查看完整海报") { showPosterSheet = true }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 } else if !isPoster {
                     Button("查看详情") { entryPreviewSheet = entry }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                 }
             }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(DRColor.accent)
         }
     }
 
     private func inspectOriginal(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeInOut(duration: 0.18)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
             showOfficialEvidence = true
             proxy.scrollTo("official-evidence", anchor: .top)
         }
@@ -917,9 +898,16 @@ public struct OfferDetailView: View {
     private func matchboxSection(_ detail: OfferDetailProjection) -> some View {
         let bg: Color = {
             switch detail.fitStatus {
-            case .eligible: return DRColor.mint.opacity(0.62)
-            case .pending: return DRColor.sand.opacity(0.75)
+            case .eligible: return DRColor.mint.opacity(0.68)
+            case .pending: return DRColor.sand.opacity(0.82)
             case .ineligible: return DRColor.page
+            }
+        }()
+        let border: Color = {
+            switch detail.fitStatus {
+            case .eligible: return DRColor.good.opacity(0.24)
+            case .pending: return DRColor.gold.opacity(0.30)
+            case .ineligible: return DRColor.cardBorder
             }
         }()
 
@@ -942,45 +930,49 @@ public struct OfferDetailView: View {
 
             if detail.isManualFitOverride {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.14)) { showAutoFitReason.toggle() }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { showAutoFitReason.toggle() }
                 } label: {
                     HStack(spacing: 4) {
                         Text("原自动判断 · \(detail.automaticFitStatus.rawValue)")
                         Image(systemName: showAutoFitReason ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10))
+                            .font(DRFont.micro)
                     }
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                 }
                 .buttonStyle(.plain)
 
                 if showAutoFitReason {
                     Text(detail.eligibilityExplanation)
-                        .font(.system(size: 12.5))
+                        .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 }
             } else {
                 Text(detail.eligibilityExplanation)
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .background(bg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(border, lineWidth: 0.75)
+                .allowsHitTesting(false)
+        }
     }
 
     private func fitSummary(_ detail: OfferDetailProjection) -> some View {
         Text(detail.isManualFitOverride ? "手动判断" : detail.matchedHoldingsSummary)
-            .font(.system(size: 13.5, weight: .semibold))
+            .font(DRFont.calloutStrong)
             .foregroundStyle(DRColor.ink)
     }
 
     private var adjustFitButton: some View {
         Button("调整") { showFitSheet = true }
-            .buttonStyle(.plain)
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(DRColor.accent)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
     }
 
     private func trackedQuickStrip(_ detail: OfferDetailProjection) -> some View {
@@ -1003,12 +995,12 @@ public struct OfferDetailView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "calendar.badge.checkmark")
-                        .font(.system(size: 13))
+                        .font(DRFont.footnote)
                     Text(joined ? "本期已报名" : "已跟踪")
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(DRFont.micro.weight(.semibold))
                 }
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(DRFont.footnoteStrong)
                 .foregroundStyle(DRColor.accent)
             }
             .buttonStyle(.plain)
@@ -1019,7 +1011,7 @@ public struct OfferDetailView: View {
                 showReminderSheet = true
             } label: {
                 Text("提醒 · \(remSummary)")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(DRFont.footnote.weight(.medium))
                     .foregroundStyle(DRColor.accent)
             }
             .buttonStyle(.plain)
@@ -1027,7 +1019,7 @@ public struct OfferDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .background(DRColor.page, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .drElevatedCard(cornerRadius: 11)
     }
 
     private func realPosterPreviewRow(detail: OfferDetailProjection, posterURL: URL) -> some View {
@@ -1046,26 +1038,47 @@ public struct OfferDetailView: View {
                 #endif
                 VStack(alignment: .leading, spacing: 3) {
                     Text("活动原图海报")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(DRFont.calloutStrong)
                         .foregroundStyle(DRColor.ink)
                     Text("点击放大查看原图与标注")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.dim)
             }
             .padding(12)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .drElevatedCard(cornerRadius: 12)
         }
         .buttonStyle(.plain)
     }
 
     private func bottomActionFooter(_ detail: OfferDetailProjection, onInspectOriginal: @escaping () -> Void) -> some View {
         ActionDockBar {
-            // Primary button: adapts cleanly by eligibility / state (never cluttered)
+            // Secondary button on the left of Primary in trailing dock
+            if detail.fitStatus == .eligible, let occ = detail.openOccurrence, occ.canConfirmNow {
+                Button("我已报名") {
+                    do {
+                        _ = try store.confirmOpenOccurrence(identity: occ.identity)
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.drSecondary)
+            } else if detail.isTracked {
+                Button("查看跟踪") {
+                    store.openTrackedOffer(id: detail.id, fromTitle: "发现")
+                }
+                .buttonStyle(.drSecondary)
+            } else {
+                Button("加入跟踪") {
+                    _ = store.toggleTracking(offerId: detail.id)
+                }
+                .buttonStyle(.drSecondary)
+            }
+
             if detail.offer.isManual && detail.offer.entries.isEmpty && detail.officialEvidence.isEmpty {
                 Button("编辑笔记") { showNotesSheet = true }
                     .buttonStyle(.drPrimary)
@@ -1091,28 +1104,6 @@ public struct OfferDetailView: View {
                     showNotesSheet = true
                 }
                 .buttonStyle(.drPrimary)
-            }
-
-            // Secondary button: confirm enrollment / view tracking / add to tracking
-            if detail.fitStatus == .eligible, let occ = detail.openOccurrence, occ.canConfirmNow {
-                Button("我已报名") {
-                    do {
-                        _ = try store.confirmOpenOccurrence(identity: occ.identity)
-                    } catch {
-                        errorMessage = error.localizedDescription
-                    }
-                }
-                .buttonStyle(.drSecondary)
-            } else if detail.isTracked {
-                Button("查看跟踪") {
-                    store.openTrackedOffer(id: detail.id, fromTitle: "发现")
-                }
-                .buttonStyle(.drSecondary)
-            } else {
-                Button("加入跟踪") {
-                    _ = store.toggleTracking(offerId: detail.id)
-                }
-                .buttonStyle(.drSecondary)
             }
         }
     }
@@ -1188,7 +1179,7 @@ private struct OfferFactRowButton: View {
             if let action {
                 Button(action: action) {
                     row
-                        .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10))
+                        .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1206,18 +1197,18 @@ private struct OfferFactRowButton: View {
         return HStack(alignment: isCompact ? .center : .firstTextBaseline, spacing: 14) {
             fields {
                 Text(label)
-                    .font(.system(size: 13))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.dim)
                     .frame(width: isCompact ? nil : 84, alignment: .leading)
                 Text(value)
-                    .font(.system(size: 13.5))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.ink)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if action != nil {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.dim.opacity(0.65))
                     .accessibilityHidden(true)
             }
@@ -1233,21 +1224,26 @@ struct OfferFitSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("我的资格").font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("我的资格")
+                .font(DRFont.sheetTitle)
             Text(detail.eligibilityExplanation)
-                .font(.system(size: 13))
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.dim)
-            choice("自动判断 · \(detail.automaticFitStatus.rawValue)", value: nil)
-            choice("手动标为适用", value: .eligible)
-            choice("手动标为不适用", value: .ineligible)
+
+            VStack(spacing: 4) {
+                choice("自动判断 · \(detail.automaticFitStatus.rawValue)", value: nil)
+                choice("手动标为适用", value: .eligible)
+                choice("手动标为不适用", value: .ineligible)
+            }
+
+            SheetFooterBar {
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+            }
         }
         .padding(20)
         .frame(width: 360)
-        .background(DRColor.paper)
     }
 
     private func choice(_ label: String, value: FitOverride?) -> some View {
@@ -1257,16 +1253,29 @@ struct OfferFitSheet: View {
         } label: {
             HStack {
                 Text(label)
+                    .font(DRFont.callout.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? DRColor.accent : DRColor.ink)
                 Spacer()
-                if selected { Image(systemName: "checkmark") }
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.accent)
+                }
             }
-            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(selected ? DRColor.tint : DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? DRColor.accent.opacity(0.35) : DRColor.cardBorder, lineWidth: 0.75)
+            }
+            .contentShape(Rectangle())
         }
-        .buttonStyle(DRPillButtonStyle(selected ? .secondary : .neutral))
+        .buttonStyle(.plain)
     }
 }
 
-// MARK: - Offer Detail Sheets (Edit with Lock, Notes, Merge/Split, AI Summary, Zoomable Poster)
+// MARK: - Offer Detail Sheets (D4A, F5, F6, F7, F13)
 
 public struct OfferEditWithLockSheet: View {
     let store: WorkspaceStore
@@ -1292,27 +1301,41 @@ public struct OfferEditWithLockSheet: View {
         let offer = store.offerDetail(offerId: detail.id)?.offer ?? detail.offer
         let lockedKeys = Set(offer.userFieldTimestamps.keys)
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("编辑活动字段")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("编辑活动字段")
+                .font(DRFont.sheetTitle)
 
-            Form {
-                TextField("活动名称", text: $title)
-                TextField("优惠与门槛", text: $benefit)
-                TextField("截止时间（选填）", text: $deadline)
-                TextField("参与路径（选填）", text: $path)
+            VStack(alignment: .leading, spacing: 10) {
+                editRow("活动名称") {
+                    TextField("活动名称", text: $title, prompt: Text("必填"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                editRow("优惠与门槛") {
+                    TextField("优惠与门槛", text: $benefit, prompt: Text("如：单笔满 ¥100 减 ¥20"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                editRow("截止时间") {
+                    TextField("截止时间", text: $deadline, prompt: Text("选填，如 2026-12-31"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                editRow("参与路径") {
+                    TextField("参与路径", text: $path, prompt: Text("选填，如掌上生活 App 报名"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
             }
-            .formStyle(.grouped)
+            .padding(14)
+            .drElevatedCard(cornerRadius: 12)
 
             if !lockedKeys.isEmpty {
                 HStack(spacing: 6) {
                     Text("已锁定字段：")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                     ForEach(lockedKeys.sorted(), id: \.self) { key in
+                        let displayName = offerFieldDisplayName(key)
                         Button {
                             do {
                                 try store.unlockOfferField(offerId: detail.id, fieldKey: key)
@@ -1320,31 +1343,35 @@ public struct OfferEditWithLockSheet: View {
                                 errorMessage = error.localizedDescription
                             }
                         } label: {
-                            HStack(spacing: 3) {
-                                Text(key)
-                                Image(systemName: "lock.open")
+                            HStack(spacing: 4) {
+                                Image(systemName: "lock.fill")
+                                    .font(DRFont.micro)
+                                Text(displayName)
+                                Image(systemName: "xmark")
+                                    .font(DRFont.micro.weight(.bold))
                             }
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption.weight(.medium))
                             .foregroundStyle(DRColor.accent)
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .padding(.vertical, 4)
                             .background(DRColor.tint, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .help("点击解锁「\(displayName)」字段，恢复自动更新")
                     }
                 }
             }
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
             }
 
-            HStack {
+            SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.drNeutral)
-                Spacer()
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存并锁定") {
                     do {
                         let deadlineValue = deadline.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1360,12 +1387,24 @@ public struct OfferEditWithLockSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
         .frame(width: 460)
-        .background(DRColor.paper)
+    }
+
+    private func editRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(DRFont.callout)
+                .foregroundStyle(DRColor.dim)
+                .frame(width: 76, alignment: .trailing)
+            control()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -1384,27 +1423,24 @@ struct OfferNotesSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("我的笔记")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("我的笔记")
+                .font(DRFont.sheetTitle)
 
             TextEditor(text: $notes)
-                .font(.system(size: 13.5))
+                .font(DRFont.callout)
                 .frame(height: 120)
                 .padding(8)
-                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .scrollContentBackground(.hidden)
+                .drElevatedCard(cornerRadius: 10)
 
             if let errorMessage {
-                Text(errorMessage).font(.system(size: 12)).foregroundStyle(DRColor.danger)
+                Text(errorMessage).font(DRFont.caption).foregroundStyle(DRColor.danger)
             }
 
-            HStack {
+            SheetFooterBar {
                 Button("取消") { dismiss() }
-                    .buttonStyle(.drNeutral)
-                Spacer()
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
                 Button("保存笔记") {
                     do {
                         try store.updateUserNotes(offerId: detail.id, notes: notes)
@@ -1413,12 +1449,12 @@ struct OfferNotesSheet: View {
                         errorMessage = error.localizedDescription
                     }
                 }
-                .buttonStyle(.drPrimary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 420)
-        .background(DRColor.paper)
     }
 }
 
@@ -1430,37 +1466,33 @@ struct OfferAISummarySheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("按需总结")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("按需总结")
+                .font(DRFont.sheetTitle)
 
             Text(markdown)
-                .font(.system(size: 13.5))
+                .font(DRFont.callout)
                 .foregroundStyle(DRColor.ink)
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .drElevatedCard(cornerRadius: 12)
                 .textSelection(.enabled)
 
-            HStack {
+            SheetFooterBar(leading: {
                 Text("AI 辅助摘要，以原文为准。")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
-                Spacer()
+            }) {
                 if hasOriginal {
                     Button("核对原文", action: onInspectOriginal)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(DRColor.accent)
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
                 }
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
             }
         }
         .padding(20)
         .frame(width: 430)
-        .background(DRColor.paper)
     }
 }
 
@@ -1486,16 +1518,12 @@ struct OfferMergeSplitSheet: View {
         let distinctSourceIds = Array(Set(detail.offer.evidence.map(\.sourceId))).sorted()
 
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("合并重复活动 / 拆分来源")
-                    .font(.system(size: 17, weight: .semibold))
-                Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
-            }
+            Text("合并重复活动 / 拆分来源")
+                .font(DRFont.sheetTitle)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("吸收合并到另一条活动")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(DRFont.calloutStrong)
                 Picker("合并目标", selection: $mergeTargetId) {
                     Text("选择目标活动…").tag("")
                     ForEach(mergeCandidates, id: \.id) { cand in
@@ -1511,33 +1539,46 @@ struct OfferMergeSplitSheet: View {
                     }
                 }
                 .disabled(mergeTargetId.isEmpty)
-                .buttonStyle(.drSecondary)
+                .buttonStyle(.bordered)
             }
             .padding(14)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drElevatedCard(cornerRadius: 12)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("从当前活动拆分部分来源")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(DRFont.calloutStrong)
                 if distinctSourceIds.count < 2 {
                     Text("至少需要两条来源才能拆分。")
-                        .font(.system(size: 12.5))
+                        .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 } else {
                     ForEach(distinctSourceIds, id: \.self) { sid in
-                        let note = detail.offer.evidence.first(where: { $0.sourceId == sid })?.note ?? sid
+                        let ev = detail.offer.evidence.first(where: { $0.sourceId == sid })
+                        let kindLabel = sourceDisplayLabel(for: ev, fallbackId: sid)
+                        let note = ev?.note ?? ""
                         Toggle(isOn: Binding(
                             get: { selectedSplitSourceIds.contains(sid) },
                             set: { on in
                                 if on { selectedSplitSourceIds.insert(sid) } else { selectedSplitSourceIds.remove(sid) }
                             }
                         )) {
-                            Text("\(sid)：\(note)")
-                                .font(.system(size: 12))
-                                .lineLimit(2)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(kindLabel)
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(DRColor.ink)
+                                if !note.isEmpty {
+                                    Text(note)
+                                        .font(DRFont.caption)
+                                        .foregroundStyle(DRColor.dim)
+                                        .lineLimit(2)
+                                }
+                            }
                         }
+                        .toggleStyle(.checkbox)
                     }
-                    TextField("拆出后的新活动标题（选填）", text: $splitTitle)
+                    TextField("新活动标题", text: $splitTitle, prompt: Text("拆出后的新活动标题（选填）"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                     Button("拆分为独立活动") {
                         do {
@@ -1553,21 +1594,35 @@ struct OfferMergeSplitSheet: View {
                         }
                     }
                     .disabled(selectedSplitSourceIds.isEmpty || selectedSplitSourceIds.count >= distinctSourceIds.count)
-                    .buttonStyle(.drPrimary)
+                    .buttonStyle(.borderedProminent)
                 }
             }
             .padding(14)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drElevatedCard(cornerRadius: 12)
 
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.danger)
+            }
+
+            SheetFooterBar {
+                Button("完成") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
             }
         }
         .padding(20)
         .frame(width: 470)
-        .background(DRColor.paper)
+    }
+
+    // F6: Never leak internal sourceId slugs (`community-update`, `official-terms`) directly into Chinese UI.
+    private func sourceDisplayLabel(for evidence: OfferEvidence?, fallbackId: String) -> String {
+        guard let evidence else { return "原始来源" }
+        let kindTitle = evidence.kind == .official ? "官方条款" : "社区反馈"
+        let date = String(evidence.observedAt.prefix(10))
+        return date.isEmpty ? kindTitle : "\(kindTitle) · \(date)"
     }
 }
 
@@ -1575,6 +1630,7 @@ struct OfferPosterZoomSheet: View {
     let detail: OfferDetailProjection
     let posterURL: URL?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isZoomed: Bool
 
     init(detail: OfferDetailProjection, posterURL: URL?, isZoomed: Bool = false) {
@@ -1585,51 +1641,66 @@ struct OfferPosterZoomSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 10) {
                 IssuerMarkView(issuer: detail.offer.issuer, size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(detail.offer.title)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(DRFont.rowTitle)
                     Text("\(detail.offer.issuer) · 原图与标注")
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
                 Spacer()
-                Button(isZoomed ? "还原 100%" : "放大查看") {
-                    withAnimation(.easeInOut(duration: 0.2)) { isZoomed.toggle() }
+                Button(isZoomed ? "适合窗口" : "放大查看") {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { isZoomed.toggle() }
                 }
-                .buttonStyle(.drCompactSecondary)
-                CircularIconButton(systemImage: "xmark", help: "关闭") { dismiss() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             #if canImport(AppKit)
             if let posterURL, let nsImage = NSImage(contentsOf: posterURL) {
-                ScrollView([.horizontal, .vertical]) {
+                // F7: Default mode fits the entire poster cleanly so bottom QR codes are never clipped.
+                if isZoomed {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(nsImage: nsImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 820)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: 460)
+                } else {
                     Image(nsImage: nsImage)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: isZoomed ? 820 : 480)
+                        .frame(maxWidth: 480, maxHeight: 440)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .frame(maxWidth: .infinity)
                 }
-                .frame(maxHeight: 460)
             } else {
                 Text("当前活动未缓存本地海报原图。")
-                    .font(.system(size: 13))
+                    .font(DRFont.callout)
                     .foregroundStyle(DRColor.dim)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: 160)
-                    .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .drElevatedCard(cornerRadius: 12)
             }
             #endif
 
             if let firstOfficial = detail.officialEvidence.first {
                 Text("原文摘录：\(firstOfficial.note)")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
+            }
+
+            SheetFooterBar {
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
             }
         }
         .padding(20)
         .frame(width: 540)
-        .background(DRColor.paper)
     }
 }

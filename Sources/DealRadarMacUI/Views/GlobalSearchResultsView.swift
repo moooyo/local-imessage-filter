@@ -1,7 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// In-place Global Search results column matching `searchResults()` in `docs/design/panels.js`.
+/// In-place Global Search results column with active keyword header and selected-item highlight (F15).
 public struct GlobalSearchResultsView: View {
     let store: WorkspaceStore
     let onEditHolding: (HoldingRecord) -> Void
@@ -16,6 +16,10 @@ public struct GlobalSearchResultsView: View {
         self.onEditHolding = onEditHolding
     }
 
+    private var activeKeyword: String {
+        store.globalSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
     public var body: some View {
         let results = store.globalSearchResults
 
@@ -23,10 +27,16 @@ public struct GlobalSearchResultsView: View {
             HStack(spacing: 8) {
                 Text("搜索结果")
                     .accessibilityIdentifier("workspace.search.results")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.ink)
+                if !activeKeyword.isEmpty {
+                    Text("「\(activeKeyword)」")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.accent)
+                        .lineLimit(1)
+                }
                 Text("\(results.totalCount) 条")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                     .monospacedDigit()
                 Spacer()
@@ -34,7 +44,7 @@ public struct GlobalSearchResultsView: View {
                     Label("退出搜索", systemImage: "xmark")
                         .labelStyle(.iconOnly)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .foregroundStyle(DRColor.dim)
                 .buttonStyle(.plain)
@@ -42,15 +52,11 @@ public struct GlobalSearchResultsView: View {
                 .accessibilityIdentifier("workspace.search.exit")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 7)
-
-            Rectangle()
-                .fill(DRColor.line)
-                .frame(height: 1)
+            .padding(.vertical, 9)
 
             if results.isEmpty {
                 WorkspaceEmptyStateView(
-                    title: "没有匹配结果",
+                    title: activeKeyword.isEmpty ? "没有匹配结果" : "未找到「\(activeKeyword)」",
                     message: "试试其他关键词。",
                     systemImage: "magnifyingglass"
                 )
@@ -65,12 +71,15 @@ public struct GlobalSearchResultsView: View {
                                     holdings: store.holdings,
                                     catalogInitialized: store.userProfile.catalogInitialized
                                 )
+                                let isSelected = store.activeSpace == .discovery && store.selectedOfferId == hit.offer.id
                                 GlobalResultRow(
                                     issuer: hit.offer.issuer,
                                     title: hit.offer.benefit,
                                     subtitle: "\(hit.offer.issuer) · \(fit.rawValue)",
+                                    isSelected: isSelected,
                                     isHovered: hoveredResult == .offer(hit.offer.id),
-                                    showDivider: index > 0 && hoveredResult != .offer(hit.offer.id)
+                                    showDivider: index > 0 && !isSelected
+                                        && hoveredResult != .offer(hit.offer.id)
                                         && hoveredResult != .offer(results.offers[index - 1].offer.id),
                                     onHover: { setHover($0, key: .offer(hit.offer.id)) }
                                 ) {
@@ -83,12 +92,15 @@ public struct GlobalSearchResultsView: View {
                             sectionHeader("跟踪", count: results.tracking.count)
                             ForEach(Array(results.tracking.enumerated()), id: \.element.participation.id) { index, hit in
                                 let prefix = hit.participation.trackingEnabled ? "" : "已停止 · "
+                                let isSelected = store.activeSpace == .tracking && store.selectedTrackedOfferId == hit.offer.id
                                 GlobalResultRow(
                                     issuer: hit.offer.issuer,
                                     title: hit.offer.title,
                                     subtitle: "\(prefix)\(hit.participation.periodKey)",
+                                    isSelected: isSelected,
                                     isHovered: hoveredResult == .tracking(hit.participation.id),
-                                    showDivider: index > 0 && hoveredResult != .tracking(hit.participation.id)
+                                    showDivider: index > 0 && !isSelected
+                                        && hoveredResult != .tracking(hit.participation.id)
                                         && hoveredResult != .tracking(results.tracking[index - 1].participation.id),
                                     onHover: { setHover($0, key: .tracking(hit.participation.id)) }
                                 ) {
@@ -104,12 +116,16 @@ public struct GlobalSearchResultsView: View {
                         if !results.entitlements.isEmpty {
                             sectionHeader("卡包 · 权益", count: results.entitlements.count)
                             ForEach(Array(results.entitlements.enumerated()), id: \.element.entitlement.id) { index, hit in
+                                let isSelected = store.activeSpace == .wallet
+                                    && store.selectedWalletRowId?.hasSuffix("::\(hit.entitlement.id)") == true
                                 GlobalResultRow(
                                     issuer: hit.entitlement.issuer,
                                     title: hit.entitlement.title,
                                     subtitle: hit.entitlement.valueDisplay,
+                                    isSelected: isSelected,
                                     isHovered: hoveredResult == .entitlement(hit.entitlement.id),
-                                    showDivider: index > 0 && hoveredResult != .entitlement(hit.entitlement.id)
+                                    showDivider: index > 0 && !isSelected
+                                        && hoveredResult != .entitlement(hit.entitlement.id)
                                         && hoveredResult != .entitlement(results.entitlements[index - 1].entitlement.id),
                                     onHover: { setHover($0, key: .entitlement(hit.entitlement.id)) }
                                 ) {
@@ -126,8 +142,10 @@ public struct GlobalSearchResultsView: View {
                                     issuer: hit.holding.institution,
                                     title: "\(hit.holding.name)\(tail)",
                                     subtitle: hit.holding.institution,
+                                    isSelected: false,
                                     isHovered: hoveredResult == .holding(hit.holding.id),
-                                    showDivider: index > 0 && hoveredResult != .holding(hit.holding.id)
+                                    showDivider: index > 0
+                                        && hoveredResult != .holding(hit.holding.id)
                                         && hoveredResult != .holding(results.holdings[index - 1].holding.id),
                                     onHover: { setHover($0, key: .holding(hit.holding.id)) }
                                 ) {
@@ -139,6 +157,7 @@ public struct GlobalSearchResultsView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .top)
             }
         }
         .background(DRColor.listBackground)
@@ -155,11 +174,11 @@ public struct GlobalSearchResultsView: View {
     private func sectionHeader(_ title: String, count: Int) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(DRFont.footnoteStrong)
                 .foregroundStyle(DRColor.dim)
             Spacer()
             Text("\(count)")
-                .font(.system(size: 12))
+                .font(DRFont.caption)
                 .foregroundStyle(DRColor.dim)
                 .monospacedDigit()
         }
@@ -173,6 +192,7 @@ private struct GlobalResultRow: View {
     let issuer: String
     let title: String
     let subtitle: String
+    let isSelected: Bool
     let isHovered: Bool
     let showDivider: Bool
     let onHover: (Bool) -> Void
@@ -184,25 +204,35 @@ private struct GlobalResultRow: View {
                 IssuerMarkView(issuer: issuer, size: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 14, weight: .medium))
+                        .font(DRFont.callout.weight(.medium))
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(.system(size: 12))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.dim.opacity(0.7))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(
+                isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(DRColor.accent.opacity(0.24), lineWidth: 1)
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover(perform: onHover)
         .overlay(alignment: .top) {
             if showDivider {

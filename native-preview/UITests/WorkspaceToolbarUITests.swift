@@ -45,7 +45,9 @@ final class WorkspaceToolbarUITests: XCTestCase {
         let window = app.windows.firstMatch
         resizeWorkspaceToMinimumWidth(window)
 
-        window.buttons["国泰航空"].click()
+        let cathay = window.outlines.firstMatch.staticTexts["国泰航空"].firstMatch
+        XCTAssertTrue(cathay.waitForExistence(timeout: timeout))
+        cathay.click()
         let account = window.buttons["会员账户"]
         XCTAssertTrue(account.isHittable)
         XCTAssertTrue(window.buttons["workspace.pending"].isHittable)
@@ -82,9 +84,9 @@ final class WorkspaceToolbarUITests: XCTestCase {
         let app = launchPreview()
         defer { app.terminate() }
         let window = app.windows.firstMatch
-        let discovery = window.buttons["workspace.sidebar.discovery"]
-        let tracking = window.buttons["workspace.sidebar.tracking"]
-        let wallet = window.buttons["workspace.sidebar.wallet"]
+        let discovery = window.outlineRows.containing(.any, identifier: "workspace.sidebar.discovery").firstMatch
+        let tracking = window.outlineRows.containing(.any, identifier: "workspace.sidebar.tracking").firstMatch
+        let wallet = window.outlineRows.containing(.any, identifier: "workspace.sidebar.wallet").firstMatch
 
         XCTAssertTrue(discovery.waitForExistence(timeout: timeout))
         XCTAssertTrue(discovery.isSelected)
@@ -92,8 +94,9 @@ final class WorkspaceToolbarUITests: XCTestCase {
         XCTAssertFalse(wallet.isSelected)
 
         app.typeKey("2", modifierFlags: .command)
-        let selected = window.buttons.matching(NSPredicate(format: "identifier == %@ AND selected == YES", tracking.identifier))
-        XCTAssertTrue(selected.firstMatch.waitForExistence(timeout: timeout))
+        let selected = NSPredicate(format: "selected == YES")
+        expectation(for: selected, evaluatedWith: tracking)
+        waitForExpectations(timeout: timeout)
         XCTAssertFalse(discovery.isSelected)
         XCTAssertFalse(wallet.isSelected)
     }

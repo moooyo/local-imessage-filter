@@ -143,12 +143,13 @@ public struct SettingsSplitView: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .contentMargins(.top, 0, for: .scrollContent)
             .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
                 Text(activeTab.title)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(DRFont.sheetTitle)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("settings.pane.title")
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -473,12 +474,14 @@ public struct SettingsSplitView: View {
             }
             .pickerStyle(.menu)
 
-            ScrollView(.horizontal) {
+            ScrollView {
                 Text(payload.isEmpty ? "当前范围内暂无已标记错例。" : payload)
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxHeight: 130)
+            .frame(maxHeight: 150)
 
             HStack {
                 Button {
@@ -489,10 +492,6 @@ public struct SettingsSplitView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(payload.isEmpty)
-
-                Button("收起") { showJSONLPreview = false }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
             }
         }
     }
@@ -574,8 +573,15 @@ public struct SettingsSplitView: View {
                             Text(sourceErrorCategoryDisplay(cat)).tag(cat)
                         }
                     }
-                    TextField("备注 / 预期结果（用于后续优化 Prompt）", text: $draftErrorNote)
-                        .textFieldStyle(.roundedBorder)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("备注 / 预期结果（用于后续优化 Prompt）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("备注", text: $draftErrorNote, prompt: Text("输入预期提取或归属结果…"))
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .textFieldStyle(.roundedBorder)
+                    }
                     HStack {
                         Button("保存错例") {
                             do {
@@ -763,12 +769,12 @@ public struct SettingsSplitView: View {
                     .toggleStyle(.switch)
 
                 if quietHoursEnabled {
-                    Stepper("免打扰开始：\(quietStartHour):00", value: $quietStartHour, in: 0...23)
+                    Stepper("免打扰开始：\(String(format: "%02d:00", quietStartHour))", value: $quietStartHour, in: 0...23)
                         .monospacedDigit()
-                    Stepper("免打扰结束：\(quietEndHour):00", value: $quietEndHour, in: 0...23)
+                    Stepper("免打扰结束：\(String(format: "%02d:00", quietEndHour))", value: $quietEndHour, in: 0...23)
                         .monospacedDigit()
                 }
-                Stepper("纯日期白天提醒时刻：\(daytimeReminderHour):00", value: $daytimeReminderHour, in: 6...21)
+                Stepper("纯日期白天提醒时刻：\(String(format: "%02d:00", daytimeReminderHour))", value: $daytimeReminderHour, in: 6...21)
                     .monospacedDigit()
 
                 HStack {
@@ -830,10 +836,12 @@ public struct SettingsSplitView: View {
                         if let onOpenManualCreate {
                             Button("新增卡片 / 账户") { onOpenManualCreate(.card) }
                                 .buttonStyle(.bordered)
+                                .controlSize(.small)
                         }
                         if let onOpenAI {
                             Button("AI 识别银行卡截图", action: onOpenAI)
                                 .buttonStyle(.bordered)
+                                .controlSize(.small)
                         }
                     }
                 }
@@ -987,6 +995,7 @@ public struct SettingsSplitView: View {
                                     purgeCandidate = PurgeCandidate(kind: .offer, id: offer.id, title: offer.title)
                                 }
                                 .buttonStyle(.borderless)
+                                .foregroundStyle(DRColor.danger)
                                 .font(.caption)
                             }
                         }
@@ -1025,12 +1034,11 @@ public struct SettingsSplitView: View {
                                     purgeCandidate = PurgeCandidate(kind: .entitlement, id: ent.id, title: ent.title)
                                 }
                                 .buttonStyle(.borderless)
+                                .foregroundStyle(DRColor.danger)
                                 .font(.caption)
                             }
                         }
                     }
-
-                    Divider()
 
                     HStack {
                         Button("批量恢复所选（\(totalPicked)）") {
@@ -1055,6 +1063,8 @@ public struct SettingsSplitView: View {
                             confirmEmptyTrash = true
                         }
                         .buttonStyle(.bordered)
+                        .tint(.red)
+                        .foregroundStyle(DRColor.danger)
                         .controlSize(.small)
                     }
                 }

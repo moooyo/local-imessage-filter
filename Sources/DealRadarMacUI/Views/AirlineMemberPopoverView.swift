@@ -1,12 +1,8 @@
 import DealRadarCore
 import SwiftUI
 
-/// Two-level Airline Member Account Popover matching `airline.js` + `airline.css`:
-/// Level 1 (`账户速览`): multi-account switcher, stale-login banner, 3 full-width clickable metric rows,
-/// `查看全部到期明细`, and bottom quick bar for account details and calibration.
-/// Level 2 (`到期明细`): 4-way segmented unit filter (`全部 | 可兑换里程 | 定级里程 | 定级航段`),
-/// year-grouped 2-column timeline (left 96pt date + amber countdown, right event cards with `.focus` highlight),
-/// reminder schedule card, and tier-expiry footnote.
+/// Two-level Airline Member Account Popover with native Liquid Glass chrome, grouped mileage numbers,
+/// single-divider metric rows (F4), and aligned validity timeline (D4A, F14).
 public struct AirlineMemberPopoverView: View {
     public enum UnitFilter: String, CaseIterable, Identifiable {
         case all = "全部"
@@ -74,8 +70,6 @@ public struct AirlineMemberPopoverView: View {
             if let acc = active {
                 headerBar(acc: acc, accounts: accounts)
 
-                Rectangle().fill(DRColor.line).frame(height: 1)
-
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
@@ -85,8 +79,12 @@ public struct AirlineMemberPopoverView: View {
                                 validityBody(acc)
                             }
                         }
-                        .padding(16)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 16)
                     }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollEdgeEffectStyle(.soft, for: .bottom)
                     .id(acc.id + (page == .summary ? ".summary" : ".validity"))
                     .onAppear {
                         if let focusedEvent, page == .validity {
@@ -96,7 +94,6 @@ public struct AirlineMemberPopoverView: View {
                 }
 
                 if page == .summary {
-                    Rectangle().fill(DRColor.line).frame(height: 1)
                     summaryFooterBar(acc)
                 }
             } else {
@@ -113,45 +110,37 @@ public struct AirlineMemberPopoverView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 if page == .validity {
-                    Button {
+                    CircularIconButton(systemImage: "chevron.left", help: "返回账户速览", size: 28) {
                         focusedEvent = nil
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { page = .summary }
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(DRColor.ink)
-                            .frame(width: 28, height: 28)
-                            .background(DRColor.hover, in: Circle())
                     }
-                    .buttonStyle(.plain)
-                    .help("返回账户速览")
                 } else {
                     IssuerMarkView(issuer: acc.entitlement.issuer, size: 34)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(page == .validity ? "到期明细" : acc.entitlement.title)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(DRFont.rowTitle)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
 
                     let meta = acc.entitlement.airlineMetadata
                     if page == .validity {
                         Text(acc.entitlement.title)
-                            .font(.system(size: 12))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .lineLimit(1)
                     } else {
                         let tier = meta.eliteTier ?? "会员"
                         Text(meta.tierExpiresAt.map { "\(tier) · 有效至 \($0.isoString)" } ?? tier)
-                            .font(.system(size: 12))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                             .lineLimit(1)
                     }
                     if let caption = timeCaption(meta) {
                         Text(caption)
-                            .font(.system(size: 11))
+                            .font(DRFont.micro)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                             .lineLimit(1)
@@ -159,9 +148,6 @@ public struct AirlineMemberPopoverView: View {
                 }
 
                 Spacer()
-                CircularIconButton(systemImage: "xmark", help: "关闭") {
-                    if let onClose { onClose() } else { dismiss() }
-                }
             }
 
             if accounts.count > 1 {
@@ -175,7 +161,7 @@ public struct AirlineMemberPopoverView: View {
                                 showCalibration = false
                                 errorMessage = nil
                             }
-                            .font(.system(size: 12, weight: on ? .semibold : .regular))
+                            .font(DRFont.caption.weight(on ? .semibold : .regular))
                             .foregroundStyle(on ? DRColor.accent : DRColor.dim)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
@@ -187,7 +173,8 @@ public struct AirlineMemberPopoverView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
     }
 
     // MARK: - Level 1: Summary
@@ -203,39 +190,46 @@ public struct AirlineMemberPopoverView: View {
                     .foregroundStyle(DRColor.gold)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("官方登录已失效 · 当前为历史快照")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.gold)
                     Text("到期预测已暂停，重新登录后恢复自动核对。")
-                        .font(.system(size: 11.5))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
                 Spacer()
             }
             .padding(11)
             .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(DRColor.gold.opacity(0.25), lineWidth: 0.75)
+            }
         } else if meta.redeemableBatchesPendingVerification {
             Label("可兑换里程已校准，批次仍待核实", systemImage: "info.circle")
-                .font(.system(size: 12))
+                .font(DRFont.caption)
                 .foregroundStyle(DRColor.dim)
         }
 
         let today = accountToday(acc)
         let upcoming = acc.validityEvents.filter { $0.localDate >= today }
         let mileageBalance = acc.entitlement.logs.contains { $0.deletedAt == nil && $0.unit == .miles }
-            ? acc.redeemableBalance.formattedString : "未刷新"
+            ? formattedGroupedQuantity(acc.redeemableBalance) : "未刷新"
+        let qualifyingMilesText = meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新"
+        let qualifyingSegmentsText = meta.qualifyingSegments.map(formattedSegments) ?? "未刷新"
         VStack(spacing: 0) {
             metricSummaryRow(.redeemable, value: mileageBalance,
                              nextEvent: upcoming.first(where: UnitFilter.redeemable.includes), today: today)
-            metricSummaryRow(.qualifyingMiles, value: meta.qualifyingMiles?.formattedString ?? "未刷新",
+            metricSummaryRow(.qualifyingMiles, value: qualifyingMilesText,
                              nextEvent: upcoming.first(where: UnitFilter.qualifyingMiles.includes), today: today)
-            metricSummaryRow(.qualifyingSegments, value: meta.qualifyingSegments.map { "\($0.decimalValue.formatted()) 航段" } ?? "未刷新",
+            metricSummaryRow(.qualifyingSegments, value: qualifyingSegmentsText,
                              nextEvent: upcoming.first(where: UnitFilter.qualifyingSegments.includes), today: today)
         }
+        .drElevatedCard(cornerRadius: 12)
 
         if showCalibration {
             VStack(alignment: .leading, spacing: 8) {
                 Text("校准可兑换里程余额")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(DRFont.footnoteStrong)
                 HStack(spacing: 8) {
                     TextField("输入最新里程", text: $calibrationInput)
                         .textFieldStyle(.roundedBorder)
@@ -252,16 +246,17 @@ public struct AirlineMemberPopoverView: View {
                             errorMessage = error.localizedDescription
                         }
                     }
-                    .buttonStyle(.drCompactSecondary)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
                 if let errorMessage {
                     Text(errorMessage)
-                        .font(.system(size: 11.5))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.danger)
                 }
             }
             .padding(12)
-            .background(DRColor.page, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .drElevatedCard(cornerRadius: 12)
         }
 
         Button {
@@ -271,9 +266,9 @@ public struct AirlineMemberPopoverView: View {
                 Text("查看全部到期明细")
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DRFont.captionStrong)
             }
-            .font(.system(size: 13, weight: .semibold))
+            .font(DRFont.calloutStrong)
             .foregroundStyle(DRColor.accent)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -287,7 +282,7 @@ public struct AirlineMemberPopoverView: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(filter.rawValue)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(DRFont.calloutStrong)
                         .foregroundStyle(DRColor.ink)
                     if let event = nextEvent {
                         HStack(spacing: 4) {
@@ -301,31 +296,32 @@ public struct AirlineMemberPopoverView: View {
                                 .foregroundStyle(DRColor.dim)
                                 .monospacedDigit()
                         }
-                        .font(.system(size: 11.5))
+                        .font(DRFont.caption)
                     } else {
                         Text(filter == .redeemable ? "暂无已核实批次" : "暂无已核实有效期")
-                            .font(.system(size: 11.5))
+                            .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                     }
                 }
                 Spacer(minLength: 4)
                 Text(value)
-                    .font(.system(size: 15, weight: .bold))
+                    .font(DRFont.rowTitle)
                     .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
                     .fixedSize(horizontal: true, vertical: false)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.dim)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 11)
-            .background(hoveredMetric == filter ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .background(hoveredMetric == filter ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())
             .overlay(alignment: .top) {
-                Rectangle().fill(DRColor.line).frame(height: 1).padding(.horizontal, 10)
-                    .opacity(hidesDivider(before: filter) ? 0 : 1)
-                    .allowsHitTesting(false)
+                if !hidesDivider(before: filter) {
+                    Rectangle().fill(DRColor.line).frame(height: 1).padding(.horizontal, 12)
+                        .allowsHitTesting(false)
+                }
             }
         }
         .buttonStyle(.plain)
@@ -338,10 +334,12 @@ public struct AirlineMemberPopoverView: View {
         }
     }
 
+    // F4: Always hide divider before the first row (.redeemable) to eliminate double top borders.
     private func hidesDivider(before filter: UnitFilter) -> Bool {
-        hoveredMetric == filter
-            || hoveredMetric == .redeemable && filter == .qualifyingMiles
-            || hoveredMetric == .qualifyingMiles && filter == .qualifyingSegments
+        filter == .redeemable
+            || hoveredMetric == filter
+            || (hoveredMetric == .redeemable && filter == .qualifyingMiles)
+            || (hoveredMetric == .qualifyingMiles && filter == .qualifyingSegments)
     }
 
     private func openValidity(_ filter: UnitFilter) {
@@ -352,32 +350,28 @@ public struct AirlineMemberPopoverView: View {
     }
 
     private func summaryFooterBar(_ acc: AirlineAccountProjection) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             if let holding = acc.holding, let onEditHolding {
                 Button("账户资料") { onEditHolding(holding) }
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(DRColor.dim)
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             } else {
                 Button("在卡包打开") { onOpenInWallet(acc.entitlement.id) }
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(DRColor.dim)
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
 
             Button("校准里程") {
                 calibrationInput = NSDecimalNumber(decimal: acc.redeemableBalance.decimalValue).stringValue
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { showCalibration.toggle() }
             }
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(DRColor.accent)
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
 
             Spacer()
-
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.vertical, 10)
     }
 
     // MARK: - Level 2: Year-Grouped 2-Column Validity Timeline
@@ -391,18 +385,18 @@ public struct AirlineMemberPopoverView: View {
 
         if meta.sessionNeedsReauth {
             Text("官方登录已失效。重新核实前不显示到期预测，也不新增提醒。")
-                .font(.system(size: 12.5))
+                .font(DRFont.footnote)
                 .foregroundStyle(DRColor.gold)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 11))
+                .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         } else {
             let today = accountToday(acc)
             let filtered = acc.validityEvents.filter(unitFilter.includes)
             if filtered.isEmpty {
                 let batchUnverified = meta.redeemableBatchesPendingVerification && unitFilter == .redeemable
                 Text(batchUnverified ? "可兑换里程已校准，批次仍待核实。" : "当前类别暂无已核实的到期事件。")
-                    .font(.system(size: 12.5))
+                    .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .padding(.vertical, 16)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -413,7 +407,7 @@ public struct AirlineMemberPopoverView: View {
                         let byDate = Dictionary(grouping: byYear[year] ?? [], by: \.localDate)
                         VStack(alignment: .leading, spacing: 0) {
                             Text("\(String(year)) 年")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(DRFont.captionStrong)
                                 .foregroundStyle(DRColor.dim)
                                 .monospacedDigit()
                                 .padding(.bottom, 7)
@@ -431,7 +425,7 @@ public struct AirlineMemberPopoverView: View {
                 }
                 if filtered.contains(where: \.hasEvaluationCutoff) {
                     Text("定级考核截止不等同于会员等级失效。")
-                        .font(.system(size: 11.5))
+                        .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                 }
             }
@@ -442,16 +436,16 @@ public struct AirlineMemberPopoverView: View {
         HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(date.month) 月 \(date.day) 日")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(DRFont.calloutStrong)
                     .foregroundStyle(DRColor.ink)
                     .monospacedDigit()
                 if let near = nearLabel(date, today: today) {
                     Text(near)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(DRFont.micro.weight(.semibold))
                         .foregroundStyle(DRColor.gold)
                 }
             }
-            .frame(width: 92, alignment: .leading)
+            .frame(width: 88, alignment: .leading)
             .padding(.vertical, 11)
 
             VStack(alignment: .leading, spacing: 0) {
@@ -462,19 +456,20 @@ public struct AirlineMemberPopoverView: View {
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(eventTitle(event))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(DRFont.calloutStrong)
                             .foregroundStyle(DRColor.ink)
                         if let description = eventDescription(event, filter: unitFilter) {
                             Text(description)
-                                .font(.system(size: 12))
+                                .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
                                 .monospacedDigit()
                         }
                     }
-                    .padding(.horizontal, isFocused ? 10 : 0)
+                    // Uniform horizontal padding keeps all timeline descriptions vertically aligned.
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(isFocused ? DRColor.tint.opacity(0.7) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                    .background(isFocused ? DRColor.tint.opacity(0.72) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(alignment: .leading) {
                         if isFocused {
                             Capsule().fill(DRColor.accent).frame(width: 3).padding(.vertical, 7)
@@ -496,21 +491,21 @@ public struct AirlineMemberPopoverView: View {
         }.joined(separator: "、")
         return HStack(spacing: 8) {
             Image(systemName: "bell")
-                .font(.system(size: 13))
+                .font(DRFont.callout)
                 .foregroundStyle(DRColor.accent)
             VStack(alignment: .leading, spacing: 3) {
                 Text(event.isMuted ? "提醒已静音" : "\(shortDate(date, today: today)) · \(event.kind == .redeemableExpiry ? "兑换批次独立提醒" : "同日定级合并提醒")")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(DRFont.captionStrong)
                     .foregroundStyle(DRColor.ink)
                 Text(event.isMuted ? "提前 7 天、1 天（\(leads)）的提醒计划已静音，待办仍保留。"
                                     : "提前 7 天、1 天提醒（\(leads)）")
-                    .font(.system(size: 12))
+                    .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DRColor.tint.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+        .background(DRColor.tint.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func eventTitle(_ event: AirlineValidityEvent) -> String {
@@ -520,11 +515,11 @@ public struct AirlineMemberPopoverView: View {
 
     private func eventDescription(_ event: AirlineValidityEvent, filter: UnitFilter) -> String? {
         let rolls = [
-            filter == .qualifyingSegments ? nil : event.qualifyingMilesRolloff.map { "定级里程 \($0.formattedString)" },
-            filter == .qualifyingMiles ? nil : event.qualifyingSegmentsRolloff.map { "定级航段 \($0.decimalValue.formatted()) 段" },
+            filter == .qualifyingSegments ? nil : event.qualifyingMilesRolloff.map { "定级里程 \(formattedGroupedQuantity($0))" },
+            filter == .qualifyingMiles ? nil : event.qualifyingSegmentsRolloff.map { "定级航段 \(formattedSegments($0))" },
         ].compactMap { $0 }
         if event.kind == .redeemableExpiry {
-            return event.redeemableMiles.map { "\($0.formattedString)到期" }
+            return event.redeemableMiles.map { "\(formattedGroupedQuantity($0))到期" }
         }
         guard !rolls.isEmpty else { return nil }
         return rolls.joined(separator: "、") + "不再计入"

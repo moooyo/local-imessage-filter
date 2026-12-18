@@ -3,12 +3,15 @@ import SwiftUI
 import AppKit
 #endif
 
-/// Floating translucent capsule toast matching `.toast.glass` in `docs/design/design.css`.
+/// Floating Liquid Glass capsule toast (F1, D6A).
 public struct TargetedUndoToastView: View {
     let toast: WorkspaceToast
     let onUndo: (TargetedUndoToken) -> Void
     let onSecondaryAction: ((WorkspaceToastSecondaryAction) -> Void)?
     let onDismiss: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     public init(
         toast: WorkspaceToast,
@@ -24,40 +27,51 @@ public struct TargetedUndoToastView: View {
 
     public var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                message.lineLimit(1)
-                actions
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: Capsule())
-            .overlay { Capsule().strokeBorder(DRColor.line, lineWidth: 1) }
+            toastRow
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .modifier(ToastGlassSurface(shape: Capsule(), reduceTransparency: reduceTransparency, contrast: contrast))
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 message
-                if toast.openURL != nil || toast.secondaryAction != nil || toast.undoToken != nil {
-                    HStack(spacing: 10) { actions }
+                if hasActions {
+                    HStack(spacing: 8) { actions }
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
-            .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(DRColor.line, lineWidth: 1) }
+            .modifier(ToastGlassSurface(
+                shape: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                reduceTransparency: reduceTransparency,
+                contrast: contrast
+            ))
         }
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 6)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
+    }
+
+    private var hasActions: Bool {
+        toast.openURL != nil || toast.secondaryAction != nil || toast.undoToken != nil
+    }
+
+    private var toastRow: some View {
+        HStack(spacing: 12) {
+            message.lineLimit(1)
+            if hasActions {
+                HStack(spacing: 6) { actions }
+            }
+        }
     }
 
     private var message: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 15))
+                .font(DRFont.body)
                 .foregroundStyle(DRColor.good)
                 .accessibilityHidden(true)
 
             Text(toast.message)
-                .font(.system(size: 13, weight: .medium))
+                .font(DRFont.callout.weight(.medium))
                 .foregroundStyle(DRColor.ink)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -66,7 +80,7 @@ public struct TargetedUndoToastView: View {
     @ViewBuilder
     private var actions: some View {
         if let url = toast.openURL {
-            actionButton(toast.openURLLabel) {
+            actionButton(toast.openURLLabel, isPrimary: false) {
                 #if canImport(AppKit)
                 NSWorkspace.shared.open(url)
                 #endif
@@ -74,21 +88,57 @@ public struct TargetedUndoToastView: View {
             }
         }
         if let secondary = toast.secondaryAction, let onSecondaryAction {
-            actionButton(secondary.label) {
+            actionButton(secondary.label, isPrimary: false) {
                 onSecondaryAction(secondary)
                 onDismiss()
             }
         }
         if let token = toast.undoToken {
-            actionButton("撤销") { onUndo(token) }
+            actionButton("撤销", isPrimary: true) { onUndo(token) }
         }
     }
 
-    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func actionButton(_ title: String, isPrimary: Bool, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(DRColor.accent)
+            .font(DRFont.captionStrong)
+            .foregroundStyle(isPrimary ? DRColor.accent : DRColor.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(isPrimary ? DRColor.tint : DRColor.hover, in: Capsule())
             .buttonStyle(.plain)
             .fixedSize()
+    }
+}
+
+private struct ToastGlassSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let reduceTransparency: Bool
+    let contrast: ColorSchemeContrast
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(DRColor.paper, in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        contrast == .increased ? Color.primary.opacity(0.45) : DRColor.line,
+                        lineWidth: 1
+                    )
+                }
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+        } else {
+            content
+                .background {
+                    Color.clear
+                        .glassEffect(.regular, in: shape)
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    if contrast == .increased {
+                        shape.strokeBorder(Color.primary.opacity(0.4), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
     }
 }

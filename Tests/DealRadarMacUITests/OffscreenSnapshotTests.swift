@@ -302,12 +302,12 @@ final class OffscreenSnapshotTests: XCTestCase {
             let host = NSHostingView(rootView: content)
             host.appearance = appearance
             host.frame = CGRect(origin: .zero, size: size)
-            // AppKit realizes the native Settings list rows only inside a window.
-            let window = snapshot.name.hasPrefix("settings-") ? NSWindow(
+            // AppKit realizes native sidebar lists and Liquid Glass containers only inside a window.
+            let window = NSWindow(
                 contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false
-            ) : nil
-            window?.appearance = appearance
-            window?.contentView = host
+            )
+            window.appearance = appearance
+            window.contentView = host
             withExtendedLifetime(window) {
                 host.layoutSubtreeIfNeeded()
                 host.cacheDisplay(in: host.bounds, to: bitmap)
