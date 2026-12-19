@@ -579,9 +579,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         institutionSpace = .discovery
         discoveryScope = .discovery
         endGlobalSearch()
-        if let first = filteredDiscoveryOffers().first {
-            selectedOfferId = first.id
-        }
+        selectedOfferId = filteredDiscoveryOffers().first?.id
     }
 
     public func openOffer(id: String, fromTitle: String? = nil) {

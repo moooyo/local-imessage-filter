@@ -694,10 +694,12 @@ public struct TrackingCalendarView: View {
     private func calendarEventPill(_ ev: CalendarEvent, isPast: Bool) -> some View {
         let style = eventColor(ev, isPast: isPast)
         return Text(shortCalendarLabel(for: ev))
-            .font(.system(size: 10.5, weight: .medium))
+            .font(.system(size: 10, weight: .medium))
             .foregroundStyle(style.fg)
             .lineLimit(1)
-            .padding(.horizontal, 4)
+            .minimumScaleFactor(0.82)
+            .allowsTightening(true)
+            .padding(.horizontal, 3)
             .padding(.vertical, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(style.bg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -711,7 +713,7 @@ public struct TrackingCalendarView: View {
 
     private func eventColor(_ ev: CalendarEvent, isPast: Bool) -> (fg: Color, bg: Color, isOutlined: Bool) {
         if ev.isInformational {
-            return (DRColor.dim, .clear, true)
+            return (DRColor.dim, DRColor.hover, false)
         }
         if isPast {
             return (DRColor.dim, DRColor.hover, false)
@@ -2237,10 +2239,10 @@ private func shortTimedDropLabel(for ev: CalendarEvent) -> String {
             break
         }
         short.append(ch)
-        if short.count >= 4 { break }
+        if short.count >= 5 { break }
     }
     if short.isEmpty {
-        short = String(name.prefix(4))
+        short = String(name.prefix(5))
     }
     let suffix = ev.exactTime != nil ? "开抢" : "场次"
     return "\(short)\(suffix)"

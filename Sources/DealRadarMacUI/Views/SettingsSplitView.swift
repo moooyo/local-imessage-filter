@@ -26,7 +26,7 @@ public struct SettingsSplitView: View {
     @State private var editingErrorSourceId: String?
     @State private var draftErrorCategory: SourceErrorCategory = .falseNegative
     @State private var draftErrorNote: String = ""
-    @State private var consumedTableVisibleLimit: Int = 10
+    @State private var consumedTableVisibleLimit: Int = 6
     @State private var cachedConsumedItems: [ConsumedSourceSummary] = []
     @State private var cachedJSONLPayload: String = ""
     @State private var cachedFailedWeChatSample: ConsumedSourceSummary?
@@ -250,11 +250,11 @@ public struct SettingsSplitView: View {
         }
         .onChange(of: store.consumedChannel) {
             editingErrorSourceId = nil
-            consumedTableVisibleLimit = 10
+            consumedTableVisibleLimit = 6
         }
         .onChange(of: store.consumedOutcomeFilter) {
             editingErrorSourceId = nil
-            consumedTableVisibleLimit = 10
+            consumedTableVisibleLimit = 6
         }
         .onDisappear {
             // Release up to 1,000 cached WeChat room summaries when Settings closes.
@@ -262,7 +262,7 @@ public struct SettingsSplitView: View {
         }
         .onChange(of: store.consumedFlaggedOnly) {
             editingErrorSourceId = nil
-            consumedTableVisibleLimit = 10
+            consumedTableVisibleLimit = 6
         }
         .task(id: ConsumedLoadTrigger(
             tab: activeTab,
@@ -2432,7 +2432,7 @@ private struct SettingsSidebarListView: View {
 
     var body: some View {
         let attentionCount = operationsAttentionCount
-        DRFloatingGlassSidebar(topClearance: 46) {
+        DRFloatingGlassSidebar(topClearance: 36) {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(SettingsTab.allCases, id: \.self) { tab in

@@ -811,9 +811,9 @@ struct DRGlassToolbarSurface: ViewModifier {
                 .allowsHitTesting(false)
             }
             .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.085),
-                radius: 9,
-                y: 3
+                color: Color.black.opacity(colorScheme == .dark ? 0.34 : 0.065),
+                radius: colorScheme == .dark ? 9 : 6,
+                y: colorScheme == .dark ? 3 : 2
             )
     }
 }
@@ -841,7 +841,7 @@ struct DRToolbarPillDivider: View {
 
     var body: some View {
         Rectangle()
-            .fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.09))
+            .fill(colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.11))
             .frame(width: 1, height: 18)
     }
 }

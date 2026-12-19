@@ -122,6 +122,16 @@ public struct MacRootView: View {
                     sidebarView
                 }
                 .frame(width: 248)
+                .overlay(alignment: .topTrailing) {
+                    SidebarCollapseButton {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                            columnVisibility = .detailOnly
+                        }
+                    }
+                    .padding(.top, 12)
+                    .padding(.trailing, 18)
+                }
+                .zIndex(2)
                 .transition(.move(edge: .leading).combined(with: .opacity))
             }
 
@@ -462,11 +472,9 @@ public struct MacRootView: View {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 11))
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 10))
                         .help("上个月")
                         .accessibilityLabel("上个月")
-
-                        DRToolbarPillDivider()
 
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -476,9 +484,7 @@ public struct MacRootView: View {
                         } label: {
                             Text("今天")
                         }
-                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 13))
-
-                        DRToolbarPillDivider()
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 11, trailingPadding: 11))
 
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -489,7 +495,7 @@ public struct MacRootView: View {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 11, trailingPadding: 13))
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 10, trailingPadding: 13))
                         .help("下个月")
                         .accessibilityLabel("下个月")
                     }
@@ -620,15 +626,15 @@ public struct MacRootView: View {
                         } label: {
                             if toolbarState.isFavorite {
                                 Image(systemName: "star.fill")
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(DRColor.gold)
                             } else {
                                 Image(systemName: "star")
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(DRColor.ink)
                             }
                         }
-                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 14, trailingPadding: 10))
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
                         .help(toolbarState.isFavorite ? "取消收藏" : "收藏")
                         .accessibilityLabel(toolbarState.isFavorite ? "取消收藏" : "收藏")
 
@@ -650,16 +656,16 @@ public struct MacRootView: View {
                             Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(toolbarState.id)) }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(DRColor.ink)
-                                .frame(width: 32, height: 36)
+                                .frame(width: 34, height: 36)
                                 .contentShape(Rectangle())
                         }
                         .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
                         .focusEffectDisabled()
                         .fixedSize()
-                        .padding(.trailing, 6)
+                        .padding(.trailing, 5)
                         .help("更多操作")
                         .accessibilityLabel("更多操作")
                     }
@@ -986,8 +992,8 @@ public struct MacRootView: View {
                     },
                     onClose: { showAirlinePopover = false }
                 )
-                .frame(width: 380)
-                .frame(minHeight: 280, idealHeight: 370, maxHeight: 520)
+                .frame(width: 372)
+                .frame(minHeight: 260, idealHeight: 336, maxHeight: 500)
             }
             if inToolbar {
                 btn
@@ -1063,8 +1069,7 @@ public struct MacRootView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("workspace.create.ai")
-
-            Divider().padding(.vertical, 4).padding(.horizontal, 6)
+            .padding(.bottom, 4)
 
             AddMenuRow(title: "新建活动…") {
                 ui.toolbarPanel = nil
@@ -1133,20 +1138,7 @@ public struct MacRootView: View {
 
     private var sidebarView: some View {
         DRFloatingGlassSidebar(topClearance: 36) {
-            Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                    columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
-                }
-            } label: {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(DRColor.dim)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("隐藏边栏")
-            .accessibilityLabel("隐藏边栏")
+            EmptyView()
         } content: {
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 2) {
@@ -3187,8 +3179,33 @@ private struct PendingToolbarButtonView: View {
                 onClose: { isPresented = false }
             )
             .frame(width: 420)
-            .frame(minHeight: 300, idealHeight: 540, maxHeight: 640)
+            .frame(minHeight: 300, idealHeight: 620, maxHeight: 680)
         }
+    }
+}
+
+/// Top-right sidebar collapse toggle overlaid cleanly above the floating sidebar header.
+private struct SidebarCollapseButton: View {
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "sidebar.left")
+                .font(.system(size: 13.5, weight: .regular))
+                .foregroundStyle(isHovered ? DRColor.ink : DRColor.dim)
+                .frame(width: 28, height: 28)
+                .background(
+                    isHovered ? DRColor.hover : Color.primary.opacity(0.001),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("隐藏边栏")
+        .accessibilityLabel("隐藏边栏")
+        .accessibilityIdentifier("sidebar.left")
     }
 }
 

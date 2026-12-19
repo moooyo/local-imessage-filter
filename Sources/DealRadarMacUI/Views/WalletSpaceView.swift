@@ -433,6 +433,9 @@ public struct WalletExpiryRowView: View {
             if case .entitlement(let ent) = row.source {
                 let linkedIDs = ent.linkedHoldingIds
                 if linkedIDs.isEmpty { return "独立权益" }
+                if linkedIDs.count > 1 {
+                    return "\(linkedIDs.count) 张卡共享"
+                }
                 if let firstID = linkedIDs.first,
                    let card = store?.holdings.first(where: { $0.id == firstID }) {
                     return "\(card.name)\(card.last4.map { " ··\($0)" } ?? "")"
@@ -473,15 +476,27 @@ public struct WalletExpiryRowView: View {
         pattern: #"^((?:¥|\$|HK\$)\s*\d[\d,]*(?:\.\d+)?(?![\d.])|\d[\d,]*(?:\.\d+)?\s*(?:次|点|元|里程|航段|段|折|%|张|份|杯|晚|间|年|月))(?:\s+\S+|[^\d.,\s]\S*)+$"#
     )
 
+    private static let cjkUnitSpacingRegex = try! NSRegularExpression(
+        pattern: #"(\d)(点|次|里程|航段|段|张|份|杯|晚|间)"#
+    )
+
     private func conciseExpiryDetail(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         // Require a non-digit boundary after the amount so standalone amounts like "¥25" never backtrack.
         let ns = trimmed as NSString
+        let extracted: String
         if let match = Self.conciseExpiryRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
-            return ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            extracted = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+        } else {
+            extracted = trimmed
         }
-        return trimmed
+        let exNS = extracted as NSString
+        return Self.cjkUnitSpacingRegex.stringByReplacingMatches(
+            in: extracted,
+            range: NSRange(location: 0, length: exNS.length),
+            withTemplate: "$1 $2"
+        )
     }
 }
 

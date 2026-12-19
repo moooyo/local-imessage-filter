@@ -355,6 +355,7 @@ public struct AirlineMemberPopoverView: View {
             }
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering in
             if hovering {
                 hoveredMetric = filter
