@@ -276,7 +276,7 @@ struct PosterMaterialAndBackfillCutoffTests {
             let transport = RecordingTransport { req in
                 switch req.schemaName {
                 case "discover_offers":
-                    guard case .multimodalImageAndText(_, let text) = req.userContent else {
+                    guard case .multimodalImageAndText(_, let text, _) = req.userContent else {
                         return AIChatResponse(content: "[]")
                     }
                     if text.contains(ref1.filename) {
@@ -288,7 +288,7 @@ struct PosterMaterialAndBackfillCutoffTests {
                         DiscoverCard(issuer: "招行", title: "Cinema", benefit: "立减20元", category: .directDiscount, audience: .all)
                     ]))
                 case "poster_qr_attribution":
-                    guard case .multimodalImageAndText(_, let text) = req.userContent else {
+                    guard case .multimodalImageAndText(_, let text, _) = req.userContent else {
                         throw OMLXClientError.decodeFailed("missing_image")
                     }
                     if text.contains("QR1") && !text.contains("QR2") {
@@ -315,19 +315,19 @@ struct PosterMaterialAndBackfillCutoffTests {
             #expect(try store.readData(for: ref1) == jpeg1)
             #expect(try store.readData(for: ref2) == jpeg2)
 
-            let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-            let discoverImages: [String] = transport.requests
+            let discoverImages: [(String, String)] = transport.requests
                 .filter { $0.schemaName == "discover_offers" }
-                .compactMap { if case .multimodalImageAndText(let b64, _) = $0.userContent { return b64 } else { return nil } }
-            let attrImages: [String] = transport.requests
+                .compactMap { if case .multimodalImageAndText(let b64, _, let mime) = $0.userContent { return (b64, mime) } else { return nil } }
+            let attrImages: [(String, String)] = transport.requests
                 .filter { $0.schemaName == "poster_qr_attribution" }
-                .compactMap { if case .multimodalImageAndText(let b64, _) = $0.userContent { return b64 } else { return nil } }
+                .compactMap { if case .multimodalImageAndText(let b64, _, let mime) = $0.userContent { return (b64, mime) } else { return nil } }
 
             #expect(discoverImages.count == 2 && attrImages.count == 2)
-            #expect(discoverImages == attrImages)
-            for b64 in discoverImages {
+            #expect(discoverImages.map(\.0) == attrImages.map(\.0))
+            for (b64, mime) in discoverImages {
+                #expect(mime == "image/jpeg")
                 let decoded = try #require(Data(base64Encoded: b64))
-                #expect(decoded.prefix(pngMagic.count).elementsEqual(pngMagic))
+                #expect(VisionPosterAnalyzer.isJPEGData(decoded))
             }
 
             let saved = try offers.fetchActiveOffers()
@@ -432,13 +432,14 @@ struct PosterMaterialAndBackfillCutoffTests {
         #expect(!unanchored.belongsToAsset(hash: "hasha", filename: "hasha.jpg", allowUnanchoredFallback: false))
     }
 
-    @Test("DiscoverCodec and VisionPosterAnalyzer reuse PosterImageMaterial.pngData without re-encoding raw JPEG bytes")
+    @Test("DiscoverCodec and VisionPosterAnalyzer pass through compact JPEG bytes and reuse PosterImageMaterial")
     func testPosterPNGReuseAcrossDiscoveryAndAttribution() async throws {
         let rawJPEG = try makeQRImageData(payload: "https://example.invalid/reuse", type: .jpeg)
         let poster = PosterImageMaterial(assetHash: "p-reuse", filename: "p-reuse.jpg", imageData: rawJPEG)
-        #expect(VisionPosterAnalyzer.isPNGData(poster.pngData))
-        #expect(poster.pngData != rawJPEG)
-        let expectedBase64 = poster.pngData.base64EncodedString()
+        #expect(VisionPosterAnalyzer.isJPEGData(poster.imageData))
+        #expect(poster.mimeType == "image/jpeg")
+        #expect(poster.imageData == rawJPEG)
+        let expectedBase64 = poster.imageData.base64EncodedString()
 
         let transport = RecordingTransport { req in
             switch req.schemaName {
@@ -463,10 +464,11 @@ struct PosterMaterialAndBackfillCutoffTests {
 
         #expect(transport.requests.count == 2)
         for req in transport.requests {
-            guard case .multimodalImageAndText(let b64, _) = req.userContent else {
+            guard case .multimodalImageAndText(let b64, _, let mime) = req.userContent else {
                 Issue.record("Expected multimodal image payload")
                 continue
             }
+            #expect(mime == "image/jpeg")
             #expect(b64 == expectedBase64)
         }
     }
@@ -511,5 +513,108 @@ struct PosterMaterialAndBackfillCutoffTests {
             #expect(OfferVisibility.hasEnded(saved, now: asOf))
             #expect(transport.requests.filter { $0.schemaName == "fit_predicate" }.count == 0)
         }
+    }
+
+    @Test("WxDBAdapter idle poll skips unchanged KV write and settles quiet rooms to exact cursor")
+    func testWxDBIdlePollSkipsUnchangedKVWriteAndSettlesToExactCursor() async throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let sources = SourceRepository(container: db)
+        let room = WxDBRoomSelection(roomId: "room-quiet@chatroom", title: "静默群", kind: .group)
+        let cfg = WxDBConfig(baseURL: URL(string: "http://127.0.0.1:9999")!, apiToken: "tok", selectedRooms: [room])
+        let seedTs: Int64 = 1_700_000_000
+
+        final class QueryRecorder: WxDBHTTPTransport, @unchecked Sendable {
+            let lock = NSLock()
+            var queries: [[String: String]] = []
+            var currentNow: Date
+            let firstResponse: Data
+            init(firstResponse: Data, initialNow: Date) {
+                self.firstResponse = firstResponse
+                self.currentNow = initialNow
+            }
+
+            func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let dict = Dictionary(uniqueKeysWithValues: items.compactMap { item in
+                    item.value.map { (item.name, $0) }
+                })
+                let callIndex = lock.withLock { () -> Int in
+                    queries.append(dict)
+                    return queries.count
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (callIndex == 1 ? firstResponse : Data("[]".utf8), resp)
+            }
+        }
+
+        let seedRowJSON = Data("""
+        [{
+          "id": 42, "msg_key": "m-seed-42", "room_id": "room-quiet@chatroom",
+          "sender": "wxid_1", "sender_name": "群友", "sent_ts": \(seedTs),
+          "sort_seq": 7, "recalled": false, "text": "招行周五满100减20",
+          "attachments": [], "reply_preview": null, "articles": null, "link_url": null
+        }]
+        """.utf8)
+        let recorder = QueryRecorder(
+            firstResponse: seedRowJSON,
+            initialNow: Date(timeIntervalSince1970: TimeInterval(seedTs + 3_600))
+        )
+        let adapter = WxDBAdapter(
+            config: cfg,
+            sourceRepository: sources,
+            transport: recorder,
+            nowProvider: { recorder.lock.withLock { recorder.currentNow } }
+        )
+
+        // Poll 1: seeds live cursor on first contact.
+        let p1 = try await adapter.pollLive(limit: 50)
+        #expect(p1.capturedSources.count == 1)
+        let cursorKey = "wxdb:\(room.roomId):live_cursor"
+        let seededUpdatedAt = try await db.writer.read { db in
+            try String.fetchOne(db, sql: "SELECT updated_at FROM local_kv WHERE key = ?", arguments: [cursorKey])
+        }
+        #expect(seededUpdatedAt != nil)
+
+        // Advance clock so any redundant KV write would produce a distinct `updated_at`.
+        recorder.lock.withLock { recorder.currentNow = Date(timeIntervalSince1970: TimeInterval(seedTs + 7_200)) }
+
+        // Poll 2: first idle poll past 5-min window runs rewind once, skips KV write, and settles cursor.
+        _ = try await adapter.pollLive(limit: 50)
+        // Poll 3: subsequent idle poll uses exact cursor `(after_ts, after_seq, after_id)`.
+        _ = try await adapter.pollLive(limit: 50)
+
+        let captured = recorder.lock.withLock { recorder.queries }
+        #expect(captured.count == 3)
+        #expect(captured[1]["after_ts"] == String(seedTs - 300))
+        #expect(captured[2]["after_ts"] == String(seedTs))
+        #expect(captured[2]["after_seq"] == "7")
+        #expect(captured[2]["after_id"] == "42")
+
+        let afterIdleUpdatedAt = try await db.writer.read { db in
+            try String.fetchOne(db, sql: "SELECT updated_at FROM local_kv WHERE key = ?", arguments: [cursorKey])
+        }
+        #expect(afterIdleUpdatedAt == seededUpdatedAt)
+    }
+
+    @Test("Oversized PNG poster downscales to compact JPEG within maxVLMPosterLongEdge")
+    func testOversizedPNGDownscalesToCompactJPEGForVLM() throws {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: 2400, height: 1200, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.9, green: 0.95, blue: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 2400, height: 1200))
+        let img = try #require(ctx.makeImage())
+        let pngOut = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(pngOut as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, img, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let poster = PosterImageMaterial(assetHash: "big-png", filename: "big.png", imageData: pngOut as Data)
+        #expect(poster.mimeType == "image/jpeg")
+        #expect(VisionPosterAnalyzer.isJPEGData(poster.imageData))
+        let dims = try #require(VisionPosterAnalyzer.pixelDimensions(of: poster.imageData))
+        #expect(max(dims.width, dims.height) <= VisionPosterAnalyzer.maxVLMPosterLongEdge)
     }
 }

@@ -177,6 +177,9 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
     private let lock = NSLock()
     private var _config: WxDBConfig?
+    /// Tracks rooms whose last poll past `liveRewindSeconds` saw no new messages, allowing subsequent idle polls
+    /// to query the exact cursor `(after_ts, after_seq, after_id)` instead of re-fetching the same 5-minute window forever.
+    private var settledCursorByRoom: [String: MessageCursor] = [:]
     private let sourceRepo: SourceRepository?
     private let attachmentStore: AttachmentStore?
     private let transport: any WxDBHTTPTransport
@@ -269,25 +272,43 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         var totalRaw = 0
         var reachedEnd = true
 
+        let nowTs = Int64(nowProvider().timeIntervalSince1970)
         for room in cfg.selectedRooms {
             let liveKey = Self.liveCursorKey(roomId: room.roomId)
             let existingLive = try sourceRepo.readKV(MessageCursor.self, key: liveKey)
 
             let rows: [WebMessageRow]
+            var usedRewindWindow = false
             if let cursor = existingLive {
-                // 5-minute rewind window defends against delayed/out-of-order Mac sync uploads;
-                // (stream_key, upstream_id = msg_key) keeps capture strictly idempotent.
-                let rewindTs = max(0, cursor.sentTs - Self.liveRewindSeconds)
-                rows = try await fetchRoomMessages(
-                    roomId: room.roomId,
-                    queryItems: [
-                        URLQueryItem(name: "after_ts", value: String(rewindTs)),
-                        URLQueryItem(name: "after_seq", value: "0"),
-                        URLQueryItem(name: "after_id", value: "0"),
-                        URLQueryItem(name: "limit", value: String(perRoomLimit)),
-                    ],
-                    config: cfg
-                )
+                let pastRewindWindow = (nowTs - cursor.sentTs) > Self.liveRewindSeconds
+                let isSettled = pastRewindWindow && lock.withLock { settledCursorByRoom[room.roomId] == cursor }
+                if isSettled {
+                    rows = try await fetchRoomMessages(
+                        roomId: room.roomId,
+                        queryItems: [
+                            URLQueryItem(name: "after_ts", value: String(cursor.sentTs)),
+                            URLQueryItem(name: "after_seq", value: String(cursor.sortSeq)),
+                            URLQueryItem(name: "after_id", value: String(cursor.id)),
+                            URLQueryItem(name: "limit", value: String(perRoomLimit)),
+                        ],
+                        config: cfg
+                    )
+                } else {
+                    // 5-minute rewind window defends against delayed/out-of-order Mac sync uploads;
+                    // (stream_key, upstream_id = msg_key) keeps capture strictly idempotent.
+                    usedRewindWindow = true
+                    let rewindTs = max(0, cursor.sentTs - Self.liveRewindSeconds)
+                    rows = try await fetchRoomMessages(
+                        roomId: room.roomId,
+                        queryItems: [
+                            URLQueryItem(name: "after_ts", value: String(rewindTs)),
+                            URLQueryItem(name: "after_seq", value: "0"),
+                            URLQueryItem(name: "after_id", value: "0"),
+                            URLQueryItem(name: "limit", value: String(perRoomLimit)),
+                        ],
+                        config: cfg
+                    )
+                }
             } else {
                 // First contact for this room: grab the newest page and seed the live cursor.
                 rows = try await fetchRoomMessages(
@@ -308,7 +329,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             // (eliminates N individual `fetchSource` queries across the 5-minute rewind window).
             let stream = Self.roomStreamKey(room.roomId)
             let pageSourceIDs = rows.map { DeterministicUUID.make(name: "wxdb:\(stream):\($0.msgKey)") }
-            let existingByID = (try? sourceRepo.fetchSources(ids: pageSourceIDs)) ?? [:]
+            let existingByID = rows.isEmpty ? [:] : ((try? sourceRepo.fetchSources(ids: pageSourceIDs)) ?? [:])
 
             var maxCursor = existingLive
             for (row, srcID) in zip(rows, pageSourceIDs) {
@@ -324,9 +345,12 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 }
             }
 
-            let nowISO = ISO8601Timestamp.string(from: nowProvider())
-            if let maxCursor {
+            if let maxCursor, maxCursor != existingLive {
+                let nowISO = ISO8601Timestamp.string(from: nowProvider())
                 try sourceRepo.writeKV(maxCursor, key: liveKey, now: nowISO)
+                lock.withLock { _ = settledCursorByRoom.removeValue(forKey: room.roomId) }
+            } else if usedRewindWindow, let cursor = existingLive, (nowTs - cursor.sentTs) > Self.liveRewindSeconds {
+                lock.withLock { settledCursorByRoom[room.roomId] = cursor }
             }
         }
 

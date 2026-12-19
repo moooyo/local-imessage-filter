@@ -211,7 +211,7 @@ struct AcquisitionAndPosterDiscoveryTests {
                 let tr = RecordingTransport { req in
                     switch req.schemaName {
                     case "discover_offers":
-                        if case .multimodalImageAndText(let b64, _) = req.userContent, b64 == p1B64 {
+                        if case .multimodalImageAndText(let b64, _, _) = req.userContent, b64 == p1B64 {
                             return AIChatResponse(content: CoreJSON.encode([self.card("Coffee")]))
                         }
                         return AIChatResponse(content: "[]")
@@ -242,12 +242,12 @@ struct AcquisitionAndPosterDiscoveryTests {
             let multiTr = RecordingTransport { req in
                 switch req.schemaName {
                 case "discover_offers":
-                    guard case .multimodalImageAndText(let b64, _) = req.userContent else { return AIChatResponse(content: "[]") }
+                    guard case .multimodalImageAndText(let b64, _, _) = req.userContent else { return AIChatResponse(content: "[]") }
                     if b64 == p1B64 { return AIChatResponse(content: CoreJSON.encode([self.card("Coffee")])) }
                     if b64 == p2B64 { return AIChatResponse(content: CoreJSON.encode([self.card("Cinema", benefit: "满50减20")])) }
                     return AIChatResponse(content: "[]")
                 case "poster_qr_attribution":
-                    guard case .multimodalImageAndText(let b64, let text) = req.userContent else {
+                    guard case .multimodalImageAndText(let b64, let text, _) = req.userContent else {
                         throw OMLXClientError.decodeFailed("expected_multimodal")
                     }
                     if b64 == p1B64 {

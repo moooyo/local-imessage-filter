@@ -118,29 +118,51 @@ public enum DiscoverCodec {
         var seen: Set<DiscoverCard> = []
         let total = posterImages.count
         for (index, poster) in posterImages.enumerated() {
-            let imageText = """
-            \(baseText)
-            posterAttachment: \(index + 1)/\(total) (\(poster.filename))
-            请结合上述文本与附带海报图片内容，提取所有明确正收益的独立优惠。若文本为空，请直接从海报图片中提取优惠。
-            """
-            let req = AIChatRequest(
-                systemPrompt: systemPrompt,
-                userContent: .multimodalImageAndText(
-                    imageBase64PNG: poster.base64PNG,
-                    text: imageText
-                ),
-                jsonSchema: schemaJSON,
-                schemaName: "discover_offers",
-                thinkingBudget: nil,
-                maxTokens: 2048
+            let cards = try await discoverPoster(
+                source: source,
+                poster: poster,
+                index: index,
+                total: total,
+                baseText: baseText,
+                transport: transport
             )
-            let resp = try await transport.send(req)
-            let cards = try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
             for card in cards where seen.insert(card).inserted {
                 merged.append(card)
             }
         }
         return merged
+    }
+
+    /// Runs Discover extraction for a single poster attachment (allowing callers to enqueue each poster
+    /// individually on `InferenceQueue` so `.interactive` requests can preempt between posters).
+    public static func discoverPoster(
+        source: SourceRecord,
+        poster: PosterImageMaterial,
+        index: Int,
+        total: Int,
+        baseText: String? = nil,
+        transport: any AIInferenceTransport
+    ) async throws -> [DiscoverCard] {
+        let resolvedBase = baseText ?? OMLXClient.formatSourceInput(source)
+        let imageText = """
+        \(resolvedBase)
+        posterAttachment: \(index + 1)/\(total) (\(poster.filename))
+        请结合上述文本与附带海报图片内容，提取所有明确正收益的独立优惠。若文本为空，请直接从海报图片中提取优惠。
+        """
+        let req = AIChatRequest(
+            systemPrompt: systemPrompt,
+            userContent: .multimodalImageAndText(
+                imageBase64: poster.base64EncodedImage,
+                text: imageText,
+                mimeType: poster.mimeType
+            ),
+            jsonSchema: schemaJSON,
+            schemaName: "discover_offers",
+            thinkingBudget: nil,
+            maxTokens: 2048
+        )
+        let resp = try await transport.send(req)
+        return try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
     }
 
     private static let terminalSoldOutMarkers = [

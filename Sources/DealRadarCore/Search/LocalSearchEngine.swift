@@ -11,10 +11,12 @@ public enum SearchTokenFilter: Hashable, Sendable {
 public struct SearchHit: Equatable, Sendable {
     public let offer: OfferRecord
     public let score: Double
+    public let fitStatus: FitStatus?
 
-    public init(offer: OfferRecord, score: Double) {
+    public init(offer: OfferRecord, score: Double, fitStatus: FitStatus? = nil) {
         self.offer = offer
         self.score = score
+        self.fitStatus = fitStatus
     }
 }
 
@@ -123,6 +125,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
     private struct IndexedOffer {
         let offer: OfferRecord
+        let fitPredicate: FitPredicate?
         let publishedSortKey: String
         let text: IndexedText
     }
@@ -148,6 +151,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private var committedGeneration: UInt64 = 0
     private var index: [IndexedOffer] = []
     private var trackingIndex: [IndexedTracking] = []
     private var entitlementIndex: [IndexedEntitlement] = []
@@ -179,16 +183,20 @@ public final class LocalSearchEngine: @unchecked Sendable {
         offers: [OfferRecord],
         participations: [ParticipationRecord],
         entitlements: [EntitlementRecord],
-        holdings: [HoldingRecord]
+        holdings: [HoldingRecord],
+        generation: UInt64? = nil
     ) {
-        let (prevOffers, prevTracking, prevEntitlements, prevHoldings) = lock.withLock {
-            (
+        let (prevOffers, prevTracking, prevEntitlements, prevHoldings, alreadyStale) = lock.withLock {
+            let stale = generation.map { $0 < self.committedGeneration } ?? false
+            return (
                 Dictionary(uniqueKeysWithValues: self.index.map { ($0.offer.id, $0) }),
                 Dictionary(uniqueKeysWithValues: self.trackingIndex.map { ($0.participation.id, $0) }),
                 Dictionary(uniqueKeysWithValues: self.entitlementIndex.map { ($0.entitlement.id, $0) }),
-                Dictionary(uniqueKeysWithValues: self.holdingIndex.map { ($0.holding.id, $0) })
+                Dictionary(uniqueKeysWithValues: self.holdingIndex.map { ($0.holding.id, $0) }),
+                stale
             )
         }
+        guard !alreadyStale else { return }
 
         let activeOffers = offers.filter { $0.deletedAt == nil }
         let activeOffersByID = Dictionary(uniqueKeysWithValues: activeOffers.map { ($0.id, $0) })
@@ -241,11 +249,72 @@ public final class LocalSearchEngine: @unchecked Sendable {
         }
 
         lock.withLock {
+            if let generation {
+                guard generation >= self.committedGeneration else { return }
+                self.committedGeneration = generation
+            }
             self.index = builtOffers
             self.trackingIndex = builtTracking
             self.entitlementIndex = builtEntitlements
             self.holdingIndex = builtHoldings
             self.holdingsSnapshot = activeHoldings
+        }
+    }
+
+    /// Incrementally updates a single offer (and any tracking entries referencing it) without rebuilding
+    /// the entire workspace index.
+    public func upsertOffer(_ offer: OfferRecord, generation: UInt64? = nil) {
+        let newEntry: IndexedOffer? = (offer.deletedAt == nil) ? buildEntry(for: offer) : nil
+        lock.withLock {
+            if let generation {
+                guard generation >= self.committedGeneration else { return }
+                self.committedGeneration = generation
+            }
+            if let idx = self.index.firstIndex(where: { $0.offer.id == offer.id }) {
+                if let newEntry {
+                    self.index[idx] = newEntry
+                } else {
+                    self.index.remove(at: idx)
+                }
+            } else if let newEntry {
+                self.index.append(newEntry)
+            }
+
+            if offer.deletedAt != nil || offer.trackingState.isExplicitlyStopped {
+                self.trackingIndex.removeAll { $0.offer.id == offer.id }
+            } else {
+                for i in self.trackingIndex.indices where self.trackingIndex[i].offer.id == offer.id {
+                    let existing = self.trackingIndex[i]
+                    self.trackingIndex[i] = buildTrackingEntry(
+                        participation: existing.participation,
+                        offer: offer,
+                        indexedOffer: newEntry,
+                        holding: existing.holding
+                    )
+                }
+            }
+        }
+    }
+
+    /// Incrementally updates a single entitlement without rebuilding the entire workspace index.
+    public func upsertEntitlement(_ entitlement: EntitlementRecord, generation: UInt64? = nil) {
+        lock.withLock {
+            if let generation {
+                guard generation >= self.committedGeneration else { return }
+                self.committedGeneration = generation
+            }
+            if entitlement.deletedAt != nil {
+                self.entitlementIndex.removeAll { $0.entitlement.id == entitlement.id }
+                return
+            }
+            let holdingsByID = Dictionary(uniqueKeysWithValues: self.holdingsSnapshot.map { ($0.id, $0) })
+            let sig = Self.linkedHoldingSignature(for: entitlement, holdingsByID: holdingsByID)
+            let built = buildEntitlementEntry(for: entitlement, holdingsByID: holdingsByID, holdingSignature: sig)
+            if let idx = self.entitlementIndex.firstIndex(where: { $0.entitlement.id == entitlement.id }) {
+                self.entitlementIndex[idx] = built
+            } else {
+                self.entitlementIndex.append(built)
+            }
         }
     }
 
@@ -426,12 +495,21 @@ public final class LocalSearchEngine: @unchecked Sendable {
             }
 
             let offer = entry.offer
-            let precomputedFit: FitStatus? = (hasFitToken && offer.isDismissed == (scope == .dismissed))
-                ? FitEvaluator.evaluate(
+            var cachedFit: FitStatus?
+            func resolveFit() -> FitStatus {
+                if let cachedFit { return cachedFit }
+                let computed = FitEvaluator.evaluate(
                     offer: offer,
+                    predicate: entry.fitPredicate,
                     holdings: holdings,
                     catalogInitialized: catalogInitialized
                 )
+                cachedFit = computed
+                return computed
+            }
+
+            let precomputedFit: FitStatus? = (hasFitToken && offer.isDismissed == (scope == .dismissed))
+                ? resolveFit()
                 : nil
 
             guard OfferVisibility.includes(
@@ -443,7 +521,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 ignoredSeriesKeys: ignoredSeriesKeys,
                 providerKeys: entry.text.providerKeys,
                 now: now,
-                evaluatedFit: precomputedFit
+                evaluatedFit: precomputedFit,
+                predecodedPredicate: .some(entry.fitPredicate)
             ) else { continue }
             if !matchesOfferTokenFilters(
                 offer: offer,
@@ -460,7 +539,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
             if !queryTerms.isEmpty && offer.isFavorite {
                 totalScore += 2.0
             }
-            hits.append((SearchHit(offer: offer, score: totalScore), entry.publishedSortKey))
+            let hitFit = resolveFit()
+            hits.append((SearchHit(offer: offer, score: totalScore, fitStatus: hitFit), entry.publishedSortKey))
         }
 
         hits.sort { lhs, rhs in
@@ -518,7 +598,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
     private func buildEntry(for offer: OfferRecord) -> IndexedOffer {
         let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: offer.issuer)
-        let providerKeys = OfferVisibility.providerKeys(for: offer)
+        let fitPredicate = offer.fitPredicate
+        let providerKeys = OfferVisibility.providerKeys(for: offer, fitPredicate: fitPredicate)
         let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
         let providerNames = providerKeys
             .compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName }
@@ -548,6 +629,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         return IndexedOffer(
             offer: offer,
+            fitPredicate: fitPredicate,
             publishedSortKey: FieldClock.key(offer.publishedAt),
             text: IndexedText(
                 simplifiedLower: simplified,

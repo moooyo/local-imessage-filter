@@ -268,7 +268,10 @@ public struct TrackedCampaignRowView: View {
             }
             return ("预计发放中 · 仅供参考", false)
         }
-        if let store, row.offer.planningRules?.dropSchedule != nil {
+        if let precomputedDrop = row.nextDropSummary {
+            return (precomputedDrop, false)
+        }
+        if row.fitStatus == nil, let store, row.offer.planningRules?.dropSchedule != nil {
             let slots = store.trackingSlots(for: row, periodKey: row.currentParticipation.periodKey, focus: nil)
             if let nextDrop = slots.first(where: { $0.id.kind == .timedDrop && ($0.state == .upcoming || $0.state == .pending) }) {
                 let d = nextDrop.occurrence.localDate
@@ -322,7 +325,7 @@ public struct TrackedCampaignRowView: View {
     }
 
     private var fitStatus: FitStatus? {
-        store?.offerDetail(offerId: row.id)?.fitStatus
+        row.fitStatus ?? store?.offerDetail(offerId: row.id)?.fitStatus
     }
 
     private func writeOccurrence(_ store: WorkspaceStore, perform: () throws -> Void) {

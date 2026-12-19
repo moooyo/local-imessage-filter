@@ -595,59 +595,66 @@ public final class SourceRepository: Sendable {
     ) throws -> SourceHealthStats {
         let range = todayRange ?? Self.localDayUTCRange()
         return try db.read { db in
-            let row = try Row.fetchOne(
-                db,
-                sql: """
-                    SELECT
-                        COUNT(*) AS total_count,
-                        SUM(CASE WHEN discover_status = 'pending' THEN 1 ELSE 0 END) AS discover_pending,
-                        SUM(CASE WHEN discover_status = 'done' THEN 1 ELSE 0 END) AS discover_done,
-                        SUM(CASE WHEN discover_status = 'failed' THEN 1 ELSE 0 END) AS discover_failed,
-                        SUM(CASE WHEN fact_status = 'pending' THEN 1 ELSE 0 END) AS fact_pending,
-                        SUM(CASE WHEN fact_status = 'done' THEN 1 ELSE 0 END) AS fact_done,
-                        SUM(CASE WHEN fact_status = 'failed' THEN 1 ELSE 0 END) AS fact_failed,
-                        SUM(CASE WHEN attachment_retry_attempts > 0 AND attachment_retry_attempts <= ? THEN 1 ELSE 0 END) AS pending_attach,
-                        SUM(CASE WHEN attachment_retry_attempts > ? THEN 1 ELSE 0 END) AS exhausted_attach,
-                        MAX(received_at) AS latest_captured_at,
-                        SUM(CASE WHEN kind = 'messages' THEN 1 ELSE 0 END) AS sms_count,
-                        SUM(CASE WHEN kind IN ('wx_group', 'wx_official') THEN 1 ELSE 0 END) AS wechat_count,
-                        SUM(CASE WHEN kind = 'messages' AND error_flag = 1 THEN 1 ELSE 0 END) AS sms_flagged,
-                        SUM(CASE WHEN kind IN ('wx_group', 'wx_official') AND error_flag = 1 THEN 1 ELSE 0 END) AS wechat_flagged,
-                        MAX(CASE WHEN kind = 'messages' THEN received_at END) AS latest_sms_at,
-                        MAX(CASE WHEN kind IN ('wx_group', 'wx_official') THEN received_at END) AS latest_wechat_at,
-                        SUM(CASE WHEN kind IN ('messages', 'wx_group', 'wx_official')
-                                  AND (discover_status = 'done' OR fact_status = 'done')
-                                  AND COALESCE(NULLIF(updated_at, ''), received_at) >= ?
-                                  AND COALESCE(NULLIF(updated_at, ''), received_at) < ?
-                                 THEN 1 ELSE 0 END) AS today_processed,
-                        COUNT(DISTINCT CASE WHEN kind = 'wx_group' THEN stream_key END) AS wx_group_streams,
-                        COUNT(DISTINCT CASE WHEN kind = 'wx_official' THEN stream_key END) AS wx_official_streams
-                    FROM sources
-                """,
-                arguments: [Self.maxAttachmentRetryAttempts, Self.maxAttachmentRetryAttempts, range.startISO, range.endISO]
-            )
-            return SourceHealthStats(
-                totalCount: row?["total_count"] ?? 0,
-                discoverPending: row?["discover_pending"] ?? 0,
-                discoverDone: row?["discover_done"] ?? 0,
-                discoverFailed: row?["discover_failed"] ?? 0,
-                factPending: row?["fact_pending"] ?? 0,
-                factDone: row?["fact_done"] ?? 0,
-                factFailed: row?["fact_failed"] ?? 0,
-                pendingAttachmentRetryCount: row?["pending_attach"] ?? 0,
-                exhaustedAttachmentCount: row?["exhausted_attach"] ?? 0,
-                latestCapturedAt: row?["latest_captured_at"],
-                smsCount: row?["sms_count"] ?? 0,
-                wechatCount: row?["wechat_count"] ?? 0,
-                smsFlaggedCount: row?["sms_flagged"] ?? 0,
-                wechatFlaggedCount: row?["wechat_flagged"] ?? 0,
-                latestSMSReceivedAt: row?["latest_sms_at"],
-                latestWeChatReceivedAt: row?["latest_wechat_at"],
-                todayProcessedCount: row?["today_processed"] ?? 0,
-                wechatGroupStreamCount: row?["wx_group_streams"] ?? 0,
-                wechatOfficialStreamCount: row?["wx_official_streams"] ?? 0
-            )
+            try Self.fetchSourceStats(in: db, todayRange: range)
         }
+    }
+
+    public static func fetchSourceStats(
+        in db: Database,
+        todayRange: (startISO: String, endISO: String)
+    ) throws -> SourceHealthStats {
+        let row = try Row.fetchOne(
+            db,
+            sql: """
+                SELECT
+                    COUNT(*) AS total_count,
+                    SUM(CASE WHEN discover_status = 'pending' THEN 1 ELSE 0 END) AS discover_pending,
+                    SUM(CASE WHEN discover_status = 'done' THEN 1 ELSE 0 END) AS discover_done,
+                    SUM(CASE WHEN discover_status = 'failed' THEN 1 ELSE 0 END) AS discover_failed,
+                    SUM(CASE WHEN fact_status = 'pending' THEN 1 ELSE 0 END) AS fact_pending,
+                    SUM(CASE WHEN fact_status = 'done' THEN 1 ELSE 0 END) AS fact_done,
+                    SUM(CASE WHEN fact_status = 'failed' THEN 1 ELSE 0 END) AS fact_failed,
+                    SUM(CASE WHEN attachment_retry_attempts > 0 AND attachment_retry_attempts <= ? THEN 1 ELSE 0 END) AS pending_attach,
+                    SUM(CASE WHEN attachment_retry_attempts > ? THEN 1 ELSE 0 END) AS exhausted_attach,
+                    MAX(received_at) AS latest_captured_at,
+                    SUM(CASE WHEN kind = 'messages' THEN 1 ELSE 0 END) AS sms_count,
+                    SUM(CASE WHEN kind IN ('wx_group', 'wx_official') THEN 1 ELSE 0 END) AS wechat_count,
+                    SUM(CASE WHEN kind = 'messages' AND error_flag = 1 THEN 1 ELSE 0 END) AS sms_flagged,
+                    SUM(CASE WHEN kind IN ('wx_group', 'wx_official') AND error_flag = 1 THEN 1 ELSE 0 END) AS wechat_flagged,
+                    MAX(CASE WHEN kind = 'messages' THEN received_at END) AS latest_sms_at,
+                    MAX(CASE WHEN kind IN ('wx_group', 'wx_official') THEN received_at END) AS latest_wechat_at,
+                    SUM(CASE WHEN kind IN ('messages', 'wx_group', 'wx_official')
+                              AND (discover_status = 'done' OR fact_status = 'done')
+                              AND COALESCE(NULLIF(updated_at, ''), received_at) >= ?
+                              AND COALESCE(NULLIF(updated_at, ''), received_at) < ?
+                             THEN 1 ELSE 0 END) AS today_processed,
+                    COUNT(DISTINCT CASE WHEN kind = 'wx_group' THEN stream_key END) AS wx_group_streams,
+                    COUNT(DISTINCT CASE WHEN kind = 'wx_official' THEN stream_key END) AS wx_official_streams
+                FROM sources
+            """,
+            arguments: [Self.maxAttachmentRetryAttempts, Self.maxAttachmentRetryAttempts, todayRange.startISO, todayRange.endISO]
+        )
+        return SourceHealthStats(
+            totalCount: row?["total_count"] ?? 0,
+            discoverPending: row?["discover_pending"] ?? 0,
+            discoverDone: row?["discover_done"] ?? 0,
+            discoverFailed: row?["discover_failed"] ?? 0,
+            factPending: row?["fact_pending"] ?? 0,
+            factDone: row?["fact_done"] ?? 0,
+            factFailed: row?["fact_failed"] ?? 0,
+            pendingAttachmentRetryCount: row?["pending_attach"] ?? 0,
+            exhaustedAttachmentCount: row?["exhausted_attach"] ?? 0,
+            latestCapturedAt: row?["latest_captured_at"],
+            smsCount: row?["sms_count"] ?? 0,
+            wechatCount: row?["wechat_count"] ?? 0,
+            smsFlaggedCount: row?["sms_flagged"] ?? 0,
+            wechatFlaggedCount: row?["wechat_flagged"] ?? 0,
+            latestSMSReceivedAt: row?["latest_sms_at"],
+            latestWeChatReceivedAt: row?["latest_wechat_at"],
+            todayProcessedCount: row?["today_processed"] ?? 0,
+            wechatGroupStreamCount: row?["wx_group_streams"] ?? 0,
+            wechatOfficialStreamCount: row?["wx_official_streams"] ?? 0
+        )
     }
 
     public static func localDayUTCRange(

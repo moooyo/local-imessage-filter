@@ -537,4 +537,55 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         coldStore.globalSearchQuery = "周五消费"
         XCTAssertTrue(coldStore.globalSearchResults.offers.contains(where: { $0.offer.id == offer.id }))
     }
+
+    @MainActor
+    func testSourceHealthStatsUpdateDoesNotBumpRevisionAndIncrementalWritesStayConsistent() async throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        let offer = try offerRepo.insertOffer(OfferRecord(
+            id: "inc-offer-1",
+            issuer: "招商银行",
+            title: "周末咖啡立减",
+            benefit: "满 30 减 10",
+            category: .directDiscount,
+            deadline: "2027-01-31",
+            publishedAt: "2026-12-18T00:00:00Z",
+            isManual: true
+        ))
+
+        let store = WorkspaceStore(container: container, fixedReferenceDate: CivilDate(year: 2026, month: 12, day: 19))
+        let initialVersion = store.stateVersion
+        XCTAssertEqual(store.sourceHealthStats.totalCount, 0)
+
+        // Capturing a source without mutating offers/entitlements/participations updates sourceHealthStats
+        // without bumping global `stateVersion` (preventing discovery/wallet/tracking cache flushes).
+        _ = try sourceRepo.captureSource(SourceRecord(
+            id: "stats-only-src",
+            kind: .messages,
+            streamKey: "messages:default",
+            receivedAt: "2026-12-19T08:00:00Z",
+            discoverStatus: .done,
+            factStatus: .done,
+            rawText: "验证码 123456"
+        ))
+        await store.reloadAsync()
+        XCTAssertEqual(store.sourceHealthStats.totalCount, 1)
+        XCTAssertEqual(store.stateVersion, initialVersion)
+
+        // Incremental single-offer write updates toolbar state, favorites projection, and LocalSearchEngine without full reload.
+        _ = store.toggleFavorite(offerId: offer.id)
+        XCTAssertEqual(store.offerToolbarState(offerId: offer.id)?.isFavorite, true)
+        store.discoveryScope = .favorites
+        XCTAssertTrue(store.filteredDiscoveryOffers().contains(where: { $0.id == offer.id }))
+
+        // LocalSearchEngine generation guard rejects stale rebuilds after a newer incremental upsert.
+        let engine = LocalSearchEngine(offers: [offer])
+        var updatedOffer = offer
+        updatedOffer.title = "周末咖啡超级立减"
+        engine.upsertOffer(updatedOffer, generation: 2)
+        engine.rebuildWorkspace(offers: [offer], participations: [], entitlements: [], holdings: [], generation: 1)
+        let hits = engine.search(query: "超级立减", scope: .global, holdings: [], catalogInitialized: false, now: Date())
+        XCTAssertEqual(hits.map(\.offer.id), [offer.id])
+    }
 }

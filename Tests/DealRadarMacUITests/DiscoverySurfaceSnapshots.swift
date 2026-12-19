@@ -58,6 +58,8 @@ extension OffscreenSnapshotTests {
         let search = OfferEntry(label: "App 搜索词", kind: .passphrase,
                                  value: "周末餐饮", purpose: .lookup)
         let posterImage = try XCTUnwrap(NSImage(contentsOf: fixtures.posterURL))
+        // Pre-warm the bounded poster cache so synchronous offscreen `cacheDisplay` snapshots render the image immediately.
+        _ = PosterImageCache.cachedOrLoad(for: fixtures.posterURL, maxPixelSize: OfferPosterZoomSheet.maxPosterPixelSize)
 
         return [
             Snapshot("discovery-filter-header", width: 420, height: 92) {

@@ -23,6 +23,33 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     public let chatDBURL: URL
     private let sourceRepo: SourceRepository
     private let attachmentStore: AttachmentStore
+    private struct FileFingerprint: Equatable {
+        let ino: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        static func read(path: String) -> FileFingerprint? {
+            var st = Darwin.stat()
+            guard fstatat(AT_FDCWD, path, &st, 0) == 0 else { return nil }
+            return FileFingerprint(
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
+    private struct EmptyPollFingerprint: Equatable {
+        let cursor: Int64
+        let dbFile: FileFingerprint?
+        let walFile: FileFingerprint?
+    }
+
+    private let statLock = NSLock()
+    private var lastEmptyPoll: EmptyPollFingerprint?
+
     private let monitorQueue = DispatchQueue(label: "dev.moooyo.rewardsfilter.messages.monitor")
     private var directoryFD: Int32 = -1
     private var fileSource: DispatchSourceFileSystemObject?
@@ -96,10 +123,14 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             src.resume()
             fileSource = src
         }
-        // Fallback safety poll (30s when FS watcher is active, 15s otherwise) instead of 8s idle churn.
+        // Fallback safety poll (30s when FS watcher is active, 15s otherwise) with timer leeway for power efficiency.
         let intervalSeconds = (fd >= 0) ? 30 : 15
         let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
-        timer.schedule(deadline: .now() + .seconds(intervalSeconds), repeating: .seconds(intervalSeconds))
+        timer.schedule(
+            deadline: .now() + .seconds(intervalSeconds),
+            repeating: .seconds(intervalSeconds),
+            leeway: .seconds(5)
+        )
         timer.setEventHandler { onChange() }
         timer.resume()
         pollTimer = timer
@@ -129,22 +160,34 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     }
 
     /// Atomically initializes the live cursor on a brand-new library so live polling watches `> latestRowID`.
-    public func initializeLiveCursorIfNeeded() throws {
+    @discardableResult
+    public func initializeLiveCursorIfNeeded() throws -> Int64 {
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
-        if try sourceRepo.readCursor(key: liveKey) != nil {
-            return
+        if let existing = try sourceRepo.readCursor(key: liveKey) {
+            return existing
         }
         let maxID = try latestRowID()
         _ = try sourceRepo.initializeLiveCursorIfNeeded(
             liveKey: liveKey,
             latestRowID: maxID
         )
+        return (try sourceRepo.readCursor(key: liveKey)) ?? maxID
     }
 
     public func pollLive(limit: Int = 100) async throws -> SourcePageResult {
-        try initializeLiveCursorIfNeeded()
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
-        let afterRowID = (try sourceRepo.readCursor(key: liveKey)) ?? 0
+        let afterRowID = try initializeLiveCursorIfNeeded()
+
+        // Skip sqlite3_open_v2 / WAL-index load when neither chat.db nor chat.db-wal changed since the last empty poll.
+        let currentStat = EmptyPollFingerprint(
+            cursor: afterRowID,
+            dbFile: FileFingerprint.read(path: chatDBURL.path),
+            walFile: FileFingerprint.read(path: chatDBURL.path + "-wal")
+        )
+        if currentStat.dbFile != nil,
+           statLock.withLock({ lastEmptyPoll == currentStat }) {
+            return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
+        }
 
         let (rows, maxRowID) = try fetchInboundRows(
             sql: """
@@ -158,6 +201,14 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             cursor: afterRowID,
             limit: limit
         )
+
+        if rows.isEmpty {
+            if currentStat.dbFile != nil {
+                statLock.withLock { lastEmptyPoll = currentStat }
+            }
+            return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
+        }
+        statLock.withLock { lastEmptyPoll = nil }
 
         var captured: [SourceRecord] = []
         for row in rows {

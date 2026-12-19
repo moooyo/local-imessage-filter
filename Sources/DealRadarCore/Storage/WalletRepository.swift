@@ -75,6 +75,91 @@ public final class WalletRepository: Sendable {
         }
     }
 
+    /// Full reload snapshot combining active workspace tables, optional trash tables, and optional source stats
+    /// in a single SQLite read transaction.
+    public struct WorkspaceReloadSnapshot: Sendable {
+        public let holdings: [HoldingRecord]
+        public let userProfile: UserProfileRecord
+        public let offers: [OfferRecord]
+        public let participations: [ParticipationRecord]
+        public let entitlements: [EntitlementRecord]
+        public let pendingSources: [SourceRecord]
+        public let trashedOffers: [OfferRecord]
+        public let trashedEntitlements: [EntitlementRecord]
+        public let sourceHealthStats: SourceHealthStats?
+
+        public init(
+            holdings: [HoldingRecord],
+            userProfile: UserProfileRecord,
+            offers: [OfferRecord],
+            participations: [ParticipationRecord],
+            entitlements: [EntitlementRecord],
+            pendingSources: [SourceRecord],
+            trashedOffers: [OfferRecord],
+            trashedEntitlements: [EntitlementRecord],
+            sourceHealthStats: SourceHealthStats?
+        ) {
+            self.holdings = holdings
+            self.userProfile = userProfile
+            self.offers = offers
+            self.participations = participations
+            self.entitlements = entitlements
+            self.pendingSources = pendingSources
+            self.trashedOffers = trashedOffers
+            self.trashedEntitlements = trashedEntitlements
+            self.sourceHealthStats = sourceHealthStats
+        }
+    }
+
+    public func fetchWorkspaceReloadSnapshot(
+        includeSourceStats: Bool,
+        todayRange: (startISO: String, endISO: String)
+    ) throws -> WorkspaceReloadSnapshot {
+        try db.read { db in
+            let holdings = try HoldingRecord
+                .filter(Column("active") == true)
+                .order(Column("canonical_institution"), Column("name"))
+                .fetchAll(db)
+            let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID)
+                ?? UserProfileRecord(catalogInitialized: true)
+            let offers = try OfferRecord
+                .filter(Column("deleted_at") == nil)
+                .order(sql: "julianday(published_at) DESC, id ASC")
+                .fetchAll(db)
+            let participations = try ParticipationRecord
+                .order(Column("period_key").desc, Column("created_at").desc)
+                .fetchAll(db)
+            let rawEntitlements = try EntitlementRecord
+                .filter(Column("deleted_at") == nil)
+                .order(Column("expires_at").ascNullsLast, Column("created_at").desc)
+                .fetchAll(db)
+            let entitlements = Self.sortProjectedEntitlements(Self.projectVoucherGroups(rawEntitlements))
+            let pendingSources = try ReceiptFact.pendingSources(in: db)
+            let trashedOffers = try OfferRecord
+                .filter(Column("deleted_at") != nil)
+                .order(sql: "julianday(deleted_at) DESC, id ASC")
+                .fetchAll(db)
+            let trashedEntitlements = try EntitlementRecord
+                .filter(Column("deleted_at") != nil)
+                .order(Column("deleted_at").desc, Column("created_at").desc)
+                .fetchAll(db)
+            let stats: SourceHealthStats? = includeSourceStats
+                ? try SourceRepository.fetchSourceStats(in: db, todayRange: todayRange)
+                : nil
+            return WorkspaceReloadSnapshot(
+                holdings: holdings,
+                userProfile: profile,
+                offers: offers,
+                participations: participations,
+                entitlements: entitlements,
+                pendingSources: pendingSources,
+                trashedOffers: trashedOffers,
+                trashedEntitlements: trashedEntitlements,
+                sourceHealthStats: stats
+            )
+        }
+    }
+
     func fetchNotificationSnapshot() throws -> WorkspaceSnapshot {
         try fetchWorkspaceSnapshot(includePendingSources: false)
     }

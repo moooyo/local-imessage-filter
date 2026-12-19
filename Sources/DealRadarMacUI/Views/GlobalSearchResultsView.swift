@@ -59,7 +59,7 @@ public struct GlobalSearchResultsView: View {
                         if !results.offers.isEmpty {
                             sectionHeader("活动", count: results.offers.count)
                             ForEach(results.offers, id: \.offer.id) { hit in
-                                let fit = FitEvaluator.evaluate(
+                                let fit = hit.fitStatus ?? FitEvaluator.evaluate(
                                     offer: hit.offer,
                                     holdings: store.holdings,
                                     catalogInitialized: store.userProfile.catalogInitialized
@@ -135,19 +135,23 @@ public struct GlobalSearchResultsView: View {
         .background(DRColor.listBackground)
     }
 
+    private static let gregorianCalendar = Calendar(identifier: .gregorian)
+
     private func entitlementSubtitle(for ent: EntitlementRecord) -> String {
-        let detail = store.entitlementDetail(entitlementId: ent.id, contextHoldingId: nil)
-        let balanceText = detail?.remainingBalance?.formattedString ?? ent.valueDisplay
-        if ent.family == .allowancePool && ent.linkedHoldingIds.count > 1 {
-            return "共享池 · \(ent.linkedHoldingIds.count) 张卡 · 剩余 \(balanceText)"
+        let remaining: ScaledQuantity? = (ent.family == .voucherInstance) ? nil : BalanceCalculator.remainingBalance(from: ent.logs)
+        let balanceText = remaining?.formattedString ?? ent.valueDisplay
+        let linkedIDs = ent.linkedHoldingIds
+        if ent.family == .allowancePool && linkedIDs.count > 1 {
+            return "共享池 · \(linkedIDs.count) 张卡 · 剩余 \(balanceText)"
         }
         let expiryText = formattedExpiry(ent.expiresAt)
         let secondPart: String = {
             if let expiryText { return expiryText }
-            if let remaining = detail?.remainingBalance { return "剩余 \(remaining.formattedString)" }
+            if let remaining { return "剩余 \(remaining.formattedString)" }
             return ent.valueDisplay
         }()
-        if let card = detail?.linkedHoldings.first {
+        if let firstHoldingID = linkedIDs.first,
+           let card = store.holdings.first(where: { $0.id == firstHoldingID }) {
             let tail = card.last4.map { " ··\($0)" } ?? ""
             return "\(card.name)\(tail) · \(secondPart)"
         }
@@ -192,7 +196,7 @@ public struct GlobalSearchResultsView: View {
 
     private func formattedShortDate(_ iso: String) -> String? {
         if let date = ISO8601Timestamp.date(from: iso) {
-            let comps = Calendar(identifier: .gregorian).dateComponents(in: .current, from: date)
+            let comps = Self.gregorianCalendar.dateComponents(in: .current, from: date)
             if let m = comps.month, let d = comps.day {
                 return "\(m)月\(d)日"
             }

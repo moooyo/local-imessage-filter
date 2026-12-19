@@ -171,6 +171,10 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var isStarted: Bool = false
     @ObservationIgnored private var hasLoadedKeychainToken: Bool = false
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
+    @ObservationIgnored private var wxDBPollInFlight: Bool = false
+    @ObservationIgnored private var messagesPollInFlight: Bool = false
+    @ObservationIgnored private var wxDBConsecutiveFailures: Int = 0
+    @ObservationIgnored private var queueKnownEmpty: Bool = false
     @ObservationIgnored private var needsAnotherQueuePass: Bool = false
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
@@ -283,6 +287,7 @@ public final class MacEngineRuntime {
     public func start() async {
         guard !isStarted else { return }
         isStarted = true
+        queueKnownEmpty = false
 
         // Check local Messages permission & load deferred Keychain secret concurrently off @MainActor
         // so live SMS monitoring starts immediately without blocking cold launch before first frame.
@@ -497,40 +502,68 @@ public final class MacEngineRuntime {
     private func startWxDBPollingIfEnabled() {
         wxDBPollTask?.cancel()
         wxDBPollTask = nil
-        guard wxDBPreferences.enabled, !isPaused else { return }
+        guard wxDBPreferences.enabled, !isPaused, !wxDBPreferences.selectedRooms.isEmpty else { return }
         wxDBPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
-                guard !Task.isCancelled, let self, !self.isPaused, self.wxDBPreferences.enabled else { continue }
-                await self.pollWxDBAndProcessPending()
+                let backoffSteps: [Int] = [60, 120, 300, 600]
+                let failureIndex = min(self?.wxDBConsecutiveFailures ?? 0, backoffSteps.count - 1)
+                let delaySeconds = backoffSteps[max(0, failureIndex)]
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                guard !Task.isCancelled,
+                      let self,
+                      !self.isPaused,
+                      self.wxDBPreferences.enabled,
+                      !self.wxDBPreferences.selectedRooms.isEmpty else { continue }
+                await self.pollWxDBAndProcessPending(userInitiated: false)
             }
         }
     }
 
-    public func pollWxDBAndProcessPending() async {
-        guard !isSyncingWxDB, wxDBPreferences.enabled else { return }
+    public func pollWxDBAndProcessPending(userInitiated: Bool = false) async {
+        guard !wxDBPollInFlight, wxDBPreferences.enabled else { return }
         guard !wxDBPreferences.selectedRooms.isEmpty else {
-            lastRuntimeNote = "尚未在设置中选择要采集的微信群聊或公众号"
+            if userInitiated {
+                lastRuntimeNote = "尚未在设置中选择要采集的微信群聊或公众号"
+            }
             return
         }
-        isSyncingWxDB = true
-        defer { isSyncingWxDB = false }
+        wxDBPollInFlight = true
+        if userInitiated { isSyncingWxDB = true }
+        defer {
+            wxDBPollInFlight = false
+            if userInitiated { isSyncingWxDB = false }
+        }
+        var capturedCount = 0
         do {
             let page = try await wxDBAdapter.pollLive(limit: 100)
-            wxDBStatus = await wxDBAdapter.probeStatus()
-            if !page.capturedSources.isEmpty {
-                lastRuntimeNote = "wx-db 已捕获 \(page.capturedSources.count) 条微信来源"
+            capturedCount = page.capturedSources.count
+            wxDBConsecutiveFailures = 0
+            // Avoid issuing a redundant GET /api/status on every silent 60s idle poll;
+            // only probe status on explicit user sync or when recovering from a non-available state.
+            if userInitiated || !wxDBStatus.isAvailable {
+                let probed = await wxDBAdapter.probeStatus()
+                if wxDBStatus != probed { wxDBStatus = probed }
+            }
+            if capturedCount > 0 {
+                queueKnownEmpty = false
+                lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源"
                 onDataChanged?()
-            } else {
+            } else if userInitiated {
                 lastRuntimeNote = "wx-db 已同步，暂无新微信消息"
             }
         } catch {
-            wxDBStatus = (error as? WxDBClientError) == .unauthorized
+            wxDBConsecutiveFailures = min(wxDBConsecutiveFailures + 1, 10)
+            let nextStatus: WxDBAvailability = (error as? WxDBClientError) == .unauthorized
                 ? .unauthorized
                 : .unavailable(reason: error.localizedDescription)
-            lastRuntimeNote = "wx-db 同步失败：\(error.localizedDescription)"
+            if wxDBStatus != nextStatus { wxDBStatus = nextStatus }
+            if userInitiated || wxDBConsecutiveFailures == 1 {
+                lastRuntimeNote = "wx-db 同步失败：\(error.localizedDescription)"
+            }
         }
-        await processPendingQueue()
+        if capturedCount > 0 || !queueKnownEmpty || userInitiated {
+            await processPendingQueue()
+        }
     }
 
     // MARK: - Live Messages Monitoring
@@ -540,13 +573,15 @@ public final class MacEngineRuntime {
         messagesAdapter.startMonitoring { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.isPaused else { return }
-                await self.pollMessagesAndProcessPending()
+                await self.pollMessagesAndProcessPending(userInitiated: false)
             }
         }
     }
 
-    public func pollMessagesAndProcessPending() async {
-        guard !isScanningMessages else { return }
+    public func pollMessagesAndProcessPending(userInitiated: Bool = false) async {
+        guard !messagesPollInFlight else { return }
+        messagesPollInFlight = true
+        defer { messagesPollInFlight = false }
         let adapter = self.messagesAdapter
         // Avoid opening chat.db twice on every idle poll once authorized; only re-probe when unauthorized or on error.
         if messagesPermission != .authorized {
@@ -555,16 +590,21 @@ public final class MacEngineRuntime {
                 messagesPermission = perm
             }
         }
+        var capturedCount = 0
         if messagesPermission == .authorized {
-            isScanningMessages = true
-            defer { isScanningMessages = false }
+            if userInitiated { isScanningMessages = true }
+            defer { if userInitiated { isScanningMessages = false } }
             do {
                 let page = try await Task.detached(priority: .utility) {
                     try await adapter.pollLive(limit: 100)
                 }.value
-                if !page.capturedSources.isEmpty {
-                    lastRuntimeNote = "已捕获 \(page.capturedSources.count) 条新短信"
+                capturedCount = page.capturedSources.count
+                if capturedCount > 0 {
+                    queueKnownEmpty = false
+                    lastRuntimeNote = "已捕获 \(capturedCount) 条新短信"
                     onDataChanged?()
+                } else if userInitiated {
+                    lastRuntimeNote = "短信已检查，暂无新消息"
                 }
             } catch {
                 let perm = await Task.detached(priority: .utility) { adapter.checkPermission() }.value
@@ -574,7 +614,14 @@ public final class MacEngineRuntime {
                 lastRuntimeNote = "读取短信失败：\(error.localizedDescription)"
             }
         }
-        await processPendingQueue()
+        if capturedCount > 0 || !queueKnownEmpty || userInitiated {
+            await processPendingQueue()
+        }
+    }
+
+    /// Marks the pending source queue as potentially non-empty after manual retry or requeue operations.
+    public func markPendingQueueDirty() {
+        queueKnownEmpty = false
     }
 
     public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20) async {
@@ -590,7 +637,11 @@ public final class MacEngineRuntime {
         let hasPending = await Task.detached(priority: .utility) {
             (try? repo.hasPendingSources()) ?? false
         }.value
-        guard hasPending else { return }
+        guard hasPending else {
+            queueKnownEmpty = true
+            return
+        }
+        queueKnownEmpty = false
 
         if let omlxClient {
             let health = await omlxClient.probeHealth()
@@ -601,6 +652,7 @@ public final class MacEngineRuntime {
         isProcessingQueue = true
         defer { isProcessingQueue = false }
 
+        var anyContentDeltaAcrossRun = false
         repeat {
             needsAnotherQueuePass = false
             do {
@@ -609,7 +661,10 @@ public final class MacEngineRuntime {
                 let pending = try await Task.detached(priority: .utility) {
                     try repo.fetchPendingSources(limit: limit)
                 }.value
-                guard !pending.isEmpty else { break }
+                if pending.isEmpty {
+                    queueKnownEmpty = true
+                    break
+                }
 
                 let workerLimit = max(1, chatConcurrency)
                 let orchestrator = self.orchestrator
@@ -691,10 +746,18 @@ public final class MacEngineRuntime {
                 if processedCount > 0 {
                     lastRuntimeNote = "已完成 \(processedCount) 条来源识别"
                     if hasAnyContentDelta {
+                        anyContentDeltaAcrossRun = true
                         onDataChanged?()
-                        await reconcileNotifications()
                     } else {
                         onStatsChanged?()
+                    }
+                }
+                if pending.count < limit && !needsAnotherQueuePass {
+                    let stillHasPending = await Task.detached(priority: .utility) {
+                        (try? repo.hasPendingSources()) ?? false
+                    }.value
+                    if !stillHasPending {
+                        queueKnownEmpty = true
                     }
                 }
             } catch {
@@ -702,6 +765,10 @@ public final class MacEngineRuntime {
                 break
             }
         } while needsAnotherQueuePass && !isPaused && !Task.isCancelled
+
+        if anyContentDeltaAcrossRun {
+            await reconcileNotifications()
+        }
     }
 
     // MARK: - Real Manual AI Recognition (+ -> AI 识别 / ⌘I)
@@ -709,7 +776,8 @@ public final class MacEngineRuntime {
     public func recognizeManualInput(
         text: String,
         imageData: Data?,
-        imageExtension: String = "png"
+        imageExtension: String = "png",
+        notifyDataChanged: Bool = true
     ) async throws -> ManualAIRecognitionOutcome {
         let startedAt = Date()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -761,7 +829,8 @@ public final class MacEngineRuntime {
             let health = await omlxClient.probeHealth()
             aiHealth = health
             guard health.isReady else {
-                onDataChanged?()
+                queueKnownEmpty = false
+                if notifyDataChanged { onDataChanged?() }
                 return ManualAIRecognitionOutcome(
                     sourceId: saved.id,
                     discoveredOfferIds: [],
@@ -776,7 +845,7 @@ public final class MacEngineRuntime {
         }
 
         let outcome = try await orchestrator.processSource(saved, priority: .live)
-        onDataChanged?()
+        if notifyDataChanged { onDataChanged?() }
         await reconcileNotifications()
 
         let summary: String
@@ -807,7 +876,10 @@ public final class MacEngineRuntime {
 
     // MARK: - On-Demand AI Summary & Notifications
 
-    public func generateOnDemandSummary(for offerId: String) async throws -> OfferRecord {
+    public func generateOnDemandSummary(
+        for offerId: String,
+        notifyDataChanged: Bool = true
+    ) async throws -> OfferRecord {
         if let omlxClient {
             let health = await omlxClient.probeHealth()
             aiHealth = health
@@ -820,7 +892,7 @@ public final class MacEngineRuntime {
             }
         }
         let updated = try await orchestrator.generateOnDemandSummary(for: offerId)
-        onDataChanged?()
+        if notifyDataChanged { onDataChanged?() }
         return updated
     }
 

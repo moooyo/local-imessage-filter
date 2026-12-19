@@ -26,7 +26,8 @@ public enum OfferVisibility {
         catalogInitialized: Bool, includeIneligible: Bool = false,
         ignoredSeriesKeys: Set<String> = [],
         providerKeys: Set<String>?, now: Date,
-        evaluatedFit: FitStatus? = nil
+        evaluatedFit: FitStatus? = nil,
+        predecodedPredicate: FitPredicate?? = nil
     ) -> Bool {
         guard offer.deletedAt == nil else { return false }
         guard offer.isDismissed == (scope == .dismissed) else { return false }
@@ -38,15 +39,25 @@ public enum OfferVisibility {
                 return false
             }
             let hasActiveHoldings = holdings.contains { $0.active && $0.kind != .region }
+            var decodedPredicateCache = predecodedPredicate
+            func resolvePredicate() -> FitPredicate? {
+                if let cached = decodedPredicateCache { return cached }
+                let decoded = offer.fitPredicate
+                decodedPredicateCache = .some(decoded)
+                return decoded
+            }
             guard !hasEnded(offer, now: now),
                   offer.isManual
                     || (!catalogInitialized && !hasActiveHoldings)
-                    || isAssociated(offer, holdings: holdings, providerKeys: providerKeys) else {
+                    || isAssociated(offer, holdings: holdings, providerKeys: providerKeys, resolvePredicate: resolvePredicate) else {
                 return false
             }
             if includeIneligible { return true }
             let fit = evaluatedFit ?? FitEvaluator.evaluate(
-                offer: offer, holdings: holdings, catalogInitialized: catalogInitialized
+                offer: offer,
+                predicate: resolvePredicate(),
+                holdings: holdings,
+                catalogInitialized: catalogInitialized
             )
             return fit != .ineligible
         }
@@ -197,9 +208,24 @@ public enum OfferVisibility {
     /// eligibility clauses, and explicit persisted associations.
     /// Historical `entityKeys` remain dedicated to deduplication recall.
     public static func providerKeys(for offer: OfferRecord) -> Set<String> {
-        var keys = visibleTermKeys(for: offer)
-        keys.formUnion(IssuerRegistry.extractEntityKeys(issuer: offer.issuer, title: "", text: ""))
-        for clause in offer.fitPredicate?.clauses ?? [] {
+        providerKeys(for: offer, fitPredicate: offer.fitPredicate)
+    }
+
+    static func providerKeys(for offer: OfferRecord, fitPredicate: FitPredicate?) -> Set<String> {
+        let channel = offer.planningRules?.paymentChannel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var keys = Set(IssuerRegistry.extractEntityKeys(
+            issuer: offer.issuer,
+            title: offer.title,
+            text: "\(offer.benefit) \(offer.path ?? "") \(channel)"
+        ))
+        if !channel.isEmpty {
+            if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: channel) {
+                keys.insert(known.key)
+            } else if !channel.contains(where: { $0.isPunctuation || $0.isWhitespace }) {
+                keys.insert(IssuerRegistry.canonicalKey(for: channel))
+            }
+        }
+        for clause in fitPredicate?.clauses ?? [] {
             let bankKey = clause.bank.map(IssuerRegistry.canonicalKey) ?? ""
             if !bankKey.isEmpty { keys.insert(bankKey) }
             else if let network = clause.network { keys.insert(network.rawValue) }
@@ -211,25 +237,36 @@ public enum OfferVisibility {
 
     /// Association answers who can provide the offer, independently of eligibility.
     public static func isAssociated(_ offer: OfferRecord, holdings: [HoldingRecord]) -> Bool {
-        isAssociated(offer, holdings: holdings, providerKeys: nil)
+        isAssociated(offer, holdings: holdings, providerKeys: nil, resolvePredicate: { offer.fitPredicate })
     }
 
     static func isAssociated(
-        _ offer: OfferRecord, holdings: [HoldingRecord], providerKeys precomputed: Set<String>?
+        _ offer: OfferRecord,
+        holdings: [HoldingRecord],
+        providerKeys precomputed: Set<String>?,
+        resolvePredicate: () -> FitPredicate?
     ) -> Bool {
-        let clauses = offer.fitPredicate?.clauses ?? []
-        let providers = precomputed ?? providerKeys(for: offer)
-        return holdings.contains { holding in
-            guard holding.active, holding.kind != .region else { return false }
+        let providers = precomputed ?? providerKeys(for: offer, fitPredicate: resolvePredicate())
+        // Fast path: match holding institution or card network against providerKeys before decoding fitPredicate.
+        var hasEligibleHolding = false
+        for holding in holdings where holding.active && holding.kind != .region {
+            hasEligibleHolding = true
             if providers.contains(IssuerRegistry.canonicalKey(for: holding.institution)) { return true }
             if let network = holding.network, providers.contains(network.rawValue) { return true }
+        }
+        guard hasEligibleHolding, offer.fitJSON != nil else { return false }
+        let clauses = resolvePredicate()?.clauses ?? []
+        guard !clauses.isEmpty else { return false }
+        return holdings.contains { holding in
+            guard holding.active, holding.kind != .region else { return false }
+            let holdingName = holding.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !holdingName.isEmpty else { return false }
             return clauses.contains { clause in
                 let bankKey = clause.bank.map(IssuerRegistry.canonicalKey) ?? ""
                 guard bankKey.isEmpty else { return false }
                 guard let product = clause.specificProduct?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !product.isEmpty else { return false }
-                let holdingName = holding.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !holdingName.isEmpty && product == holdingName
+                return product == holdingName
             }
         }
     }

@@ -2449,7 +2449,7 @@ private struct CachedPosterThumbnailView: View {
         self.url = url
         self.size = size
         self.cornerRadius = cornerRadius
-        self._image = State(initialValue: PosterImageCache.cachedOrLoad(for: url, maxPixelSize: size * 2))
+        self._image = State(initialValue: PosterImageCache.cachedImage(for: url, maxPixelSize: size * 2))
     }
 
     var body: some View {
@@ -2475,6 +2475,10 @@ private struct CachedPosterThumbnailView: View {
 #endif
 
 struct OfferPosterZoomSheet: View {
+    /// Bounded decode ceiling (fits 200% zoom at 2x Retina while preventing 70MB+ long WeChat screenshots
+    /// from blocking @MainActor or thrashing the 64MB PosterImageCache).
+    static let maxPosterPixelSize: CGFloat = 2400
+
     let store: WorkspaceStore?
     let detail: OfferDetailProjection
     let posterURL: URL?
@@ -2496,7 +2500,9 @@ struct OfferPosterZoomSheet: View {
         self.posterURL = posterURL
         _zoomPercent = State(initialValue: isZoomed ? 150 : 100)
         #if canImport(AppKit)
-        _loadedPosterImage = State(initialValue: posterURL.flatMap { PosterImageCache.cachedOrLoad(for: $0, maxPixelSize: nil) })
+        _loadedPosterImage = State(initialValue: posterURL.flatMap {
+            PosterImageCache.cachedImage(for: $0, maxPixelSize: Self.maxPosterPixelSize)
+        })
         #endif
     }
 
@@ -2616,7 +2622,7 @@ struct OfferPosterZoomSheet: View {
         .task(id: posterURL) {
             #if canImport(AppKit)
             guard let posterURL, loadedPosterImage == nil else { return }
-            loadedPosterImage = await PosterImageCache.loadImage(for: posterURL, maxPixelSize: nil)
+            loadedPosterImage = await PosterImageCache.loadImage(for: posterURL, maxPixelSize: Self.maxPosterPixelSize)
             #endif
         }
     }

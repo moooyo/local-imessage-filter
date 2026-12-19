@@ -48,15 +48,15 @@ public enum OMLXHealthStatus: Equatable, Sendable {
 
 public enum ChatMessageContent: Sendable {
     case text(String)
-    case multimodalImageAndText(imageBase64PNG: String, text: String)
+    case multimodalImageAndText(imageBase64: String, text: String, mimeType: String = "image/jpeg")
 
     func jsonObject() -> Any {
         switch self {
         case .text(let s):
             return s
-        case .multimodalImageAndText(let b64, let text):
+        case .multimodalImageAndText(let b64, let text, let mimeType):
             return [
-                ["type": "image_url", "image_url": ["url": "data:image/png;base64,\(b64)"]],
+                ["type": "image_url", "image_url": ["url": "data:\(mimeType);base64,\(b64)"]],
                 ["type": "text", "text": text],
             ]
         }

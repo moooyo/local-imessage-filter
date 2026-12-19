@@ -310,6 +310,15 @@ public final class DatabaseContainer: Sendable {
                     ON offers(deleted_at, published_at DESC, id ASC);
             """)
         }
+
+        migrator.registerMigration("v3_sources_stats_covering_index") { db in
+            // Narrow covering index for SourceRepository.fetchSourceStats so periodic status refreshes
+            // scan compact metadata keys instead of multi-KB raw_text/blocks_json table pages.
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_sources_stats_covering
+                    ON sources(kind, discover_status, fact_status, attachment_retry_attempts, error_flag, received_at, updated_at, stream_key);
+            """)
+        }
         return migrator
     }
 }

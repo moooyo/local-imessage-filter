@@ -8,6 +8,17 @@ public enum FitEvaluator {
     ) -> FitStatus {
         if let override = offer.fitOverride { return override == .eligible ? .eligible : .ineligible }
         guard let predicate = offer.fitPredicate else { return .pending }
+        return evaluate(offer: offer, predicate: predicate, holdings: holdings, catalogInitialized: catalogInitialized)
+    }
+
+    public static func evaluate(
+        offer: OfferRecord,
+        predicate: FitPredicate?,
+        holdings: [HoldingRecord],
+        catalogInitialized: Bool
+    ) -> FitStatus {
+        if let override = offer.fitOverride { return override == .eligible ? .eligible : .ineligible }
+        guard let predicate else { return .pending }
         let result = evaluate(predicate: predicate, holdings: holdings, catalogInitialized: catalogInitialized)
         if result == .eligible && (offer.audience == .invited || offer.audience == .newCustomer) { return .pending }
         return result
@@ -20,22 +31,23 @@ public enum FitEvaluator {
         let unknown = predicate.hasUnmodeledCondition || !predicate.unknownNotes.isEmpty
         if predicate.clauses.isEmpty && predicate.exclusions.isEmpty { return unknown ? .pending : .eligible }
         let clauses = predicate.clauses.isEmpty ? [SingleCardClause()] : predicate.clauses
+        let cleanedExclusions = cleanExclusions(predicate.exclusions)
         var result: FitStatus = .ineligible
         for clause in clauses {
             let bank = clause.bank.map(IssuerRegistry.canonicalName) ?? ""
-            let candidates = cards.filter { bank.isEmpty || $0.canonicalInstitution == bank }
-            if candidates.isEmpty {
-                if !catalogInitialized || clause.audience == .newCustomer || predicate.clauses.isEmpty { result = .pending }
-                continue
-            }
-            for card in candidates {
-                let exclusion = exclusionStatus(card, rules: predicate.exclusions)
+            var matchedAnyCandidate = false
+            for card in cards where bank.isEmpty || card.canonicalInstitution == bank {
+                matchedAnyCandidate = true
+                let exclusion = cleanedExclusions.isEmpty ? .eligible : exclusionStatus(card, cleanedRules: cleanedExclusions)
                 if exclusion == .ineligible { continue }
                 if unknown || exclusion == .pending || !meetsRequirements(card, clause) {
                     result = .pending
                 } else {
                     return .eligible
                 }
+            }
+            if !matchedAnyCandidate {
+                if !catalogInitialized || clause.audience == .newCustomer || predicate.clauses.isEmpty { result = .pending }
             }
         }
         return result
@@ -58,14 +70,20 @@ public enum FitEvaluator {
         pattern: #"^(?:不含|不包括|不适用|排除)|(?:除外|不参与|不适用)$"#
     )
 
-    private static func exclusionStatus(_ card: HoldingRecord, rules: [String]) -> FitStatus {
-        var result = FitStatus.eligible
-        for rule in rules {
-            let excluded = exclusionAffixRegex.stringByReplacingMatches(
+    private static func cleanExclusions(_ rules: [String]) -> [String] {
+        guard !rules.isEmpty else { return [] }
+        return rules.map { rule in
+            exclusionAffixRegex.stringByReplacingMatches(
                 in: rule,
                 range: NSRange(rule.startIndex..<rule.endIndex, in: rule),
                 withTemplate: ""
             ).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private static func exclusionStatus(_ card: HoldingRecord, cleanedRules: [String]) -> FitStatus {
+        var result = FitStatus.eligible
+        for excluded in cleanedRules {
             guard !excluded.isEmpty else { result = .pending; continue }
             if card.name.localizedCaseInsensitiveContains(excluded) { return .ineligible }
             if excluded == "信用卡" || excluded == "借记卡" {

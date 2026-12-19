@@ -749,6 +749,8 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let priorPeriodNote: PriorPeriodInlineNote?
     public let openOccurrence: OpenOccurrenceSummary?
     public let isStopped: Bool
+    public let fitStatus: FitStatus?
+    public let nextDropSummary: String?
 
     public var id: String { offer.id }
 
@@ -762,7 +764,9 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
         headlineProgress: ProgressSnapshot?,
         priorPeriodNote: PriorPeriodInlineNote?,
         openOccurrence: OpenOccurrenceSummary?,
-        isStopped: Bool = false
+        isStopped: Bool = false,
+        fitStatus: FitStatus? = nil,
+        nextDropSummary: String? = nil
     ) {
         self.offer = offer
         self.currentParticipation = currentParticipation
@@ -782,6 +786,8 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
         self.priorPeriodNote = priorPeriodNote
         self.openOccurrence = openOccurrence
         self.isStopped = isStopped
+        self.fitStatus = fitStatus
+        self.nextDropSummary = nextDropSummary
     }
 }
 

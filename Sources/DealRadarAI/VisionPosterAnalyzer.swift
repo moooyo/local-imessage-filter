@@ -8,15 +8,20 @@ import Vision
 public struct PosterImageMaterial: Equatable, Sendable {
     public let assetHash: String
     public let filename: String
-    public let pngData: Data
-    public let base64PNG: String
+    public let imageData: Data
+    public let mimeType: String
 
     public init(assetHash: String, filename: String, imageData: Data) {
         self.assetHash = assetHash
         self.filename = filename
-        let encoded = VisionPosterAnalyzer.pngEncodedImageData(from: imageData)
-        self.pngData = encoded
-        self.base64PNG = encoded.base64EncodedString()
+        let encoded = VisionPosterAnalyzer.vlmEncodedImage(from: imageData)
+        self.imageData = encoded.data
+        self.mimeType = encoded.mimeType
+    }
+
+    /// Computes base64 lazily on demand so multi-poster runs don't permanently retain both raw bytes and base64 copies.
+    public var base64EncodedImage: String {
+        imageData.base64EncodedString()
     }
 }
 
@@ -70,11 +75,36 @@ public enum VisionPosterAnalyzer {
     }
     """.utf8)
 
+    /// Minimum short-edge threshold above which high-MP camera photos (e.g. 4032x3024 HEIC) are downsampled
+    /// before Vision QR detection, while preserving full width on tall narrow WeChat promo screenshots.
+    private static let maxVisionQRShortEdge = 1600
+
     /// Detects and decodes all square QR codes in `imageData` via `VNDetectBarcodesRequest`,
     /// returning deterministic top-to-bottom, left-to-right `QR1`..`QRn` anchors with top-left `[x, y, w, h]` bboxes.
     public static func detectSquareQRCodes(in imageData: Data, assetHash: String? = nil) throws -> [VisionCodeRegion] {
-        guard let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, nil) else {
+        guard let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+            return []
+        }
+        let cgImage: CGImage?
+        if let dims = pixelDimensions(of: imageData), min(dims.width, dims.height) > maxVisionQRShortEdge {
+            let shortEdge = min(dims.width, dims.height)
+            let longEdge = max(dims.width, dims.height)
+            let targetLongEdge = max(maxVisionQRShortEdge, Int((Double(longEdge) * (Double(maxVisionQRShortEdge) / Double(shortEdge))).rounded()))
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceThumbnailMaxPixelSize: targetLongEdge,
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(cgSource, 0, nil)
+        } else {
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+            ]
+            cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, options as CFDictionary)
+        }
+        guard let cgImage else {
             return []
         }
 
@@ -139,12 +169,28 @@ public enum VisionPosterAnalyzer {
         return data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)
     }
 
-    /// Dedicated queue so synchronous Vision `VNImageRequestHandler.perform` work never blocks
-    /// Swift's fixed-size cooperative thread pool.
+    public static func isJPEGData(_ data: Data) -> Bool {
+        let jpegSignature: [UInt8] = [0xFF, 0xD8, 0xFF]
+        return data.count >= jpegSignature.count && data.prefix(jpegSignature.count).elementsEqual(jpegSignature)
+    }
+
+    /// Dedicated queue so synchronous Vision `VNImageRequestHandler.perform` and ImageIO transcoding work
+    /// never block Swift's fixed-size cooperative thread pool.
     private static let visionWorkQueue = DispatchQueue(
         label: "com.dealradar.vision.qr",
         qos: .userInitiated
     )
+
+    /// Runs a synchronous Vision/ImageIO closure off Swift's cooperative thread pool.
+    public static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            visionWorkQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
 
     /// Async wrapper running `detectSquareQRCodes` off Swift's cooperative thread pool.
     public static func detectSquareQRCodesAsync(
@@ -166,17 +212,24 @@ public enum VisionPosterAnalyzer {
     /// Keeps long WeChat promo posters and 4K HEIC photos compact while preserving QR/text legibility.
     public static let maxVLMPosterLongEdge = 2048
 
-    /// Encodes decodable non-PNG raster images (JPEG/HEIC/WebP) into PNG bytes for multimodal `data:image/png`
-    /// requests while downscaling oversized (> 2048px) images to prevent multi-GB RAM spikes and VLM prefill bloat.
-    /// Already-PNG images within `maxVLMPosterLongEdge` and non-raster test fixtures are preserved untouched.
-    public static func pngEncodedImageData(from rawData: Data) -> Data {
+    /// Maximum byte size below which an already-PNG image within `maxVLMPosterLongEdge` is passed through without
+    /// JPEG transcoding. Larger PNGs and HEIC/WebP/oversized JPEGs are transcoded to compact JPEG (0.85).
+    private static let passthroughPNGByteLimit = 512 * 1024
+
+    /// Encodes raster poster images into compact JPEG (or passes through compact JPEG/PNG within
+    /// `maxVLMPosterLongEdge`) for multimodal VLM requests, eliminating 6-15x lossless PNG bloat
+    /// and downscaling oversized (> 2048px) images. Non-raster test fixtures are preserved untouched.
+    public static func vlmEncodedImage(from rawData: Data) -> (data: Data, mimeType: String) {
         let dims = pixelDimensions(of: rawData)
         let needsDownscale = dims.map { max($0.width, $0.height) > maxVLMPosterLongEdge } ?? false
-        if isPNGData(rawData) && !needsDownscale {
-            return rawData
+        if isJPEGData(rawData) && !needsDownscale {
+            return (rawData, "image/jpeg")
+        }
+        if isPNGData(rawData) && !needsDownscale && rawData.count <= passthroughPNGByteLimit {
+            return (rawData, "image/png")
         }
         guard let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil) else {
-            return rawData
+            return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
         }
         let cgImage: CGImage?
         if needsDownscale {
@@ -194,20 +247,25 @@ public enum VisionPosterAnalyzer {
             cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, options as CFDictionary)
         }
         guard let cgImage else {
-            return rawData
+            return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
         }
         let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
-            return rawData
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
         }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return rawData }
-        return out as Data
+        let encodeOptions: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.85,
+        ]
+        CGImageDestinationAddImage(dest, cgImage, encodeOptions as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
+        }
+        return (out as Data, "image/jpeg")
     }
 
     /// Calls VLM to attribute Vision-detected `QR#` regions using visual layout & captions only
     /// (literal decoded URL strings are deliberately withheld from the VLM), reusing the poster's
-    /// already-encoded PNG bytes from the current processing run.
+    /// already-encoded image bytes from the current processing run.
     public static func attributePosterCodes(
         poster: PosterImageMaterial,
         visionCodes: [VisionCodeRegion],
@@ -228,8 +286,9 @@ public enum VisionPosterAnalyzer {
         let req = AIChatRequest(
             systemPrompt: systemPrompt,
             userContent: .multimodalImageAndText(
-                imageBase64PNG: poster.base64PNG,
-                text: text
+                imageBase64: poster.base64EncodedImage,
+                text: text,
+                mimeType: poster.mimeType
             ),
             jsonSchema: schemaJSON,
             schemaName: "poster_qr_attribution",

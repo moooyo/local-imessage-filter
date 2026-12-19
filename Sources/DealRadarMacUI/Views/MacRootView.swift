@@ -85,7 +85,6 @@ public struct MacRootView: View {
     @State private var airlinePopoverAccountId: String?
     @State private var airlinePopoverFocus: AirlineEventIdentity?
     @State private var expandedGroups: Set<String> = ["banks", "payments", "airlines"]
-    @State private var collapsedCardIds: Set<String> = []
     @State private var editingHolding: IdentifiableHolding?
     @State private var reminderOfferId: IdentifiableID?
     @State private var progressOfferId: IdentifiableID?
@@ -94,8 +93,7 @@ public struct MacRootView: View {
     @State private var warningBannerDismissed = false
     @State private var isCompactWorkspace = false
     @State private var isSearchPresented = false
-    @State private var liveSearchDraft = ""
-    @State private var searchDebounceTask: Task<Void, Never>?
+    @State private var searchController = SearchDebounceController()
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -108,28 +106,34 @@ public struct MacRootView: View {
 
     public var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarView
+            MacIsolatedView {
+                sidebarView
+            }
         } content: {
-            contentColumnView
-                .toolbar { contentColumnToolbar }
-                .navigationSplitViewColumnWidth(
-                    min: isCalendarWideMode ? (isCompactWorkspace ? 340 : 620) : (isCompactWorkspace ? 260 : 356),
-                    ideal: isCalendarWideMode ? (isCompactWorkspace ? 380 : 680) : (isCompactWorkspace ? 300 : 388),
-                    max: isCalendarWideMode ? 820 : 460
-                )
+            MacIsolatedView {
+                contentColumnView
+                    .toolbar { contentColumnToolbar }
+            }
+            .navigationSplitViewColumnWidth(
+                min: isCalendarWideMode ? (isCompactWorkspace ? 340 : 620) : (isCompactWorkspace ? 260 : 356),
+                ideal: isCalendarWideMode ? (isCompactWorkspace ? 380 : 680) : (isCompactWorkspace ? 300 : 388),
+                max: isCalendarWideMode ? 820 : 460
+            )
         } detail: {
-            detailColumnView
-                .adaptiveDetailLayout()
-                .background(DRColor.paper)
-                .toolbar { detailColumnToolbar }
-                .overlay(alignment: .bottom) {
-                    DetailToastOverlayView(
-                        store: store,
-                        onOpenReminder: { offerId in
-                            reminderOfferId = IdentifiableID(id: offerId)
-                        }
-                    )
-                }
+            MacIsolatedView {
+                detailColumnView
+                    .adaptiveDetailLayout()
+                    .background(DRColor.paper)
+                    .toolbar { detailColumnToolbar }
+                    .overlay(alignment: .bottom) {
+                        DetailToastOverlayView(
+                            store: store,
+                            onOpenReminder: { offerId in
+                                reminderOfferId = IdentifiableID(id: offerId)
+                            }
+                        )
+                    }
+            }
         }
         .searchable(
             text: nativeSearchTextBinding,
@@ -151,12 +155,16 @@ public struct MacRootView: View {
                     store.globalSearchQuery = ""
                 }
             } else if store.globalSearchQuery != nil {
+                searchController.reset()
                 store.endGlobalSearch()
             }
         }
         .onChange(of: store.globalSearchQuery) { _, next in
-            if next == nil && isSearchPresented {
-                isSearchPresented = false
+            if next == nil {
+                searchController.reset()
+                if isSearchPresented {
+                    isSearchPresented = false
+                }
             } else if let next, !next.isEmpty, !isSearchPresented {
                 isSearchPresented = true
             }
@@ -444,37 +452,37 @@ public struct MacRootView: View {
             switch store.activeSpace {
             case .discovery, .cardApply:
                 if let offerId = store.selectedOfferId,
-                   let detail = store.offerDetail(offerId: offerId) {
+                   let toolbarState = store.offerToolbarState(offerId: offerId) {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
-                            _ = store.toggleFavorite(offerId: detail.id)
+                            _ = store.toggleFavorite(offerId: toolbarState.id)
                         } label: {
-                            if detail.offer.isFavorite {
+                            if toolbarState.isFavorite {
                                 Image(systemName: "star.fill")
                                     .foregroundStyle(DRColor.gold)
                             } else {
                                 Image(systemName: "star")
                             }
                         }
-                        .help(detail.offer.isFavorite ? "取消收藏" : "收藏")
-                        .accessibilityLabel(detail.offer.isFavorite ? "取消收藏" : "收藏")
+                        .help(toolbarState.isFavorite ? "取消收藏" : "收藏")
+                        .accessibilityLabel(toolbarState.isFavorite ? "取消收藏" : "收藏")
 
                         Menu {
-                            Button("编辑字段…") { ui.triggerDetailAction(.editOffer(detail.id)) }
-                            Button("我的笔记…") { ui.triggerDetailAction(.offerNotes(detail.id)) }
-                            if store.runtime != nil || detail.offer.aiSummaryMarkdown != nil {
-                                Button("AI 总结") { ui.triggerDetailAction(.offerSummary(detail.id)) }
+                            Button("编辑字段…") { ui.triggerDetailAction(.editOffer(toolbarState.id)) }
+                            Button("我的笔记…") { ui.triggerDetailAction(.offerNotes(toolbarState.id)) }
+                            if store.runtime != nil || toolbarState.hasAISummary {
+                                Button("AI 总结") { ui.triggerDetailAction(.offerSummary(toolbarState.id)) }
                             }
                             Divider()
-                            Button("合并 / 拆分来源…") { ui.triggerDetailAction(.offerMergeSplit(detail.id)) }
-                            Button("重新分析原始来源") { store.requeueOfferSources(offerId: detail.id) }
+                            Button("合并 / 拆分来源…") { ui.triggerDetailAction(.offerMergeSplit(toolbarState.id)) }
+                            Button("重新分析原始来源") { store.requeueOfferSources(offerId: toolbarState.id) }
                             Divider()
                             Button("不感兴趣（隐藏单条）") {
-                                _ = try? store.setOfferDismissed(offerId: detail.id, dismissed: true)
+                                _ = try? store.setOfferDismissed(offerId: toolbarState.id, dismissed: true)
                             }
-                            Button("永久忽略此系列…") { ui.triggerDetailAction(.offerIgnoreSeries(detail.id)) }
+                            Button("永久忽略此系列…") { ui.triggerDetailAction(.offerIgnoreSeries(toolbarState.id)) }
                             Divider()
-                            Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(detail.id)) }
+                            Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(toolbarState.id)) }
                         } label: {
                             Image(systemName: "ellipsis")
                         }
@@ -484,16 +492,16 @@ public struct MacRootView: View {
                     }
 
                     ToolbarItem(placement: .primaryAction) {
-                        if detail.isTracked {
+                        if toolbarState.isTracked {
                             Button {
-                                _ = store.toggleTracking(offerId: detail.id)
+                                _ = store.toggleTracking(offerId: toolbarState.id)
                             } label: {
                                 Label("已跟踪", systemImage: "checklist")
                                     .labelStyle(.titleAndIcon)
                             }
                         } else {
                             Button {
-                                _ = store.toggleTracking(offerId: detail.id)
+                                _ = store.toggleTracking(offerId: toolbarState.id)
                             } label: {
                                 Label("跟踪", systemImage: "checklist")
                                     .labelStyle(.titleAndIcon)
@@ -797,25 +805,19 @@ public struct MacRootView: View {
     private var nativeSearchTextBinding: Binding<String> {
         Binding(
             get: {
-                if searchDebounceTask != nil {
-                    return liveSearchDraft
+                if searchController.isPending {
+                    return searchController.draftText
                 }
                 return store.globalSearchQuery ?? ""
             },
             set: { next in
-                liveSearchDraft = next
-                searchDebounceTask?.cancel()
-                if next.isEmpty {
-                    searchDebounceTask = nil
-                    store.globalSearchQuery = isSearchPresented ? "" : nil
-                } else {
-                    searchDebounceTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(120))
-                        guard !Task.isCancelled else { return }
-                        searchDebounceTask = nil
-                        store.globalSearchQuery = next
+                searchController.schedule(
+                    next: next,
+                    isSearchPresented: isSearchPresented,
+                    commit: { [store] value in
+                        store.globalSearchQuery = value
                     }
-                }
+                )
             }
         )
     }
@@ -1193,16 +1195,18 @@ public struct MacRootView: View {
                                     .padding(.bottom, 6)
 
                                 ForEach(allItems) { summary in
-                                    let isSelected = store.selectedOfferId == summary.id
-                                    DiscoveryOfferRowView(
-                                        summary: summary,
-                                        store: store,
-                                        isSelected: isSelected,
-                                        showDateInMeta: store.sortOrder == .byInstitution,
-                                        hideIssuerLogo: true,
-                                        onSelect: { store.selectedOfferId = summary.id },
-                                        onEdit: { editOfferId = IdentifiableID(id: summary.id) }
-                                    )
+                                    MacIsolatedView {
+                                        let isSelected = store.selectedOfferId == summary.id
+                                        DiscoveryOfferRowView(
+                                            summary: summary,
+                                            store: store,
+                                            isSelected: isSelected,
+                                            showDateInMeta: store.sortOrder == .byInstitution,
+                                            hideIssuerLogo: true,
+                                            onSelect: { store.selectedOfferId = summary.id },
+                                            onEdit: { editOfferId = IdentifiableID(id: summary.id) }
+                                        )
+                                    }
                                     .padding(.horizontal, 8)
                                     .id(summary.id)
                                 }
@@ -1216,16 +1220,18 @@ public struct MacRootView: View {
                                         .padding(.bottom, 6)
 
                                     ForEach(group.items) { summary in
-                                        let isSelected = store.selectedOfferId == summary.id
-                                        DiscoveryOfferRowView(
-                                            summary: summary,
-                                            store: store,
-                                            isSelected: isSelected,
-                                            showDateInMeta: store.sortOrder == .byInstitution,
-                                            hideIssuerLogo: false,
-                                            onSelect: { store.selectedOfferId = summary.id },
-                                            onEdit: { editOfferId = IdentifiableID(id: summary.id) }
-                                        )
+                                        MacIsolatedView {
+                                            let isSelected = store.selectedOfferId == summary.id
+                                            DiscoveryOfferRowView(
+                                                summary: summary,
+                                                store: store,
+                                                isSelected: isSelected,
+                                                showDateInMeta: store.sortOrder == .byInstitution,
+                                                hideIssuerLogo: false,
+                                                onSelect: { store.selectedOfferId = summary.id },
+                                                onEdit: { editOfferId = IdentifiableID(id: summary.id) }
+                                            )
+                                        }
                                         .padding(.horizontal, 8)
                                         .id(summary.id)
                                     }
@@ -1236,9 +1242,14 @@ public struct MacRootView: View {
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
-                    .onChange(of: store.selectedOfferId) { _, newId in
-                        if let newId {
-                            proxy.scrollTo(newId, anchor: .center)
+                    .background {
+                        MacIsolatedView {
+                            Color.clear
+                                .onChange(of: store.selectedOfferId) { _, newId in
+                                    if let newId {
+                                        proxy.scrollTo(newId, anchor: .center)
+                                    }
+                                }
                         }
                     }
                 }
@@ -1319,18 +1330,20 @@ public struct MacRootView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 4) {
                             ForEach(rows) { row in
-                                let isSelected = store.selectedTrackedOfferId == row.id
-                                TrackedCampaignRowView(
-                                    row: row,
-                                    store: store,
-                                    isSelected: isSelected,
-                                    onSelect: { store.selectTrackingDetail(row.id) },
-                                    onOpenReminder: { reminderOfferId = IdentifiableID(id: row.id) },
-                                    onOpenProgress: { progressOfferId = IdentifiableID(id: row.id) },
-                                    onOpenPriorPeriod: {
-                                        store.selectTrackingDetail(row.id, periodKey: row.priorPeriodNote?.periodKey)
-                                    }
-                                )
+                                MacIsolatedView {
+                                    let isSelected = store.selectedTrackedOfferId == row.id
+                                    TrackedCampaignRowView(
+                                        row: row,
+                                        store: store,
+                                        isSelected: isSelected,
+                                        onSelect: { store.selectTrackingDetail(row.id) },
+                                        onOpenReminder: { reminderOfferId = IdentifiableID(id: row.id) },
+                                        onOpenProgress: { progressOfferId = IdentifiableID(id: row.id) },
+                                        onOpenPriorPeriod: {
+                                            store.selectTrackingDetail(row.id, periodKey: row.priorPeriodNote?.periodKey)
+                                        }
+                                    )
+                                }
                                 .padding(.horizontal, 8)
                             }
                         }
@@ -1381,20 +1394,22 @@ public struct MacRootView: View {
                                 .padding(.bottom, 6)
 
                                 ForEach(bucket.rows) { row in
-                                    let isSelected = selectedWalletExpiryRowId == row.id || (selectedWalletExpiryRowId == nil && store.selectedWalletRowId?.hasSuffix("::\(row.entitlementID)") == true)
-                                    WalletExpiryRowView(
-                                        row: row,
-                                        store: store,
-                                        isSelected: isSelected,
-                                        onSelect: {
-                                            selectedWalletExpiryRowId = row.id
-                                            let holdingId = store.entitlementDetail(entitlementId: row.entitlementID, contextHoldingId: nil)?.linkedHoldings.first?.id ?? "independent"
-                                            store.selectedWalletRowId = "\(holdingId)::\(row.entitlementID)"
-                                        },
-                                        onOpenAirlineMember: { event in
-                                            openAirlineAccount(event.entitlementID, focus: event)
-                                        }
-                                    )
+                                    MacIsolatedView {
+                                        let isSelected = selectedWalletExpiryRowId == row.id || (selectedWalletExpiryRowId == nil && store.selectedWalletRowId?.hasSuffix("::\(row.entitlementID)") == true)
+                                        WalletExpiryRowView(
+                                            row: row,
+                                            store: store,
+                                            isSelected: isSelected,
+                                            onSelect: {
+                                                selectedWalletExpiryRowId = row.id
+                                                let holdingId = store.entitlementDetail(entitlementId: row.entitlementID, contextHoldingId: nil)?.linkedHoldings.first?.id ?? "independent"
+                                                store.selectedWalletRowId = "\(holdingId)::\(row.entitlementID)"
+                                            },
+                                            onOpenAirlineMember: { event in
+                                                openAirlineAccount(event.entitlementID, focus: event)
+                                            }
+                                        )
+                                    }
                                     .padding(.horizontal, 8)
                                 }
                             }
@@ -1409,96 +1424,19 @@ public struct MacRootView: View {
                 if groups.isEmpty {
                     walletEmptyState(hasFilter: hasFilter)
                 } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(groups) { group in
-                                let isCollapsed = collapsedCardIds.contains(group.id)
-                                if let holding = group.holding {
-                                    WalletCardGroupHeaderBar(
-                                        holding: holding,
-                                        title: group.title,
-                                        subtitle: group.subtitle,
-                                        actionLabel: holding.kind == .card ? "资料" : "账户",
-                                        isFoldable: !group.rows.isEmpty,
-                                        isCollapsed: isCollapsed,
-                                        onToggleFold: {
-                                            if group.rows.isEmpty {
-                                                editingHolding = IdentifiableHolding(holding: holding)
-                                            } else {
-                                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                                                    if isCollapsed {
-                                                        collapsedCardIds.remove(group.id)
-                                                    } else {
-                                                        collapsedCardIds.insert(group.id)
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        onAction: {
-                                            editingHolding = IdentifiableHolding(holding: holding)
-                                        }
-                                    )
-                                    .padding(.horizontal, 20)
-                                    .padding(.top, 12)
-                                    .padding(.bottom, 6)
-                                } else {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(group.title)
-                                                .font(DRFont.bodyStrong)
-                                                .foregroundStyle(DRColor.ink)
-                                            Text(group.subtitle.isEmpty ? "不属于任何卡片" : group.subtitle)
-                                                .font(DRFont.caption)
-                                                .foregroundStyle(DRColor.dim)
-                                        }
-                                        Spacer()
-                                        Button("添加") {
-                                            ui.manualCreateKind = .entitlement
-                                        }
-                                        .buttonStyle(.drFlatChipCompact)
-                                    }
-                                    .padding(.horizontal, 20)
-                                    .padding(.top, 12)
-                                    .padding(.bottom, 6)
-                                }
-
-                                if !isCollapsed {
-                                    if group.rows.isEmpty {
-                                        Text("暂无权益")
-                                            .font(DRFont.footnote)
-                                            .foregroundStyle(DRColor.dim)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 9)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .drOutlinedCard(cornerRadius: 12)
-                                            .padding(.horizontal, 20)
-                                            .padding(.bottom, 4)
-                                    } else {
-                                        ForEach(group.rows) { row in
-                                            let rowKey = "\(group.id)::\(row.entitlement.id)"
-                                            let isSelected = store.selectedWalletRowId == rowKey
-                                            WalletEntitlementRowView(
-                                                row: row,
-                                                store: store,
-                                                isSelected: isSelected,
-                                                onSelect: {
-                                                    selectedWalletExpiryRowId = nil
-                                                    store.selectedWalletRowId = rowKey
-                                                },
-                                                onOpenAirlineMember: { entitlementId in
-                                                    openAirlineAccount(entitlementId)
-                                                }
-                                            )
-                                            .padding(.horizontal, 8)
-                                        }
-                                    }
-                                }
-                            }
+                    WalletCardGroupsScrollListView(
+                        groups: groups,
+                        store: store,
+                        ui: ui,
+                        scrollbarGutter: Self.listScrollbarGutter,
+                        onClearExpirySelection: { selectedWalletExpiryRowId = nil },
+                        onEditHolding: { holding in
+                            editingHolding = IdentifiableHolding(holding: holding)
+                        },
+                        onOpenAirlineMember: { entitlementId in
+                            openAirlineAccount(entitlementId)
                         }
-                        .padding(.bottom, 24)
-                    }
-                    .scrollEdgeEffectStyle(.soft, for: .top)
-                    .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
+                    )
                 }
             }
         }
@@ -2997,3 +2935,159 @@ private struct SidebarHealthFooterView: View {
         .help("打开设置 › 运行与状态 (⌘,)")
     }
 }
+
+/// Scopes SwiftUI `@Observable` dependency tracking to the enclosed subtree so mutations
+/// (such as row selection or toolbar state) never invalidate sibling columns or `MacRootView.body`.
+private struct MacIsolatedView<Content: View>: View {
+    let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        content()
+    }
+}
+
+/// Non-`@Observable` search debounce controller kept out of `@State` value mutation so individual
+/// keystrokes during the 120ms debounce window never invalidate `MacRootView.body`.
+@MainActor
+private final class SearchDebounceController {
+    var draftText: String = ""
+    private var task: Task<Void, Never>?
+
+    var isPending: Bool { task != nil }
+
+    func schedule(next: String, isSearchPresented: Bool, commit: @escaping (String?) -> Void) {
+        draftText = next
+        task?.cancel()
+        if next.isEmpty {
+            task = nil
+            commit(isSearchPresented ? "" : nil)
+        } else {
+            task = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, let self else { return }
+                self.task = nil
+                commit(next)
+            }
+        }
+    }
+
+    func reset() {
+        task?.cancel()
+        task = nil
+        draftText = ""
+    }
+}
+
+/// Isolated Wallet card-group scroll list owning its own fold `@State` so toggling card collapse
+/// never invalidates `MacRootView.body`, sidebar, or detail views.
+private struct WalletCardGroupsScrollListView: View {
+    let groups: [WalletHoldingGroup]
+    let store: WorkspaceStore
+    let ui: PreviewUIActions
+    let scrollbarGutter: CGFloat
+    let onClearExpirySelection: () -> Void
+    let onEditHolding: (HoldingRecord) -> Void
+    let onOpenAirlineMember: (String) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var collapsedCardIds: Set<String> = []
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(groups) { group in
+                    let isCollapsed = collapsedCardIds.contains(group.id)
+                    if let holding = group.holding {
+                        WalletCardGroupHeaderBar(
+                            holding: holding,
+                            title: group.title,
+                            subtitle: group.subtitle,
+                            actionLabel: holding.kind == .card ? "资料" : "账户",
+                            isFoldable: !group.rows.isEmpty,
+                            isCollapsed: isCollapsed,
+                            onToggleFold: {
+                                if group.rows.isEmpty {
+                                    onEditHolding(holding)
+                                } else {
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                        if isCollapsed {
+                                            collapsedCardIds.remove(group.id)
+                                        } else {
+                                            collapsedCardIds.insert(group.id)
+                                        }
+                                    }
+                                }
+                            },
+                            onAction: {
+                                onEditHolding(holding)
+                            }
+                        )
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
+                        .padding(.bottom, 6)
+                    } else {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(group.title)
+                                    .font(DRFont.bodyStrong)
+                                    .foregroundStyle(DRColor.ink)
+                                Text(group.subtitle.isEmpty ? "不属于任何卡片" : group.subtitle)
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                            Spacer()
+                            Button("添加") {
+                                ui.manualCreateKind = .entitlement
+                            }
+                            .buttonStyle(.drFlatChipCompact)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 12)
+                        .padding(.bottom, 6)
+                    }
+
+                    if !isCollapsed {
+                        if group.rows.isEmpty {
+                            Text("暂无权益")
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .drOutlinedCard(cornerRadius: 12)
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 4)
+                        } else {
+                            ForEach(group.rows) { row in
+                                MacIsolatedView {
+                                    let rowKey = "\(group.id)::\(row.entitlement.id)"
+                                    let isSelected = store.selectedWalletRowId == rowKey
+                                    WalletEntitlementRowView(
+                                        row: row,
+                                        store: store,
+                                        isSelected: isSelected,
+                                        onSelect: {
+                                            onClearExpirySelection()
+                                            store.selectedWalletRowId = rowKey
+                                        },
+                                        onOpenAirlineMember: onOpenAirlineMember,
+                                        primaryCardLast4: group.holding?.last4
+                                    )
+                                }
+                                .padding(.horizontal, 8)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
+    }
+}
+
