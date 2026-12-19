@@ -15,6 +15,7 @@ public struct SettingsSplitView: View {
     @Bindable var store: WorkspaceStore
     @Binding var activeTab: SettingsTab
     let onOpenOffer: (String) -> Void
+    let onOpenEntitlement: ((String) -> Void)?
     let onOpenReprocess: (() -> Void)?
     let onOpenOnboarding: (() -> Void)?
     let onOpenAI: (() -> Void)?
@@ -105,12 +106,14 @@ public struct SettingsSplitView: View {
         store: WorkspaceStore,
         activeTab: Binding<SettingsTab>,
         onOpenOffer: @escaping (String) -> Void,
+        onOpenEntitlement: ((String) -> Void)? = nil,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
         onOpenAI: (() -> Void)? = nil,
         onOpenManualCreate: ((ManualCreateKind) -> Void)? = nil
     ) {
         self.init(store: store, activeTab: activeTab, initialState: .overview, onOpenOffer: onOpenOffer,
+                  onOpenEntitlement: onOpenEntitlement,
                   onOpenReprocess: onOpenReprocess, onOpenOnboarding: onOpenOnboarding,
                   onOpenAI: onOpenAI, onOpenManualCreate: onOpenManualCreate)
     }
@@ -120,6 +123,7 @@ public struct SettingsSplitView: View {
         activeTab: Binding<SettingsTab>,
         initialState: InitialState,
         onOpenOffer: @escaping (String) -> Void,
+        onOpenEntitlement: ((String) -> Void)? = nil,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
         onOpenAI: (() -> Void)? = nil,
@@ -128,6 +132,7 @@ public struct SettingsSplitView: View {
         self.store = store
         self._activeTab = activeTab
         self.onOpenOffer = onOpenOffer
+        self.onOpenEntitlement = onOpenEntitlement
         self.onOpenReprocess = onOpenReprocess
         self.onOpenOnboarding = onOpenOnboarding
         self.onOpenAI = onOpenAI
@@ -183,17 +188,23 @@ public struct SettingsSplitView: View {
                 }
                 .frame(maxWidth: 780, alignment: .leading)
                 .padding(.horizontal, 30)
-                .padding(.vertical, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 20)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
-            .background(DRColor.paper)
+            .background(DRColor.paper, ignoresSafeAreaEdges: .all)
             .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("")
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .background {
+            #if canImport(AppKit)
+            WindowTitlebarChromeConfigurator()
+            #endif
+        }
         .frame(minWidth: 760, idealWidth: 1080, minHeight: 630, idealHeight: 760)
         .onAppear {
             hasLoadedNotificationPrefs = false
@@ -536,11 +547,15 @@ public struct SettingsSplitView: View {
             ? configuredBiz
             : stats.wechatOfficialStreamCount
         let wxSubtitle: String = {
+            var roomParts: [String] = []
+            if groupCount > 0 { roomParts.append("\(groupCount) 个群聊") }
+            if bizCount > 0 { roomParts.append("\(bizCount) 个公众号") }
             var parts: [String] = []
-            if groupCount > 0 { parts.append("\(groupCount) 个群") }
-            if bizCount > 0 { parts.append("\(bizCount) 个公众号") }
+            if !roomParts.isEmpty {
+                parts.append(roomParts.joined(separator: "、"))
+            }
             if let latestWxTime {
-                parts.append("最近拉取 \(latestWxTime)")
+                parts.append("\(latestWxTime) 拉取")
             } else if !parts.isEmpty {
                 parts.append("已拉取 \(wxCountText) 条")
             }
@@ -554,12 +569,12 @@ public struct SettingsSplitView: View {
         let queueSubtitle: String = {
             let pendingText = "\(pendingTotal.formatted(.number.grouping(.automatic))) 项排队"
             if todayProcessedCount > 0 {
-                return "\(pendingText) · 今日已处理 \(todayProcessedCount.formatted(.number.grouping(.automatic))) 条"
+                return "\(pendingText) · 今天处理 \(todayProcessedCount.formatted(.number.grouping(.automatic))) 条"
             }
             if doneTotal > 0 {
-                return "\(pendingText) · 累计已处理 \(doneTotal.formatted(.number.grouping(.automatic))) 条"
+                return "\(pendingText) · 累计处理 \(doneTotal.formatted(.number.grouping(.automatic))) 条"
             }
-            return "\(pendingText) · 今日已处理 0 条"
+            return "\(pendingText) · 今天处理 0 条"
         }()
 
         return Group {
@@ -581,7 +596,7 @@ public struct SettingsSplitView: View {
                 settingsCardDivider
 
                 statusRow(
-                    title: "微信（wx-db）",
+                    title: "微信 (wx-db)",
                     subtitle: wxSubtitle,
                     status: paused ? "已暂停" : (wxConnected ? "正常" : "未连接"),
                     isHealthy: !paused && wxConnected
@@ -589,12 +604,34 @@ public struct SettingsSplitView: View {
                 settingsCardDivider
 
                 let aiReady = store.runtime?.aiHealth.isReady ?? true
-                statusRow(
-                    title: "本机推理 oMLX",
-                    subtitle: "\(aiPrefs.localDecisionModel) 判定 · \(aiPrefs.localChatModel) 抽取与看图",
-                    status: aiReady ? "就绪" : "离线",
-                    isHealthy: aiReady
-                )
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本机推理 oMLX")
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                        Text("\(aiPrefs.localDecisionModel) 判定 · \(aiPrefs.localChatModel) 抽取与看图")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 8)
+                    if !aiReady {
+                        Button("检查配置…") {
+                            activeTab = .sources
+                        }
+                        .buttonStyle(.drCompactNeutral)
+                    }
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(aiReady ? DRColor.good : DRColor.gold)
+                            .frame(width: 7, height: 7)
+                        Text(aiReady ? "就绪" : "离线")
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(aiReady ? DRColor.good : DRColor.gold)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
                 settingsCardDivider
 
                 statusRow(
@@ -699,10 +736,14 @@ public struct SettingsSplitView: View {
                         attentionRow(
                             icon: "exclamationmark.triangle",
                             title: "\(acc.entitlement.issuer)需要重新登录",
-                            subtitle: acc.entitlement.airlineMetadata.lastRefreshedAt.map { "余额停在 \(String($0.prefix(10)))" } ?? "历史快照"
+                            subtitle: acc.entitlement.airlineMetadata.lastRefreshedAt.map { "余额停在 \(chineseShortDate($0))" } ?? "历史快照"
                         ) {
                             Button("重新登录…") {
-                                store.openEntitlement(id: acc.entitlement.id, fromTitle: "设置")
+                                if let onOpenEntitlement {
+                                    onOpenEntitlement(acc.entitlement.id)
+                                } else {
+                                    store.openEntitlement(id: acc.entitlement.id, fromTitle: "设置")
+                                }
                                 store.showToast("已打开\(acc.entitlement.issuer)会员账户，请重新登录以刷新余额")
                             }
                             .buttonStyle(.drCompactPrimary)
@@ -763,8 +804,7 @@ public struct SettingsSplitView: View {
                 Spacer()
                 Toggle("", isOn: $launchAtLogin)
                     .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                    .toggleStyle(.drGreenSwitch)
                     .onChange(of: launchAtLogin) { _, enabled in
                         guard !isSyncingLaunchAtLogin, store.runtime != nil else { return }
                         #if canImport(ServiceManagement)
@@ -872,6 +912,7 @@ public struct SettingsSplitView: View {
             // Filter bar
             HStack(spacing: 10) {
                 // Crisp capsule segmented channel switcher
+                let manualCount = max(0, store.sourceHealthStats.totalCount - counts.sms - counts.wechat)
                 HStack(spacing: 2) {
                     consumedChannelSegment(
                         title: "短信 · \(counts.sms.formatted(.number.grouping(.automatic)))",
@@ -881,6 +922,12 @@ public struct SettingsSplitView: View {
                         title: "微信 · \(counts.wechat.formatted(.number.grouping(.automatic)))",
                         channel: .wechat
                     )
+                    if manualCount > 0 || store.consumedChannel == .manualImport {
+                        consumedChannelSegment(
+                            title: "手动 · \(manualCount.formatted(.number.grouping(.automatic)))",
+                            channel: .manualImport
+                        )
+                    }
                 }
                 .padding(2)
                 .background(DRColor.hover, in: Capsule())
@@ -908,15 +955,23 @@ public struct SettingsSplitView: View {
                         }
                     }
                 } label: {
-                    Text("结果：\(consumedOutcomeLabel(store.consumedOutcomeFilter)) ▾")
+                    Text("结果：\(consumedOutcomeLabel(store.consumedOutcomeFilter))")
                         .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.ink)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, 24)
                 .frame(minHeight: 28)
+                .overlay(alignment: .trailing) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                        .padding(.trailing, 10)
+                        .allowsHitTesting(false)
+                }
                 .background(DRColor.hover, in: Capsule())
 
                 Spacer()
@@ -949,7 +1004,7 @@ public struct SettingsSplitView: View {
                 LazyVStack(spacing: 0) {
                     HStack(spacing: 10) {
                         Text("接收时间").frame(width: 92, alignment: .leading)
-                        Text(store.consumedChannel == .wechat ? "会话" : "发送方").frame(width: 196, alignment: .leading)
+                        Text(store.consumedChannel == .wechat ? "会话" : "发送方").frame(width: 168, alignment: .leading)
                         Text("结果").frame(width: 72, alignment: .leading)
                         Text("处理摘要").frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -957,6 +1012,7 @@ public struct SettingsSplitView: View {
                     .foregroundStyle(DRColor.dim)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
+                    .background(DRColor.page)
 
                     ForEach(visibleItems, id: \.source.id) { summary in
                         let src = summary.source
@@ -967,7 +1023,11 @@ public struct SettingsSplitView: View {
 
                         Button {
                             selectedConsumedSourceId = src.id
-                            if editingErrorSourceId != src.id {
+                            if src.errorFlag {
+                                draftErrorCategory = src.errorCategory ?? .falseNegative
+                                draftErrorNote = src.errorNote ?? ""
+                                editingErrorSourceId = src.id
+                            } else if editingErrorSourceId != src.id {
                                 editingErrorSourceId = nil
                             }
                         } label: {
@@ -977,10 +1037,10 @@ public struct SettingsSplitView: View {
                                     .monospacedDigit()
                                     .lineLimit(1)
                                     .frame(width: 92, alignment: .leading)
-                                Text(displaySender(for: src))
+                                Text(formattedSenderWithAuthor(for: src))
                                     .foregroundStyle(DRColor.ink)
                                     .lineLimit(1)
-                                    .frame(width: 196, alignment: .leading)
+                                    .frame(width: 168, alignment: .leading)
                                 SemanticTag(outcome.label, tone: outcome.tone)
                                     .frame(width: 72, alignment: .leading)
                                 Text(verdictSummaryLine(summary))
@@ -992,7 +1052,7 @@ public struct SettingsSplitView: View {
                             .font(DRFont.body)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 9)
-                            .background(isSelected ? DRColor.tint : .clear)
+                            .background(isSelected ? DRColor.tint : DRColor.paper)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1009,10 +1069,16 @@ public struct SettingsSplitView: View {
                             Spacer()
                         }
                         .padding(.vertical, 10)
+                        .background(DRColor.paper)
                     }
                 }
-                .drElevatedCard(cornerRadius: 14)
+                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
 
                 // Bottom Selected Message Inspector & Quick Error Tagging Card
                 if let selected = activeSelection {
@@ -1064,23 +1130,22 @@ public struct SettingsSplitView: View {
         }
     }
 
+    private func formattedSenderWithAuthor(for src: SourceRecord) -> String {
+        let primarySender = displaySender(for: src)
+        guard let raw = src.blocks.first?.author.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw != primarySender,
+              raw != "issuer",
+              raw != "手动导入" else {
+            return primarySender
+        }
+        return "\(primarySender) · \(raw)"
+    }
+
     private func consumedInspectorCard(_ summary: ConsumedSourceSummary) -> some View {
         let src = summary.source
-        let isEditingNote = editingErrorSourceId == src.id
-        let primarySender = displaySender(for: src)
-        let distinctAuthor: String? = {
-            guard let raw = src.blocks.first?.author.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty,
-                  raw != primarySender,
-                  raw != "issuer",
-                  raw != "手动导入" else {
-                return nil
-            }
-            return raw
-        }()
-        let headerTitle = distinctAuthor.map {
-            "\(primarySender) · \($0) · \(chineseConsumedTimestamp(src.receivedAt))"
-        } ?? "\(primarySender) · \(chineseConsumedTimestamp(src.receivedAt))"
+        let isEditingNote = editingErrorSourceId == src.id || src.errorFlag
+        let headerTitle = "\(formattedSenderWithAuthor(for: src)) · \(chineseConsumedTimestamp(src.receivedAt))"
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
@@ -1130,30 +1195,49 @@ public struct SettingsSplitView: View {
 
             // 6 Quick Error Tagging Pills (SettingsConsumed.dc.html)
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
                     Text("标记错误：")
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
+                        .padding(.top, 5)
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
-                                let isActive = src.errorFlag && src.errorCategory == cat
-                                errorCategoryPill(cat: cat, src: src, isActive: isActive)
-                            }
+                    DRFlowLayout(spacing: 6, lineSpacing: 6) {
+                        ForEach(SourceErrorCategory.allCases, id: \.self) { cat in
+                            let isActive = src.errorFlag && src.errorCategory == cat
+                            errorCategoryPill(cat: cat, src: src, isActive: isActive)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if isEditingNote {
+                    let noteBinding = Binding<String>(
+                        get: {
+                            editingErrorSourceId == src.id ? draftErrorNote : (src.errorNote ?? "")
+                        },
+                        set: { next in
+                            if editingErrorSourceId != src.id {
+                                editingErrorSourceId = src.id
+                                draftErrorCategory = src.errorCategory ?? .falseNegative
+                            }
+                            draftErrorNote = next
+                        }
+                    )
+                    let activeCategory = editingErrorSourceId == src.id
+                        ? draftErrorCategory
+                        : (src.errorCategory ?? .falseNegative)
                     HStack(spacing: 8) {
-                        TextField("备注", text: $draftErrorNote, prompt: Text("补充预期提取或归属结果（选填）…"))
+                        Text("备注（可选）：")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+
+                        TextField("备注", text: noteBinding, prompt: Text("补充预期提取或归属结果（选填）…"))
                             .labelsHidden()
                             .textFieldStyle(.plain)
                             .font(DRFont.body)
                             .padding(.horizontal, 10)
                             .frame(minHeight: 28)
-                            .background(DRColor.chipSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .strokeBorder(DRColor.line, lineWidth: 0.75)
@@ -1161,7 +1245,7 @@ public struct SettingsSplitView: View {
                             }
                             .onSubmit {
                                 do {
-                                    _ = try store.flagSourceError(id: src.id, category: draftErrorCategory, note: draftErrorNote)
+                                    _ = try store.flagSourceError(id: src.id, category: activeCategory, note: noteBinding.wrappedValue)
                                     editingErrorSourceId = nil
                                 } catch {
                                     errorMessage = error.localizedDescription
@@ -1170,7 +1254,7 @@ public struct SettingsSplitView: View {
 
                         Button("保存") {
                             do {
-                                _ = try store.flagSourceError(id: src.id, category: draftErrorCategory, note: draftErrorNote)
+                                _ = try store.flagSourceError(id: src.id, category: activeCategory, note: noteBinding.wrappedValue)
                                 editingErrorSourceId = nil
                             } catch {
                                 errorMessage = error.localizedDescription
@@ -1189,36 +1273,6 @@ public struct SettingsSplitView: View {
                             }
                             .buttonStyle(.drCompactNeutral)
                         }
-                    }
-                } else if src.errorFlag {
-                    HStack(spacing: 8) {
-                        if let note = src.errorNote, !note.isEmpty {
-                            Text("错例备注：\(note)")
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.dim)
-                                .lineLimit(2)
-                        } else {
-                            Text("已标记错例 · 暂无备注")
-                                .font(DRFont.footnote)
-                                .foregroundStyle(DRColor.dim)
-                        }
-                        Spacer(minLength: 6)
-                        Button(src.errorNote?.isEmpty == false ? "编辑备注" : "添加备注") {
-                            draftErrorCategory = src.errorCategory ?? .falseNegative
-                            draftErrorNote = src.errorNote ?? ""
-                            editingErrorSourceId = src.id
-                        }
-                        .buttonStyle(.drCompactNeutral)
-
-                        Button("取消标记") {
-                            do {
-                                _ = try store.clearSourceError(id: src.id)
-                                editingErrorSourceId = nil
-                            } catch {
-                                errorMessage = error.localizedDescription
-                            }
-                        }
-                        .buttonStyle(.drCompactNeutral)
                     }
                 }
             }
@@ -1322,16 +1376,33 @@ public struct SettingsSplitView: View {
                             Text("仅微信")
                         }
                     }
+                    Button {
+                        jsonlExportScope = .manualImport
+                    } label: {
+                        if jsonlExportScope == .manualImport {
+                            Label("仅手动导入", systemImage: "checkmark")
+                        } else {
+                            Text("仅手动导入")
+                        }
+                    }
                 } label: {
-                    Text("\(jsonlScopeLabel(jsonlExportScope)) ▾")
+                    Text(jsonlScopeLabel(jsonlExportScope))
                         .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.ink)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, 24)
                 .frame(minHeight: 28)
+                .overlay(alignment: .trailing) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                        .padding(.trailing, 10)
+                        .allowsHitTesting(false)
+                }
                 .background(DRColor.hover, in: Capsule())
 
                 if store.runtime != nil {
@@ -1399,7 +1470,6 @@ public struct SettingsSplitView: View {
         Binding(
             get: { store.consumedFlaggedOnly },
             set: { isOn in
-                store.consumedOutcomeFilter = nil
                 store.consumedFlaggedOnly = isOn
             }
         )
@@ -2346,7 +2416,8 @@ private struct SettingsSidebarListView: View {
                     .frame(width: 22, height: 22)
                     .background(iconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 Text(tab.title)
-                    .font(DRFont.body)
+                    .font(selection.wrappedValue == tab ? DRFont.bodyStrong : DRFont.body)
+                    .foregroundStyle(DRColor.ink)
                     .lineLimit(1)
             }
             .badge(tab == .operations ? attentionCount : 0)

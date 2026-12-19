@@ -116,7 +116,7 @@ final class OffscreenSnapshotTests: XCTestCase {
         let outcome = ManualAIRecognitionOutcome(
             sourceId: "snapshot-manual-import", discoveredOfferIds: [offer.id], mergedOfferIds: [],
             factsApplied: 0, pendingFactsQueued: 0, storedImageHash: nil, queuedOffline: false,
-            statusMessage: "已识别并入库 1 条新活动"
+            statusMessage: "已识别并入库 1 条新活动", elapsedSeconds: 6
         )
 
         let queuedOutcome = ManualAIRecognitionOutcome(
@@ -136,8 +136,10 @@ final class OffscreenSnapshotTests: XCTestCase {
                 AIRecognizeSheetView(store: store, draft: importedDraft,
                                      errorMessage: "识别请求超时，请重试。", onOpenSettingsTab: { _ in })
             },
-            Snapshot("ai-recognize-imported", width: 640, height: 260) {
+            Snapshot("ai-recognize-imported", width: 640, height: 196) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, outcome: outcome, onOpenSettingsTab: { _ in })
+                    .frame(maxHeight: .infinity)
+                    .background(DRColor.sheetBackground)
             },
             Snapshot("ai-recognize-queued", width: 640, height: 420) {
                 AIRecognizeSheetView(store: store, draft: importedDraft, outcome: queuedOutcome, onOpenSettingsTab: { _ in })
@@ -378,6 +380,9 @@ final class OffscreenSnapshotTests: XCTestCase {
         window.appearance = appearance
         window.toolbarStyle = isSettingsWindow ? .unifiedCompact : .unified
         window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.titlebarAppearsTransparent = true
+        window.backgroundColor = DRColor.paperNSColor
         window.contentView = host
         window.orderBack(nil)
         defer { window.orderOut(nil) }

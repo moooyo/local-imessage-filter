@@ -211,7 +211,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .consumed: return "bubble.left"
         case .sources: return "cpu"
         case .notifications: return "bell"
-        case .walletExport: return "wallet.pass"
+        case .walletExport: return "wallet.bifold"
         case .hiddenTrash: return "trash"
         }
     }

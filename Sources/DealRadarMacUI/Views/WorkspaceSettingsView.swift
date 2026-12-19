@@ -28,6 +28,9 @@ public struct WorkspaceSettingsView: View {
             onOpenOffer: { id in
                 returnToWorkspace { store.openOffer(id: id, fromTitle: "设置") }
             },
+            onOpenEntitlement: { id in
+                returnToWorkspace { store.openEntitlement(id: id, fromTitle: "设置") }
+            },
             onOpenReprocess: {
                 returnToWorkspace { ui.showReprocessSheet = true }
             },
@@ -95,8 +98,18 @@ public struct WorkspaceMenuBarView: View {
             onSelectOffer: { id in
                 openWorkspace { store.openOffer(id: id, fromTitle: "菜单栏") }
             },
+            onSelectTrackedOffer: { id, periodKey, occurrence in
+                openWorkspace {
+                    store.openTrackedOffer(id: id, fromTitle: "菜单栏", periodKey: periodKey, occurrence: occurrence)
+                }
+            },
             onSelectEntitlement: { id in
                 openWorkspace { store.openEntitlement(id: id, fromTitle: "菜单栏") }
+            },
+            onSelectAirlineValidity: { event in
+                openWorkspace {
+                    ui.triggerDetailAction(.openAirlineAccount(event.entitlementID, event))
+                }
             },
             onOpenPending: {
                 openWorkspace { ui.toolbarPanel = .pending }

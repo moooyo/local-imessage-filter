@@ -32,9 +32,19 @@ extension OffscreenSnapshotTests {
         store.selectedIssuerFilters = [issuerKey]
         store.selectedCategoryFilters = [offer.category]
         let detail = try XCTUnwrap(store.offerDetail(offerId: offer.id))
+        let sources = SourceRepository(container: container)
+        _ = try sources.captureSource(SourceRecord(
+            id: "snapshot-poster-terms", kind: .wxGroup, streamKey: "wxdb:group:fuel", senderId: "羊毛研究所",
+            receivedAt: fixtures.timestamp, discoverStatus: .done, factStatus: .done,
+            rawText: "每周五中石化加油满 200 返 20 元，每月最高返 60 元。",
+            createdAt: fixtures.timestamp, updatedAt: fixtures.timestamp
+        ), now: fixtures.timestamp)
         let posterOffer = try offers.insertOffer(OfferRecord(
             id: "snapshot-poster-offer", issuer: "北京银行", title: "12 月车主加油礼",
             benefit: "加油满 ¥200 返 ¥20，月上限 ¥60", category: .directDiscount,
+            deadline: "2026-12-31", path: "中石化加油站扫码报名",
+            entries: [OfferEntry(label: "复制报名链接", kind: .url, value: "https://example.invalid/bob-fuel",
+                                 purpose: .enrollment, fromPoster: true)],
             evidence: [OfferEvidence(sourceId: "snapshot-poster-terms", kind: .official,
                                      note: "每周五中石化加油满 200 返 20 元，每月最高返 60 元。",
                                      observedAt: fixtures.timestamp)],
@@ -51,8 +61,8 @@ extension OffscreenSnapshotTests {
                              value: "https://example.invalid/enroll", purpose: .enrollment)
         let miniProgram = OfferEntry(label: "通过小程序报名", kind: .url,
                                      value: "#小程序://示例报名/DEMO123", purpose: .enrollment)
-        let poster = OfferEntry(label: "查看活动海报", kind: .url,
-                                 value: "https://example.invalid/poster", purpose: .enrollment, fromPoster: true)
+        let poster = OfferEntry(label: "扫码报名", kind: .url,
+                                 value: "poster", purpose: .enrollment, fromPoster: true)
         let passphrase = OfferEntry(label: "App 口令", kind: .passphrase,
                                      value: "SNAPSHOT-JOIN-123", purpose: .enrollment)
         let search = OfferEntry(label: "App 搜索词", kind: .passphrase,

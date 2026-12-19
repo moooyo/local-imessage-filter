@@ -23,6 +23,15 @@ public enum DRColor {
         dark: (0.110, 0.110, 0.122, 1.0)
     )
 
+    #if canImport(AppKit)
+    public static let paperNSColor = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.110, green: 0.110, blue: 0.122, alpha: 1.0)
+            : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+    }
+    #endif
+
     /// Grouped content card / table surface (`--card`: #F3F3F6 / #2A2A2E)
     public static let page = dynamic(
         light: (0.953, 0.953, 0.965, 1.0),
@@ -164,9 +173,9 @@ public enum DRColor {
     /// Toolbar numeric badge red (`#D93025`)
     public static let badgeRed = Color(red: 0.851, green: 0.188, blue: 0.145)
 
-    /// Poster viewer canvas backdrop (`#E6E7EC` / `#141417`)
+    /// Poster viewer canvas backdrop (`#EAECEF` / `#141417`)
     public static let posterBackdrop = dynamic(
-        light: (0.902, 0.906, 0.925, 1.0),
+        light: (0.918, 0.922, 0.937, 1.0),
         dark: (0.078, 0.078, 0.090, 1.0)
     )
 }
@@ -318,7 +327,7 @@ public struct DRFlatChipButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
-    public init(cornerRadius: CGFloat = 8, minHeight: CGFloat = 26, horizontalPadding: CGFloat = 10, accentTinted: Bool = false) {
+    public init(cornerRadius: CGFloat = 8, minHeight: CGFloat = 28, horizontalPadding: CGFloat = 10, accentTinted: Bool = false) {
         self.cornerRadius = cornerRadius
         self.minHeight = minHeight
         self.horizontalPadding = horizontalPadding
@@ -386,6 +395,7 @@ extension View {
 
 private struct DRElevatedCardModifier: ViewModifier {
     let cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
@@ -396,10 +406,186 @@ private struct DRElevatedCardModifier: ViewModifier {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
                         .allowsHitTesting(false)
+                } else if colorScheme == .dark {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
+                        .allowsHitTesting(false)
                 }
             }
     }
 }
+
+/// Accessible green-track switch toggle style matching the macOS 27 Liquid Glass design spec
+/// (stays crisp green in Light, Dark, and non-key windows instead of AppKit's desaturated gray fallback).
+public struct DRGreenSwitchToggleStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.labelsVisibility) private var labelsVisibility
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        let switchControl = Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                configuration.isOn.toggle()
+            }
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule(style: .continuous)
+                    .fill(isOn ? DRColor.good : DRColor.hover)
+                    .frame(width: 34, height: 20)
+                    .overlay {
+                        Capsule(style: .continuous)
+                            .strokeBorder(isOn ? Color.clear : DRColor.line, lineWidth: 0.5)
+                    }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 16, height: 16)
+                    .shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.5)
+                    .padding(2)
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : 0.45)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isOn ? "开" : "关")
+
+        if labelsVisibility == .hidden {
+            switchControl
+        } else {
+            HStack(spacing: 8) {
+                configuration.label
+                switchControl
+            }
+        }
+    }
+}
+
+public extension ToggleStyle where Self == DRGreenSwitchToggleStyle {
+    static var drGreenSwitch: DRGreenSwitchToggleStyle { DRGreenSwitchToggleStyle() }
+}
+
+/// Lightweight wrapping flow layout for chips and tags across arbitrary container widths.
+struct DRFlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            totalWidth = max(totalWidth, currentX + size.width)
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : totalWidth, height: currentY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX + 0.5 {
+                currentX = bounds.minX
+                currentY += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// Full-width capsule segmented control whose segments expand evenly across the container width.
+struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
+    let accessibilityLabel: String
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let isSelected = selection == option
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                        selection = option
+                    }
+                } label: {
+                    Text(title(option))
+                        .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                        .foregroundStyle(isSelected ? DRColor.ink : DRColor.dim)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                        .padding(.horizontal, 10)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(DRColor.chipSurface)
+                                    .shadow(color: Color.black.opacity(0.08), radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(DRColor.hover, in: Capsule())
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+#if canImport(AppKit)
+/// Configures the hosting NSWindow so toolbar capsules float seamlessly over the opaque reading canvas
+/// with zero titlebar color step or horizontal separator line in both Light and Dark appearances.
+struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            apply(to: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        apply(to: nsView.window)
+    }
+
+    private func apply(to window: NSWindow?) {
+        guard let window else { return }
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        window.backgroundColor = DRColor.paperNSColor
+    }
+}
+#endif
 
 private struct DROutlinedCardModifier: ViewModifier {
     let cornerRadius: CGFloat

@@ -437,17 +437,17 @@ public struct AirlineMemberPopoverView: View {
         HStack(spacing: 8) {
             if let holding = acc.holding, let onEditHolding {
                 Button("账户资料") { onEditHolding(holding) }
-                    .buttonStyle(.drFlatChip)
+                    .buttonStyle(.drCompactNeutral)
             } else {
                 Button("在卡包打开") { onOpenInWallet(acc.entitlement.id) }
-                    .buttonStyle(.drFlatChip)
+                    .buttonStyle(.drCompactNeutral)
             }
 
             Button("手动校准") {
                 calibrationInput = NSDecimalNumber(decimal: acc.redeemableBalance.decimalValue).stringValue
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { showCalibration.toggle() }
             }
-            .buttonStyle(.drFlatChip)
+            .buttonStyle(.drCompactNeutral)
 
             Spacer()
         }
@@ -643,16 +643,23 @@ public struct AirlineMemberPopoverView: View {
     }
 
     private func timeCaption(_ meta: AirlineMetadata) -> String? {
+        let tz = meta.accountTimeZone.flatMap(TimeZone.init(identifier:)) ?? .current
         if meta.sessionNeedsReauth, let stamp = meta.lastRefreshedAt {
-            return "上次确认 \(shortStamp(stamp))"
+            return "上次确认 \(shortStamp(stamp, timeZone: tz))"
         }
         if let stamp = meta.calibratedAt {
-            return "手动校准 \(shortStamp(stamp))"
+            return "手动校准 \(shortStamp(stamp, timeZone: tz))"
         }
-        return meta.lastRefreshedAt.map { "官方刷新 \(shortStamp($0))" }
+        return meta.lastRefreshedAt.map { "官方刷新 \(shortStamp($0, timeZone: tz))" }
     }
 
-    private func shortStamp(_ iso: String) -> String {
+    private func shortStamp(_ iso: String, timeZone: TimeZone) -> String {
+        if let date = ISO8601Timestamp.date(from: iso) {
+            let comps = DRCalendar.gregorian.dateComponents(in: timeZone, from: date)
+            if let h = comps.hour, let m = comps.minute {
+                return String(format: "%02d:%02d", h, m)
+            }
+        }
         if iso.count >= 16 {
             let start = iso.index(iso.startIndex, offsetBy: 11)
             let end = iso.index(iso.startIndex, offsetBy: 16)

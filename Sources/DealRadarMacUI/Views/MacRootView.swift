@@ -23,6 +23,7 @@ public enum WorkspaceDetailAction: Equatable, Sendable {
     case walletDelivery(String)
     case walletClaim(String)
     case walletDelete(String)
+    case openAirlineAccount(String, AirlineEventIdentity?)
 }
 
 /// Shared UI command bus between `.commands` menu shortcuts, toolbar actions, and `MacRootView`.
@@ -123,7 +124,7 @@ public struct MacRootView: View {
             MacIsolatedView {
                 detailColumnView
                     .adaptiveDetailLayout()
-                    .background(DRColor.paper)
+                    .background(DRColor.paper, ignoresSafeAreaEdges: .all)
                     .toolbar { detailColumnToolbar }
                     .overlay(alignment: .bottom) {
                         DetailToastOverlayView(
@@ -135,12 +136,24 @@ public struct MacRootView: View {
                     }
             }
         }
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .background {
+            #if canImport(AppKit)
+            WindowTitlebarChromeConfigurator()
+            #endif
+        }
         .searchable(
             text: nativeSearchTextBinding,
             isPresented: $isSearchPresented,
             placement: .toolbar,
             prompt: isCompactWorkspace ? "搜索…" : "搜索活动、跟踪与卡包"
         )
+        .onChange(of: ui.detailActionTrigger) { _, _ in
+            if case .openAirlineAccount(let entitlementId, let focus) = ui.pendingDetailAction {
+                ui.pendingDetailAction = nil
+                openAirlineAccount(entitlementId, focus: focus)
+            }
+        }
         .onChange(of: ui.focusSearchTrigger) { _, _ in
             ui.toolbarPanel = nil
             isSearchPresented = true
@@ -320,39 +333,66 @@ public struct MacRootView: View {
             }
 
             if isCalendarWideMode && !isCompactWorkspace {
-                ToolbarSpacer(.flexible, placement: .navigation)
+                ToolbarSpacer(.flexible, placement: .primaryAction)
 
-                ToolbarItem(placement: .navigation) {
-                    ControlGroup {
+                ToolbarItem(placement: .primaryAction) {
+                    HStack(spacing: 0) {
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                                 store.shiftCalendarMonth(by: -1)
+                                syncCalendarSelectionToVisibleMonth()
                             }
                         } label: {
                             Image(systemName: "chevron.left")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
                         .help("上个月")
                         .accessibilityLabel("上个月")
 
-                        Button("今天") {
+                        Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                                 store.jumpCalendarToToday()
+                                syncCalendarSelectionToVisibleMonth()
                             }
+                        } label: {
+                            Text("今天")
+                                .font(DRFont.calloutStrong)
+                                .padding(.horizontal, 8)
+                                .frame(height: 26)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
 
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                                 store.shiftCalendarMonth(by: 1)
+                                syncCalendarSelectionToVisibleMonth()
                             }
                         } label: {
                             Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.borderless)
                         .help("下个月")
                         .accessibilityLabel("下个月")
                     }
-                    .controlGroupStyle(.navigation)
+                    .padding(.horizontal, 2)
                 }
             }
+        }
+    }
+
+    private func syncCalendarSelectionToVisibleMonth() {
+        let day = store.selectedCalendarDay
+        let dayEvents = store.calendarEvents().filter { $0.localDate == day }
+        if let first = dayEvents.first,
+           case .trackedOccurrence(let occ) = first.identity {
+            store.selectTrackingDetail(occ.offerID, periodKey: occ.periodKey, occurrence: occ)
         }
     }
 
@@ -446,6 +486,17 @@ public struct MacRootView: View {
                             store.openTrackedOffer(id: offerId, fromTitle: "全局搜索", periodKey: periodKey)
                         }
                     }
+                case .holding(let id):
+                    if let holding = store.holdings.first(where: { $0.id == id }) {
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            Button("编辑资料") {
+                                editingHolding = IdentifiableHolding(holding: holding)
+                            }
+                            Button("在卡包中打开") {
+                                store.openHolding(id: id, fromTitle: "全局搜索")
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -491,6 +542,8 @@ public struct MacRootView: View {
                         .accessibilityLabel("更多操作")
                     }
 
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+
                     ToolbarItem(placement: .primaryAction) {
                         if toolbarState.isTracked {
                             Button {
@@ -507,6 +560,7 @@ public struct MacRootView: View {
                                     .labelStyle(.titleAndIcon)
                             }
                             .buttonStyle(.glassProminent)
+                            .tint(DRColor.solid)
                         }
                     }
                 }
@@ -515,25 +569,31 @@ public struct MacRootView: View {
                 if store.trackingDisplayMode == .list,
                    let offerId = store.selectedTrackedOfferId,
                    let row = store.trackedCampaign(offerId: offerId) {
-                    let remOn = row.currentParticipation.reminderLevel != .off
+                    let remLevel = row.currentParticipation.reminderLevel
+                    let remOn = remLevel != .off
+                    let remLabel = remLevel == .mustGrab ? "必抢提醒" : (remOn ? "提醒 · 开" : "提醒 · 关")
                     ToolbarItemGroup(placement: .primaryAction) {
-                        Button {
-                            ui.triggerDetailAction(.trackingReminder(row.id))
-                        } label: {
-                            Label {
-                                Text(remOn ? "提醒 · 开" : "提醒 · 关")
-                            } icon: {
-                                Image(systemName: "bell")
-                                    .foregroundStyle(remOn ? DRColor.accent : .primary)
+                        if !row.isStopped {
+                            Button {
+                                ui.triggerDetailAction(.trackingReminder(row.id))
+                            } label: {
+                                Label {
+                                    Text(remLabel)
+                                } icon: {
+                                    Image(systemName: remLevel == .mustGrab ? "bell.badge" : "bell")
+                                        .foregroundStyle(remOn ? DRColor.accent : .primary)
+                                }
+                                .labelStyle(.titleAndIcon)
                             }
-                            .labelStyle(.titleAndIcon)
                         }
 
                         Menu {
                             if !row.isStopped && row.offer.category == .taskCampaign {
                                 Button("记录进度…") { ui.triggerDetailAction(.trackingProgress(row.id)) }
                             }
-                            Button("提醒设置…") { ui.triggerDetailAction(.trackingReminder(row.id)) }
+                            if !row.isStopped {
+                                Button("提醒设置…") { ui.triggerDetailAction(.trackingReminder(row.id)) }
+                            }
                             Divider()
                             Button(row.isStopped ? "恢复跟踪" : "停止后续跟踪", role: row.isStopped ? nil : .destructive) {
                                 _ = store.toggleTracking(offerId: row.id)
@@ -561,29 +621,40 @@ public struct MacRootView: View {
                     let ent = detail.entitlement
                     switch ent.family {
                     case .allowancePool:
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            Button("校准余额") {
-                                ui.triggerDetailAction(.walletCalibrate(ent.id))
+                        ToolbarItem(placement: .primaryAction) {
+                            HStack(spacing: 4) {
+                                Button("校准余额") {
+                                    ui.triggerDetailAction(.walletCalibrate(ent.id))
+                                }
+                                .buttonStyle(.borderless)
+                                .padding(.leading, 4)
+                                walletToolbarMoreMenu(ent)
                             }
-                            walletToolbarMoreMenu(ent)
                         }
                         if let balance = detail.remainingBalance, balance.minorUnits > 0 {
+                            ToolbarSpacer(.fixed, placement: .primaryAction)
                             ToolbarItem(placement: .primaryAction) {
                                 Button("记录使用") {
                                     ui.triggerDetailAction(.walletDeduct(ent.id))
                                 }
                                 .buttonStyle(.glassProminent)
+                                .tint(DRColor.solid)
                             }
                         }
 
                     case .voucherInstance where canMarkWalletVoucherUsed(ent):
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            Button("标记已用…") {
-                                ui.triggerDetailAction(.walletMarkUsed(ent.id))
+                        ToolbarItem(placement: .primaryAction) {
+                            HStack(spacing: 4) {
+                                Button("标记已用…") {
+                                    ui.triggerDetailAction(.walletMarkUsed(ent.id))
+                                }
+                                .buttonStyle(.borderless)
+                                .padding(.leading, 4)
+                                walletToolbarMoreMenu(ent)
                             }
-                            walletToolbarMoreMenu(ent)
                         }
                         if ent.credentialCode != nil {
+                            ToolbarSpacer(.fixed, placement: .primaryAction)
                             ToolbarItem(placement: .primaryAction) {
                                 Button {
                                     ui.triggerDetailAction(.walletCredential(ent.id))
@@ -592,37 +663,44 @@ public struct MacRootView: View {
                                         .labelStyle(.titleAndIcon)
                                 }
                                 .buttonStyle(.glassProminent)
+                                .tint(DRColor.solid)
                             }
                         }
 
                     case .pointsMilesAccount:
-                        ToolbarItemGroup(placement: .primaryAction) {
+                        ToolbarItem(placement: .primaryAction) {
                             walletToolbarMoreMenu(ent)
                         }
+                        ToolbarSpacer(.fixed, placement: .primaryAction)
                         ToolbarItem(placement: .primaryAction) {
                             Button("校准里程") {
                                 ui.triggerDetailAction(.walletCalibrate(ent.id))
                             }
                             .buttonStyle(.glassProminent)
+                            .tint(DRColor.solid)
                         }
 
                     default:
-                        ToolbarItemGroup(placement: .primaryAction) {
+                        ToolbarItem(placement: .primaryAction) {
                             walletToolbarMoreMenu(ent)
                         }
                         if ent.state == .claimable {
+                            ToolbarSpacer(.fixed, placement: .primaryAction)
                             ToolbarItem(placement: .primaryAction) {
                                 Button("我已领取") {
                                     ui.triggerDetailAction(.walletClaim(ent.id))
                                 }
                                 .buttonStyle(.glassProminent)
+                                .tint(DRColor.solid)
                             }
                         } else if ent.state == .promised {
+                            ToolbarSpacer(.fixed, placement: .primaryAction)
                             ToolbarItem(placement: .primaryAction) {
                                 Button("确认已到账") {
                                     ui.triggerDetailAction(.walletDelivery(ent.id))
                                 }
                                 .buttonStyle(.glassProminent)
+                                .tint(DRColor.solid)
                             }
                         }
                     }
@@ -651,9 +729,14 @@ public struct MacRootView: View {
             }
         } label: {
             Image(systemName: "ellipsis")
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .fixedSize()
         .help("更多操作")
+        .accessibilityLabel("更多操作")
     }
 
     private func toolbarPanelBinding(_ panel: PreviewUIActions.ToolbarPanel) -> Binding<Bool> {
@@ -748,13 +831,16 @@ public struct MacRootView: View {
                 airlinePopoverFocus = nil
                 showAirlinePopover.toggle()
             } label: {
-                Label("会员账户", systemImage: "person")
-                    .labelStyle(.titleAndIcon)
-                    .foregroundStyle(showAirlinePopover ? DRColor.accent : DRColor.ink)
-                    .padding(.horizontal, inToolbar && showAirlinePopover ? 7 : 0)
-                    .padding(.vertical, inToolbar && showAirlinePopover ? 3 : 0)
-                    .background(inToolbar && showAirlinePopover ? DRColor.tint : .clear, in: Capsule())
+                if showAirlinePopover {
+                    Label("会员账户", systemImage: "person")
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(DRColor.accent)
+                } else {
+                    Label("会员账户", systemImage: "person")
+                        .labelStyle(.titleAndIcon)
+                }
             }
+            .tint(showAirlinePopover ? DRColor.accent : nil)
             .accessibilityLabel("会员账户")
             .help("会员账户")
             .popover(isPresented: $showAirlinePopover, arrowEdge: .bottom) {
@@ -774,7 +860,7 @@ public struct MacRootView: View {
                     onClose: { showAirlinePopover = false }
                 )
                 .frame(width: 380)
-                .frame(minHeight: 280, idealHeight: 420, maxHeight: 520)
+                .frame(minHeight: 280, idealHeight: 370, maxHeight: 520)
             }
             if inToolbar {
                 btn
@@ -844,12 +930,13 @@ public struct MacRootView: View {
                         .foregroundStyle(.white.opacity(0.85))
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .frame(height: 34)
+                .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("workspace.create.ai")
-            .padding(.bottom, 4)
+
+            Divider().padding(.vertical, 4).padding(.horizontal, 6)
 
             AddMenuRow(title: "新建活动…") {
                 ui.toolbarPanel = nil
@@ -875,7 +962,7 @@ public struct MacRootView: View {
                 ui.manualCreateKind = .account
             }
         }
-        .padding(6)
+        .padding(8)
         .frame(width: 252)
     }
 
@@ -929,6 +1016,7 @@ public struct MacRootView: View {
                             .frame(width: 18)
                         Text(space.title)
                             .font(isSelected ? DRFont.bodyStrong : DRFont.body)
+                            .foregroundStyle(DRColor.ink)
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         if count > 0 {
@@ -943,28 +1031,48 @@ public struct MacRootView: View {
                 }
 
                 ForEach(store.institutionGroups()) { group in
-                    Section(isExpanded: groupExpandedBinding(for: group.id)) {
-                        ForEach(group.items) { item in
-                            HStack(spacing: 9) {
-                                IssuerMarkView(issuer: item.key, size: 18, cornerRadius: 5)
-                                Text(item.name)
-                                    .font(DRFont.body)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                if let countText = store.sidebarCardCountBadge(forInstitutionKey: item.key) {
-                                    Text(countText)
-                                        .font(DRFont.footnote)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
+                    let isExpanded = expandedGroups.contains(group.id)
+                    Section {
+                        if isExpanded {
+                            ForEach(group.items) { item in
+                                let isSelected = store.selectedInstitutionKey == item.key
+                                HStack(spacing: 9) {
+                                    IssuerMarkView(issuer: item.key, size: 18, cornerRadius: 5)
+                                    Text(item.name)
+                                        .font(isSelected ? DRFont.bodyStrong : DRFont.body)
+                                        .foregroundStyle(DRColor.ink)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    if let countText = store.sidebarCardCountBadge(forInstitutionKey: item.key) {
+                                        Text(countText)
+                                            .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                                            .foregroundStyle(.secondary)
+                                            .monospacedDigit()
+                                    }
                                 }
+                                .tag(SidebarDestination.institution(item.key))
+                                .accessibilityLabel(item.name)
                             }
-                            .tag(SidebarDestination.institution(item.key))
-                            .accessibilityLabel(item.name)
                         }
                     } header: {
-                        Text(group.title)
-                            .font(DRFont.captionStrong)
-                            .foregroundStyle(.secondary)
+                        Button {
+                            groupExpandedBinding(for: group.id).wrappedValue.toggle()
+                        } label: {
+                            HStack {
+                                Text(group.title)
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .rotationEffect(.degrees(isExpanded ? 0 : -90))
+                            }
+                            .padding(.leading, 2)
+                            .padding(.trailing, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -974,6 +1082,7 @@ public struct MacRootView: View {
             Rectangle()
                 .fill(DRColor.line)
                 .frame(height: 1)
+                .padding(.horizontal, 14)
 
             sidebarHealthFooter
         }
@@ -1123,7 +1232,7 @@ public struct MacRootView: View {
                 }
             }
         }
-        .background(DRColor.listBackground)
+        .background(DRColor.listBackground, ignoresSafeAreaEdges: .all)
     }
 
     var discoveryListColumn: some View {
@@ -1360,10 +1469,7 @@ public struct MacRootView: View {
         let hasFilter = store.selectedWalletStatus != .current
 
         return VStack(spacing: 0) {
-            WalletHeaderControlsView(
-                store: store,
-                onOpenManage: { ui.showWalletManageSheet = true }
-            )
+            WalletHeaderControlsView(store: store)
 
             if store.walletDisplayMode == .byExpiry {
                 let buckets = store.walletExpiryBuckets()
@@ -1455,7 +1561,8 @@ public struct MacRootView: View {
     private func expiryBucketRemaining(_ target: CivilDate, today: CivilDate) -> (text: String, isSoon: Bool) {
         let diff = DRCalendar.dayDistance(from: today, to: target)
         if diff <= 0 { return ("今天到期", true) }
-        if diff <= 14 { return ("还剩 \(diff) 天", true) }
+        if diff <= 7 { return ("还剩 \(diff) 天", true) }
+        if diff <= 14 { return ("还剩 \(diff) 天", false) }
         return ("\(diff) 天后", false)
     }
 
@@ -1516,6 +1623,60 @@ public struct MacRootView: View {
                     ui: ui
                 )
                 .id("search-track:\(offerId)")
+            case .holding(let holdingId):
+                if let group = store.walletCardGroups(statusFilter: nil, institutionKey: nil).first(where: { $0.holding?.id == holdingId }),
+                   let firstRow = group.rows.first {
+                    WalletDetailView(
+                        store: store,
+                        entitlementId: firstRow.entitlement.id,
+                        contextHoldingId: holdingId,
+                        onEditHolding: { holding in
+                            editingHolding = IdentifiableHolding(holding: holding)
+                        },
+                        onOpenAirlineMember: { openAirlineAccount($0) },
+                        ui: ui
+                    )
+                    .id("search-holding-ent:\(holdingId):\(firstRow.entitlement.id)")
+                } else if let holding = store.holdings.first(where: { $0.id == holdingId }) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            RecordIdentityHeaderView(
+                                issuer: holding.institution,
+                                subtitle: holding.kind == .card ? "个人卡片" : "会员与账户",
+                                onTapIssuer: {
+                                    store.openInstitution(IssuerRegistry.canonicalKey(for: holding.institution))
+                                }
+                            )
+                            Text(holding.last4.map { "\(holding.name) ··\($0)" } ?? holding.name)
+                                .font(DRFont.detailTitle)
+                                .foregroundStyle(DRColor.ink)
+                            VStack(spacing: 0) {
+                                EditorialKVRow("机构", value: IssuerRegistry.canonicalName(for: holding.institution))
+                                if let net = holding.network {
+                                    let localizedNet: String = switch net {
+                                    case .unionpay: "银联"
+                                    case .visa: "Visa"
+                                    case .mastercard: "Mastercard"
+                                    case .amex: "Amex"
+                                    case .jcb: "JCB"
+                                    }
+                                    EditorialKVRow("卡组织", value: localizedNet)
+                                }
+                                if let region = holding.region, !region.isEmpty {
+                                    EditorialKVRow("发行地区", value: region)
+                                }
+                                EditorialKVRow("关联权益", value: "暂无权益", showBottomDivider: false)
+                            }
+                            .padding(.horizontal, 16)
+                            .drElevatedCard(cornerRadius: 14)
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 24)
+                    }
+                    .id("search-holding:\(holdingId)")
+                } else {
+                    DRColor.paper
+                }
             case nil:
                 DRColor.paper
             }
@@ -1600,51 +1761,6 @@ public struct MacRootView: View {
 }
 
 // MARK: - Private Shell Helper Views
-
-private struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
-    let accessibilityLabel: String
-    let options: [Option]
-    @Binding var selection: Option
-    let title: (Option) -> String
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.self) { option in
-                let isSelected = selection == option
-                Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
-                        selection = option
-                    }
-                } label: {
-                    Text(title(option))
-                        .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
-                        .foregroundStyle(isSelected ? DRColor.ink : DRColor.dim)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 24)
-                        .padding(.horizontal, 10)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(DRColor.chipSurface)
-                                    .shadow(color: Color.black.opacity(0.08), radius: 2, y: 1)
-                            }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
-            }
-        }
-        .padding(3)
-        .background(DRColor.hover, in: Capsule())
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(accessibilityLabel)
-    }
-}
 
 private struct IdentifiableHolding: Identifiable {
     let holding: HoldingRecord
@@ -1856,7 +1972,7 @@ public struct WalletManageSheet: View {
     }
 }
 
-/// Five-step Onboarding window/sheet matching `Onboarding.dc.html` & Handoff §5.10.
+/// Four-step Onboarding window/sheet matching `Onboarding.dc.html` & Handoff §5.10.
 public struct OnboardingSetupSheet: View {
     let store: WorkspaceStore
     let onOpenSettingsTab: ((SettingsTab) -> Void)?
@@ -1867,6 +1983,7 @@ public struct OnboardingSetupSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var step: Int
     @State private var selectedRoomIds: Set<String> = []
+    @State private var hasEditedRoomSelection = false
     @State private var showRoomSearch = false
     @State private var roomSearchQuery = ""
     @State private var showWxDBConfig = false
@@ -1892,7 +2009,8 @@ public struct OnboardingSetupSheet: View {
         _step = State(initialValue: max(1, min(4, step)))
         let preselected = Set(store.runtime?.wxDBPreferences.selectedRooms.map(\.roomId) ?? [])
         _selectedRoomIds = State(initialValue: preselected)
-        _wxDBURLDraft = State(initialValue: store.runtime?.wxDBPreferences.baseURLString ?? "http://127.0.0.1:8000")
+        _wxDBURLDraft = State(initialValue: store.runtime?.wxDBPreferences.baseURLString
+                              ?? WxDBRuntimePreferences.defaultUnconfigured.baseURLString)
     }
 
     public var body: some View {
@@ -1959,6 +2077,21 @@ public struct OnboardingSetupSheet: View {
         .background(DRColor.paper)
         .presentationBackground(DRColor.paper)
         .frame(width: 960, height: 640)
+        .task {
+            guard let runtime = store.runtime else { return }
+            await runtime.refreshDiagnostics()
+            if runtime.wxDBPreferences.enabled && runtime.wxDBStatus.isAvailable && runtime.availableWxDBRooms.isEmpty {
+                await runtime.loadWxDBRooms()
+            }
+            if !hasEditedRoomSelection {
+                selectedRoomIds = Set(runtime.wxDBPreferences.selectedRooms.map(\.roomId))
+            }
+        }
+        #if canImport(AppKit)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await store.runtime?.refreshDiagnostics() }
+        }
+        #endif
     }
 
     private var onboardingSidebar: some View {
@@ -1983,7 +2116,7 @@ public struct OnboardingSetupSheet: View {
                     let isDone = stepNumber < step
                     let isCurrent = stepNumber == step
 
-                    HStack(spacing: 10) {
+                    let stepRow = HStack(spacing: 10) {
                         ZStack {
                             if isDone {
                                 Circle().fill(DRColor.good)
@@ -1991,10 +2124,12 @@ public struct OnboardingSetupSheet: View {
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.white)
                             } else if isCurrent {
-                                Circle().fill(DRColor.solid)
                                 Circle()
-                                    .fill(.white)
-                                    .frame(width: 6, height: 6)
+                                    .fill(DRColor.solid.opacity(0.20))
+                                    .frame(width: 22, height: 22)
+                                Circle()
+                                    .fill(DRColor.solid)
+                                    .frame(width: 12, height: 12)
                             } else {
                                 Circle().strokeBorder(DRColor.line, lineWidth: 1.5)
                             }
@@ -2014,6 +2149,20 @@ public struct OnboardingSetupSheet: View {
                     .padding(.horizontal, 10)
                     .frame(height: 40)
                     .background(isCurrent ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    if isDone {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                step = stepNumber
+                            }
+                        } label: {
+                            stepRow
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        stepRow
+                    }
                 }
             }
 
@@ -2080,7 +2229,7 @@ public struct OnboardingSetupSheet: View {
         // Card 1: SMS & iMessage
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: "message.fill")
+                Image(systemName: "message")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
@@ -2105,7 +2254,7 @@ public struct OnboardingSetupSheet: View {
             Rectangle().fill(DRColor.line).frame(height: 1)
 
             let isAuthorized = store.runtime?.messagesPermission == .authorized
-            HStack {
+            HStack(spacing: 8) {
                 Text(isAuthorized ? "完全磁盘访问权限已开启" : "需要“完全磁盘访问权限”")
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
@@ -2116,6 +2265,12 @@ public struct OnboardingSetupSheet: View {
                     }
                     .buttonStyle(.drCompactNeutral)
                 } else {
+                    if store.runtime != nil {
+                        Button("重新检查") {
+                            Task { await store.runtime?.refreshDiagnostics() }
+                        }
+                        .buttonStyle(.drCompactNeutral)
+                    }
                     Button("打开系统设置…") {
                         store.runtime?.openFullDiskAccessSettings()
                     }
@@ -2130,7 +2285,7 @@ public struct OnboardingSetupSheet: View {
         // Card 2: WeChat via wx-db
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
+                Image(systemName: "bubble.left.and.bubble.right")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
@@ -2149,7 +2304,18 @@ public struct OnboardingSetupSheet: View {
                 Spacer()
 
                 let connected = store.runtime?.wxDBStatus.isAvailable == true
-                SemanticTag(connected ? "已连接" : "未连接", tone: connected ? .positive : .neutral)
+                if connected {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(DRColor.good)
+                            .frame(width: 7, height: 7)
+                        Text("已连接")
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(DRColor.good)
+                    }
+                } else {
+                    SemanticTag("未连接", tone: .neutral)
+                }
             }
 
             if let rooms = store.runtime?.availableWxDBRooms, !rooms.isEmpty {
@@ -2176,26 +2342,40 @@ public struct OnboardingSetupSheet: View {
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 } else {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 20), GridItem(.flexible(), spacing: 20)], alignment: .leading, spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], alignment: .leading, spacing: 8) {
                         ForEach(visibleRooms) { room in
                             let checked = selectedRoomIds.contains(room.roomId)
+                            let rawName = room.title.isEmpty ? room.roomId : room.title
+                            let formattedName = room.roomKind == .biz ? "公众号「\(rawName)」" : "群聊「\(rawName)」"
                             Toggle(isOn: Binding(
                                 get: { checked },
                                 set: { on in
+                                    hasEditedRoomSelection = true
                                     if on { selectedRoomIds.insert(room.roomId) } else { selectedRoomIds.remove(room.roomId) }
                                 }
                             )) {
-                                HStack {
-                                    Text(room.title.isEmpty ? room.roomId : room.title)
+                                HStack(spacing: 6) {
+                                    Text(formattedName)
                                         .font(DRFont.body)
+                                        .foregroundStyle(DRColor.ink)
                                         .lineLimit(1)
-                                    Spacer()
+                                    Spacer(minLength: 4)
                                     Text(room.roomKind == .biz ? "官方" : "\(room.messageCount) 条")
                                         .font(DRFont.caption)
                                         .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
                                 }
                             }
                             .toggleStyle(.checkbox)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(DRColor.chipSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(DRColor.line, lineWidth: 0.5)
+                                    .allowsHitTesting(false)
+                            }
                         }
                     }
                 }
@@ -2224,13 +2404,8 @@ public struct OnboardingSetupSheet: View {
                         .foregroundStyle(DRColor.dim)
                     Spacer()
                     Button("配置 wx-db 连接…") {
-                        if let onOpenSettingsTab {
-                            dismiss()
-                            onOpenSettingsTab(.sources)
-                        } else {
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
-                                showWxDBConfig.toggle()
-                            }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                            showWxDBConfig.toggle()
                         }
                     }
                     .buttonStyle(.drCompactNeutral)
@@ -2238,7 +2413,7 @@ public struct OnboardingSetupSheet: View {
 
                 if showWxDBConfig {
                     HStack(spacing: 8) {
-                        TextField("http://127.0.0.1:8000", text: $wxDBURLDraft)
+                        TextField(WxDBRuntimePreferences.defaultUnconfigured.baseURLString, text: $wxDBURLDraft)
                             .textFieldStyle(.roundedBorder)
                         Button(isConnectingWxDB ? "连接中…" : "连接") {
                             guard let runtime = store.runtime else { return }
@@ -2251,12 +2426,22 @@ public struct OnboardingSetupSheet: View {
                                 await runtime.saveWxDBPreferences(updated, newAPIToken: nil)
                                 if runtime.wxDBStatus.isAvailable {
                                     await runtime.loadWxDBRooms()
+                                } else {
+                                    let reason = runtime.lastRuntimeNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    store.showToast(reason.isEmpty ? "无法连接 wx-db，请检查服务地址或点击“高级配置…”" : reason)
                                 }
                                 isConnectingWxDB = false
                             }
                         }
                         .buttonStyle(.drCompactPrimary)
                         .disabled(isConnectingWxDB || wxDBURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if let onOpenSettingsTab {
+                            Button("高级配置…") {
+                                dismiss()
+                                onOpenSettingsTab(.sources)
+                            }
+                            .buttonStyle(.drCompactNeutral)
+                        }
                     }
                 }
             }
@@ -2426,15 +2611,15 @@ public struct OnboardingSetupSheet: View {
     }
 
     private func persistSelectedRoomsIfNeeded() {
-        guard let runtime = store.runtime, !selectedRoomIds.isEmpty else { return }
+        guard let runtime = store.runtime, hasEditedRoomSelection, !runtime.availableWxDBRooms.isEmpty else { return }
         var prefs = runtime.wxDBPreferences
         let chosen: [WxDBRoomSelection] = runtime.availableWxDBRooms.compactMap { room in
             guard selectedRoomIds.contains(room.roomId), let kind = room.roomKind else { return nil }
             return WxDBRoomSelection(roomId: room.roomId, title: room.title, kind: kind)
         }
-        guard !chosen.isEmpty else { return }
         prefs.selectedRooms = chosen
         let updated = prefs
+        hasEditedRoomSelection = false
         Task { await runtime.saveWxDBPreferences(updated, newAPIToken: nil) }
     }
 }
@@ -2445,7 +2630,9 @@ public struct MenuBarCompanionContentView: View {
     let onOpenAI: () -> Void
     let onOpenSettings: (SettingsTab) -> Void
     let onSelectOffer: (String) -> Void
+    let onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)?
     let onSelectEntitlement: (String) -> Void
+    let onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)?
     let onOpenPending: (() -> Void)?
     let onOpenMainWindow: (() -> Void)?
 
@@ -2457,7 +2644,9 @@ public struct MenuBarCompanionContentView: View {
         onOpenAI: @escaping () -> Void,
         onOpenSettings: @escaping (SettingsTab) -> Void,
         onSelectOffer: @escaping (String) -> Void,
+        onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)? = nil,
         onSelectEntitlement: @escaping (String) -> Void,
+        onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onOpenPending: (() -> Void)? = nil,
         onOpenMainWindow: (() -> Void)? = nil
     ) {
@@ -2465,7 +2654,9 @@ public struct MenuBarCompanionContentView: View {
         self.onOpenAI = onOpenAI
         self.onOpenSettings = onOpenSettings
         self.onSelectOffer = onSelectOffer
+        self.onSelectTrackedOffer = onSelectTrackedOffer
         self.onSelectEntitlement = onSelectEntitlement
+        self.onSelectAirlineValidity = onSelectAirlineValidity
         self.onOpenPending = onOpenPending
         self.onOpenMainWindow = onOpenMainWindow
     }
@@ -2513,25 +2704,42 @@ public struct MenuBarCompanionContentView: View {
         for item in pending.deadlineItems {
             if entries.count >= 3 { break }
             let tint = item.isUrgent ? DRColor.gold : DRColor.dim
+            let shortTrailing = String(item.dueDisplay.split(separator: " ").first ?? Substring(item.dueDisplay))
             entries.append(MenuBarPendingEntry(
                 id: "deadline:\(item.id)",
                 dot: tint,
                 title: item.title,
-                trailing: item.dueDisplay,
+                trailing: shortTrailing,
                 trailingColor: tint,
-                action: { onSelectOffer(item.eventIdentity.targetRecordID) }
+                action: {
+                    if case .trackedOccurrence(let occ) = item.eventIdentity,
+                       let onSelectTrackedOffer {
+                        onSelectTrackedOffer(occ.offerID, occ.periodKey, occ)
+                    } else {
+                        onSelectOffer(item.eventIdentity.targetRecordID)
+                    }
+                }
             ))
         }
         for item in pending.expiryItems {
             if entries.count >= 3 { break }
             let tint = item.isUrgent ? DRColor.gold : DRColor.dim
+            let shortTrailing = item.dueDisplay.components(separatedBy: " · ").first ?? item.dueDisplay
+            let displayTitle = item.title.contains("到期") ? item.title : "\(item.title) · 到期"
             entries.append(MenuBarPendingEntry(
                 id: "expiry:\(item.id)",
                 dot: tint,
-                title: item.title,
-                trailing: item.dueDisplay,
+                title: displayTitle,
+                trailing: shortTrailing,
                 trailingColor: tint,
-                action: { onSelectEntitlement(item.eventIdentity.targetRecordID) }
+                action: {
+                    if case .airlineValidity(let air) = item.kind,
+                       let onSelectAirlineValidity {
+                        onSelectAirlineValidity(air)
+                    } else {
+                        onSelectEntitlement(item.eventIdentity.targetRecordID)
+                    }
+                }
             ))
         }
         return entries
@@ -2593,7 +2801,7 @@ public struct MenuBarCompanionContentView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                 } else {
-                    ForEach(Array(topEntries.enumerated()), id: \.element.id) { idx, entry in
+                    ForEach(topEntries) { entry in
                         MenuBarPendingRow(
                             dot: entry.dot,
                             title: entry.title,
@@ -2601,12 +2809,6 @@ public struct MenuBarCompanionContentView: View {
                             trailingColor: entry.trailingColor,
                             action: entry.action
                         )
-                        if idx < topEntries.count - 1 {
-                            Rectangle()
-                                .fill(DRColor.line)
-                                .frame(height: 1)
-                                .padding(.horizontal, 14)
-                        }
                     }
                 }
 
@@ -2685,8 +2887,8 @@ public struct MenuBarCompanionContentView: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(DRColor.sheetBackground)
+        .frame(maxWidth: .infinity, alignment: .top)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -2869,10 +3071,11 @@ private struct SidebarHealthFooterView: View {
             if !runtime.isHealthy {
                 return (DRColor.gold, runtime.sidebarHealthHeadline, runtime.lastRuntimeNote)
             }
+            if let recent = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt) {
+                return (DRColor.good, "本地识别正常", "最近 \(recent)")
+            }
             let groupedCount = store.sourceHealthStats.totalCount.formatted(.number.grouping(.automatic))
-            let recentText = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt)
-                .map { " · 最近 \($0)" } ?? ""
-            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条\(recentText)")
+            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条")
         }
         switch store.healthStatus {
         case .healthy:
@@ -2915,14 +3118,15 @@ private struct SidebarHealthFooterView: View {
                 Spacer(minLength: 4)
 
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .padding(.bottom, 14)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isHovered ? DRColor.hover : .clear)
+            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2994,8 +3198,9 @@ private struct WalletCardGroupsScrollListView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(groups) { group in
+                ForEach(Array(groups.enumerated()), id: \.element.id) { idx, group in
                     let isCollapsed = collapsedCardIds.contains(group.id)
+                    let topGap: CGFloat = idx == 0 ? 10 : 18
                     if let holding = group.holding {
                         WalletCardGroupHeaderBar(
                             holding: holding,
@@ -3022,7 +3227,7 @@ private struct WalletCardGroupsScrollListView: View {
                             }
                         )
                         .padding(.horizontal, 20)
-                        .padding(.top, 12)
+                        .padding(.top, topGap)
                         .padding(.bottom, 6)
                     } else {
                         HStack {
@@ -3041,7 +3246,7 @@ private struct WalletCardGroupsScrollListView: View {
                             .buttonStyle(.drFlatChipCompact)
                         }
                         .padding(.horizontal, 20)
-                        .padding(.top, 12)
+                        .padding(.top, topGap)
                         .padding(.bottom, 6)
                     }
 
@@ -3070,7 +3275,7 @@ private struct WalletCardGroupsScrollListView: View {
                                             store.selectedWalletRowId = rowKey
                                         },
                                         onOpenAirlineMember: onOpenAirlineMember,
-                                        primaryCardLast4: group.holding?.last4
+                                        primaryCardLast4: nil
                                     )
                                 }
                                 .padding(.horizontal, 8)

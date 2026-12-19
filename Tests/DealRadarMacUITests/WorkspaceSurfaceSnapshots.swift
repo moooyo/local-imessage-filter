@@ -165,11 +165,58 @@ extension OffscreenSnapshotTests {
         cardApplyStore.openSpace(.cardApply)
         XCTAssertEqual(cardApplyStore.filteredDiscoveryOffers().count, 2)
 
+        let airlineDB = try DatabaseContainer(inMemory: true)
+        let airlineOffers = OfferRepository(container: airlineDB)
+        let airlineWallet = WalletRepository(container: airlineDB)
+        let airChinaAccount = try airlineWallet.saveHolding(HoldingRecord(
+            id: "snapshot-airchina-member", kind: .membership, institution: "中国国航", name: "凤凰知音",
+            last4: "5678", createdAt: fixtures.timestamp, updatedAt: fixtures.timestamp
+        ), now: fixtures.timestamp)
+        try airlineWallet.updateUserProfile(catalogInitialized: true, now: fixtures.timestamp)
+        _ = try airlineWallet.grantEntitlements([
+            EntitlementRecord(
+                id: "snapshot-airchina-miles", family: .pointsMilesAccount, issuer: "中国国航", title: "凤凰知音会员账户",
+                valueDisplay: "32500 里程", linkedHoldingIds: [airChinaAccount.id],
+                buckets: [
+                    EntitlementBucket(label: "本月到期批次", quantity: ScaledQuantity(minorUnits: 120_000, unit: .miles),
+                                      expiresAt: fixtures.day.addingDays(6), batchID: "snapshot-airchina-dec")
+                ],
+                airlineMetadata: AirlineMetadata(
+                    programName: "凤凰知音", memberNumber: "5678", eliteTier: "金卡",
+                    qualifyingMiles: ScaledQuantity(minorUnits: 1_800_000, unit: .miles),
+                    qualifyingSegments: ScaledQuantity(minorUnits: 1_250, unit: .count),
+                    lastRefreshedAt: fixtures.timestamp,
+                    qualifyingEvaluationCutoff: fixtures.day.addingDays(13),
+                    tierExpiresAt: fixtures.day.addingDays(105),
+                    accountTimeZone: "Asia/Shanghai"
+                ),
+                logs: [EntitlementLogEntry(kind: .balanceCheckpoint, deltaMinorUnits: 3_250_000,
+                                           unit: .miles, effectiveAt: fixtures.timestamp, origin: .airlineAPI, createdAt: fixtures.timestamp)],
+                createdAt: fixtures.timestamp
+            )
+        ], now: fixtures.timestamp)
+        let airChinaOffer = try airlineOffers.insertOffer(OfferRecord(
+            id: "snapshot-airchina-offer", issuer: "中国国航", title: "冬春航季双倍定级里程",
+            benefit: "两舱飞行享双倍定级里程加赠", category: .pointsBonus, audience: .all,
+            deadline: "2026-12-31", path: "中国国航 App 报名",
+            entries: [OfferEntry(label: "打开报名页", kind: .url, value: "https://example.invalid/airchina", purpose: .enrollment)],
+            evidence: [OfferEvidence(sourceId: "snapshot-airchina-official", kind: .official,
+                                     note: "旅行日期 2027-01-05 至 2027-03-31，乘坐头等舱、公务舱享双倍定级里程加赠。", observedAt: fixtures.timestamp)],
+            publishedAt: fixtures.timestamp, createdAt: fixtures.timestamp
+        ))
+        let airChinaStore = WorkspaceStore(
+            container: airlineDB,
+            fixedReferenceDate: fixtures.day,
+            initialSelection: (airChinaOffer.id, nil, nil)
+        )
+        airChinaStore.openInstitution("airchina", fromSidebar: true)
+
         let roots = [
             workspaceSnapshot("workspace-discovery", store: fixtures.makeStore()),
             workspaceSnapshot("workspace-card-apply", store: cardApplyStore),
             workspaceSnapshot("workspace-favorites", store: fixtures.makeStore()) { $0.discoveryScope = .favorites },
-            workspaceSnapshot("workspace-institution", store: fixtures.makeStore()) { $0.openInstitution("cmb") },
+            workspaceSnapshot("workspace-institution", store: fixtures.makeStore()) { $0.openInstitution("cmb", fromSidebar: true) },
+            workspaceSnapshot("workspace-institution-airline", store: airChinaStore),
             workspaceSnapshot("workspace-tracking", store: fixtures.makeStore()) { $0.openSpace(.tracking) },
             workspaceSnapshot("workspace-calendar", store: fixtures.makeStore()) {
                 $0.openSpace(.tracking)
@@ -219,7 +266,7 @@ extension OffscreenSnapshotTests {
             Snapshot("search-empty", width: 440, height: 390) {
                 GlobalSearchResultsView(store: emptySearch, onEditHolding: { _ in })
             },
-            Snapshot("popover-create", width: 252, height: 248) {
+            Snapshot("popover-create", width: 252, height: 244) {
                 root.addNewPopoverContent
             },
             Snapshot("panel-reanalysis", width: 400, height: 270) {
@@ -234,7 +281,7 @@ extension OffscreenSnapshotTests {
             Snapshot("onboarding-sources", width: 960, height: 640) {
                 OnboardingSetupSheet(store: emptyStore, step: 2)
             },
-            Snapshot("menu-bar-companion", width: 380, height: 420) {
+            Snapshot("menu-bar-companion", width: 380, height: 356) {
                 MenuBarCompanionContentView(store: fixtures.store, onOpenAI: {}, onOpenSettings: { _ in },
                                             onSelectOffer: { _ in }, onSelectEntitlement: { _ in })
                     .background(DRColor.sheetBackground)

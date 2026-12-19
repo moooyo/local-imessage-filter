@@ -58,24 +58,32 @@ public struct GlobalSearchResultsView: View {
 
                         if !results.offers.isEmpty {
                             sectionHeader("活动", count: results.offers.count)
+                            let hasActiveHoldings = store.holdings.contains { $0.active && $0.kind != .region }
                             ForEach(results.offers, id: \.offer.id) { hit in
                                 let fit = hit.fitStatus ?? FitEvaluator.evaluate(
                                     offer: hit.offer,
                                     holdings: store.holdings,
                                     catalogInitialized: store.userProfile.catalogInitialized
                                 )
+                                let isAssociated = hit.offer.isManual
+                                    || (!store.userProfile.catalogInitialized && !hasActiveHoldings)
+                                    || OfferVisibility.isAssociated(hit.offer, holdings: store.holdings)
+                                let trailingTag: String? = !isAssociated
+                                    ? "尚未关联"
+                                    : (fit == .pending ? "待定" : nil)
                                 let isSelected: Bool = {
                                     if case .offer(let id) = activeTarget {
                                         return id == hit.offer.id
                                     }
                                     return false
                                 }()
+                                let offerTitle = hit.offer.title.trimmingCharacters(in: .whitespacesAndNewlines)
                                 GlobalResultRow(
                                     issuer: hit.offer.issuer,
-                                    title: hit.offer.benefit,
-                                    subtitle: offerSubtitle(for: hit.offer, fit: fit),
+                                    title: offerTitle.isEmpty ? hit.offer.benefit : offerTitle,
+                                    subtitle: offerSubtitle(for: hit.offer, fit: fit, hasTrailingTag: trailingTag != nil),
                                     keyword: activeKeyword,
-                                    trailingTag: fit == .pending ? "待定" : nil,
+                                    trailingTag: trailingTag,
                                     isSelected: isSelected
                                 ) {
                                     store.globalSearchPreviewTarget = .offer(id: hit.offer.id)
@@ -112,15 +120,21 @@ public struct GlobalSearchResultsView: View {
                             sectionHeader("卡片", count: results.holdings.count)
                             ForEach(results.holdings, id: \.holding.id) { hit in
                                 let tail = hit.holding.last4.map { " ··\($0)" } ?? ""
+                                let isSelected: Bool = {
+                                    if case .holding(let id) = activeTarget {
+                                        return id == hit.holding.id
+                                    }
+                                    return false
+                                }()
                                 GlobalResultRow(
                                     issuer: hit.holding.institution,
                                     title: "\(hit.holding.name)\(tail)",
                                     subtitle: holdingSubtitle(for: hit.holding),
                                     keyword: activeKeyword,
                                     trailingTag: nil,
-                                    isSelected: false
+                                    isSelected: isSelected
                                 ) {
-                                    onEditHolding(hit.holding)
+                                    store.globalSearchPreviewTarget = .holding(id: hit.holding.id)
                                 }
                             }
                         }
@@ -158,13 +172,13 @@ public struct GlobalSearchResultsView: View {
         return "\(IssuerRegistry.canonicalName(for: ent.issuer)) · \(secondPart)"
     }
 
-    private func offerSubtitle(for offer: OfferRecord, fit: FitStatus) -> String {
+    private func offerSubtitle(for offer: OfferRecord, fit: FitStatus, hasTrailingTag: Bool) -> String {
         let pubDate = formattedShortDate(offer.publishedAt)
         var parts: [String] = [offer.issuer]
         if let pubDate {
             parts.append(pubDate)
         }
-        if fit != .pending {
+        if !hasTrailingTag && fit != .pending {
             parts.append(fit.rawValue)
         }
         return parts.joined(separator: " · ")
@@ -172,10 +186,30 @@ public struct GlobalSearchResultsView: View {
 
     private func trackingSubtitle(for offer: OfferRecord, participation: ParticipationRecord) -> String {
         if let row = store.trackedCampaign(offerId: offer.id) {
-            return "\(offer.issuer) · \(row.statusText)"
+            return "\(offer.issuer) · \(humanizeISODates(in: row.statusText))"
         }
         let status = participation.trackingEnabled ? "进行中" : "已停止"
         return "\(offer.issuer) · \(status)"
+    }
+
+    private static let isoDateRegex = try? NSRegularExpression(pattern: "\\b\\d{4}-(\\d{2})-(\\d{2})\\b")
+
+    private func humanizeISODates(in text: String) -> String {
+        guard let regex = Self.isoDateRegex else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var result = text
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 3,
+                  let fullRange = Range(match.range, in: result),
+                  let mRange = Range(match.range(at: 1), in: result),
+                  let dRange = Range(match.range(at: 2), in: result),
+                  let m = Int(result[mRange]),
+                  let d = Int(result[dRange]) else { continue }
+            result.replaceSubrange(fullRange, with: "\(m)月\(d)日")
+        }
+        return result
     }
 
     private func holdingSubtitle(for holding: HoldingRecord) -> String {
@@ -282,13 +316,48 @@ private struct GlobalResultRow: View {
 
     private func highlighted(_ text: String, keyword: String) -> AttributedString {
         var attr = AttributedString(text)
-        guard !keyword.isEmpty else { return attr }
-        var searchStart = attr.startIndex
-        while searchStart < attr.endIndex,
-              let range = attr[searchStart..<attr.endIndex].range(of: keyword, options: .caseInsensitive) {
-            attr[range].backgroundColor = DRColor.evidenceHighlight
-            searchStart = range.upperBound
+        let tokens = highlightTerms(for: keyword)
+        guard !tokens.isEmpty else { return attr }
+        for term in tokens {
+            var searchStart = attr.startIndex
+            while searchStart < attr.endIndex,
+                  let range = attr[searchStart..<attr.endIndex].range(of: term, options: .caseInsensitive) {
+                attr[range].backgroundColor = DRColor.evidenceHighlight
+                searchStart = range.upperBound
+            }
         }
         return attr
+    }
+
+    private func highlightTerms(for keyword: String) -> [String] {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let rawTokens = trimmed
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        var expanded: [String] = []
+        var seen: Set<String> = []
+        func appendTerm(_ value: String) {
+            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            let key = clean.lowercased()
+            if seen.insert(key).inserted {
+                expanded.append(clean)
+            }
+        }
+        appendTerm(trimmed)
+        for token in rawTokens {
+            appendTerm(token)
+            if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: token) {
+                appendTerm(known.canonicalName)
+            }
+            for group in LocalSearchEngine.domainSynonyms where group.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
+                for synonym in group {
+                    appendTerm(synonym)
+                }
+            }
+        }
+        return expanded.sorted { $0.count > $1.count }
     }
 }

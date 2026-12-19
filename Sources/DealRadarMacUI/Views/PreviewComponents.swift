@@ -401,14 +401,17 @@ public enum EntryPresentationMode: Equatable, Sendable {
     case appPassphrase
 
     public static func classify(_ entry: OfferEntry) -> EntryPresentationMode {
-        if entry.fromPoster {
-            return .posterSunCode
-        }
         let trimmed = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("#小程序://") {
             return .miniProgramJumpCode
         }
-        return entry.kind == .url && webDestination(trimmed) != nil ? .webURL : .appPassphrase
+        if entry.kind == .url && webDestination(trimmed) != nil {
+            return .webURL
+        }
+        if entry.fromPoster {
+            return .posterSunCode
+        }
+        return .appPassphrase
     }
 
     static func webDestination(_ value: String) -> URL? {
@@ -439,6 +442,7 @@ public struct EntrySplitActionControl: View {
     let titleOverride: String?
     let prominent: Bool
     let compact: Bool
+    let showsLeadingIcon: Bool
     let onCopied: (String, URL?) -> Void
     let posterImageURL: URL?
     let onOpenPoster: (() -> Void)?
@@ -452,6 +456,7 @@ public struct EntrySplitActionControl: View {
         titleOverride: String? = nil,
         prominent: Bool = false,
         compact: Bool = false,
+        showsLeadingIcon: Bool = true,
         onCopied: @escaping (String, URL?) -> Void,
         posterImageURL: URL? = nil,
         onOpenPoster: (() -> Void)? = nil
@@ -460,6 +465,7 @@ public struct EntrySplitActionControl: View {
         self.titleOverride = titleOverride
         self.prominent = prominent
         self.compact = compact
+        self.showsLeadingIcon = showsLeadingIcon
         self.onCopied = onCopied
         self.posterImageURL = posterImageURL
         self.onOpenPoster = onOpenPoster
@@ -475,8 +481,10 @@ public struct EntrySplitActionControl: View {
             HStack(spacing: 0) {
                 Button(action: copyPrimary) {
                     HStack(spacing: 6) {
-                        Image(systemName: "link")
-                            .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                        if showsLeadingIcon {
+                            Image(systemName: "link")
+                                .font(.system(size: compact ? 12 : 13, weight: .semibold))
+                        }
                         Text(titleOverride ?? defaultWebTitle)
                             .font(compact ? DRFont.footnoteStrong : DRFont.calloutStrong)
                     }
@@ -517,7 +525,7 @@ public struct EntrySplitActionControl: View {
                 }
             }
             .foregroundStyle(prominent ? Color.white : DRColor.accent)
-            .background(prominent ? DRColor.solid : DRColor.popoverCard, in: Capsule())
+            .background(prominent ? DRColor.solid : DRColor.paper, in: Capsule())
             .overlay {
                 if !prominent {
                     Capsule()

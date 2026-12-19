@@ -119,7 +119,6 @@ public struct AIRecognizeSheetView: View {
         .padding(.vertical, 20)
         .padding(.horizontal, 24)
         .frame(width: 640)
-        .frame(maxHeight: .infinity, alignment: .top)
         .drOpaqueSheetSurface()
         .fileImporter(
             isPresented: $showFileImporter,
@@ -147,7 +146,7 @@ public struct AIRecognizeSheetView: View {
     }
 
     private var inputStateView: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 14) {
                 // Header matching AIRecognize.dc.html
                 HStack(spacing: 12) {
@@ -181,33 +180,52 @@ public struct AIRecognizeSheetView: View {
                 }
             }
 
-            Spacer(minLength: 14)
-
             SheetFooterBar {
-                Button("取消") { dismiss() }
-                    .buttonStyle(.drNeutral)
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("ai-recognize.close")
-
-                if let result = draft.result {
-                    commitActionButton(for: result)
-                } else {
-                    Button {
-                        triggerRecognition()
-                    } label: {
-                        if isRunningRealAI {
-                            Text("识别中…")
-                        } else {
-                            HStack(spacing: 5) {
-                                Text("开始识别")
-                                Text("⌘↩")
-                                    .opacity(0.75)
-                            }
+                if realOutcome?.queuedOffline == true {
+                    Button("继续识别") {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                            qrScanTask?.cancel()
+                            draft = AIRecognitionDraft()
+                            #if canImport(AppKit)
+                            attachedThumbnail = nil
+                            #endif
+                            attachedImageHasQRCode = false
+                            detectedURLs = []
+                            realOutcome = nil
+                            errorMessage = nil
                         }
                     }
-                    .buttonStyle(.drPrimary)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!draft.hasInput || isRunningRealAI || realOutcome != nil)
+                    .buttonStyle(.drNeutral)
+
+                    Button("完成") { dismiss() }
+                        .buttonStyle(.drPrimary)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("取消") { dismiss() }
+                        .buttonStyle(.drNeutral)
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("ai-recognize.close")
+
+                    if let result = draft.result {
+                        commitActionButton(for: result)
+                    } else {
+                        Button {
+                            triggerRecognition()
+                        } label: {
+                            if isRunningRealAI {
+                                Text("识别中…")
+                            } else {
+                                HStack(spacing: 5) {
+                                    Text("开始识别")
+                                    Text("⌘↩")
+                                        .opacity(0.75)
+                                }
+                            }
+                        }
+                        .buttonStyle(.drPrimary)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!draft.hasInput || isRunningRealAI || realOutcome != nil)
+                    }
                 }
             }
         }
@@ -274,7 +292,7 @@ public struct AIRecognizeSheetView: View {
     private func doneStateView(_ outcome: ManualAIRecognitionOutcome) -> some View {
         let rows = doneResultRows(for: outcome)
 
-        return VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     Image(systemName: "checkmark")
@@ -301,21 +319,24 @@ public struct AIRecognizeSheetView: View {
                         doneResultRow(badge: item.badge, tone: item.tone, text: item.text, onOpen: item.onOpen)
                     }
                 }
-                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(DRColor.line, lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
             }
 
-            Spacer(minLength: 14)
-
             SheetFooterBar {
                 Button("继续识别") {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                        qrScanTask?.cancel()
                         draft = AIRecognitionDraft()
+                        #if canImport(AppKit)
+                        attachedThumbnail = nil
+                        #endif
                         attachedImageHasQRCode = false
+                        detectedURLs = []
                         realOutcome = nil
                         errorMessage = nil
                     }
@@ -334,6 +355,13 @@ public struct AIRecognizeSheetView: View {
     }
 
     private func doneSubtitle(for outcome: ManualAIRecognitionOutcome) -> String {
+        let hasStructuredRows = !outcome.discoveredOfferIds.isEmpty
+            || !outcome.mergedOfferIds.isEmpty
+            || outcome.factsApplied > 0
+            || outcome.pendingFactsQueued > 0
+        if let sec = outcome.elapsedSeconds, hasStructuredRows {
+            return "用时 \(sec) 秒"
+        }
         let raw = outcome.statusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleaned: String
         if raw.hasPrefix("已识别并入库") {
@@ -356,11 +384,20 @@ public struct AIRecognizeSheetView: View {
 
         for offerId in outcome.discoveredOfferIds {
             let offer = store.offerDetail(offerId: offerId)?.offer
+            let summaryText: String = {
+                guard let offer else { return offerId }
+                let title = offer.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let benefit = offer.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty && !benefit.isEmpty && !benefit.contains(title) && !title.contains(benefit) {
+                    return "\(offer.issuer) · \(title) \(benefit)"
+                }
+                return "\(offer.issuer) · \(benefit.isEmpty ? title : benefit)"
+            }()
             rows.append(DoneResultRowItem(
                 id: "new:\(offerId)",
                 badge: "新增",
                 tone: .positive,
-                text: offer.map { "\($0.issuer) · \($0.benefit)" } ?? offerId,
+                text: summaryText,
                 onOpen: {
                     store.openOffer(id: offerId)
                     dismiss()
@@ -370,11 +407,19 @@ public struct AIRecognizeSheetView: View {
 
         for offerId in outcome.mergedOfferIds {
             let offer = store.offerDetail(offerId: offerId)?.offer
+            let prefix = outcome.storedImageHash != nil ? "海报并入已有活动：" : "并入已有活动："
+            let summaryText: String = {
+                guard let offer else { return offerId }
+                let title = offer.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let benefit = offer.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detailPart = (!benefit.isEmpty && !title.contains(benefit)) ? "\(title) \(benefit)" : title
+                return "\(prefix)\(offer.issuer) \(detailPart)"
+            }()
             rows.append(DoneResultRowItem(
                 id: "merge:\(offerId)",
                 badge: "合并",
                 tone: .accent,
-                text: offer.map { "并入已有活动：\($0.issuer) \($0.title)" } ?? offerId,
+                text: summaryText,
                 onOpen: {
                     store.openOffer(id: offerId)
                     dismiss()
@@ -407,7 +452,7 @@ public struct AIRecognizeSheetView: View {
                 id: "stored-image",
                 badge: "保存",
                 tone: .neutral,
-                text: "海报原图与识别区域",
+                text: attachedImageHasQRCode ? "海报原图与 1 个二维码" : "海报原图与识别区域",
                 onOpen: nil
             ))
         }
@@ -437,6 +482,9 @@ public struct AIRecognizeSheetView: View {
                 Button("打开", action: onOpen)
                     .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.accent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                     .buttonStyle(.plain)
             }
         }
@@ -503,11 +551,11 @@ public struct AIRecognizeSheetView: View {
                                     Image(nsImage: nsImage)
                                         .resizable()
                                         .scaledToFill()
-                                        .frame(width: 36, height: 48)
+                                        .frame(width: 28, height: 36)
                                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 } else {
                                     Image(systemName: "photo")
-                                        .frame(width: 36, height: 48)
+                                        .frame(width: 28, height: 36)
                                         .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                 }
                                 #endif
@@ -541,7 +589,7 @@ public struct AIRecognizeSheetView: View {
                             }
                             .padding(.leading, 5)
                             .padding(.trailing, 8)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, 4)
                             .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
 
@@ -549,7 +597,7 @@ public struct AIRecognizeSheetView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "link")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(DRColor.accent)
+                                    .foregroundStyle(DRColor.dim)
                                 Text(urlLabel)
                                     .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.ink)
@@ -589,21 +637,24 @@ public struct AIRecognizeSheetView: View {
                 Button("粘贴图片 ⌘V") {
                     pasteImageFromPasteboard()
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.drFlatChip)
 
                 Button("选择图片…") {
                     showFileImporter = true
                 }
-                .buttonStyle(.drCompactNeutral)
+                .buttonStyle(.drFlatChip)
 
                 Spacer()
 
                 let isEffectiveReady = modelStatus.isReady && realOutcome?.queuedOffline != true
+                let statusLabel = modelStatus.isReady
+                    ? (realOutcome?.queuedOffline == true ? "本机模型未就绪" : modelStatus.label)
+                    : modelStatus.label
                 HStack(spacing: 6) {
                     Circle()
                         .fill(isEffectiveReady ? DRColor.good : DRColor.gold)
                         .frame(width: 7, height: 7)
-                    Text(isEffectiveReady ? modelStatus.label : "本机模型未就绪")
+                    Text(statusLabel)
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                 }
@@ -612,14 +663,14 @@ public struct AIRecognizeSheetView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .background(isDropTargeted ? DRColor.tint : DRColor.popoverCard,
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(DRColor.accent, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
                     .allowsHitTesting(false)
             } else {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(DRColor.line, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
@@ -638,9 +689,9 @@ public struct AIRecognizeSheetView: View {
             guard !Task.isCancelled else { return }
             detectedURLs = parsed
         }
-        .onPasteCommand(of: [.image]) { providers in
+        .onPasteCommand(of: [.image, .fileURL]) { providers in
             guard !isRunningRealAI else { return }
-            _ = handleImageDrop(providers, imageName: "海报.png")
+            _ = handleImageDrop(providers, imageName: "已粘贴图片.png")
         }
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             guard !isRunningRealAI else { return false }
@@ -811,8 +862,8 @@ public struct AIRecognizeSheetView: View {
 
     private func pasteImageFromPasteboard() {
         #if canImport(AppKit)
-        if let image = AIRecognitionTextView.clipboardImage(from: .general) {
-            attachPastedImage(image)
+        if let payload = AIRecognitionTextView.clipboardImagePayload(from: .general) {
+            attachImage(payload.data, name: payload.name ?? "已粘贴图片.png")
         } else {
             errorMessage = "剪贴板中没有可用图片，请先截图或复制图片。"
         }

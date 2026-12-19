@@ -4,15 +4,13 @@ import SwiftUI
 /// Wallet status filter bar (`当前 / 待领取 / 待发放 / 已使用 / 已过期`) matching `Wallet.dc.html`.
 public struct WalletHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
-    let onOpenManage: (() -> Void)?
 
     private static let primaryFilters: [WalletStatusFilter] = [
         .current, .claimable, .promised, .used, .expired
     ]
 
-    public init(store: WorkspaceStore, onOpenManage: (() -> Void)? = nil) {
+    public init(store: WorkspaceStore) {
         self.store = store
-        self.onOpenManage = onOpenManage
     }
 
     public var body: some View {
@@ -28,7 +26,7 @@ public struct WalletHeaderControlsView: View {
                         walletFilterPill(filter: filter, isSelected: on)
                     }
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 20)
             }
             .padding(.top, 6)
             .padding(.bottom, 6)
@@ -40,9 +38,9 @@ public struct WalletHeaderControlsView: View {
             store.selectedWalletStatus = filter
         } label: {
             Text(filter.title)
-                .font(DRFont.captionStrong)
+                .font(DRFont.footnoteStrong)
                 .foregroundStyle(isSelected ? Color.white : DRColor.ink)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 5)
                 .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
                 .contentShape(Capsule())
@@ -294,7 +292,7 @@ public struct WalletEntitlementRowView: View {
             .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private func subtitleLine(expiringBatch: (date: CivilDate, quantity: ScaledQuantity, daysRemaining: Int)?) -> String? {
+    private func subtitleLine(expiringBatch: (quantity: ScaledQuantity, date: CivilDate, daysRemaining: Int)?) -> String? {
         if row.sharedCardCount > 1 {
             let primaryId = row.entitlement.linkedHoldingIds.first
             if row.contextHoldingId == nil || row.contextHoldingId == primaryId {
@@ -472,7 +470,7 @@ public struct WalletExpiryRowView: View {
     }
 
     private static let conciseExpiryRegex = try! NSRegularExpression(
-        pattern: #"^((?:¥|\$|HK\$)\s*\d[\d,]*(?:\.\d+)?(?![\d.])|\d[\d,]*(?:\.\d+)?\s*(?:次|点|元|里程|航段|段|折|%))(?:\s+\S+|[^\d.,\s]\S*)+$"#
+        pattern: #"^((?:¥|\$|HK\$)\s*\d[\d,]*(?:\.\d+)?(?![\d.])|\d[\d,]*(?:\.\d+)?\s*(?:次|点|元|里程|航段|段|折|%|张|份|杯|晚|间|年|月))(?:\s+\S+|[^\d.,\s]\S*)+$"#
     )
 
     private func conciseExpiryDetail(_ raw: String) -> String {
@@ -768,32 +766,11 @@ public struct WalletDetailView: View {
 
                 ForEach(Array(detail.linkedHoldings.enumerated()), id: \.element.id) { idx, holding in
                     Rectangle().fill(DRColor.line).frame(height: 1)
-                    let row = HStack(spacing: 12) {
-                        IssuerMarkView(issuer: holding.institution, size: 22, cornerRadius: 6)
-                        Text("\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")")
-                            .font(DRFont.body)
-                            .foregroundStyle(DRColor.ink)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(idx == 0 ? "主卡" : "共享")
-                            .font(DRFont.footnote)
-                            .foregroundStyle(DRColor.dim)
-                            .fixedSize()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(DRColor.dim)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-
-                    if let onEditHolding {
-                        Button { onEditHolding(holding) } label: { row }
-                            .buttonStyle(.plain)
-                    } else {
-                        row
-                    }
+                    WalletSharedHoldingRow(
+                        holding: holding,
+                        roleLabel: idx == 0 ? "主卡" : "共享",
+                        onTap: onEditHolding.map { handler in { handler(holding) } }
+                    )
                 }
             }
             .drElevatedCard(cornerRadius: 14)
@@ -882,7 +859,7 @@ public struct WalletDetailView: View {
 
                             ForEach(Array(ledgerRows.enumerated()), id: \.element.id) { _, item in
                                 Rectangle().fill(DRColor.line).frame(height: 1)
-                                HStack(spacing: colSpacing) {
+                                HStack(alignment: .firstTextBaseline, spacing: colSpacing) {
                                     Text(shortLedgerDate(item.entry.effectiveAt))
                                         .foregroundStyle(DRColor.ink)
                                         .monospacedDigit()
@@ -901,7 +878,7 @@ public struct WalletDetailView: View {
                                         .frame(width: balanceWidth, alignment: .trailing)
                                     Text(logKindTitle(item.entry))
                                         .foregroundStyle(DRColor.dim)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
                                         .padding(.leading, basisLeadingPadding)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                 }
@@ -940,8 +917,8 @@ public struct WalletDetailView: View {
                         if let remaining {
                             Text("·")
                                 .foregroundStyle(DRColor.dim)
-                            Text(remaining)
-                                .foregroundStyle(DRColor.gold)
+                            Text(remaining.text)
+                                .foregroundStyle(remaining.isUrgent ? DRColor.gold : DRColor.dim)
                         }
                     }
                     .font(DRFont.subheadlineStrong)
@@ -1203,20 +1180,24 @@ public struct WalletDetailView: View {
         }
     }
 
+    private static let genericAudienceTerms: Set<String> = [
+        "未记录", "所有客户", "全部客户", "新老客户", "所有持卡人", "全部持卡人", "不限客群", "不限"
+    ]
+
     private func voucherUsageThreshold(for detail: EntitlementDetailProjection) -> String {
         if let offerId = detail.entitlement.linkedOfferId,
            let offerDetail = store.offerDetail(offerId: offerId) {
             let condition = offerDetail.conditionSummary.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !condition.isEmpty, condition != "未记录" {
+            if !condition.isEmpty, !Self.genericAudienceTerms.contains(condition) {
                 return condition
-            }
-            if let notes = offerDetail.offer.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !notes.isEmpty {
-                return notes
             }
             let benefit = offerDetail.offer.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
             if !benefit.isEmpty, benefit != detail.entitlement.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines) {
                 return benefit
+            }
+            if let notes = offerDetail.offer.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !notes.isEmpty {
+                return notes
             }
         }
         return "详见活动说明"
@@ -1234,8 +1215,7 @@ public struct WalletDetailView: View {
                 set: { _ in performWalletWrite { try store.toggleEntitlementMute(id: ent.id) } }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
-            .tint(DRColor.good)
+            .toggleStyle(.drGreenSwitch)
             .accessibilityLabel(reminderTitle)
         }
         .padding(.horizontal, 16)
@@ -1382,7 +1362,7 @@ private func civilDayDistance(from start: CivilDate, to end: CivilDate) -> Int? 
     DRCalendar.dayDistance(from: start, to: end)
 }
 
-private func walletRemainingDays(_ raw: String, today: CivilDate) -> String? {
+private func walletRemainingDays(_ raw: String, today: CivilDate) -> (text: String, isUrgent: Bool)? {
     guard let parsed = CalendarPlanner.parseDeadline(raw) else { return nil }
     let target: CivilDate = switch parsed {
     case .dateOnly(let d): d
@@ -1391,7 +1371,45 @@ private func walletRemainingDays(_ raw: String, today: CivilDate) -> String? {
     guard let diff = civilDayDistance(from: today, to: target), diff >= 0 else {
         return nil
     }
-    return diff == 0 ? "今天到期" : "还剩 \(diff) 天"
+    return (diff == 0 ? "今天到期" : "还剩 \(diff) 天", diff <= 7)
+}
+
+private struct WalletSharedHoldingRow: View {
+    let holding: HoldingRecord
+    let roleLabel: String
+    let onTap: (() -> Void)?
+    @State private var isHovered = false
+
+    var body: some View {
+        let row = HStack(spacing: 12) {
+            IssuerMarkView(issuer: holding.institution, size: 22, cornerRadius: 6)
+            Text("\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")")
+                .font(DRFont.body)
+                .foregroundStyle(DRColor.ink)
+                .monospacedDigit()
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(roleLabel)
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.dim)
+                .fixedSize()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(DRColor.dim)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(onTap != nil && isHovered ? DRColor.hover : .clear)
+        .contentShape(Rectangle())
+
+        if let onTap {
+            Button(action: onTap) { row }
+                .buttonStyle(.plain)
+                .onHover { isHovered = $0 }
+        } else {
+            row
+        }
+    }
 }
 
 func canMarkWalletVoucherUsed(_ entitlement: EntitlementRecord) -> Bool {
@@ -1717,6 +1735,7 @@ struct VoucherCredentialSheet: View {
     let entitlement: EntitlementRecord
     let code: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
     @State private var confirmMarkUsed = false
     @State private var errorMessage: String?
@@ -1725,6 +1744,13 @@ struct VoucherCredentialSheet: View {
         self.store = store
         self.entitlement = entitlement
         self.code = code
+    }
+
+    private var headerTitle: String {
+        [entitlement.title, entitlement.valueDisplay]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
     }
 
     private var subtitleLine: String {
@@ -1737,7 +1763,7 @@ struct VoucherCredentialSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(entitlement.title) · \(entitlement.valueDisplay)")
+                Text(headerTitle)
                     .font(DRFont.sheetTitle)
                     .foregroundStyle(DRColor.ink)
                 if !subtitleLine.isEmpty {
@@ -1749,16 +1775,20 @@ struct VoucherCredentialSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let cgImage = QRCodeRenderer.generateCGImage(from: code, dimension: 208) {
+            if let cgImage = QRCodeRenderer.generateCGImage(from: code, dimension: 200) {
                 Image(decorative: cgImage, scale: 1.0)
                     .interpolation(.none)
                     .resizable()
-                    .frame(width: 208, height: 208)
-                    .padding(18)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .frame(width: 200, height: 200)
+                    .padding(20)
+                    .background {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(Color.white)
+                            .shadow(color: colorScheme == .light ? Color.black.opacity(0.05) : .clear, radius: 3, y: 1)
+                    }
                     .overlay {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                            .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.5)
                     }
             }
 
@@ -1766,6 +1796,9 @@ struct VoucherCredentialSheet: View {
                 .font(DRFont.credentialCode)
                 .tracking(1.5)
                 .foregroundStyle(DRColor.ink)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
                 .textSelection(.enabled)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)

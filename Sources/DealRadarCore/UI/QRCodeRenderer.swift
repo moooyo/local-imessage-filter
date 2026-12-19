@@ -26,9 +26,14 @@ public enum QRCodeRenderer {
         }
         filter.setValue(data, forKey: "inputMessage")
         filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let output = filter.outputImage else { return nil }
-        let scale = max(1, dimension / max(output.extent.width, 1))
-        let transformed = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let rawOutput = filter.outputImage else { return nil }
+        // Trim CIQRCodeGenerator's 1-module built-in border so the SwiftUI white safe zone controls exact quiet-zone geometry.
+        let cropped = rawOutput.extent.width > 4
+            ? rawOutput.cropped(to: rawOutput.extent.insetBy(dx: 1, dy: 1))
+            : rawOutput
+        let moduleWidth = max(cropped.extent.width, 1)
+        let scale = max(1, floor(dimension * 2 / moduleWidth))
+        let transformed = cropped.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let image = ciContext.createCGImage(transformed, from: transformed.extent) else {
             return nil
         }

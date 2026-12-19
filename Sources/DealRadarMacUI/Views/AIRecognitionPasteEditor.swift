@@ -92,9 +92,26 @@ final class AIRecognitionTextView: NSTextView {
     }
 
     static func clipboardImage(from pasteboard: NSPasteboard) -> Data? {
+        clipboardImagePayload(from: pasteboard)?.data
+    }
+
+    static func clipboardImagePayload(from pasteboard: NSPasteboard) -> (data: Data, name: String?)? {
         let types = pasteboard.types ?? []
         for type in [.png] + types where UTType(type.rawValue)?.conforms(to: .image) == true {
-            if let data = pasteboard.data(forType: type), let image = pngImage(data, type: type.rawValue) { return image }
+            if let data = pasteboard.data(forType: type), let image = pngImage(data, type: type.rawValue) {
+                return (image, nil)
+            }
+        }
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            for url in urls {
+                guard let fileType = UTType(filenameExtension: url.pathExtension),
+                      fileType.conforms(to: .image),
+                      let data = try? Data(contentsOf: url),
+                      let image = pngImage(data, type: fileType.identifier) else {
+                    continue
+                }
+                return (image, url.lastPathComponent)
+            }
         }
         return nil
     }

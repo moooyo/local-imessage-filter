@@ -52,7 +52,7 @@ public struct TrackedCampaignRowView: View {
                         .layoutPriority(2)
                 }
 
-                Text(rowSubtitleLine)
+                Text(rowSubtitleLine(awards: awards))
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .lineLimit(1)
@@ -100,12 +100,9 @@ public struct TrackedCampaignRowView: View {
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay {
-            if isSelected {
+            if isSelected && contrast == .increased {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        DRColor.accent.opacity(contrast == .increased ? 0.6 : 0.22),
-                        lineWidth: contrast == .increased ? 1 : 0.5
-                    )
+                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
                     .allowsHitTesting(false)
             }
         }
@@ -184,24 +181,30 @@ public struct TrackedCampaignRowView: View {
         return ("进行中", .accent)
     }
 
-    private var rowSubtitleLine: String {
+    private func rowSubtitleLine(awards: [EntitlementRecord]) -> String {
         let issuer = IssuerRegistry.canonicalName(for: row.offer.issuer)
         if let progress = row.headlineProgress {
             let cutoff = progress.cutoffDate.map { " · 截至 \($0.month)月\($0.day)日" } ?? ""
             if let value = progress.value,
-               let tiers = row.offer.planningRules?.tiers,
-               !tiers.isEmpty {
-                let matching = tiers.filter { $0.threshold.unit == value.unit }
-                let sortedTiers = (matching.isEmpty ? tiers : matching)
+               let tiers = row.offer.planningRules?.tiers {
+                let matching = tiers
+                    .filter { $0.threshold.unit == value.unit }
                     .sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
-                let targetTier = sortedTiers.first(where: { value.minorUnits < $0.threshold.minorUnits }) ?? sortedTiers.last!
-                let ratioText = "\(formattedGroupedQuantity(value)) / \(formattedGroupedQuantity(targetTier.threshold))"
-                return "\(issuer) · \(ratioText)\(cutoff)"
+                if let targetTier = matching.first(where: { value.minorUnits < $0.threshold.minorUnits }) ?? matching.last {
+                    let ratioText = "\(formattedGroupedQuantity(value)) / \(formattedGroupedQuantity(targetTier.threshold))"
+                    return "\(issuer) · \(ratioText)\(cutoff)"
+                }
             }
             let cleaned = progress.label
                 .replacingOccurrences(of: "手动记录 · ", with: "")
                 .replacingOccurrences(of: "官方进度 · ", with: "")
             return "\(issuer) · \(cleaned)\(cutoff)"
+        }
+        if let pendingAward = awards.first(where: { $0.state == .promised || $0.state == .claimable }) {
+            let val = pendingAward.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !val.isEmpty {
+                return "\(issuer) · \(val)"
+            }
         }
         let remText: String = switch row.currentParticipation.reminderLevel {
         case .off: "提醒关"
@@ -214,30 +217,32 @@ public struct TrackedCampaignRowView: View {
     private var progressBarFraction: Double? {
         guard !row.isStopped, let progress = row.headlineProgress else { return nil }
         if progress.isAchieved { return 1.0 }
-        if let value = progress.value {
-            if let tiers = row.offer.planningRules?.tiers, !tiers.isEmpty {
-                let matching = tiers.filter { $0.threshold.unit == value.unit }
-                let sortedTiers = (matching.isEmpty ? tiers : matching)
-                    .sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
-                if let targetTier = sortedTiers.first(where: { value.minorUnits < $0.threshold.minorUnits }) ?? sortedTiers.last,
-                   targetTier.threshold.minorUnits > 0 {
-                    return min(1.0, max(0.0, Double(value.minorUnits) / Double(targetTier.threshold.minorUnits)))
-                }
-            }
-            if value.unit == .count,
-               let quota = row.offer.planningRules?.periodQuota,
-               quota.count > 0 {
-                let currentCount = NSDecimalNumber(decimal: value.decimalValue).doubleValue
-                return min(1.0, max(0.0, currentCount / Double(quota.count)))
+        // 1. Unit-matched spend/count tiers take priority
+        if let value = progress.value,
+           let tiers = row.offer.planningRules?.tiers {
+            let matching = tiers
+                .filter { $0.threshold.unit == value.unit }
+                .sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+            if let targetTier = matching.first(where: { value.minorUnits < $0.threshold.minorUnits }) ?? matching.last,
+               targetTier.threshold.minorUnits > 0 {
+                return min(1.0, max(0.0, Double(value.minorUnits) / Double(targetTier.threshold.minorUnits)))
             }
         }
-        // Parse explicit `X / Y` progress ratios (e.g. "已完成 2 / 5 笔", "2 次 / 5 次", "¥2,000 / ¥5,000")
+        // 2. Explicit `X / Y` progress ratio in label (e.g. "已完成 2 / 5 笔", "¥2,000 / ¥5,000")
         let ns = progress.label as NSString
         if let match = Self.progressRatioRegex.firstMatch(in: progress.label, range: NSRange(location: 0, length: ns.length)),
            let num = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: "")),
            let den = Double(ns.substring(with: match.range(at: 2)).replacingOccurrences(of: ",", with: "")),
            den > 0 {
             return min(1.0, max(0.0, num / den))
+        }
+        // 3. Count fallback to period quota only when no explicit X / Y ratio is present
+        if let value = progress.value,
+           value.unit == .count,
+           let quota = row.offer.planningRules?.periodQuota,
+           quota.count > 0 {
+            let currentCount = NSDecimalNumber(decimal: value.decimalValue).doubleValue
+            return min(1.0, max(0.0, currentCount / Double(quota.count)))
         }
         return nil
     }
@@ -390,7 +395,7 @@ public struct TrackingHeaderControlsView: View {
                     phaseFilterPill(phase: phase, count: count, isOn: isOn)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 8)
         }
         .padding(.top, 6)
         .padding(.bottom, 8)
@@ -404,16 +409,17 @@ public struct TrackingHeaderControlsView: View {
                 store.selectedTrackingPhases.insert(phase)
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Text(phase.title)
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(isOn ? Color.white : DRColor.ink)
                 Text("\(count)")
-                    .opacity(isOn ? 0.85 : 0.72)
+                    .font(DRFont.caption)
+                    .foregroundStyle(isOn ? Color.white.opacity(0.85) : DRColor.dim)
                     .monospacedDigit()
             }
-            .font(DRFont.captionStrong)
-            .foregroundStyle(isOn ? Color.white : DRColor.ink)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
             .background(isOn ? DRColor.solid : DRColor.hover, in: Capsule())
             .contentShape(Capsule())
             .fixedSize()
@@ -543,7 +549,7 @@ public struct TrackingCalendarView: View {
             }
 
             // Centered single-character weekday header
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
                 ForEach(weekdayHeaders, id: \.self) { label in
                     Text(label)
                         .font(DRFont.captionStrong)
@@ -552,13 +558,13 @@ public struct TrackingCalendarView: View {
                 }
             }
 
-            // Calendar Grid filling available vertical height cleanly
+            // Calendar Grid filling available vertical height cleanly (scrolls gracefully on 6-week months in short windows)
             GeometryReader { geo in
                 let rowCount = max(1, monthDays.count / 7)
-                let spacing: CGFloat = 4
-                let cellHeight = max(84, floor((geo.size.height - spacing * CGFloat(rowCount - 1)) / CGFloat(rowCount)))
-
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: 7), spacing: spacing) {
+                let spacing: CGFloat = 6
+                let naturalHeight = floor((geo.size.height - spacing * CGFloat(rowCount - 1)) / CGFloat(rowCount))
+                let cellHeight = max(84, naturalHeight)
+                let grid = LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: 7), spacing: spacing) {
                     ForEach(monthDays) { cell in
                         let date = cell.date
                         let dayEvents = cell.isCurrentMonth ? (eventsByDay[date] ?? []) : []
@@ -568,94 +574,102 @@ public struct TrackingCalendarView: View {
                         let cellBackground: Color = {
                             if !cell.isCurrentMonth { return .clear }
                             if isSelected {
-                                return DRColor.accent.opacity(colorScheme == .dark ? 0.10 : 0.08)
+                                return colorScheme == .dark ? DRColor.tint : DRColor.accent.opacity(0.08)
                             }
                             return DRColor.page
                         }()
 
-                        Button {
-                            if cell.isCurrentMonth {
+                        let cellContent = VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                if isToday {
+                                    Text("\(date.day)")
+                                        .font(DRFont.footnoteStrong)
+                                        .foregroundStyle(Color.white)
+                                        .monospacedDigit()
+                                        .frame(width: 22, height: 22)
+                                        .background(DRColor.solid, in: Circle())
+                                } else {
+                                    Text("\(date.day)")
+                                        .font(DRFont.footnoteStrong)
+                                        .foregroundStyle(
+                                            !cell.isCurrentMonth
+                                                ? DRColor.dim.opacity(colorScheme == .dark ? 0.85 : 0.75)
+                                                : (isPast ? DRColor.dim : DRColor.ink)
+                                        )
+                                        .monospacedDigit()
+                                        .padding(.leading, 2)
+                                        .frame(minHeight: 22, alignment: .leading)
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            if !showsCompactCells {
+                                ForEach(dayEvents.prefix(2), id: \.identity.stableID) { ev in
+                                    calendarEventPill(ev, isPast: isPast)
+                                }
+                                if dayEvents.count > 2 {
+                                    Text("+\(dayEvents.count - 2)")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(DRColor.dim)
+                                        .padding(.leading, 2)
+                                }
+                            } else if let first = dayEvents.first {
+                                HStack(spacing: 2) {
+                                    Circle()
+                                        .fill(eventColor(first, isPast: isPast).fg)
+                                        .frame(width: 5, height: 5)
+                                    Text("\(dayEvents.count)")
+                                        .font(DRFont.captionStrong)
+                                        .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
+                                }
+                            }
+
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, minHeight: cellHeight, maxHeight: cellHeight, alignment: .topLeading)
+                        .background(
+                            cellBackground,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(DRColor.accent, lineWidth: 1.5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+
+                        if cell.isCurrentMonth {
+                            Button {
                                 store.selectedCalendarDay = date
                                 if let first = dayEvents.first {
                                     focusCalendarEvent(first)
                                 }
+                            } label: {
+                                cellContent
                             }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    if isToday {
-                                        Text("\(date.day)")
-                                            .font(DRFont.footnoteStrong)
-                                            .foregroundStyle(Color.white)
-                                            .monospacedDigit()
-                                            .frame(width: 22, height: 22)
-                                            .background(DRColor.solid, in: Circle())
-                                    } else {
-                                        Text("\(date.day)")
-                                            .font(DRFont.footnoteStrong)
-                                            .foregroundStyle(
-                                                !cell.isCurrentMonth
-                                                    ? DRColor.dim.opacity(0.45)
-                                                    : (isPast ? DRColor.dim : DRColor.ink)
-                                            )
-                                            .monospacedDigit()
-                                            .padding(.leading, 2)
-                                            .frame(minHeight: 22, alignment: .leading)
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-
-                                if !showsCompactCells {
-                                    ForEach(dayEvents.prefix(2), id: \.identity.stableID) { ev in
-                                        calendarEventPill(ev, isPast: isPast)
-                                    }
-                                    if dayEvents.count > 2 {
-                                        Text("+\(dayEvents.count - 2)")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundStyle(DRColor.dim)
-                                            .padding(.leading, 2)
-                                    }
-                                } else if let first = dayEvents.first {
-                                    HStack(spacing: 2) {
-                                        Circle()
-                                            .fill(eventColor(first, isPast: isPast).fg)
-                                            .frame(width: 5, height: 5)
-                                        Text("\(dayEvents.count)")
-                                            .font(DRFont.captionStrong)
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
-                                    }
-                                }
-
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 5)
-                            .frame(maxWidth: .infinity, minHeight: cellHeight, maxHeight: cellHeight, alignment: .topLeading)
-                            .background(
-                                cellBackground,
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay {
-                                if isSelected {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(DRColor.accent, lineWidth: 1.5)
-                                        .allowsHitTesting(false)
-                                }
-                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(date.month) 月 \(date.day) 日\(isToday ? " · 今天" : "")")
+                            .accessibilityValue(dayEvents.map { shortCalendarLabel(for: $0) }.joined(separator: "、"))
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        } else {
+                            cellContent
+                                .accessibilityHidden(true)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!cell.isCurrentMonth)
-                        .accessibilityLabel("\(date.month) 月 \(date.day) 日\(isToday ? " · 今天" : "")")
-                        .accessibilityValue(dayEvents.map { shortCalendarLabel(for: $0) }.joined(separator: "、"))
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
+                ScrollView(.vertical, showsIndicators: naturalHeight < 84) {
+                    grid
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
             .frame(maxHeight: .infinity)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 18)
         .padding(.top, 12)
         .padding(.bottom, 16)
     }
@@ -901,51 +915,96 @@ public struct TrackingCalendarDayAgendaView: View {
         let offerName = cleanCalendarOfferName(for: ev)
         let primaryTitle = agendaPrimaryTitle(for: ev)
         let canonicalIssuer = ev.issuer.map { IssuerRegistry.canonicalName(for: $0) }
-        let cardSubtitle = canonicalIssuer.map { "\(offerName) · \($0)" } ?? offerName
+        let cardSubtitle: String = {
+            if case .trackedOccurrence(let occ) = ev.identity,
+               occ.kind == .timedDrop, ev.exactTime == nil,
+               let row = store.trackedCampaign(offerId: occ.offerID),
+               let quota = row.offer.planningRules?.periodQuota {
+                let p: String = switch quota.period {
+                case .daily: "今日"
+                case .weekly: "本周"
+                case .monthly: "本月"
+                case .quarterly: "本季"
+                case .yearly: "本年"
+                case .total: "共"
+                }
+                return "\(offerName) · \(p)剩 \(quota.count) 次"
+            }
+            return canonicalIssuer.map { "\(offerName) · \($0)" } ?? offerName
+        }()
+        let trackedFitStatus: FitStatus? = {
+            if case .trackedOccurrence(let occ) = ev.identity {
+                return store.offerDetail(offerId: occ.offerID)?.fitStatus
+            }
+            return nil
+        }()
 
         let cardBody = VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if let issuer = ev.issuer {
-                    IssuerMarkView(issuer: issuer, size: 30, cornerRadius: 8)
+            Button {
+                navigateFromAgendaEvent(ev)
+            } label: {
+                HStack(spacing: 10) {
+                    if let issuer = ev.issuer {
+                        IssuerMarkView(issuer: issuer, size: 30, cornerRadius: 8)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(primaryTitle)
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        Text(cardSubtitle)
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if ev.isInformational {
+                        SemanticTag("仅供参考", tone: .outlined)
+                    } else if case .trackedOccurrence(let occ) = ev.identity,
+                              let row = store.trackedCampaign(offerId: occ.offerID),
+                              let open = row.openOccurrence, open.identity == occ, open.canConfirmNow {
+                        if trackedFitStatus == .ineligible {
+                            SemanticTag("不适用", tone: .neutral)
+                        } else {
+                            SemanticTag("待报名", tone: .warning)
+                        }
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DRColor.dim)
+                    }
                 }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(primaryTitle)
-                        .font(DRFont.bodyStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                    Text(cardSubtitle)
-                        .font(DRFont.footnote)
-                        .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if ev.isInformational {
-                    SemanticTag("仅供参考", tone: .outlined)
-                } else if case .trackedOccurrence(let occ) = ev.identity,
-                          let row = store.trackedCampaign(offerId: occ.offerID),
-                          let open = row.openOccurrence, open.identity == occ, open.canConfirmNow {
-                    SemanticTag("待报名", tone: .warning)
-                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             if case .trackedOccurrence(let occ) = ev.identity,
                let row = store.trackedCampaign(offerId: occ.offerID) {
                 if isActionable {
                     if let open = row.openOccurrence, open.identity == occ, open.canConfirmNow {
                         HStack(spacing: 8) {
-                            Button("记录已报名") {
-                                do {
-                                    _ = try store.confirmOpenOccurrence(identity: occ)
-                                    store.scheduleNotificationReconcile()
-                                } catch {
-                                    errorMessage = error.localizedDescription
+                            if trackedFitStatus == .eligible {
+                                Button("记录已报名") {
+                                    do {
+                                        _ = try store.confirmOpenOccurrence(identity: occ)
+                                        store.scheduleNotificationReconcile()
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
                                 }
+                                .buttonStyle(.drCompactPrimary)
+                            } else if trackedFitStatus == .pending {
+                                Button("核对资格") {
+                                    store.openOffer(id: occ.offerID, fromTitle: "日历")
+                                }
+                                .buttonStyle(.drCompactPrimary)
                             }
-                            .buttonStyle(.drCompactPrimary)
 
                             if let entry = row.offer.entries.first {
-                                Button("复制报名链接") {
+                                let mode = EntryPresentationMode.classify(entry)
+                                let entryLabel = mode == .webURL ? "复制报名链接" : (mode.copyTitle(for: entry) ?? "复制入口")
+                                Button(entryLabel) {
                                     copyTextToPasteboard(entry.value)
                                     store.showToast("已复制链接")
                                 }
@@ -962,6 +1021,13 @@ public struct TrackingCalendarDayAgendaView: View {
                             }
                             .buttonStyle(.drCompactNeutral)
                         }
+                    } else if occ.kind == .campaignDeadline && row.canRecordProgress {
+                        HStack(spacing: 8) {
+                            Button("查看并记录进度") {
+                                store.openTrackedOffer(id: occ.offerID, fromTitle: "日历", periodKey: occ.periodKey, occurrence: occ)
+                            }
+                            .buttonStyle(.drCompactPrimary)
+                        }
                     }
 
                     Button {
@@ -970,7 +1036,8 @@ public struct TrackingCalendarDayAgendaView: View {
                         HStack(spacing: 5) {
                             Image(systemName: "bell")
                                 .font(.system(size: 12, weight: .semibold))
-                            Text(row.currentParticipation.reminderLevel == .off ? "开启截止提醒" : "管理提醒")
+                            let offLabel = occ.kind == .timedDrop ? "开启开抢提醒" : "开启截止提醒"
+                            Text(row.currentParticipation.reminderLevel == .off ? offLabel : "管理提醒")
                         }
                         .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.accent)
@@ -982,6 +1049,13 @@ public struct TrackingCalendarDayAgendaView: View {
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(2)
                 }
+            } else {
+                HStack(spacing: 8) {
+                    Button("在卡包查看") {
+                        navigateFromAgendaEvent(ev)
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -992,6 +1066,21 @@ public struct TrackingCalendarDayAgendaView: View {
             cardBody.drElevatedCard(cornerRadius: 16)
         } else {
             cardBody.drOutlinedCard(cornerRadius: 16)
+        }
+    }
+
+    private func navigateFromAgendaEvent(_ ev: CalendarEvent) {
+        switch ev.identity {
+        case .trackedOccurrence(let occ):
+            store.openTrackedOffer(id: occ.offerID, fromTitle: "日历", periodKey: occ.periodKey, occurrence: occ)
+        case .walletExpiry, .overduePayoutCheck, .estimatedPayout, .airlineValidity:
+            store.openEntitlement(id: ev.identity.targetRecordID, fromTitle: "日历")
+        case .activeProgress:
+            if let part = store.pendingProgressRoute(for: ev.identity) {
+                store.openTrackedOffer(id: part.offerId, fromTitle: "日历", periodKey: part.periodKey)
+            }
+        case .pendingFactConfirmation:
+            break
         }
     }
 
@@ -1013,15 +1102,21 @@ public struct TrackingCalendarDayAgendaView: View {
                 return sub
             }
         }
-        if let path = row.offer.path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-            return path
-        }
-        if let cond = store.offerDetail(offerId: occ.offerID)?.conditionSummary.trimmingCharacters(in: .whitespacesAndNewlines),
-           !cond.isEmpty {
-            return cond
-        }
-        let benefit = row.offer.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
-        return benefit.isEmpty ? nil : benefit
+        let needsEnrollPrefix = (row.openOccurrence?.identity.kind == .enrollmentWindow && row.openOccurrence?.canConfirmNow == true)
+            ? "需先报名 · " : ""
+        let core: String? = {
+            if let cond = store.offerDetail(offerId: occ.offerID)?.conditionSummary.trimmingCharacters(in: .whitespacesAndNewlines),
+               !cond.isEmpty, cond != "所有客户" {
+                return cond
+            }
+            if let path = row.offer.path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+                return path
+            }
+            let benefit = row.offer.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+            return benefit.isEmpty ? nil : benefit
+        }()
+        guard let core else { return needsEnrollPrefix.isEmpty ? nil : "需先报名" }
+        return core.hasPrefix("需先报名") ? core : "\(needsEnrollPrefix)\(core)"
     }
 
     private struct UpcomingDaySummary {
@@ -1031,17 +1126,29 @@ public struct TrackingCalendarDayAgendaView: View {
         let summary: String
     }
 
+    private func upcomingEventPriority(_ ev: CalendarEvent) -> Int {
+        if ev.isInformational { return 4 }
+        if case .trackedOccurrence(let occ) = ev.identity {
+            switch occ.kind {
+            case .enrollmentWindow, .campaignDeadline: return 0
+            case .timedDrop: return 1
+            case .personalReminder: return 2
+            }
+        }
+        return 0
+    }
+
     private func upcomingMonthSummary(allEvents: [CalendarEvent], after selectedDay: CivilDate) -> [UpcomingDaySummary] {
         let future = allEvents.filter { $0.localDate > selectedDay }
         let grouped = Dictionary(grouping: future, by: \.localDate)
         return grouped.keys.sorted().map { date in
-            let evs = grouped[date] ?? []
-            let first = evs.first
-            let isOutlined = first?.isInformational == true
+            let evs = (grouped[date] ?? []).sorted { upcomingEventPriority($0) < upcomingEventPriority($1) }
+            let primary = evs.first
+            let isOutlined = primary?.isInformational == true
             let color: Color = {
-                guard let first else { return DRColor.accent }
-                if first.isInformational { return DRColor.dim }
-                if case .trackedOccurrence(let occ) = first.identity {
+                guard let primary else { return DRColor.accent }
+                if primary.isInformational { return DRColor.dim }
+                if case .trackedOccurrence(let occ) = primary.identity {
                     switch occ.kind {
                     case .personalReminder: return DRColor.plum
                     case .timedDrop: return DRColor.accent
@@ -1055,12 +1162,17 @@ public struct TrackingCalendarDayAgendaView: View {
                 let shortLabel = shortCalendarLabel(for: ev)
                 let timeSuffix = ev.exactTime.map { " \(formatCalendarHHmm($0, timeZoneID: ev.governingTimeZoneID))" } ?? ""
                 if evs.count == 1 {
+                    if case .trackedOccurrence(let occ) = ev.identity, occ.kind == .personalReminder {
+                        let note = ev.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let notePart = (!note.isEmpty && note != "个人提醒") ? " · \(note)" : ""
+                        return "个人提醒\(timeSuffix)\(notePart)"
+                    }
                     if case .trackedOccurrence(let occ) = ev.identity, occ.kind == .timedDrop {
                         return "\(shortLabel)\(timeSuffix)"
                     }
                     let name = cleanCalendarOfferName(for: ev)
                     if !name.isEmpty && !shortLabel.contains(name) {
-                        return "\(name) \(shortLabel)\(timeSuffix)"
+                        return "\(name) · \(shortLabel)\(timeSuffix)"
                     }
                     return "\(shortLabel)\(timeSuffix)"
                 }
@@ -1115,6 +1227,7 @@ public struct TrackingDetailView: View {
     @State private var showProgressSheet = false
     @State private var showReminderSheet = false
     @State private var showProgressLogs = false
+    @State private var deliveringAward: EntitlementRecord?
 
     private var isCompact: Bool {
         envCompact || measuredCompact
@@ -1145,11 +1258,18 @@ public struct TrackingDetailView: View {
                 let fitStatus = store.offerDetail(offerId: row.id)?.fitStatus
                 let progressLogs = row.currentParticipation.logs.filter { $0.deletedAt == nil }
                 let currentPeriodKey = row.currentParticipation.periodKey
-                let slots = store.trackingSlots(for: row, periodKey: focusedPeriodKey, focus: focusedOccurrence)
+                let slotTargetPeriod = (focusedOccurrence != nil) ? focusedPeriodKey : currentPeriodKey
+                let slots = store.trackingSlots(for: row, periodKey: slotTargetPeriod, focus: focusedOccurrence)
                 let slotPeriodKey = slots.first?.id.periodKey
-                let focusID = focusedOccurrence.flatMap { focus in
-                    slots.contains { $0.id == focus } ? focus.stableID : nil
-                } ?? focusedPeriodKey
+                let focusID: String? = {
+                    if let focus = focusedOccurrence, slots.contains(where: { $0.id == focus }) {
+                        return focus.stableID
+                    }
+                    if let focusedPeriodKey, let prior = row.priorPeriodNote, prior.periodKey == focusedPeriodKey {
+                        return "prior-reward-\(prior.periodKey)"
+                    }
+                    return focusedPeriodKey
+                }()
 
                 ScrollViewReader { proxy in
                     detailScroll(row: row, slots: slots, slotPeriodKey: slotPeriodKey,
@@ -1179,6 +1299,14 @@ public struct TrackingDetailView: View {
                 .sheet(isPresented: $showReminderSheet) {
                     TrackingReminderSheet(store: store, offerId: row.offer.id)
                 }
+                .sheet(isPresented: Binding(
+                    get: { deliveringAward != nil },
+                    set: { if !$0 { deliveringAward = nil } }
+                )) {
+                    if let entitlement = deliveringAward {
+                        ManualDeliverySheet(store: store, entitlement: entitlement)
+                    }
+                }
             }
         }
         .environment(\.isCompactDetail, isCompact)
@@ -1204,7 +1332,7 @@ public struct TrackingDetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 RecordIdentityHeaderView(
                     issuer: IssuerRegistry.canonicalName(for: row.offer.issuer),
-                    subtitle: "\(offerCategoryDisplay(row.offer.category)) · \(formatTrackingShortDate(row.currentParticipation.createdAt)) 开始跟踪",
+                    subtitle: "\(offerCategoryDisplay(row.offer.category)) · \(formatTrackingShortDate(row.currentParticipation.createdAt))开始跟踪",
                     onTapIssuer: {
                         store.openInstitution(IssuerRegistry.canonicalKey(for: row.offer.issuer))
                     }
@@ -1214,17 +1342,10 @@ public struct TrackingDetailView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(row.offer.title)
-                        .font(DRFont.detailTitle)
-                        .tracking(-0.3)
-                        .foregroundStyle(DRColor.ink)
-
-                    Text("\(row.offer.benefit)\(row.offer.cadence.map { " · \($0)" } ?? "")")
-                        .font(DRFont.body)
-                        .foregroundStyle(DRColor.dim)
-                        .monospacedDigit()
-                }
+                Text(row.offer.title)
+                    .font(DRFont.detailTitle)
+                    .tracking(-0.3)
+                    .foregroundStyle(DRColor.ink)
 
                 if row.isStopped {
                     Text("已停止后续跟踪，已保留历史与未结奖励。")
@@ -1237,12 +1358,12 @@ public struct TrackingDetailView: View {
 
                 // Current Period Card
                 currentPeriodCard(row: row, fitStatus: fitStatus, award: award, progressLogs: progressLogs)
-                    .id(slotPeriodKey == currentPeriodKey ? "current-progress-\(currentPeriodKey)" : currentPeriodKey)
+                    .id(currentPeriodKey)
 
                 // Prior Cycle Outlined Card
                 if let prior = row.priorPeriodNote {
                     priorPeriodOutlinedCard(prior, row: row)
-                        .id(slotPeriodKey == prior.periodKey ? "prior-reward-\(prior.periodKey)" : prior.periodKey)
+                        .id("prior-reward-\(prior.periodKey)")
                 }
 
                 // Current Period Schedule / Slots
@@ -1251,7 +1372,7 @@ public struct TrackingDetailView: View {
                         Text("本期安排")
                             .font(DRFont.bodyStrong)
                             .foregroundStyle(DRColor.ink)
-                            .id(slotPeriodKey ?? "slots")
+                            .id("slots-\(slotPeriodKey ?? currentPeriodKey)")
 
                         LazyVStack(spacing: 0) {
                             ForEach(Array(slots.enumerated()), id: \.element.id.stableID) { idx, slot in
@@ -1304,9 +1425,7 @@ public struct TrackingDetailView: View {
                                     }
                                 ))
                                 .labelsHidden()
-                                .toggleStyle(.switch)
-                                .tint(DRColor.good)
-                                .controlSize(.small)
+                                .toggleStyle(.drGreenSwitch)
                             }
                             .padding(.horizontal, isCompact ? 12 : 16)
                             .padding(.vertical, 10)
@@ -1323,7 +1442,7 @@ public struct TrackingDetailView: View {
                                     Button("添加") {
                                         showReminderSheet = true
                                     }
-                                    .buttonStyle(.drFlatChip)
+                                    .buttonStyle(.drCompactNeutral)
                                     .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .padding(.horizontal, isCompact ? 12 : 16)
@@ -1349,45 +1468,10 @@ public struct TrackingDetailView: View {
                                             }
                                         ))
                                         .labelsHidden()
-                                        .toggleStyle(.switch)
-                                        .tint(DRColor.good)
-                                        .controlSize(.small)
+                                        .toggleStyle(.drGreenSwitch)
                                     }
                                     .padding(.horizontal, isCompact ? 12 : 16)
                                     .padding(.vertical, 10)
-                                }
-                            }
-                        }
-                        .drElevatedCard(cornerRadius: 14)
-                    }
-                }
-
-                if showProgressLogs && !progressLogs.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("进度依据（\(progressLogs.count)）")
-                            .font(DRFont.bodyStrong)
-                            .foregroundStyle(DRColor.ink)
-                        VStack(spacing: 0) {
-                            ForEach(Array(progressLogs.reversed().enumerated()), id: \.element.id) { idx, snap in
-                                HStack {
-                                    Text(snap.label)
-                                        .font(DRFont.body)
-                                        .foregroundStyle(DRColor.ink)
-                                    Spacer()
-                                    Text(snap.origin == .official ? "官方" : "手动记录")
-                                        .font(DRFont.caption)
-                                        .foregroundStyle(DRColor.dim)
-                                    if let cutoff = snap.cutoffDate {
-                                        Text(cutoff.isoString)
-                                            .font(DRFont.footnote)
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                if idx < progressLogs.count - 1 {
-                                    Rectangle().fill(DRColor.line).frame(height: 1)
                                 }
                             }
                         }
@@ -1420,6 +1504,18 @@ public struct TrackingDetailView: View {
             }
 
             if let progress = row.headlineProgress {
+                let unitMatchedTiers: [SpendTier] = {
+                    guard let val = progress.value else { return tiers }
+                    return tiers.filter { $0.threshold.unit == val.unit }
+                }()
+                let nextTierInfo: (tier: SpendTier, ordinalLabel: String)? = {
+                    guard !unitMatchedTiers.isEmpty else { return nil }
+                    let currentMinor = progress.value?.minorUnits ?? 0
+                    let index = unitMatchedTiers.firstIndex(where: { $0.threshold.minorUnits > currentMinor }) ?? (unitMatchedTiers.count - 1)
+                    let ordinals = ["第一档", "第二档", "第三档", "第四档", "第五档"]
+                    let ordinal = unitMatchedTiers.count > 1 ? (index < ordinals.count ? " \(ordinals[index])" : " 第\(index + 1)档") : ""
+                    return (unitMatchedTiers[index], ordinal)
+                }()
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(progress.value.map { formattedGroupedQuantity($0) } ?? progress.label)
                         .font(.system(size: 28, weight: .bold))
@@ -1427,8 +1523,8 @@ public struct TrackingDetailView: View {
                         .foregroundStyle(DRColor.ink)
                         .monospacedDigit()
 
-                    if let firstTier = tiers.first {
-                        Text("/ \(formattedGroupedQuantity(firstTier.threshold)) 第一档")
+                    if let target = nextTierInfo {
+                        Text("/ \(formattedGroupedQuantity(target.tier.threshold))\(target.ordinalLabel)")
                             .font(.system(size: 14))
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
@@ -1444,11 +1540,25 @@ public struct TrackingDetailView: View {
                         .monospacedDigit()
                 }
 
-                if !tiers.isEmpty, let currentVal = progress.value {
-                    tieredProgressBar(current: currentVal, tiers: tiers)
+                if !unitMatchedTiers.isEmpty, let currentVal = progress.value {
+                    tieredProgressBar(current: currentVal, tiers: unitMatchedTiers)
+                } else if let ratio = explicitProgressRatio(in: progress.label) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(DRColor.line)
+                                .frame(height: 8)
+                            if ratio > 0 {
+                                Capsule()
+                                    .fill(DRColor.solid)
+                                    .frame(width: max(6, geo.size.width * ratio), height: 8)
+                            }
+                        }
+                    }
+                    .frame(height: 8)
                 }
             } else {
-                Text(row.offer.path ?? row.statusText)
+                Text(formatTrackingStatusLine(row.offer.path ?? row.statusText))
                     .font(DRFont.body)
                     .foregroundStyle(DRColor.dim)
             }
@@ -1473,6 +1583,34 @@ public struct TrackingDetailView: View {
                     }
                 }
             }
+
+            if showProgressLogs && !progressLogs.isEmpty {
+                VStack(spacing: 0) {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    ForEach(Array(progressLogs.reversed().enumerated()), id: \.element.id) { idx, snap in
+                        HStack(spacing: 8) {
+                            Text(snap.label)
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.ink)
+                            Spacer()
+                            Text(snap.origin == .official ? "官方" : "手动记录")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                            if let cutoff = snap.cutoffDate {
+                                Text("\(cutoff.month)月\(cutoff.day)日")
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
+                            }
+                        }
+                        .padding(.vertical, 8)
+                        if idx < progressLogs.count - 1 {
+                            Rectangle().fill(DRColor.line).frame(height: 1)
+                        }
+                    }
+                }
+                .transition(reduceMotion ? .identity : .opacity)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -1491,10 +1629,12 @@ public struct TrackingDetailView: View {
                     Capsule()
                         .fill(DRColor.line)
                         .frame(height: 8)
-                    Capsule()
-                        .fill(DRColor.solid)
-                        .frame(width: max(6, geo.size.width * fillFraction), height: 8)
-                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: fillFraction)
+                    if fillFraction > 0 {
+                        Capsule()
+                            .fill(DRColor.solid)
+                            .frame(width: max(6, geo.size.width * fillFraction), height: 8)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: fillFraction)
+                    }
 
                     ForEach(Array(sorted.enumerated()), id: \.offset) { _, tier in
                         let pos = min(1.0, max(0.0, Double(tier.threshold.minorUnits) / Double(maxThreshold)))
@@ -1540,29 +1680,71 @@ public struct TrackingDetailView: View {
         }
     }
 
+    private static let detailProgressRatioRegex = try! NSRegularExpression(
+        pattern: #"(\d[\d,]*(?:\.\d+)?)\s*(?:次|笔|单|天|元|点|里程)?\s*/\s*(?:¥|\$|HK\$)?\s*(\d[\d,]*(?:\.\d+)?)"#
+    )
+
+    private static let detailISODateRegex = try! NSRegularExpression(pattern: #"\b\d{4}-(\d{2})-(\d{2})\b"#)
+
+    private func explicitProgressRatio(in label: String) -> Double? {
+        let ns = label as NSString
+        guard let match = Self.detailProgressRatioRegex.firstMatch(in: label, range: NSRange(location: 0, length: ns.length)),
+              let num = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: "")),
+              let den = Double(ns.substring(with: match.range(at: 2)).replacingOccurrences(of: ",", with: "")),
+              den > 0 else {
+            return nil
+        }
+        return min(1.0, max(0.0, num / den))
+    }
+
+    private func formatTrackingStatusLine(_ raw: String) -> String {
+        let ns = raw as NSString
+        let matches = Self.detailISODateRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return raw }
+        var result = raw
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 3,
+                  let fullRange = Range(match.range, in: result),
+                  let mRange = Range(match.range(at: 1), in: result),
+                  let dRange = Range(match.range(at: 2), in: result),
+                  let m = Int(result[mRange]),
+                  let d = Int(result[dRange]) else { continue }
+            result.replaceSubrange(fullRange, with: "\(m)月\(d)日")
+        }
+        return result
+    }
+
     private func priorPeriodOutlinedCard(_ prior: PriorPeriodInlineNote, row: TrackedCampaignRow) -> some View {
         let awards = store.linkedEntitlements(offerId: row.id, periodKey: prior.periodKey)
         let monthParts = prior.periodKey.split(separator: "-")
-        let hasMonthHeading = monthParts.count == 2 && Int(monthParts[1]) != nil
         let heading: String = {
             if monthParts.count == 2, let m = Int(monthParts[1]) {
-                return "上期 · \(m)月"
+                return "\(m)月 · 已达标"
             }
             return prior.label
         }()
         let subtitle: String = {
             let valuePart = prior.valueDisplay?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let labelPart = hasMonthHeading ? prior.label.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            let cleanedLabel = prior.label
+                .replacingOccurrences(of: "上期（", with: "")
+                .replacingOccurrences(of: "）· ", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rewardPart: String? = {
+                if let valuePart, !valuePart.isEmpty {
+                    return valuePart
+                }
+                return cleanedLabel.isEmpty ? nil : cleanedLabel
+            }()
             let payoutPart: String? = {
                 if let est = prior.estimatedPayoutText?.trimmingCharacters(in: .whitespacesAndNewlines), !est.isEmpty {
                     return est
                 }
                 return prior.isClaimable ? nil : "仅供参考"
             }()
-            let pieces = [valuePart, labelPart, payoutPart]
+            return [rewardPart, payoutPart]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty && $0 != prior.statusText }
-            return pieces.joined(separator: " · ")
+                .joined(separator: " · ")
         }()
 
         return HStack(alignment: .center, spacing: 14) {
@@ -1582,8 +1764,17 @@ public struct TrackingDetailView: View {
             }
             Spacer(minLength: 8)
             if let firstAward = awards.first {
-                Button(prior.isClaimable ? "确认已领取" : "确认已到账") {
-                    store.openEntitlement(id: firstAward.id, fromTitle: "跟踪")
+                Button(prior.isClaimable || firstAward.state == .claimable ? "确认已领取" : "确认已到账") {
+                    if prior.isClaimable || firstAward.state == .claimable {
+                        writeSlot {
+                            try store.recordManualClaim(entitlementId: firstAward.id, expectedPayoutDeadline: nil)
+                            store.scheduleNotificationReconcile()
+                        }
+                    } else if firstAward.state == .promised {
+                        deliveringAward = firstAward
+                    } else {
+                        store.openEntitlement(id: firstAward.id, fromTitle: "跟踪")
+                    }
                 }
                 .buttonStyle(.drCompactNeutral)
             }
@@ -1599,6 +1790,7 @@ public struct TrackingDetailView: View {
         let timing: String
         let statusText: String
         let statusColor: Color
+        let isUpcoming: Bool
     }
 
     private func syntheticCampaignDeadlineRow(
@@ -1640,16 +1832,17 @@ public struct TrackingDetailView: View {
             statusText = "已截止"
             statusColor = DRColor.dim
         }
-        return SyntheticDeadlineRow(date: deadlineDate, timing: timing, statusText: statusText, statusColor: statusColor)
+        return SyntheticDeadlineRow(date: deadlineDate, timing: timing, statusText: statusText, statusColor: statusColor, isUpcoming: diff >= 0)
     }
 
     private func syntheticDeadlineSlotView(_ item: SyntheticDeadlineRow) -> some View {
-        Group {
+        let circleColor = item.isUpcoming ? DRColor.accent : DRColor.dim
+        return Group {
             if isCompact {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Circle()
-                            .strokeBorder(DRColor.dim, lineWidth: 1.5)
+                            .strokeBorder(circleColor, lineWidth: 1.5)
                             .frame(width: 20, height: 20)
 
                         Text("\(item.date.month)月\(item.date.day)日")
@@ -1680,7 +1873,7 @@ public struct TrackingDetailView: View {
             } else {
                 HStack(spacing: 12) {
                     Circle()
-                        .strokeBorder(DRColor.dim, lineWidth: 1.5)
+                        .strokeBorder(circleColor, lineWidth: 1.5)
                         .frame(width: 20, height: 20)
 
                     Text("\(item.date.month)月\(item.date.day)日")
@@ -1801,11 +1994,13 @@ public struct TrackingDetailView: View {
 
             if slot.state == .pending || slot.state == .needsVerification || slot.canSkip || slot.canRestore {
                 DetailActionGroup(alignment: .leading) {
-                    if slot.state == .pending && isEnrollment {
+                    if slot.state == .pending && (isEnrollment || slot.id.kind == .timedDrop) {
                         entry(for: row, prominent: false)
-                        Button("我已报名") { writeSlot { _ = try store.confirmOpenOccurrence(identity: slot.id) } }
-                            .buttonStyle(.drCompactPrimary)
-                            .fixedSize(horizontal: true, vertical: false)
+                        Button(isEnrollment ? "我已报名" : "记录已参与") {
+                            writeSlot { _ = try store.confirmOpenOccurrence(identity: slot.id) }
+                        }
+                        .buttonStyle(.drCompactPrimary)
+                        .fixedSize(horizontal: true, vertical: false)
                     } else if slot.state == .needsVerification || slot.state == .ineligible {
                         Button(slot.occurrence.requiresEnrollmentVerification ? "核对报名方式" : "核对资格") {
                             openOriginalOffer(row.id)
@@ -2047,7 +2242,8 @@ private func shortTimedDropLabel(for ev: CalendarEvent) -> String {
     if short.isEmpty {
         short = String(name.prefix(4))
     }
-    return "\(short)开抢"
+    let suffix = ev.exactTime != nil ? "开抢" : "场次"
+    return "\(short)\(suffix)"
 }
 
 private func calendarEventTypeLabel(for ev: CalendarEvent) -> String {
@@ -2139,7 +2335,7 @@ private func formatPersonalReminderTimeOnly(_ pr: PersonalReminderTime) -> Strin
 private func formatPersonalReminderDisplay(_ pr: PersonalReminderTime) -> String {
     let timeText = formatPersonalReminderTimeOnly(pr)
     if let label = pr.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-        return "\(timeText) · \(label)"
+        return "\(timeText) \(label)"
     }
     return timeText
 }
@@ -2168,7 +2364,8 @@ public struct ManualProgressEditorSheet: View {
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore, offerId: String, offerTitle: String) {
-        self.init(store: store, offerId: offerId, offerTitle: offerTitle, cutoffDate: Date())
+        let defaultDate = store.referenceDate.date(in: TimeZone.current.identifier) ?? Date()
+        self.init(store: store, offerId: offerId, offerTitle: offerTitle, cutoffDate: defaultDate)
     }
 
     init(store: WorkspaceStore, offerId: String, offerTitle: String, cutoffDate: Date) {
@@ -2257,12 +2454,16 @@ public struct ManualProgressEditorSheet: View {
                 .font(DRFont.footnote)
                 .foregroundStyle(DRColor.dim)
 
-            Picker("单位", selection: $unitMode) {
-                Text("金额 (\(currencySymbol))").tag(UnitMode.monetary)
-                Text("笔数 / 次").tag(UnitMode.count)
+            CompactCapsuleSegmentedControl(
+                accessibilityLabel: "单位",
+                options: UnitMode.allCases,
+                selection: $unitMode
+            ) { mode in
+                switch mode {
+                case .monetary: "金额 (\(currencySymbol))"
+                case .count: "笔数 / 次"
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
 
             VStack(alignment: .leading, spacing: 10) {
                 if unitMode == .monetary {
@@ -2317,9 +2518,14 @@ public struct ManualProgressEditorSheet: View {
             .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
             VStack(alignment: .leading, spacing: 10) {
-                TextField("补充说明", text: $label, prompt: Text("选填，留空自动记为「\(autoLabelPreview)」"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("补充说明")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                    TextField("补充说明", text: $label, prompt: Text("选填，留空自动记为「\(autoLabelPreview)」"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
                 DatePicker("截至日期", selection: $cutoffDate, displayedComponents: .date)
             }
             .padding(14)
@@ -2385,6 +2591,7 @@ public struct ManualProgressEditorSheet: View {
 
         do {
             try store.recordProgress(offerId: offerId, label: finalLabel, value: qty, cutoffDate: civil)
+            store.scheduleNotificationReconcile()
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
@@ -2468,18 +2675,20 @@ public struct TrackingReminderSheet: View {
                                             .foregroundStyle(DRColor.dim)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
-                                    Picker("规则提醒", selection: Binding(
-                                        get: { detail.reminderLevel },
-                                        set: { level in updateReminder { try store.setReminderLevel(offerId: offerId, level: level) } }
-                                    )) {
-                                        Text("关").tag(ReminderLevel.off)
-                                        Text("开").tag(ReminderLevel.normal)
-                                        Text("必抢").tag(ReminderLevel.mustGrab)
+                                    CompactCapsuleSegmentedControl(
+                                        accessibilityLabel: "规则提醒",
+                                        options: [ReminderLevel.off, .normal, .mustGrab],
+                                        selection: Binding(
+                                            get: { detail.reminderLevel },
+                                            set: { level in updateReminder { try store.setReminderLevel(offerId: offerId, level: level) } }
+                                        )
+                                    ) { level in
+                                        switch level {
+                                        case .off: "关"
+                                        case .normal: "开"
+                                        case .mustGrab: "必抢"
+                                        }
                                     }
-                                    .pickerStyle(.segmented)
-                                    .labelsHidden()
-                                    .frame(maxWidth: .infinity)
-                                    .accessibilityLabel("规则提醒")
                                 } else {
                                     HStack(alignment: .center, spacing: 10) {
                                         VStack(alignment: .leading, spacing: 2) {
@@ -2497,8 +2706,7 @@ public struct TrackingReminderSheet: View {
                                             set: { on in updateReminder { try store.setReminderLevel(offerId: offerId, level: on ? .normal : .off) } }
                                         ))
                                         .labelsHidden()
-                                        .toggleStyle(.switch)
-                                        .tint(DRColor.good)
+                                        .toggleStyle(.drGreenSwitch)
                                         .accessibilityLabel("规则提醒")
                                     }
                                 }
@@ -2550,9 +2758,7 @@ public struct TrackingReminderSheet: View {
                                                     }
                                                 ))
                                                 .labelsHidden()
-                                                .toggleStyle(.switch)
-                                                .tint(DRColor.good)
-                                                .controlSize(.small)
+                                                .toggleStyle(.drGreenSwitch)
                                                 Button(role: .destructive) {
                                                     updateReminder { try store.deletePersonalReminder(offerId: offerId, id: pr.id) }
                                                 } label: {

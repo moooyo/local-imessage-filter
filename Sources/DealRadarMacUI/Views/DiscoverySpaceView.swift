@@ -1,5 +1,6 @@
 import DealRadarCore
 import SwiftUI
+import Vision
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -275,8 +276,12 @@ public struct DiscoveryOfferRowView: View {
                 let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
                 let day = CalendarPlanner.civilDate(of: date, in: .current)
                 let refDay = store?.referenceDate ?? CalendarPlanner.civilDate(of: Date(), in: .current)
-                if day == refDay, let h = c.hour, let m = c.minute {
-                    return String(format: "%d月%d日 %02d:%02d", day.month, day.day, h, m)
+                let diff = daysBetween(day, refDay)
+                if diff == 0, let h = c.hour, let m = c.minute {
+                    return String(format: "今天 %02d:%02d", h, m)
+                }
+                if diff == 1, let h = c.hour, let m = c.minute {
+                    return String(format: "昨天 %02d:%02d", h, m)
                 }
                 return "\(day.month)月\(day.day)日"
             }
@@ -370,17 +375,18 @@ public struct DiscoveryOfferRowView: View {
             return diff >= 0 && diff <= 7
         }()
 
-        // 2. Concise deadline ("今天截止" or "M/d 截止")
+        // 2. Concise deadline ("今天报名截止"/"今天截止" or "M/d 报名截止"/"M/d 截止")
+        let suffix = isEnrollment ? "报名截止" : "截止"
         if let d = effectiveCivil {
             if let ref, d == ref {
-                return ("今天截止", true)
+                return ("今天\(suffix)", true)
             }
-            return ("\(d.month)/\(d.day) 截止", isSoon)
+            return ("\(d.month)/\(d.day) \(suffix)", isSoon)
         }
         if let normalized = Self.normalizeShortDeadlineDate(effectiveRaw) {
-            return ("\(normalized) 截止", isSoon)
+            return ("\(normalized) \(suffix)", isSoon)
         }
-        return (effectiveRaw.replacingOccurrences(of: "报名截止", with: "截止"), isSoon)
+        return (effectiveRaw, isSoon)
     }
 
     private static let shortDeadlineDateRegex = try! NSRegularExpression(
@@ -463,16 +469,24 @@ public struct DiscoveryFilterHeaderView: View {
                         }
                     }
                 } label: {
-                    Text("\(store.sortOrder.title) ▾")
+                    Text(store.sortOrder.title)
                         .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.ink)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.horizontal, 9)
+                .padding(.leading, 10)
+                .padding(.trailing, 22)
                 .frame(height: 26)
-                .background(isSortHovered ? DRColor.hover : .clear, in: Capsule())
+                .overlay(alignment: .trailing) {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(DRColor.dim)
+                        .padding(.trailing, 9)
+                        .allowsHitTesting(false)
+                }
+                .background(isSortHovered ? DRColor.line : DRColor.hover, in: Capsule())
                 .contentShape(Capsule())
                 .onHover { isSortHovered = $0 }
                 .accessibilityLabel("排序方式")
@@ -942,14 +956,17 @@ public struct OfferDetailView: View {
     private func offerHeadlines(_ detail: OfferDetailProjection) -> some View {
         let primary = offerPrimaryHeadline(detail.offer)
         let headlineLen = primary.headline.count
-        let heroFont: Font = headlineLen <= 12
-            ? DRFont.benefitHero
-            : (headlineLen <= 18 ? .system(size: 24, weight: .bold) : .system(size: 21, weight: .bold))
+        let heroFont: Font = {
+            if isCompact {
+                return headlineLen <= 14 ? .system(size: 24, weight: .bold) : .system(size: 21, weight: .bold)
+            }
+            return headlineLen <= 22 ? DRFont.benefitHero : .system(size: 26, weight: .bold)
+        }()
 
         return VStack(alignment: .leading, spacing: 6) {
             Text(primary.headline)
                 .font(heroFont)
-                .tracking(headlineLen <= 12 ? -0.4 : -0.2)
+                .tracking((!isCompact && headlineLen <= 22) ? -0.4 : -0.2)
                 .lineSpacing(3)
                 .foregroundStyle(DRColor.ink)
                 .monospacedDigit()
@@ -1058,7 +1075,7 @@ public struct OfferDetailView: View {
                         .foregroundStyle(DRColor.dim)
                         .transition(reduceMotion ? .identity : .opacity)
                 }
-            } else {
+            } else if !isGenericEligibilityBoilerplate(detail.eligibilityExplanation) {
                 Text(detail.eligibilityExplanation)
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
@@ -1069,6 +1086,13 @@ public struct OfferDetailView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: compact ? nil : .infinity, alignment: .topLeading)
         .drElevatedCard(cornerRadius: 14)
+    }
+
+    private func isGenericEligibilityBoilerplate(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty
+            || trimmed == "根据当前已录入卡片自动判断。"
+            || trimmed == "根据当前已录入卡片自动判断"
     }
 
     private func nextStepCard(_ detail: OfferDetailProjection, primaryEntry: OfferEntry?, compact: Bool) -> some View {
@@ -1169,13 +1193,23 @@ public struct OfferDetailView: View {
 
     private func metadataFactsStrip(_ detail: OfferDetailProjection, compact: Bool) -> some View {
         let timeValue = formatOfferActivityTimeRange(detail) ?? "长期有效"
+        let explicitQuota = quotaAndCapSummary(detail)
+        let airlineFacts = airlineTravelAndCabinFacts(detail)
         var facts: [(label: String, value: String)] = [
-            ("活动时间", timeValue),
-            ("次数与上限", quotaAndCapText(detail)),
-            ("奖励方式", rewardMethodText(detail))
+            ("活动时间", timeValue)
         ]
-        if let extraFact = airlineTravelOrCabinFact(detail) {
-            facts.append(extraFact)
+        if let explicitQuota {
+            facts.append(("次数与上限", explicitQuota))
+            facts.append(("奖励方式", rewardMethodText(detail)))
+            if let firstAirline = airlineFacts.first {
+                facts.append(firstAirline)
+            }
+        } else if !airlineFacts.isEmpty {
+            facts.append(contentsOf: airlineFacts.prefix(2))
+            facts.append(("奖励方式", rewardMethodText(detail)))
+        } else {
+            facts.append(("次数与上限", quotaAndCapText(detail)))
+            facts.append(("奖励方式", rewardMethodText(detail)))
         }
 
         return Group {
@@ -1233,17 +1267,20 @@ public struct OfferDetailView: View {
                 .padding(.vertical, 12)
                 .overlay(alignment: .leading) {
                     if idx > 0 {
-                        Rectangle().fill(DRColor.line).frame(width: 1)
+                        Rectangle()
+                            .fill(DRColor.line)
+                            .frame(width: 1)
+                            .padding(.vertical, 10)
                     }
                 }
             }
         }
     }
 
-    private func airlineTravelOrCabinFact(_ detail: OfferDetailProjection) -> (label: String, value: String)? {
+    private func airlineTravelAndCabinFacts(_ detail: OfferDetailProjection) -> [(label: String, value: String)] {
         // Short-circuit immediately for non-airline offers so bank/payment details never join evidence and run 3 regexes.
         guard IssuerRegistry.matchKnownIssuer(rawIssuer: detail.offer.issuer)?.domain == .airline else {
-            return nil
+            return []
         }
         let corpus = ([
             detail.offer.title,
@@ -1252,16 +1289,18 @@ public struct OfferDetailView: View {
             detail.conditionSummary
         ] + detail.officialEvidence.map(\.note) + detail.ruleFacts.map(\.value)).joined(separator: " ")
 
+        var results: [(label: String, value: String)] = []
         if let travelRange = Self.extractTravelDateFact(from: corpus) {
-            return ("出行日期", travelRange)
+            results.append(("旅行时间", travelRange))
         }
         if let cabin = Self.extractCabinClassFact(from: corpus) {
-            return ("适用舱位", cabin)
+            results.append(("适用舱位", cabin))
         }
-        if let flightHint = detail.ruleFacts.first(where: { $0.label.contains("舱") || $0.label.contains("航线") || $0.label.contains("乘机") }) {
-            return (flightHint.label, flightHint.value)
+        if results.isEmpty,
+           let flightHint = detail.ruleFacts.first(where: { $0.label.contains("舱") || $0.label.contains("航线") || $0.label.contains("乘机") }) {
+            results.append((flightHint.label, flightHint.value))
         }
-        return nil
+        return results
     }
 
     private static let cabinClassRegexes: [NSRegularExpression] = [
@@ -1369,7 +1408,10 @@ public struct OfferDetailView: View {
                         .padding(.vertical, 10)
 
                         if idx < rows.count - 1 {
-                            Rectangle().fill(DRColor.line).frame(height: 1)
+                            Rectangle()
+                                .fill(DRColor.line)
+                                .frame(height: 1)
+                                .padding(.horizontal, 16)
                         }
                     }
                 }
@@ -1449,16 +1491,9 @@ public struct OfferDetailView: View {
                         let canOpen = src.map { store.isWxDBSource($0) } ?? false
                         return (item, label, canOpen)
                     }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            ForEach(chipItems, id: \.item.dedupKey) { entry in
-                                sourceChip(entry.item, label: entry.label, canOpenWxDB: entry.canOpenWxDB)
-                            }
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(chipItems, id: \.item.dedupKey) { entry in
-                                sourceChip(entry.item, label: entry.label, canOpenWxDB: entry.canOpenWxDB)
-                            }
+                    DRFlowLayout(spacing: 6, lineSpacing: 6) {
+                        ForEach(chipItems, id: \.item.dedupKey) { entry in
+                            sourceChip(entry.item, label: entry.label, canOpenWxDB: entry.canOpenWxDB)
                         }
                     }
                 }
@@ -1548,7 +1583,7 @@ public struct OfferDetailView: View {
         .padding(.leading, 9)
         .padding(.trailing, canOpenWxDB ? 8 : 9)
         .frame(height: 24)
-        .background(DRColor.chipSurface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(DRColor.line, lineWidth: 0.5)
@@ -1581,10 +1616,10 @@ public struct OfferDetailView: View {
             switch source.kind {
             case .wxOfficial:
                 let name = source.senderId ?? source.streamKey
-                return "公众号「\(name)」 · \(authority)"
+                return "公众号「\(name)」· \(authority)"
             case .wxGroup:
                 let name = source.senderId ?? source.streamKey
-                return "群聊「\(name)」 · \(authority)"
+                return "群聊「\(name)」· \(authority)"
             case .messages:
                 let sender = source.senderId ?? "短信"
                 return "短信 \(sender) · \(authority)"
@@ -1889,6 +1924,10 @@ private func parseDateRangeToChinese(_ text: String) -> String? {
     return "\(startM)月\(startD)日 – \(endM)月\(endD)日"
 }
 
+private let activityTimeStripTravelRegex = try! NSRegularExpression(
+    pattern: #"(?:乘机|旅行|出行|航班)日期[：:\s]*(?:20\d{2}[年./\-])?\d{1,2}[月./\-]\d{1,2}日?\s*(?:至|到|-|–|—|~)\s*(?:20\d{2}[年./\-])?(?:\d{1,2}[月./\-])?\d{1,2}日?"#
+)
+
 private func formatOfferActivityTimeRange(_ detail: OfferDetailProjection) -> String? {
     let rawDeadline = detail.offer.deadline?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1897,9 +1936,14 @@ private func formatOfferActivityTimeRange(_ detail: OfferDetailProjection) -> St
         return ranged
     }
 
-    // 2. Explicit date range inside official / community evidence notes
+    // 2. Explicit date range inside official / community evidence notes (excluding airline travel-date spans)
     for item in detail.officialEvidence + detail.communityEvidence {
-        if let ranged = parseDateRangeToChinese(item.note) {
+        let cleanedNote = activityTimeStripTravelRegex.stringByReplacingMatches(
+            in: item.note,
+            range: NSRange(item.note.startIndex..<item.note.endIndex, in: item.note),
+            withTemplate: ""
+        )
+        if let ranged = parseDateRangeToChinese(cleanedNote) {
             return ranged
         }
     }
@@ -2495,7 +2539,11 @@ struct OfferPosterZoomSheet: View {
     @State private var zoomPercent: Int
     @State private var selectedRegion: Int = 1
     @State private var selectedRowIndex: Int = 0
+    @State private var scrollToRegionTrigger: Int = 0
+    @State private var detectedQRRegionRect: CGRect?
     @State private var gestureBaseZoom: Int?
+    @State private var panOffset: CGSize = .zero
+    @GestureState private var dragDelta: CGSize = .zero
     #if canImport(AppKit)
     @State private var loadedPosterImage: NSImage?
     #endif
@@ -2524,7 +2572,15 @@ struct OfferPosterZoomSheet: View {
             case .messages: "短信 \(src.senderId ?? "")"
             case .poster, .manual: IssuerRegistry.canonicalName(for: detail.offer.issuer)
             }
-            let ts = String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
+            let ts: String = {
+                if let date = ISO8601Timestamp.date(from: src.receivedAt) {
+                    let comps = DRCalendar.gregorian.dateComponents(in: .current, from: date)
+                    if let m = comps.month, let d = comps.day, let h = comps.hour, let min = comps.minute {
+                        return String(format: "%d月%d日 %02d:%02d", m, d, h, min)
+                    }
+                }
+                return String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
+            }()
             return "\(prefix) · \(ts)"
         }
         return "\(IssuerRegistry.canonicalName(for: detail.offer.issuer)) · \(detail.offer.title)"
@@ -2585,17 +2641,29 @@ struct OfferPosterZoomSheet: View {
         return nil
     }
 
-    private var normalizedRegionOneRect: CGRect {
-        if let bbox = detail.offer.evidence.compactMap(\.regionBBox).first(where: { arr in
-            arr.count == 4 && arr[0] >= 0 && arr[1] >= 0 && arr[2] > 0.05 && arr[3] > 0.05
-                && (arr[0] + arr[2]) <= 1.01 && (arr[1] + arr[3]) <= 1.01
-        }) {
-            return CGRect(x: bbox[0], y: bbox[1], width: bbox[2], height: bbox[3])
+    private var validEvidenceBBoxes: [CGRect] {
+        detail.offer.evidence.compactMap(\.regionBBox).compactMap { arr in
+            guard arr.count == 4, arr[0] >= 0, arr[1] >= 0, arr[2] > 0.05, arr[3] > 0.05,
+                  (arr[0] + arr[2]) <= 1.01, (arr[1] + arr[3]) <= 1.01 else {
+                return nil
+            }
+            return CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
         }
-        return CGRect(x: 0.05, y: 0.20, width: 0.90, height: 0.30)
     }
 
-    private let normalizedRegionTwoRect = CGRect(x: 0.32, y: 0.56, width: 0.36, height: 0.31)
+    private var normalizedRegionOneRect: CGRect {
+        validEvidenceBBoxes.first ?? CGRect(x: 0.05, y: 0.20, width: 0.90, height: 0.30)
+    }
+
+    private var normalizedRegionTwoRect: CGRect {
+        if validEvidenceBBoxes.count >= 2 {
+            return validEvidenceBBoxes[1]
+        }
+        if let detectedQRRegionRect {
+            return detectedQRRegionRect
+        }
+        return CGRect(x: 0.32, y: 0.56, width: 0.36, height: 0.31)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2627,15 +2695,50 @@ struct OfferPosterZoomSheet: View {
         .frame(width: 1060, height: 732)
         .task(id: posterURL) {
             #if canImport(AppKit)
-            guard let posterURL, loadedPosterImage == nil else { return }
-            loadedPosterImage = await PosterImageCache.loadImage(for: posterURL, maxPixelSize: Self.maxPosterPixelSize)
+            guard let posterURL else { return }
+            if loadedPosterImage == nil {
+                loadedPosterImage = await PosterImageCache.loadImage(for: posterURL, maxPixelSize: Self.maxPosterPixelSize)
+            }
+            if detectedQRRegionRect == nil,
+               validEvidenceBBoxes.count < 2,
+               let image = loadedPosterImage,
+               let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                detectedQRRegionRect = await Task.detached(priority: .utility) {
+                    Self.detectNormalizedBarcodeRect(in: cgImage)
+                }.value
+            }
             #endif
         }
+    }
+
+    nonisolated private static func detectNormalizedBarcodeRect(in cgImage: CGImage) -> CGRect? {
+        let request = VNDetectBarcodesRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try? handler.perform([request])
+        guard let observation = request.results?.first else { return nil }
+        let b = observation.boundingBox
+        // Vision uses bottom-left origin; convert to top-left normalized coordinates with small framing padding.
+        let topY = 1.0 - b.origin.y - b.height
+        let padX = min(0.04, b.width * 0.16)
+        let padY = min(0.04, b.height * 0.16)
+        let x = max(0.02, b.origin.x - padX)
+        let y = max(0.02, topY - padY)
+        let maxW = 0.98 - x
+        let maxH = 0.98 - y
+        return CGRect(
+            x: x,
+            y: y,
+            width: min(maxW, b.width + padX * 2),
+            height: min(maxH, b.height + padY * 2)
+        )
     }
 
     private func stepZoom(by delta: Int) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
             zoomPercent = min(200, max(50, zoomPercent + delta))
+            if zoomPercent <= 100 {
+                panOffset = .zero
+            }
         }
     }
 
@@ -2695,15 +2798,41 @@ struct OfferPosterZoomSheet: View {
                 .frame(width: renderedSize.width, height: renderedSize.height)
 
                 GeometryReader { geo in
-                    ScrollView([.horizontal, .vertical], showsIndicators: zoomPercent > 100) {
-                        posterView
-                            .padding(24)
-                            .padding(.bottom, 48)
-                            .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .center)
+                    ScrollViewReader { proxy in
+                        ScrollView([.horizontal, .vertical], showsIndicators: zoomPercent > 100) {
+                            posterView
+                                .offset(
+                                    x: zoomPercent > 100 ? panOffset.width + dragDelta.width : 0,
+                                    y: zoomPercent > 100 ? panOffset.height + dragDelta.height : 0
+                                )
+                                .padding(24)
+                                .padding(.bottom, 72)
+                                .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .center)
+                        }
+                        .defaultScrollAnchor(.center)
+                        .onChange(of: scrollToRegionTrigger) { _, _ in
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                                panOffset = .zero
+                                proxy.scrollTo("poster-region-\(selectedRegion)", anchor: .center)
+                            }
+                        }
                     }
-                    .defaultScrollAnchor(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6)
+                        .updating($dragDelta) { value, state, _ in
+                            guard zoomPercent > 100 else { return }
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            guard zoomPercent > 100 else { return }
+                            panOffset = CGSize(
+                                width: max(-240, min(240, panOffset.width + value.translation.width)),
+                                height: max(-240, min(240, panOffset.height + value.translation.height))
+                            )
+                        }
+                )
                 .gesture(
                     MagnifyGesture()
                         .onChanged { value in
@@ -2711,6 +2840,9 @@ struct OfferPosterZoomSheet: View {
                             if gestureBaseZoom == nil { gestureBaseZoom = zoomPercent }
                             let target = Int((Double(base) * value.magnification).rounded())
                             zoomPercent = min(200, max(50, target))
+                            if zoomPercent <= 100 {
+                                panOffset = .zero
+                            }
                         }
                         .onEnded { _ in
                             gestureBaseZoom = nil
@@ -2757,8 +2889,9 @@ struct OfferPosterZoomSheet: View {
                         Circle().strokeBorder(DRColor.solid, lineWidth: 2)
                     }
                 }
-                .padding(6)
+                .offset(x: -11, y: -11)
         }
+        .id("poster-region-\(number)")
         .frame(width: rect.width, height: rect.height)
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .offset(x: rect.minX, y: rect.minY)
@@ -2805,6 +2938,7 @@ struct OfferPosterZoomSheet: View {
             Button("适合窗口") {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                     zoomPercent = 100
+                    panOffset = .zero
                 }
             }
             .buttonStyle(.borderless)
@@ -2886,6 +3020,7 @@ struct OfferPosterZoomSheet: View {
                         Button {
                             selectedRowIndex = idx
                             selectedRegion = row.region
+                            scrollToRegionTrigger += 1
                         } label: {
                             HStack(spacing: 10) {
                                 Text("\(row.region)")
@@ -2946,6 +3081,7 @@ struct OfferPosterZoomSheet: View {
                             entry: primaryEntry,
                             prominent: false,
                             compact: true,
+                            showsLeadingIcon: false,
                             onCopied: { msg, url in store?.showToast(msg, openURL: url) }
                         )
                     }
@@ -2993,7 +3129,10 @@ struct OfferPosterZoomSheet: View {
                     Text("报名二维码 · 已解码")
                         .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.ink)
-                    Text(entry.value)
+                    let displayURL = entry.value
+                        .replacingOccurrences(of: "https://", with: "")
+                        .replacingOccurrences(of: "http://", with: "")
+                    Text(displayURL)
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .lineLimit(1)

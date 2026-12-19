@@ -91,6 +91,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         case entitlement(id: String, contextHoldingId: String?)
         case offer(id: String)
         case tracking(offerId: String, periodKey: String?)
+        case holding(id: String)
     }
 
     // In-place global search and independent workspace filters.
@@ -121,6 +122,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 if results.offers.contains(where: { $0.offer.id == id }) { return explicit }
             case .tracking(let offerId, _):
                 if results.tracking.contains(where: { $0.offer.id == offerId }) { return explicit }
+            case .holding(let id):
+                if results.holdings.contains(where: { $0.holding.id == id }) { return explicit }
             }
         }
         if let first = results.entitlements.first {
@@ -132,11 +135,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if let first = results.tracking.first {
             return .tracking(offerId: first.offer.id, periodKey: first.participation.periodKey)
         }
-        if let first = results.holdings.first,
-           let group = walletCardGroups(statusFilter: nil, institutionKey: nil)
-            .first(where: { $0.holding?.id == first.holding.id }),
-           let firstRow = group.rows.first {
-            return .entitlement(id: firstRow.entitlement.id, contextHoldingId: first.holding.id)
+        if let first = results.holdings.first {
+            return .holding(id: first.holding.id)
         }
         return nil
     }
@@ -603,6 +603,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         endGlobalSearch()
         selectedInstitutionKey = nil
         selectedSpace = .tracking
+        trackingDisplayMode = .list
         selectTrackingDetail(id, periodKey: periodKey, occurrence: occurrence)
     }
 
@@ -628,6 +629,18 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
         selectedWalletRowId = "independent::\(id)"
+    }
+
+    public func openHolding(id: String, fromTitle: String? = nil) {
+        pushNavigationSnapshot(title: fromTitle)
+        endGlobalSearch()
+        selectedInstitutionKey = nil
+        selectedSpace = .wallet
+        walletDisplayMode = .byCard
+        if let group = walletCardGroups(statusFilter: nil, institutionKey: nil).first(where: { $0.holding?.id == id }),
+           let firstRow = group.rows.first {
+            selectedWalletRowId = "\(id)::\(firstRow.entitlement.id)"
+        }
     }
 
     public func endGlobalSearch() {
@@ -1515,7 +1528,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return WalletHoldingGroup(
                 id: holding.id,
                 holding: holding,
-                title: walletHoldingTitle(holding),
+                title: walletHoldingTitle(holding, linkedEntitlements: linked),
                 subtitle: walletHoldingSubtitle(holding, linkedEntitlements: linked),
                 rows: holdingRows
             )
@@ -1579,7 +1592,16 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return groups
     }
 
-    private func walletHoldingTitle(_ holding: HoldingRecord) -> String {
+    private func walletHoldingTitle(_ holding: HoldingRecord, linkedEntitlements: [EntitlementRecord] = []) -> String {
+        if holding.kind != .card,
+           let tier = linkedEntitlements
+            .first(where: { $0.family == .pointsMilesAccount })?
+            .airlineMetadata.eliteTier?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !tier.isEmpty,
+           !holding.name.contains(tier) {
+            return "\(holding.name) \(tier)"
+        }
         if let last4 = holding.last4, !last4.isEmpty {
             return "\(holding.name) ··\(last4)"
         }
@@ -1756,11 +1778,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             let defaultHeadline: String
             switch target {
             case .sharedPoolBalanceCheckpoint:
-                defaultHeadline = "\(item.fact.issuer) · 待核对余额回执"
+                defaultHeadline = "待核对余额回执 · 需指定归属"
             case .sharedPoolUsage:
-                defaultHeadline = "\(item.fact.issuer) · 待核对核销回执"
+                let subject = item.fact.campaignName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                defaultHeadline = subject.isEmpty ? "使用回执 · 需指定归属" : "\(subject)使用回执 · 需指定归属"
             case .campaignCandidates:
-                defaultHeadline = "\(item.fact.issuer) · 待核对回执"
+                defaultHeadline = "报名或进度回执 · 需指定归属"
             }
             return SyntheticPendingReceipt(
                 pendingFact: item,
@@ -1808,6 +1831,34 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 let offer = offers.first(where: { $0.id == slot.offerID })
                 let issuer = offer?.issuer ?? ""
                 let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let part = participations.first(where: { $0.offerId == slot.offerID && $0.periodKey == slot.periodKey })
+                    ?? activeParticipation(for: slot.offerID)
+                let eventSuffix: String = switch slot.kind {
+                case .enrollmentWindow: "报名截止"
+                case .timedDrop: item.exactTime != nil ? "开抢" : "可参与场次"
+                case .campaignDeadline: "达标截止"
+                case .personalReminder: "个人提醒"
+                }
+                let displayTitle = cleanTitle.contains(eventSuffix) ? cleanTitle : "\(cleanTitle) · \(eventSuffix)"
+                let displaySubtitle: String = {
+                    switch slot.kind {
+                    case .enrollmentWindow:
+                        if part?.enrollmentState == .enrolled {
+                            return "已确认报名"
+                        }
+                        return "尚未记录报名"
+                    case .timedDrop:
+                        if let level = part?.reminderLevel, level == .mustGrab {
+                            return "必抢提醒 · 提前 10 分钟"
+                        }
+                        if let level = part?.reminderLevel, level == .normal {
+                            return "规则提醒 · 已开启"
+                        }
+                        return item.detail
+                    case .campaignDeadline, .personalReminder:
+                        return item.detail
+                    }
+                }()
                 let dueDisplay: String = {
                     if let exact = item.exactTime {
                         let cal = localGregorianCalendar()
@@ -1820,8 +1871,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     eventIdentity: item.identity,
                     kind: .trackedDeadline(offerId: slot.offerID),
                     issuer: issuer,
-                    title: cleanTitle,
-                    subtitle: item.detail,
+                    title: displayTitle,
+                    subtitle: displaySubtitle,
                     dueDisplay: dueDisplay,
                     isUrgent: daysRemaining <= 2
                 ))
@@ -1830,6 +1881,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 let ent = entitlements.first(where: { $0.id == entId })
                 let issuer = ent?.issuer ?? ""
                 let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let valueDisplay = ent?.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let titleWithValue = (!valueDisplay.isEmpty && !cleanTitle.contains(valueDisplay))
+                    ? "\(cleanTitle) \(valueDisplay)"
+                    : cleanTitle
                 let holdingSubtitle: String = {
                     if let firstHoldingId = ent?.linkedHoldingIds.first,
                        let holding = holdings.first(where: { $0.id == firstHoldingId }) {
@@ -1842,7 +1897,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     eventIdentity: item.identity,
                     kind: .expiringEntitlement(entitlementId: entId),
                     issuer: issuer,
-                    title: cleanTitle,
+                    title: titleWithValue,
                     subtitle: holdingSubtitle,
                     dueDisplay: dueDisplay,
                     isUrgent: daysRemaining <= 7
@@ -1892,16 +1947,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return participations.first { $0.id == id }
     }
 
-    func pendingProgressDisplayInfo(for item: PendingActionItem) -> (ratio: Double, deadlineText: String) {
+    func pendingProgressDisplayInfo(for item: PendingActionItem) -> (title: String, ratio: Double, deadlineText: String, detailText: String) {
         guard let part = pendingProgressRoute(for: item.identity),
               let offer = offers.first(where: { $0.id == part.offerId }) else {
-            return (0.0, "\(item.localDate.month)/\(item.localDate.day)")
+            return (item.title, 0.0, "\(item.localDate.month)/\(item.localDate.day)", item.detail)
         }
+        let cleanTitle = stripIssuerPrefix(item.title, issuer: offer.issuer)
         let headline = BalanceCalculator.headlineProgressSnapshot(from: part.logs)
-        let currentMinor = headline?.value?.minorUnits ?? 0
-        let firstTierMinor = offer.planningRules?.tiers?.sorted(by: { $0.threshold.minorUnits < $1.threshold.minorUnits }).first?.threshold.minorUnits
+        let currentQty = headline?.value
+        let currentMinor = currentQty?.minorUnits ?? 0
+        let matchingTiers = (offer.planningRules?.tiers ?? [])
+            .filter { tier in currentQty == nil || tier.threshold.unit == currentQty?.unit }
+            .sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+        let targetTier = matchingTiers.first(where: { $0.threshold.minorUnits > currentMinor }) ?? matchingTiers.last
         let ratio: Double = {
-            if let target = firstTierMinor, target > 0 {
+            if let target = targetTier?.threshold.minorUnits, target > 0 {
                 return min(1.0, max(0.0, Double(currentMinor) / Double(target)))
             }
             return currentMinor > 0 ? 0.5 : 0.0
@@ -1915,7 +1975,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
             return item.localDate
         }()
-        return (ratio, "截至 \(deadlineDate.month)/\(deadlineDate.day)")
+        let detailText: String = {
+            if let currentQty, let target = targetTier?.threshold {
+                return "\(formattedGroupedQuantity(currentQty)) / \(formattedGroupedQuantity(target))"
+            }
+            if let headline {
+                let cutoffSuffix = headline.cutoffDate.map { " · 截至 \($0.month)月\($0.day)日" } ?? ""
+                if let qty = headline.value {
+                    return "已累计 \(formattedGroupedQuantity(qty))\(cutoffSuffix)"
+                }
+                return "\(headline.label)\(cutoffSuffix)"
+            }
+            return item.detail
+        }()
+        return (cleanTitle, ratio, "截至 \(deadlineDate.month)/\(deadlineDate.day)", detailText)
     }
 
     public var pendingProgressItems: [PendingActionItem] {
@@ -2156,7 +2229,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return ""
         }()
         let token = TargetedUndoToken(kind: .manualProgress(participationId: part.id, snapshotId: snapshot.id))
-        let valueText = value?.formattedString ?? label
+        let valueText = value.map(formattedGroupedQuantity) ?? label
         activeToast = WorkspaceToast(
             message: "已记录 \(periodShort)进度 \(valueText) · 截至 \(cutoff.month)月\(cutoff.day)日",
             undoToken: token
@@ -3103,18 +3176,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func isWxDBSource(id sourceId: String) -> Bool {
         guard !sourceId.isEmpty,
-              let runtime,
-              runtime.wxDBPreferences.resolvedConfig(apiToken: nil) != nil,
               let source = sourceRecord(id: sourceId) else {
             return false
         }
-        return WxDBAdapter.roomId(fromStreamKey: source.streamKey) != nil
+        return isWxDBSource(source)
     }
 
     public func isWxDBSource(_ source: SourceRecord) -> Bool {
-        guard let runtime,
-              runtime.wxDBPreferences.resolvedConfig(apiToken: nil) != nil else {
-            return false
+        if let runtime {
+            guard runtime.wxDBPreferences.resolvedConfig(apiToken: nil) != nil else {
+                return false
+            }
         }
         return WxDBAdapter.roomId(fromStreamKey: source.streamKey) != nil
     }

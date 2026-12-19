@@ -223,10 +223,10 @@ public struct PendingPanelView: View {
                                         let info = store.pendingProgressDisplayInfo(for: item)
                                         PendingProgressCard(
                                             issuer: offer.issuer,
-                                            title: item.title,
+                                            title: info.title,
                                             deadlineText: info.deadlineText,
                                             ratio: info.ratio,
-                                            detail: item.detail
+                                            detail: info.detailText
                                         ) {
                                             if let onSelectTrackedOffer { onSelectTrackedOffer(offer.id, part.periodKey, nil) }
                                             else { onSelectOffer(offer.id) }
@@ -312,6 +312,12 @@ public struct PendingPanelView: View {
                             .buttonStyle(DRPillButtonStyle(idx == 0 ? .primary : .neutral, compact: true))
                         }
                     }
+                    if poolIds.count > 2 {
+                        Button("更多…") {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
+                        }
+                        .buttonStyle(.drCompactNeutral)
+                    }
                 } else {
                     Button("核对归属") {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) { activeReceiptId = receipt.id }
@@ -367,9 +373,10 @@ public struct PendingPanelView: View {
                     Text(receipt.headline)
                         .font(DRFont.subheadlineStrong)
                         .foregroundStyle(DRColor.ink)
-                    Text(receipt.receivedDisplay)
+                    Text(shortPendingDate(receipt.receivedDisplay))
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
                 }
             }
 
@@ -746,7 +753,7 @@ private struct PendingProgressCard: View {
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(DRColor.line, lineWidth: 0.75)
+                    .strokeBorder(DRColor.line, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
