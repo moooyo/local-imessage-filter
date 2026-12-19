@@ -909,6 +909,8 @@ struct DRGlassToolbarButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(DRColor.ink)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, horizontalPadding)
             .frame(height: height)
             .modifier(DRGlassToolbarSurface(cornerRadius: height / 2, isHovered: isHovered))
@@ -930,6 +932,8 @@ struct DRToolbarGroupSegmentButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(DRColor.ink)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.leading, leadingPadding)
             .padding(.trailing, trailingPadding)
             .frame(height: 36)
@@ -955,6 +959,8 @@ struct DRProminentToolbarButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 16)
             .frame(height: 36)
             .background(DRColor.solid.opacity(isHovered ? 0.92 : 1.0), in: shape)
@@ -1048,9 +1054,11 @@ struct DRToolbarSearchField: View {
     var focusBinding: FocusState<Bool>.Binding
     var onClear: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
         let isFocused = focusBinding.wrappedValue
+        let showFocusRing = isFocused && controlActiveState != .inactive
         let shape = Capsule()
         let focusedFill = colorScheme == .dark
             ? Color(red: 0.169, green: 0.169, blue: 0.188)
@@ -1059,7 +1067,7 @@ struct DRToolbarSearchField: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(isFocused ? DRColor.accent : DRColor.dim)
+                .foregroundStyle(showFocusRing ? DRColor.accent : DRColor.dim)
 
             TextField("", text: $text, prompt: Text(prompt).foregroundStyle(DRColor.dim))
                 .textFieldStyle(.plain)
@@ -1075,7 +1083,7 @@ struct DRToolbarSearchField: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
-            } else if !isFocused {
+            } else if !showFocusRing {
                 Text("⌘K")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(DRColor.dim.opacity(0.85))
@@ -1084,16 +1092,17 @@ struct DRToolbarSearchField: View {
         }
         .padding(.leading, 14)
         .padding(.trailing, 12)
-        .frame(width: width, height: 36)
+        .frame(minWidth: min(width, 150), idealWidth: width, maxWidth: width)
+        .frame(height: 36)
         .background {
-            if isFocused {
+            if showFocusRing {
                 shape.fill(focusedFill)
             } else {
                 Color.clear.modifier(DRGlassToolbarSurface(cornerRadius: 18))
             }
         }
         .overlay {
-            if isFocused {
+            if showFocusRing {
                 ZStack {
                     shape.strokeBorder(Color(red: 0.0, green: 0.380, blue: 0.851), lineWidth: 1)
                     shape.stroke(Color(red: 0.0, green: 0.392, blue: 0.882, opacity: 0.26), lineWidth: 3)

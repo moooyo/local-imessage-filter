@@ -94,6 +94,7 @@ public struct AirlineMemberPopoverView: View {
                         }
                         .scrollEdgeEffectStyle(.soft, for: .top)
                         .scrollEdgeEffectStyle(.soft, for: .bottom)
+                        .clipped()
                         .id(acc.id + ".validity")
                         .onAppear {
                             if let focusedEvent {

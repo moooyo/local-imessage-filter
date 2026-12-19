@@ -328,6 +328,11 @@ public struct MacRootView: View {
         .frame(maxWidth: .infinity)
         .frame(height: 56)
         .background {
+            HStack(spacing: 0) {
+                DRColor.listBackground
+                    .frame(width: activeMiddleColumnWidth)
+                DRColor.paper
+            }
             #if canImport(AppKit)
             DRWindowDragArea()
             #endif
@@ -529,6 +534,7 @@ public struct MacRootView: View {
                     isSearchFieldFocused = false
                 }
             )
+            .layoutPriority(-1)
         }
         .padding(.leading, 24)
         .padding(.trailing, 14)
@@ -1222,6 +1228,7 @@ public struct MacRootView: View {
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .clipped()
 
             Rectangle()
                 .fill(DRColor.line)
@@ -1440,6 +1447,9 @@ public struct MacRootView: View {
                     )
                 }
             } else {
+                let scrollContextId = isInstitutionView
+                    ? "inst:\(store.selectedInstitutionKey ?? "")"
+                    : "space:\(store.activeSpace.rawValue):\(store.discoveryScope.rawValue):\(store.sortOrder.rawValue)"
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
@@ -1454,18 +1464,15 @@ public struct MacRootView: View {
                                     .padding(.bottom, 6)
 
                                 ForEach(allItems) { summary in
-                                    MacIsolatedView {
-                                        let isSelected = store.selectedOfferId == summary.id
-                                        DiscoveryOfferRowView(
-                                            summary: summary,
-                                            store: store,
-                                            isSelected: isSelected,
-                                            showDateInMeta: store.sortOrder == .byInstitution,
-                                            hideIssuerLogo: true,
-                                            onSelect: { store.selectedOfferId = summary.id },
-                                            onEdit: { editOfferId = IdentifiableID(id: summary.id) }
-                                        )
-                                    }
+                                    DiscoveryOfferRowCell(
+                                        summary: summary,
+                                        store: store,
+                                        showDateInMeta: store.sortOrder == .byInstitution,
+                                        hideIssuerLogo: true,
+                                        institutionContextKey: store.selectedInstitutionKey,
+                                        onSelect: { store.selectedOfferId = summary.id },
+                                        onEdit: { editOfferId = IdentifiableID(id: summary.id) }
+                                    )
                                     .padding(.horizontal, 8)
                                     .id(summary.id)
                                 }
@@ -1479,18 +1486,15 @@ public struct MacRootView: View {
                                         .padding(.bottom, 6)
 
                                     ForEach(group.items) { summary in
-                                        MacIsolatedView {
-                                            let isSelected = store.selectedOfferId == summary.id
-                                            DiscoveryOfferRowView(
-                                                summary: summary,
-                                                store: store,
-                                                isSelected: isSelected,
-                                                showDateInMeta: store.sortOrder == .byInstitution,
-                                                hideIssuerLogo: false,
-                                                onSelect: { store.selectedOfferId = summary.id },
-                                                onEdit: { editOfferId = IdentifiableID(id: summary.id) }
-                                            )
-                                        }
+                                        DiscoveryOfferRowCell(
+                                            summary: summary,
+                                            store: store,
+                                            showDateInMeta: store.sortOrder == .byInstitution,
+                                            hideIssuerLogo: false,
+                                            institutionContextKey: nil,
+                                            onSelect: { store.selectedOfferId = summary.id },
+                                            onEdit: { editOfferId = IdentifiableID(id: summary.id) }
+                                        )
                                         .padding(.horizontal, 8)
                                         .id(summary.id)
                                     }
@@ -1500,12 +1504,14 @@ public struct MacRootView: View {
                         .padding(.bottom, 20)
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
+                    .clipped()
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
+                    .id(scrollContextId)
                     .background {
                         MacIsolatedView {
                             Color.clear
-                                .onChange(of: store.selectedOfferId) { _, newId in
-                                    if let newId {
+                                .onChange(of: store.offerProgrammaticScrollNonce) { _, _ in
+                                    if let newId = store.selectedOfferId {
                                         proxy.scrollTo(newId, anchor: .center)
                                     }
                                 }
@@ -1609,7 +1615,9 @@ public struct MacRootView: View {
                         .padding(.bottom, 20)
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
+                    .clipped()
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
+                    .id("tracking:\(store.selectedInstitutionKey ?? "all")")
                 }
             }
         }
@@ -1673,7 +1681,9 @@ public struct MacRootView: View {
                         .padding(.bottom, 20)
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
+                    .clipped()
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
+                    .id("wallet-expiry:\(store.selectedInstitutionKey ?? "all"):\(store.selectedWalletStatus.rawValue)")
                 }
             } else {
                 let groups = store.filteredWalletCardGroups()
@@ -1823,6 +1833,7 @@ public struct MacRootView: View {
                         .padding(.horizontal, 28)
                         .padding(.vertical, 24)
                     }
+                    .clipped()
                     .id("search-holding:\(holdingId)")
                 } else {
                     DRColor.paper
@@ -3557,7 +3568,35 @@ private struct WalletCardGroupsScrollListView: View {
             .padding(.bottom, 24)
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
+        .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
+        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.selectedWalletStatus.rawValue)")
+    }
+}
+
+/// Typed leaf wrapper for Discovery list rows that isolates `store.selectedOfferId` observation
+/// while exposing real stored layout flags (`hideIssuerLogo`, `institutionContextKey`, `showDateInMeta`)
+/// so SwiftUI always diffs row chrome accurately across Discovery and Institution switches.
+private struct DiscoveryOfferRowCell: View {
+    let summary: OfferSummary
+    let store: WorkspaceStore
+    let showDateInMeta: Bool
+    let hideIssuerLogo: Bool
+    let institutionContextKey: String?
+    let onSelect: () -> Void
+    let onEdit: () -> Void
+
+    var body: some View {
+        DiscoveryOfferRowView(
+            summary: summary,
+            store: store,
+            isSelected: store.selectedOfferId == summary.id,
+            showDateInMeta: showDateInMeta,
+            hideIssuerLogo: hideIssuerLogo,
+            institutionContextKey: institutionContextKey,
+            onSelect: onSelect,
+            onEdit: onEdit
+        )
     }
 }
 

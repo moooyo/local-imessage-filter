@@ -307,7 +307,7 @@ public struct WalletEntitlementRowView: View {
         }
         if let batch = expiringBatch {
             let amount = batch.quantity.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
-            return "\(amount) 里程 \(batch.date.month)月\(batch.date.day)日到期"
+            return "\(amount) 里程 \(batch.date.month)月\(batch.date.day)日 到期"
         }
         if let expiry = row.expiryDisplay, !expiry.isEmpty {
             return expiry
@@ -576,6 +576,7 @@ public struct WalletDetailView: View {
                     }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
+                .clipped()
                 .background(DRColor.paper)
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
                     guard let action = ui?.pendingDetailAction else { return }
@@ -1729,6 +1730,7 @@ struct PoolLedgerSheet: View {
                 }
             }
             .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .clipped()
             .frame(maxHeight: 340)
 
             SheetFooterBar {

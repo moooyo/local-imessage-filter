@@ -73,6 +73,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var discoveryScope: DiscoveryScope = .discovery
 
     public var selectedOfferId: String? = nil
+    public var offerProgrammaticScrollNonce: Int = 0
     public var selectedTrackedOfferId: String? = nil {
         didSet {
             if selectedTrackedOfferId != oldValue {
@@ -593,6 +594,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedSpace = .discovery
         }
         selectedOfferId = id
+        offerProgrammaticScrollNonce &+= 1
     }
 
     public func openTrackedOffer(id: String, fromTitle: String? = nil, periodKey: String? = nil,
@@ -2873,6 +2875,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedInstitutionKey = nil
             discoveryScope = .discovery
             selectedOfferId = target
+            offerProgrammaticScrollNonce &+= 1
         }
     }
 

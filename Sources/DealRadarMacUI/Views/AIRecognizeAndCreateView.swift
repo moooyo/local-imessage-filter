@@ -175,6 +175,7 @@ public struct AIRecognizeSheetView: View {
                         }
                         .frame(maxHeight: 540)
                         .scrollEdgeEffectStyle(.soft, for: .bottom)
+                        .clipped()
                     } else {
                         inputStackBody
                     }

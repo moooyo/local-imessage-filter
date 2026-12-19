@@ -198,7 +198,10 @@ public struct TrackedCampaignRowView: View {
             let cleaned = progress.label
                 .replacingOccurrences(of: "手动记录 · ", with: "")
                 .replacingOccurrences(of: "官方进度 · ", with: "")
-            return "\(issuer) · \(cleaned)\(cutoff)"
+            let compactCutoff = progress.cutoffDate.map { d in
+                cleaned.count > 12 ? " · \(d.month)/\(d.day)" : " · 截至 \(d.month)月\(d.day)日"
+            } ?? ""
+            return "\(issuer) · \(cleaned)\(compactCutoff)"
         }
         if let pendingAward = awards.first(where: { $0.state == .promised || $0.state == .claimable }) {
             let val = pendingAward.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -842,6 +845,7 @@ public struct TrackingCalendarDayAgendaView: View {
                 }
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
+            .clipped()
 
             if !upcomingGroups.isEmpty {
                 Spacer(minLength: 8)
@@ -1487,6 +1491,7 @@ public struct TrackingDetailView: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
+        .clipped()
     }
 
     private func currentPeriodCard(

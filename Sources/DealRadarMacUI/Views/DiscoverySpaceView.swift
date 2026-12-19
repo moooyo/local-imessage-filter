@@ -60,6 +60,7 @@ public struct DiscoveryOfferRowView: View {
     let isSelected: Bool
     let showDateInMeta: Bool
     let hideIssuerLogo: Bool
+    let institutionContextKey: String?
     let onSelect: (() -> Void)?
     let onEdit: (() -> Void)?
 
@@ -75,6 +76,7 @@ public struct DiscoveryOfferRowView: View {
         isSelected: Bool = false,
         showDateInMeta: Bool = false,
         hideIssuerLogo: Bool = false,
+        institutionContextKey: String? = nil,
         onSelect: (() -> Void)? = nil,
         onEdit: (() -> Void)? = nil
     ) {
@@ -83,6 +85,7 @@ public struct DiscoveryOfferRowView: View {
         self.isSelected = isSelected
         self.showDateInMeta = showDateInMeta
         self.hideIssuerLogo = hideIssuerLogo
+        self.institutionContextKey = institutionContextKey
         self.onSelect = onSelect
         self.onEdit = onEdit
     }
@@ -97,7 +100,7 @@ public struct DiscoveryOfferRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     if hideIssuerLogo {
-                        Text(rowTimeDisplay)
+                        Text(institutionMetaDisplay)
                             .font(DRFont.footnote)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
@@ -267,6 +270,19 @@ public struct DiscoveryOfferRowView: View {
 
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { errorMessage = error.localizedDescription }
+    }
+
+    private var institutionMetaDisplay: String {
+        guard let contextKey = institutionContextKey, !contextKey.isEmpty else {
+            return rowTimeDisplay
+        }
+        let offerKey = IssuerRegistry.canonicalKey(for: summary.offer.issuer)
+        let normalizedKey = WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(offerKey)
+            ? WorkspacePaymentGrouping.otherPaymentPlatformKey : offerKey
+        if normalizedKey != contextKey {
+            return "\(rowTimeDisplay) · \(IssuerRegistry.canonicalName(for: summary.offer.issuer))"
+        }
+        return rowTimeDisplay
     }
 
     private var rowTimeDisplay: String {
@@ -714,6 +730,7 @@ public struct DiscoveryFilterSheetView: View {
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .clipped()
 
             Divider()
 
@@ -835,6 +852,7 @@ public struct OfferDetailView: View {
                     }
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .scrollEdgeEffectStyle(.soft, for: .bottom)
+                    .clipped()
                     .sheet(item: $displayedSummary, onDismiss: {
                         if inspectOriginalAfterSummary {
                             inspectOriginalAfterSummary = false
@@ -942,13 +960,16 @@ public struct OfferDetailView: View {
         let subtitle: String = primary.detailSummary != nil
             ? "\(formatPublishedDate(detail.offer.publishedAt)) 发布"
             : "\(detail.offer.title) · \(formatPublishedDate(detail.offer.publishedAt)) 发布"
+        let rawIssuerKey = IssuerRegistry.canonicalKey(for: detail.offer.issuer)
+        let targetIssuerKey = WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(rawIssuerKey)
+            ? WorkspacePaymentGrouping.otherPaymentPlatformKey : rawIssuerKey
+        let isAlreadyInIssuerSpace = store.selectedInstitutionKey == targetIssuerKey
+
         return RecordIdentityHeaderView(
             issuer: IssuerRegistry.canonicalName(for: detail.offer.issuer),
             subtitle: subtitle,
-            onTapIssuer: {
-                let key = IssuerRegistry.canonicalKey(for: detail.offer.issuer)
-                store.openInstitution(WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(key)
-                    ? WorkspacePaymentGrouping.otherPaymentPlatformKey : key)
+            onTapIssuer: isAlreadyInIssuerSpace ? nil : {
+                store.openInstitution(targetIssuerKey)
             }
         ) {
             if !detail.lockedFieldKeys.isEmpty {
@@ -1145,6 +1166,7 @@ public struct OfferDetailView: View {
                         .foregroundStyle(DRColor.ink)
                         .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .accessibilityIdentifier("offer.detail.deadline")
                     Spacer(minLength: 4)
                     if let remaining {

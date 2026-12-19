@@ -142,6 +142,7 @@ public struct GlobalSearchResultsView: View {
                     .padding(.bottom, 12)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
+                .clipped()
                 .contentMargins(.trailing, 8, for: .scrollContent)
             }
         }
@@ -249,7 +250,7 @@ public struct GlobalSearchResultsView: View {
         case .dateOnly(let d): d
         case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
         }
-        return "\(day.month)月\(day.day)日到期"
+        return "\(day.month)月\(day.day)日 到期"
     }
 
     private func sectionHeader(_ title: String, count: Int) -> some View {

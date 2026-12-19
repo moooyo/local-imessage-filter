@@ -2463,6 +2463,7 @@ private struct SettingsSidebarListView: View {
                 .padding(.bottom, 12)
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
+            .clipped()
         }
         .padding(.leading, 8)
         .padding(.top, 8)

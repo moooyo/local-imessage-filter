@@ -102,6 +102,7 @@ public struct PendingPanelView: View {
                         .padding(.bottom, 16)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
+                .clipped()
             } else if projection.isEmpty {
                 WorkspaceEmptyStateView(
                     title: "现在没有待办",
@@ -242,6 +243,7 @@ public struct PendingPanelView: View {
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
+                .clipped()
             }
         }
         .background(DRColor.sheetBackground)
