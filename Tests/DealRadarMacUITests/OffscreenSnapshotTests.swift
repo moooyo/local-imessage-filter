@@ -2,6 +2,7 @@ import AppKit
 import DealRadarCore
 @testable import DealRadarMacUI
 import ImageIO
+import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
@@ -12,10 +13,10 @@ final class OffscreenSnapshotTests: XCTestCase {
     private static let referenceMacOS: Set<String> = ["27.3", "27.4"]
     private static let timestamp = "2026-12-18T02:00:00Z"
 
-    func testOffscreenRendering() throws {
+    func testOffscreenRendering() async throws {
         for snapshot in try makeSnapshots() {
-            let light = try SnapshotPixels(render(snapshot, colorScheme: .light))
-            let dark = try SnapshotPixels(render(snapshot, colorScheme: .dark))
+            let light = try SnapshotPixels(await render(snapshot, colorScheme: .light))
+            let dark = try SnapshotPixels(await render(snapshot, colorScheme: .dark))
             let area = snapshot.width * snapshot.height
             XCTAssertGreaterThan(light.nonBackgroundPixelCount, area / 100, "Blank light snapshot: \(snapshot.name)")
             XCTAssertGreaterThan(dark.nonBackgroundPixelCount, area / 100, "Blank dark snapshot: \(snapshot.name)")
@@ -39,12 +40,12 @@ final class OffscreenSnapshotTests: XCTestCase {
         }
     }
 
-    func testLightSnapshots() throws {
-        try verifySnapshots(colorScheme: .light, appearance: "light")
+    func testLightSnapshots() async throws {
+        try await verifySnapshots(colorScheme: .light, appearance: "light")
     }
 
-    func testDarkSnapshots() throws {
-        try verifySnapshots(colorScheme: .dark, appearance: "dark")
+    func testDarkSnapshots() async throws {
+        try await verifySnapshots(colorScheme: .dark, appearance: "dark")
     }
 
     struct Snapshot {
@@ -291,11 +292,11 @@ final class OffscreenSnapshotTests: XCTestCase {
         try wallet.softDeleteEntitlement(id: "snapshot-deleted-voucher", now: Self.timestamp)
     }
 
-    private func render(_ snapshot: Snapshot, colorScheme: ColorScheme) throws -> CGImage {
-        try renderWithMetadata(snapshot, colorScheme: colorScheme).image
+    private func render(_ snapshot: Snapshot, colorScheme: ColorScheme) async throws -> CGImage {
+        try await renderWithMetadata(snapshot, colorScheme: colorScheme).image
     }
 
-    private func renderWithMetadata(_ snapshot: Snapshot, colorScheme: ColorScheme) throws -> (image: CGImage, usedNativeWindowToolbar: Bool) {
+    private func renderWithMetadata(_ snapshot: Snapshot, colorScheme: ColorScheme) async throws -> (image: CGImage, usedNativeWindowToolbar: Bool) {
         let size = CGSize(width: snapshot.width, height: snapshot.height)
         let content = snapshot.view
             .frame(width: size.width, height: size.height)
@@ -307,7 +308,7 @@ final class OffscreenSnapshotTests: XCTestCase {
         // Render AppKit-backed content without ordering any windows on the desktop.
         let appearance = try XCTUnwrap(NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua))
         if snapshot.usesNativeWindowToolbar,
-           let captured = captureNativeWindowOffscreen(
+           let captured = await captureNativeWindowOffscreen(
             content: content,
             size: size,
             width: snapshot.width,
@@ -348,7 +349,7 @@ final class OffscreenSnapshotTests: XCTestCase {
     }
 
     /// Captures a GPU-composited native macOS 27 window (with NSToolbar, .searchable, and vibrant Liquid Glass sidebar)
-    /// completely invisibly behind the desktop wallpaper with `.prohibited` activation policy (zero foreground disruption).
+    /// completely in-process via ScreenCaptureKit behind the desktop wallpaper (zero subprocesses, zero Dock flash, zero foreground disruption).
     private func captureNativeWindowOffscreen<V: View>(
         content: V,
         size: CGSize,
@@ -356,73 +357,51 @@ final class OffscreenSnapshotTests: XCTestCase {
         height: Int,
         appearance: NSAppearance,
         isSettingsWindow: Bool
-    ) -> CGImage? {
-        NSApplication.shared.setActivationPolicy(.prohibited)
-        var capturedImage: CGImage?
-        appearance.performAsCurrentDrawingAppearance {
-            let host = NSHostingView(rootView: content)
-            host.appearance = appearance
-            host.frame = CGRect(origin: .zero, size: size)
-
-            let origin = CGPoint(x: 40, y: 40)
-            let window = NSWindow(
-                contentRect: CGRect(origin: origin, size: size),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                backing: .buffered,
-                defer: false
-            )
-            window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
-            window.ignoresMouseEvents = true
-            window.collectionBehavior = [.transient, .ignoresCycle, .stationary]
-            window.appearance = appearance
-            window.toolbarStyle = isSettingsWindow ? .unifiedCompact : .unified
-            window.titleVisibility = .hidden
-            window.contentView = host
-            window.orderBack(nil)
-            defer { window.orderOut(nil) }
-
-            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
-            window.setFrame(CGRect(origin: origin, size: size), display: true)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-
-            let tempURL = FileManager.default.temporaryDirectory
-                .appending(path: "dealradar-native-offscreen-\(UUID().uuidString).png")
-            defer { try? FileManager.default.removeItem(at: tempURL) }
-
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            process.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", tempURL.path]
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                return
-            }
-            guard process.terminationStatus == 0,
-                  let source = CGImageSourceCreateWithURL(tempURL as CFURL, nil),
-                  let rawImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-                return
-            }
-            if rawImage.width == width && rawImage.height == height {
-                capturedImage = rawImage
-            } else if let ctx = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) {
-                ctx.interpolationQuality = .high
-                ctx.draw(rawImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-                capturedImage = ctx.makeImage()
-            }
+    ) async -> CGImage? {
+        if NSApplication.shared.activationPolicy() != .prohibited {
+            NSApplication.shared.setActivationPolicy(.prohibited)
         }
-        return capturedImage
+        let host = NSHostingView(rootView: content)
+        host.appearance = appearance
+        host.frame = CGRect(origin: .zero, size: size)
+
+        let origin = CGPoint(x: 40, y: 40)
+        let window = NSWindow(
+            contentRect: CGRect(origin: origin, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
+        window.ignoresMouseEvents = true
+        window.collectionBehavior = [.transient, .ignoresCycle, .stationary]
+        window.appearance = appearance
+        window.toolbarStyle = isSettingsWindow ? .unifiedCompact : .unified
+        window.titleVisibility = .hidden
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+
+        try? await Task.sleep(for: .milliseconds(160))
+        window.setFrame(CGRect(origin: origin, size: size), display: true)
+        window.displayIfNeeded()
+        CATransaction.flush()
+        try? await Task.sleep(for: .milliseconds(100))
+
+        guard let shareable = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+              let scWindow = shareable.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
+            return nil
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    private func verifySnapshots(colorScheme: ColorScheme, appearance: String) throws {
+    private func verifySnapshots(colorScheme: ColorScheme, appearance: String) async throws {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         let macOS = "\(version.majorVersion).\(version.minorVersion)"
         try XCTSkipUnless(Self.referenceMacOS.contains(macOS), "Pixel baselines require macOS 27.3 or 27.4; offscreen rendering is still tested separately.")
@@ -431,7 +410,7 @@ final class OffscreenSnapshotTests: XCTestCase {
 
         for snapshot in try makeSnapshots() {
             let name = "\(snapshot.name)-\(appearance)"
-            let result = try renderWithMetadata(snapshot, colorScheme: colorScheme)
+            let result = try await renderWithMetadata(snapshot, colorScheme: colorScheme)
             if snapshot.usesNativeWindowToolbar && !result.usedNativeWindowToolbar {
                 // WindowServer capture is unavailable while the Mac screen is locked or in headless CI;
                 // preserve the verified native-toolbar baseline instead of overwriting or comparing borderless fallback.
