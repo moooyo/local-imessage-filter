@@ -750,26 +750,51 @@ struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
 }
 
 #if canImport(AppKit)
-/// Clears AppKit's default initial first-responder assignment on modal sheets once upon presentation
+/// Clears AppKit's default initial first-responder assignment on modal sheets upon presentation (and optional token changes)
 /// so pickers, toggles, preset chips, and prefilled text fields never open with stray blue focus rings or auto-selected text.
 struct DRSheetInitialFocusResetter: NSViewRepresentable {
+    var resetToken: Int = 0
+
+    final class Coordinator {
+        var lastToken: Int?
+    }
+
     final class HostView: NSView {
-        private var didReset = false
+        var onAttach: ((NSWindow) -> Void)?
+        private var didAttach = false
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard !didReset, let window else { return }
-            didReset = true
+            guard !didAttach, let window else { return }
+            didAttach = true
+            onAttach?(window)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        context.coordinator.lastToken = resetToken
+        let view = HostView(frame: .zero)
+        view.onAttach = { window in
             DispatchQueue.main.async { [weak window] in
                 window?.makeFirstResponder(nil)
             }
         }
+        return view
     }
 
-    func makeNSView(context: Context) -> HostView {
-        HostView(frame: .zero)
+    func updateNSView(_ nsView: HostView, context: Context) {
+        if context.coordinator.lastToken != resetToken {
+            context.coordinator.lastToken = resetToken
+            if let window = nsView.window {
+                DispatchQueue.main.async { [weak window] in
+                    window?.makeFirstResponder(nil)
+                }
+            }
+        }
     }
-
-    func updateNSView(_ nsView: HostView, context: Context) {}
 }
 
 /// Native drag area backing the open 56pt custom Liquid Glass toolbar bar so dragging empty space moves the window.

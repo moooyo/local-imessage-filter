@@ -10,6 +10,7 @@ public struct PendingPanelView: View {
     let onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)?
     let onClose: (() -> Void)?
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var activeReceiptId: String?
     @State private var errorMessage: String?
@@ -76,23 +77,23 @@ public struct PendingPanelView: View {
                 }
 
                 Text(focusedReceipt != nil ? "核对回执归属" : "待办汇总")
-                    .font(DRFont.toolbarTitle)
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("pending.title")
 
                 if focusedReceipt == nil {
                     Text("未来 7 天 · \(projection.badgeCount) 项")
-                        .font(DRFont.footnote)
+                        .font(.system(size: 12.5, weight: .regular))
                         .foregroundStyle(DRColor.dim)
                         .monospacedDigit()
                 }
 
                 Spacer()
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 6)
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 10)
 
             if let receipt = focusedReceipt {
                 ScrollView {
@@ -237,11 +238,14 @@ public struct PendingPanelView: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 18)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
             }
         }
+        .background(DRColor.sheetBackground)
+        .presentationBackground(DRColor.sheetBackground)
         .onKeyPress(.escape) {
             guard activeReceiptId != nil else { return .ignored }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
@@ -293,14 +297,17 @@ public struct PendingPanelView: View {
             }
 
             Text(receipt.rawExcerpt)
-                .font(DRFont.footnote)
+                .font(.system(size: 12.5))
                 .foregroundStyle(DRColor.dim)
                 .lineLimit(2)
                 .lineSpacing(2)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(
+                    colorScheme == .dark ? Color.black.opacity(0.26) : Color.black.opacity(0.045),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
 
             HStack(spacing: 6) {
                 if case .sharedPoolUsage = receipt.targetKind, !poolIds.isEmpty {

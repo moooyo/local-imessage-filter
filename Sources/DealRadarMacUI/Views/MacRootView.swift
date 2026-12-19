@@ -873,14 +873,10 @@ public struct MacRootView: View {
         return Button {
             isPresented.wrappedValue.toggle()
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "plus")
-                    .font(.system(size: 12.5, weight: .medium))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-            }
+            Image(systemName: "plus")
+                .font(.system(size: 13.5, weight: .medium))
         }
-        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 12, trailingPadding: 14))
+        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 14))
         .accessibilityLabel("新建")
         .accessibilityIdentifier("workspace.add")
         .accessibilityAddTraits(isPresented.wrappedValue ? .isSelected : [])
@@ -1045,31 +1041,36 @@ public struct MacRootView: View {
     // MARK: - Unified `+` New Popover Content (retained for snapshot tests & ⌘N)
 
     var addNewPopoverContent: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 1) {
             Button {
                 ui.toolbarPanel = nil
                 ui.showAIRecognize = true
             } label: {
-                HStack(spacing: 9) {
+                HStack(spacing: 7) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white)
-                        .frame(width: 18)
+                        .frame(width: 15)
                     Text("AI 识别…")
-                        .font(DRFont.bodyStrong)
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
                     Spacer()
                     Text("⌘I")
-                        .font(DRFont.footnote)
+                        .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(.white.opacity(0.85))
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 34)
-                .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(height: 32)
+                .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("workspace.create.ai")
-            .padding(.bottom, 4)
+
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
+                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
 
             AddMenuRow(title: "新建活动…") {
                 ui.toolbarPanel = nil
@@ -1084,7 +1085,11 @@ public struct MacRootView: View {
                 ui.manualCreateKind = .entitlement
             }
 
-            Divider().padding(.vertical, 4).padding(.horizontal, 6)
+            Rectangle()
+                .fill(DRColor.line)
+                .frame(height: 1)
+                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
 
             AddMenuRow(title: "添加卡片…") {
                 ui.toolbarPanel = nil
@@ -1095,8 +1100,10 @@ public struct MacRootView: View {
                 ui.manualCreateKind = .account
             }
         }
-        .padding(8)
-        .frame(width: 252)
+        .padding(6)
+        .frame(width: 216)
+        .background(DRColor.sheetBackground)
+        .presentationBackground(DRColor.sheetBackground)
     }
 
     // MARK: - Native Liquid Glass Sidebar (Sidebar.dc.html & Handoff §5.1)
@@ -1928,23 +1935,23 @@ private struct AddMenuRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
+            HStack(spacing: 7) {
                 if let systemImage {
                     Image(systemName: systemImage)
-                        .font(DRFont.callout)
+                        .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(DRColor.dim)
-                        .frame(width: 18)
+                        .frame(width: 15)
                 } else {
-                    Color.clear.frame(width: 18, height: 1)
+                    Color.clear.frame(width: 15, height: 1)
                 }
                 Text(title)
-                    .font(DRFont.body)
+                    .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(DRColor.ink)
                 Spacer()
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
-            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2122,6 +2129,7 @@ public struct OnboardingSetupSheet: View {
     let onOpenAddCard: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var step: Int
@@ -2219,6 +2227,11 @@ public struct OnboardingSetupSheet: View {
         }
         .background(DRColor.paper)
         .presentationBackground(DRColor.paper)
+        .background {
+            #if canImport(AppKit)
+            DRSheetInitialFocusResetter(resetToken: step)
+            #endif
+        }
         .frame(width: 960, height: 640)
         .task {
             guard let runtime = store.runtime else { return }
@@ -2262,19 +2275,22 @@ public struct OnboardingSetupSheet: View {
                     let stepRow = HStack(spacing: 10) {
                         ZStack {
                             if isDone {
-                                Circle().fill(DRColor.good)
+                                Circle()
+                                    .fill(colorScheme == .dark
+                                          ? Color(red: 0.141, green: 0.541, blue: 0.239)
+                                          : DRColor.good)
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(.white)
                             } else if isCurrent {
                                 Circle()
-                                    .fill(DRColor.solid.opacity(0.20))
+                                    .fill(DRColor.solid.opacity(0.22))
                                     .frame(width: 22, height: 22)
                                 Circle()
                                     .fill(DRColor.solid)
-                                    .frame(width: 12, height: 12)
+                                    .frame(width: 14, height: 14)
                             } else {
-                                Circle().strokeBorder(DRColor.line, lineWidth: 1.5)
+                                Circle().strokeBorder(DRColor.dim.opacity(0.45), lineWidth: 1.5)
                             }
                         }
                         .frame(width: 22, height: 22)
@@ -2318,17 +2334,49 @@ public struct OnboardingSetupSheet: View {
                 shape.fill(DRColor.page)
             } else {
                 ZStack {
-                    shape.fill(DRColor.page.opacity(0.82))
-                    Color.clear
-                        .glassEffect(.regular, in: shape)
+                    if colorScheme == .dark {
+                        shape.fill(Color(red: 0.153, green: 0.153, blue: 0.173, opacity: 0.94))
+                        Color.clear
+                            .glassEffect(.regular, in: shape)
+                            .opacity(0.18)
+                    } else {
+                        Color.clear
+                            .glassEffect(.regular, in: shape)
+                            .opacity(0.18)
+                        shape.fill(Color(red: 0.961, green: 0.965, blue: 0.980, opacity: 0.92))
+                    }
                 }
             }
         }
+        .clipShape(shape)
         .overlay {
-            shape
-                .strokeBorder(DRColor.line, lineWidth: 0.5)
-                .allowsHitTesting(false)
+            ZStack {
+                shape
+                    .strokeBorder(
+                        colorScheme == .dark ? Color.black.opacity(0.60) : Color.black.opacity(0.10),
+                        lineWidth: 0.5
+                    )
+                shape
+                    .inset(by: 0.5)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? 0.14 : 0.92),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: UnitPoint(x: 0.5, y: 0.10)
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .allowsHitTesting(false)
         }
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.065),
+            radius: 8,
+            y: 2
+        )
         .padding(10)
     }
 
@@ -2350,16 +2398,67 @@ public struct OnboardingSetupSheet: View {
             subtitle: "全部数据与识别都在这台 Mac 本机运行。"
         )
 
-        VStack(alignment: .leading, spacing: 12) {
-            Label("本地只读短信与已勾选微信会话", systemImage: "lock.shield")
-            Label("本机混合模型识别活动、跟踪与卡包权益", systemImage: "cpu")
-            Label("无云端同步，随时可暂停或导出", systemImage: "externaldrive")
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "externaldrive.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(DRColor.good, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本地资料库")
+                        .font(DRFont.rowTitle.weight(.bold))
+                        .foregroundStyle(DRColor.ink)
+                    Text("SQLite 资料库与本地搜索索引已在这台 Mac 上创建完成")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                Spacer()
+                SemanticTag("已创建", tone: .positive)
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 12) {
+                onboardingFeatureRow(
+                    icon: "lock.shield",
+                    title: "本地只读短信与已勾选微信会话",
+                    subtitle: "仅在授权后只读采集，不修改原消息数据库，也不上传云端。"
+                )
+                onboardingFeatureRow(
+                    icon: "cpu",
+                    title: "本机混合模型自动整理优惠、跟踪与卡包",
+                    subtitle: "通过本机 oMLX 识别活动条款、到期时间与个人用卡回执。"
+                )
+                onboardingFeatureRow(
+                    icon: "tray.full",
+                    title: "完全本地掌控，随时暂停或导出",
+                    subtitle: "支持随时暂停识别、修正字段锁定，以及导出 Markdown / JSON。"
+                )
+            }
         }
-        .font(DRFont.body)
-        .foregroundStyle(DRColor.ink)
-        .padding(18)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .drElevatedCard(cornerRadius: 16)
+    }
+
+    private func onboardingFeatureRow(icon: String, title: String, subtitle: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(DRColor.accent)
+                .frame(width: 22, height: 22)
+                .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Text(subtitle)
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+            }
+        }
     }
 
     @ViewBuilder
@@ -2509,7 +2608,7 @@ public struct OnboardingSetupSheet: View {
                                         .monospacedDigit()
                                 }
                             }
-                            .toggleStyle(.checkbox)
+                            .toggleStyle(.drCheckbox)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2542,11 +2641,13 @@ public struct OnboardingSetupSheet: View {
             } else {
                 Rectangle().fill(DRColor.line).frame(height: 1)
                 HStack(spacing: 8) {
-                    Text("在「设置 › 数据源与模型」中配置 wx-db 服务地址并勾选会话")
+                    Text(showWxDBConfig
+                         ? "输入本机 wx-db 服务地址即可直接连接并勾选会话"
+                         : "在「设置 › 数据源与模型」或此处配置 wx-db 服务地址并勾选会话")
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                     Spacer()
-                    Button("配置 wx-db 连接…") {
+                    Button(showWxDBConfig ? "收起" : "配置 wx-db 连接…") {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
                             showWxDBConfig.toggle()
                         }
@@ -2712,7 +2813,7 @@ public struct OnboardingSetupSheet: View {
                 Spacer()
 
                 if let onOpenAddCard {
-                    Button("添加第一张卡片…") {
+                    Button(activeHoldingCount > 0 ? "添加卡片…" : "添加第一张卡片…") {
                         dismiss()
                         onOpenAddCard()
                     }
@@ -2727,7 +2828,7 @@ public struct OnboardingSetupSheet: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
-                    .background(DRColor.gold, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color(red: 1.0, green: 0.584, blue: 0.0), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("仅按计划提醒")
@@ -3179,7 +3280,7 @@ private struct PendingToolbarButtonView: View {
                 },
                 onClose: { isPresented = false }
             )
-            .frame(width: 420)
+            .frame(width: 444)
             .frame(minHeight: 300, idealHeight: 620, maxHeight: 680)
         }
     }
