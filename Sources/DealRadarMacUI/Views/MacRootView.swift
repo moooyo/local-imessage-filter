@@ -111,7 +111,7 @@ public struct MacRootView: View {
                 sidebarView
             }
             .toolbar(removing: .sidebarToggle)
-            .navigationSplitViewColumnWidth(min: 236, ideal: 248, max: 272)
+            .navigationSplitViewColumnWidth(min: 224, ideal: 236, max: 260)
         } content: {
             MacIsolatedView {
                 contentColumnView
@@ -341,8 +341,8 @@ public struct MacRootView: View {
                         .font(DRFont.toolbarTitle)
                         .lineLimit(1)
                 }
-                .padding(.leading, isCompactWorkspace ? 0 : 4)
-                .padding(.trailing, isCompactWorkspace ? 4 : ((store.isSelectedInstitutionAirline || store.activeSpace == .wallet) ? 10 : 18))
+                .padding(.leading, isCompactWorkspace ? 0 : 10)
+                .padding(.trailing, isCompactWorkspace ? 4 : ((store.isSelectedInstitutionAirline || store.activeSpace == .wallet) ? 10 : 24))
             }
             .sharedBackgroundVisibility(.hidden)
 
@@ -422,7 +422,8 @@ public struct MacRootView: View {
 
     @ToolbarContentBuilder
     private var detailColumnToolbar: some ToolbarContent {
-        // 1. Detail item actions anchored cleanly to the leading edge of the right detail column (at most ONE `.glassProminent`)
+        // 1. Detail item actions with breathing room off the middle/detail column divider (at most ONE `.glassProminent`)
+        ToolbarSpacer(.fixed, placement: .primaryAction)
         detailActionToolbarItems
 
         ToolbarSpacer(.flexible, placement: .primaryAction)
@@ -534,9 +535,11 @@ public struct MacRootView: View {
                         } label: {
                             if toolbarState.isFavorite {
                                 Image(systemName: "star.fill")
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(DRColor.gold)
                             } else {
                                 Image(systemName: "star")
+                                    .font(.system(size: 13, weight: .medium))
                             }
                         }
                         .help(toolbarState.isFavorite ? "取消收藏" : "收藏")
@@ -560,6 +563,7 @@ public struct MacRootView: View {
                             Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(toolbarState.id)) }
                         } label: {
                             Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .medium))
                         }
                         .menuIndicator(.hidden)
                         .help("更多操作")
@@ -605,6 +609,7 @@ public struct MacRootView: View {
                                     Text(remLabel)
                                 } icon: {
                                     Image(systemName: remLevel == .mustGrab ? "bell.badge" : "bell")
+                                        .font(.system(size: 13, weight: .medium))
                                         .foregroundStyle(remOn ? DRColor.accent : .primary)
                                 }
                                 .labelStyle(.titleAndIcon)
@@ -624,6 +629,7 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .medium))
                                 .padding(.horizontal, 4)
                         }
                         .menuIndicator(.hidden)
@@ -774,10 +780,18 @@ public struct MacRootView: View {
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .medium))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 8.5, weight: .bold))
             }
-            .padding(.horizontal, 2)
+            .padding(.leading, 6)
+            .padding(.trailing, 3)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(DRColor.line)
+                    .frame(width: 1, height: 14)
+                    .offset(x: -6)
+            }
         }
         .accessibilityLabel("新建")
         .accessibilityIdentifier("workspace.add")
@@ -1128,7 +1142,7 @@ public struct MacRootView: View {
         .padding(.top, 8)
         .padding(.bottom, 8)
         .padding(.trailing, 8)
-        .frame(minWidth: 236, idealWidth: 248)
+        .frame(minWidth: 224, idealWidth: 236)
         .ignoresSafeArea(.container, edges: .top)
         .background(DRColor.paper, ignoresSafeAreaEdges: .all)
     }
@@ -3040,14 +3054,14 @@ private struct PendingToolbarButtonView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "tray")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                 if count > 0 {
                     Text(count > 99 ? "99+" : "\(count)")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(.white)
                         .monospacedDigit()
                         .padding(.horizontal, 5)
-                        .frame(minWidth: 18, minHeight: 17)
+                        .frame(minWidth: 17, minHeight: 16)
                         .background(DRColor.badgeRed, in: Capsule())
                 }
             }

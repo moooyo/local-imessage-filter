@@ -395,7 +395,6 @@ extension View {
 
 private struct DRElevatedCardModifier: ViewModifier {
     let cornerRadius: CGFloat
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
@@ -405,10 +404,6 @@ private struct DRElevatedCardModifier: ViewModifier {
                 if contrast == .increased {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.35), lineWidth: 1)
-                        .allowsHitTesting(false)
-                } else if colorScheme == .dark {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
             }
@@ -582,7 +577,7 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -599,10 +594,10 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
             } else {
                 ZStack {
                     if colorScheme == .dark {
-                        shape.fill(Color(red: 0.145, green: 0.145, blue: 0.165, opacity: 0.72))
+                        shape.fill(Color(red: 0.145, green: 0.145, blue: 0.162, opacity: 0.86))
                         Color.clear
                             .glassEffect(.regular, in: shape)
-                            .opacity(0.38)
+                            .opacity(0.24)
                     } else {
                         Color.clear
                             .glassEffect(.regular, in: shape)
@@ -617,7 +612,7 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
             ZStack {
                 shape
                     .strokeBorder(
-                        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09),
+                        colorScheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.085),
                         lineWidth: 0.5
                     )
                 shape
@@ -625,20 +620,20 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
                     .strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.16 : 0.90),
+                                Color.white.opacity(colorScheme == .dark ? 0.08 : 0.88),
                                 Color.clear
                             ],
                             startPoint: .top,
-                            endPoint: UnitPoint(x: 0.5, y: 0.10)
+                            endPoint: UnitPoint(x: 0.5, y: 0.08)
                         ),
-                        lineWidth: 1
+                        lineWidth: 0.75
                     )
             }
             .allowsHitTesting(false)
         }
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.075),
-            radius: 7,
+            color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.07),
+            radius: 6,
             y: 2
         )
     }
@@ -670,7 +665,7 @@ struct DRSidebarRow<Leading: View, Trailing: View>: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         Button(action: action) {
             HStack(spacing: 9) {
                 leading
@@ -682,7 +677,7 @@ struct DRSidebarRow<Leading: View, Trailing: View>: View {
                 trailing
             }
             .padding(.horizontal, 10)
-            .frame(height: 32)
+            .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isSelected ? DRColor.hover : (isHovered ? DRColor.hover.opacity(0.6) : .clear),
