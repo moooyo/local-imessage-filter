@@ -335,6 +335,19 @@ public final class DatabaseContainer: Sendable {
                     WHERE error_flag = 1;
             """)
         }
+
+        migrator.registerMigration("v5_repair_invalid_offer_tracking_state") { db in
+            // Normalize any legacy/out-of-band `offers.tracking_state` values (e.g. 'none' on trashed rows)
+            // so strict `CampaignTrackingState` decoding never fails a workspace reload snapshot.
+            try db.execute(sql: """
+                UPDATE offers
+                SET tracking_state = CASE
+                    WHEN tracked_at IS NOT NULL THEN 'explicit_tracked'
+                    ELSE 'untracked'
+                END
+                WHERE tracking_state NOT IN ('untracked', 'auto_tracked', 'explicit_tracked', 'explicit_stopped');
+            """)
+        }
         return migrator
     }
 }

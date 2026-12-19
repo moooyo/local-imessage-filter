@@ -3,6 +3,7 @@ import DealRadarCore
 import DealRadarMacEngine
 import Foundation
 import Observation
+import os
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -3822,25 +3823,25 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // MARK: - Private Helpers
 
+    private nonisolated static let logger = Logger(
+        subsystem: "dev.moooyo.rewardsfilter",
+        category: "WorkspaceStore"
+    )
+
     private nonisolated static func loadReloadSnapshot(
         walletRepo: WalletRepository,
         includeSourceStats: Bool,
         todayRange: (startISO: String, endISO: String)
-    ) -> WalletRepository.WorkspaceReloadSnapshot {
-        (try? walletRepo.fetchWorkspaceReloadSnapshot(
-            includeSourceStats: includeSourceStats,
-            todayRange: todayRange
-        )) ?? WalletRepository.WorkspaceReloadSnapshot(
-            holdings: [],
-            userProfile: UserProfileRecord(catalogInitialized: true),
-            offers: [],
-            participations: [],
-            entitlements: [],
-            pendingSources: [],
-            trashedOffers: [],
-            trashedEntitlements: [],
-            sourceHealthStats: nil
-        )
+    ) -> WalletRepository.WorkspaceReloadSnapshot? {
+        do {
+            return try walletRepo.fetchWorkspaceReloadSnapshot(
+                includeSourceStats: includeSourceStats,
+                todayRange: todayRange
+            )
+        } catch {
+            logger.error("Failed to load workspace reload snapshot: \(String(describing: error), privacy: .public)")
+            return nil
+        }
     }
 
     private func invalidateDerivedCaches(clearOfferAttachmentCache: Bool = false) {
@@ -3977,11 +3978,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let range = SourceRepository.localDayUTCRange(for: referenceDate)
 
         let snap = await Task.detached(priority: .userInitiated) {
-            let loaded = Self.loadReloadSnapshot(
+            guard let loaded = Self.loadReloadSnapshot(
                 walletRepo: walletRepo,
                 includeSourceStats: true,
                 todayRange: range
-            )
+            ) else {
+                return nil as WalletRepository.WorkspaceReloadSnapshot?
+            }
             searchEngine.rebuildWorkspace(
                 offers: loaded.offers,
                 participations: loaded.participations,
@@ -3993,18 +3996,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }.value
 
         // If a synchronous mutation `reload()` already ran while we were loading, discard this stale snapshot.
-        guard reloadGeneration == startGen else { return }
+        guard let snap, reloadGeneration == startGen else { return }
         applyReloadSnapshot(snap, forceRevisionBump: false)
     }
 
     public func reload(includeSourceStats: Bool = false) {
         let range = SourceRepository.localDayUTCRange(for: referenceDate)
         let shouldIncludeStats = includeSourceStats || revision == 0
-        let snap = Self.loadReloadSnapshot(
+        guard let snap = Self.loadReloadSnapshot(
             walletRepo: walletRepo,
             includeSourceStats: shouldIncludeStats,
             todayRange: range
-        )
+        ) else {
+            return
+        }
         reloadGeneration &+= 1
         let gen = reloadGeneration
         searchEngine.rebuildWorkspace(

@@ -164,4 +164,52 @@ struct DiscoveryOwnershipTests {
             #expect(keptFact.offerID == "offer-kept")
         }
     }
+
+    @Test("v5_repair_invalid_offer_tracking_state normalizes invalid tracking_state values for reload snapshots")
+    func v5MigrationRepairsInvalidOfferTrackingState() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-v5-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.sqlite")
+
+        do {
+            let v4Queue = try DatabaseQueue(path: url.path)
+            try DatabaseContainer.migrator.migrate(v4Queue, upTo: "v4_p1_expression_and_partial_indexes")
+            try v4Queue.write { db in
+                let trashed = OfferRecord(
+                    id: "offer-legacy-none",
+                    issuer: "Bank",
+                    title: "Legacy Trashed",
+                    benefit: "10",
+                    category: .directDiscount,
+                    deletedAt: t0
+                )
+                try trashed.insert(db)
+                let activeTracked = OfferRecord(
+                    id: "offer-legacy-tracked",
+                    issuer: "Bank",
+                    title: "Legacy Tracked",
+                    benefit: "20",
+                    category: .taskCampaign,
+                    trackedAt: t0
+                )
+                try activeTracked.insert(db)
+                try db.execute(
+                    sql: "UPDATE offers SET tracking_state = 'none' WHERE id IN ('offer-legacy-none', 'offer-legacy-tracked')"
+                )
+            }
+        }
+
+        let migrated = try DatabaseContainer(databaseURL: url)
+        let walletRepo = WalletRepository(container: migrated)
+        let snap = try walletRepo.fetchWorkspaceReloadSnapshot(
+            includeSourceStats: true,
+            todayRange: SourceRepository.localDayUTCRange()
+        )
+        #expect(snap.offers.count == 1)
+        #expect(snap.offers.first?.trackingState == .explicitTracked)
+        #expect(snap.trashedOffers.count == 1)
+        #expect(snap.trashedOffers.first?.trackingState == .untracked)
+    }
 }
