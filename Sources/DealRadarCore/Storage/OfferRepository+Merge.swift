@@ -340,6 +340,18 @@ extension OfferRepository {
         let targetLatestCommunity = latestTimestamp(in: existingEvidence.filter { $0.kind == .community })
         let absorbedLatestCommunity = latestTimestamp(in: incomingEvidence.filter { $0.kind == .community })
         let absorbedHasLaterDeadline = Self.isStrictlyLaterDeadline(absorbed.deadline, than: target.deadline)
+        let existingSourceIDs = Set(target.sourceIds)
+        let hasIndependentIncomingSource = absorbed.sourceIds.isEmpty
+            || !Set(absorbed.sourceIds).isSubset(of: existingSourceIDs)
+        let incomingOfficialNotStale: Bool = {
+            guard let existingOfficial = targetLatestOfficial else { return true }
+            guard let incomingOfficial = absorbedLatestOfficial else { return true }
+            return FieldClock.key(incomingOfficial) >= FieldClock.key(existingOfficial)
+        }()
+        let allowLaterDeadlineRollForward = absorbedHasLaterDeadline
+            && sameSourceRevisionSourceID == nil
+            && hasIndependentIncomingSource
+            && incomingOfficialNotStale
         let newerCommunityRenewal: Bool = {
             guard targetIsCommunityOnly && absorbedIsCommunityOnly && absorbedHasLaterDeadline else { return false }
             guard let incoming = absorbedLatestCommunity, let existing = targetLatestCommunity else { return true }
@@ -405,7 +417,7 @@ extension OfferRepository {
                 applyPromoted(key, path, value: value) { $0 }
             }
             if let incomingDeadline = absorbed.deadline, !incomingDeadline.isEmpty,
-               target.deadline == nil || preferAbsorbedTerms || absorbedHasLaterDeadline {
+               target.deadline == nil || preferAbsorbedTerms || allowLaterDeadlineRollForward {
                 applyPromoted("deadline", \.deadline, value: incomingDeadline) { $0 }
             }
             promoteOptional("cadence", \.cadence)
