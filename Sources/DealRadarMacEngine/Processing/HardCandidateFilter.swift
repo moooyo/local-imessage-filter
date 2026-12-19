@@ -62,6 +62,7 @@ public enum HardCandidateFilter {
     public struct PreparedCandidate: Sendable {
         public let offer: OfferRecord
         let canonicalIssuerKey: String
+        let primaryIssuerDomain: IssuerDomain?
         let splitFromSourceIds: Set<String>
         let splitFromIds: Set<String>
         let providers: Set<String>
@@ -72,10 +73,14 @@ public enum HardCandidateFilter {
         let publishedDate: Date?
         let isLongTerm: Bool
         let deadlineEndDate: Date?
+        let specificCampaignURLs: Set<String>
+        let genericURLs: Set<String>
 
         public init(_ offer: OfferRecord) {
             self.offer = offer
-            self.canonicalIssuerKey = IssuerRegistry.canonicalKey(for: offer.issuer)
+            let matchedIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: offer.issuer)
+            self.canonicalIssuerKey = matchedIssuer?.key ?? IssuerRegistry.canonicalKey(for: offer.issuer)
+            self.primaryIssuerDomain = matchedIssuer?.domain
             self.splitFromSourceIds = Set(offer.splitFromSourceIds)
             self.splitFromIds = Set(offer.splitFromIds)
             let currentKeys = IssuerRegistry.extractEntityKeys(
@@ -92,6 +97,23 @@ public enum HardCandidateFilter {
             self.publishedDate = ISO8601Timestamp.date(from: offer.publishedAt)
             self.isLongTerm = CalendarPlanner.isLongTermDeadline(offer.deadline)
             self.deadlineEndDate = offer.deadline.flatMap { CivilDate(isoString: $0)?.date(hour: 23, minute: 59) }
+
+            var specific = Set<String>()
+            var generic = Set<String>()
+            for entry in offer.entries {
+                if entry.kind == .url {
+                    let norm = EntryNormalizer.normalizeURL(entry.value)
+                    if HardCandidateFilter.isSpecificCampaignURL(norm) {
+                        specific.insert(norm)
+                    } else if !norm.isEmpty {
+                        generic.insert(norm)
+                    }
+                } else if !entry.value.isEmpty {
+                    specific.insert(entry.value)
+                }
+            }
+            self.specificCampaignURLs = specific
+            self.genericURLs = generic
         }
     }
 
@@ -121,14 +143,16 @@ public enum HardCandidateFilter {
             IssuerRegistry.extractEntityKeys(issuer: target.issuer, title: target.title, text: target.text)
         )
         guard !targetKeys.isEmpty else { return [] }
-        let targetPrimaryKey = IssuerRegistry.canonicalKey(for: target.issuer)
+        let targetMatchedIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer)
+        let targetPrimaryKey = targetMatchedIssuer?.key ?? IssuerRegistry.canonicalKey(for: target.issuer)
+        let targetPrimaryDomain = targetMatchedIssuer?.domain
 
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
         let targetCardType = target.cardType ?? inferCardType(from: "\(target.title) \(target.text)")
         let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(target.text)")
         let factTargetBankKey: String? = (mode == .factAttribution)
-            ? IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer).flatMap { $0.domain == .bank ? $0.key : nil }
+            ? targetMatchedIssuer.flatMap { $0.domain == .bank ? $0.key : nil }
             : nil
 
         // Stage 1: Deterministic entity-set pool + hard exclusions
@@ -149,6 +173,18 @@ public enum HardCandidateFilter {
             if let bankKey = factTargetBankKey, entry.issuerProtected, !entry.providers.contains(bankKey) {
                 return false
             }
+
+            // Prevent payment-rail keys (wechatpay, alipay, unionpay, cloudquickpass) from flooding
+            // offer dedup candidates with completely unrelated banks or airlines.
+            if mode == .offerDedup,
+               let tDomain = targetPrimaryDomain,
+               (tDomain == .bank || tDomain == .airline),
+               entry.primaryIssuerDomain == tDomain,
+               entry.canonicalIssuerKey != targetPrimaryKey,
+               !entry.providers.contains(targetPrimaryKey) {
+                return false
+            }
+
             guard !targetKeys.isDisjoint(with: entry.allEntityKeys) else { return false }
 
             // Debit vs. credit conflict when both sides explicitly specify card type
@@ -178,56 +214,79 @@ public enum HardCandidateFilter {
             return stage1.map(\.offer).sorted { $0.publishedAt > $1.publishedAt }
         }
 
-        // Large-pool 5-signal ranking -> Top 8
-        let targetNormURLs = Set(target.urls.map { EntryNormalizer.normalizeURL($0) })
-        let targetNums = extractNumericFingerprints("\(target.title) \(target.text)")
-        let targetGrams = extractCJK2GramsAndTokens("\(target.title) \(target.text)")
+        // Large-pool multi-signal ranking -> Top 8
+        var targetSpecificURLs = Set<String>()
+        var targetGenericURLs = Set<String>()
+        for raw in target.urls {
+            let norm = EntryNormalizer.normalizeURL(raw)
+            if isSpecificCampaignURL(norm) {
+                targetSpecificURLs.insert(norm)
+            } else if !norm.isEmpty {
+                targetGenericURLs.insert(norm)
+            }
+        }
+        let targetNormTitle = normalizeTitleForComparison(target.title, issuer: target.issuer)
+        let targetTitleGrams = extractCJK2GramsAndTokens(targetNormTitle)
+        let targetCanonText = normalizeChineseNumerals("\(target.title) \(target.text)")
+        let targetNums = extractNumericFingerprints(targetCanonText)
+        let targetGrams = extractCJK2GramsAndTokens(targetCanonText)
 
         let scored: [(offer: OfferRecord, score: Double)] = stage1.map { entry in
             let cand = entry.offer
             var score = 0.0
 
-            // Signal 1: Exact normalized URL / passphrase match (+100)
-            if !targetNormURLs.isEmpty {
-                let candURLs = Set(cand.entries.map {
-                    $0.kind == .url ? EntryNormalizer.normalizeURL($0.value) : $0.value
-                })
-                if !targetNormURLs.isDisjoint(with: candURLs) {
-                    score += 100.0
-                }
-            }
-
-            // Signal 2: Shared numeric fingerprints (+25)
-            if !targetNums.isEmpty {
-                let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit) \(cand.cadence ?? "")")
-                if !targetNums.isDisjoint(with: candNums) {
-                    score += 25.0
-                }
-            }
-
-            // Signal 3: Same category (+15)
-            if let tCat = target.category, cand.category == tCat {
+            // Signal 1: Exact normalized campaign URL match (+100 specific landing page, +15 roundup/article URL)
+            if !targetSpecificURLs.isEmpty && !targetSpecificURLs.isDisjoint(with: entry.specificCampaignURLs) {
+                score += 100.0
+            } else if !targetGenericURLs.isEmpty && !targetGenericURLs.isDisjoint(with: entry.genericURLs) {
                 score += 15.0
             }
 
-            // Signal 4: NLTokenizer + CJK 2-gram overlap (+0...30) via zero-allocation jaccardSimilarity
-            if !targetGrams.isEmpty {
-                let candGrams = extractCJK2GramsAndTokens("\(cand.title) \(cand.benefit)")
-                if !candGrams.isEmpty {
-                    score += 30.0 * jaccardSimilarity(targetGrams, candGrams)
+            // Signal 2: Same canonical issuer (+40) — keeps same-bank matches ahead of cross-channel candidates
+            if !targetPrimaryKey.isEmpty, entry.canonicalIssuerKey == targetPrimaryKey {
+                score += 40.0
+            }
+
+            // Signal 3: Dedicated normalized title similarity (+45 exact, +0...35 fuzzy)
+            if !targetNormTitle.isEmpty {
+                let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                if candNormTitle == targetNormTitle {
+                    score += 45.0
+                } else if !targetTitleGrams.isEmpty && !candNormTitle.isEmpty {
+                    let candTitleGrams = extractCJK2GramsAndTokens(candNormTitle)
+                    score += 35.0 * blendedSimilarity(targetTitleGrams, candTitleGrams)
                 }
             }
 
-            // Signal 5: Time / deadline proximity (+0...10)
+            // Signal 4: Proportional numeric fingerprint overlap (+0...25, excluding date month/day digits)
+            if !targetNums.isEmpty {
+                let candNums = extractNumericFingerprints(
+                    normalizeChineseNumerals("\(cand.title) \(cand.benefit) \(cand.cadence ?? "")")
+                )
+                if !candNums.isEmpty {
+                    score += 25.0 * blendedSimilarity(targetNums, candNums)
+                }
+            }
+
+            // Signal 5: Combined title+benefit n-gram similarity (+0...30, Jaccard + containment blend)
+            if !targetGrams.isEmpty {
+                let candGrams = extractCJK2GramsAndTokens(
+                    normalizeChineseNumerals("\(cand.title) \(cand.benefit)")
+                )
+                if !candGrams.isEmpty {
+                    score += 30.0 * blendedSimilarity(targetGrams, candGrams)
+                }
+            }
+
+            // Signal 6: Same category tie-breaker (+8; kept modest because timed_drop/task_campaign/direct_discount often oscillate)
+            if let tCat = target.category, cand.category == tCat {
+                score += 8.0
+            }
+
+            // Signal 7: Time / deadline proximity (+0...10)
             if let cPub = entry.publishedDate {
                 let days = abs(targetDate.timeIntervalSince(cPub)) / 86_400.0
                 score += max(0.0, 10.0 * (1.0 - min(days, windowDays) / windowDays))
-            }
-
-            // Prefer offers whose current canonical issuer matches the target's primary issuer
-            // over historical-only alias matches.
-            if !targetPrimaryKey.isEmpty, entry.canonicalIssuerKey == targetPrimaryKey {
-                score += 5.0
             }
 
             return (cand, score)
@@ -242,18 +301,52 @@ public enum HardCandidateFilter {
             .map(\.offer)
     }
 
-    public static func formatMatchSummary(for offer: OfferRecord) -> String {
+    public static func formatMatchSummary(
+        for offer: OfferRecord,
+        sharedSpecificURL: Bool = false
+    ) -> String {
         var parts = ["[\(offer.canonicalIssuer)] \(offer.title) | \(offer.benefit)"]
+        if let path = offer.path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            parts.append("路径:\(String(path.prefix(40)))")
+        }
         if let cad = offer.cadence, !cad.isEmpty { parts.append("周期:\(cad)") }
         if let dl = offer.deadline, !dl.isEmpty { parts.append("截止:\(dl)") }
         parts.append("发布:\(offer.publishedAt.prefix(10))")
+        if sharedSpecificURL { parts.append("同活动链接") }
         return parts.joined(separator: " · ")
     }
 
+    /// Distinguishes specific bank/coupon campaign landing URLs from multi-offer roundup articles
+    /// (e.g. WeChat official account articles `mp.weixin.qq.com/s?...`) or bare homepages.
+    public static func isSpecificCampaignURL(_ normalizedURL: String) -> Bool {
+        let trimmed = normalizedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let comps = URLComponents(string: trimmed), let host = comps.host?.lowercased() else {
+            return false
+        }
+        if host == "mp.weixin.qq.com" || host.hasSuffix(".mp.weixin.qq.com") {
+            return false
+        }
+        let path = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let hasQuery = !(comps.query?.isEmpty ?? true)
+        let hasFragment = !(comps.fragment?.isEmpty ?? true)
+        return !path.isEmpty || hasQuery || hasFragment
+    }
+
+    public static func sharesSpecificCampaignURL(urls: [String], with offer: OfferRecord) -> Bool {
+        let targetURLs = Set(urls.map { EntryNormalizer.normalizeURL($0) }.filter(isSpecificCampaignURL))
+        guard !targetURLs.isEmpty else { return false }
+        for entry in offer.entries where entry.kind == .url {
+            let norm = EntryNormalizer.normalizeURL(entry.value)
+            if targetURLs.contains(norm) { return true }
+        }
+        return false
+    }
+
     /// Deterministic pre-Match fast path for offer deduplication.
-    /// Matches Stage-1 vetted candidates that share the same canonical issuer and compatible deadline when either:
-    /// 1. Normalized titles match (stripping invitation annotations & normalizing Chinese numerals like 满万 -> 满10000), or
-    /// 2. High-confidence fuzzy overlap (`title+benefit` 2-gram Jaccard >= 0.72 with title Jaccard >= 0.55, or >= 0.80 overall)
+    /// Matches Stage-1 vetted candidates that share the same canonical issuer and compatible deadline when:
+    /// 1. Normalized titles match (stripping invitation annotations, issuer prefix, generic suffixes, and Chinese numerals), or
+    /// 2. Both share an exact specific campaign URL with compatible numeric terms and non-trivial text overlap, or
+    /// 3. High-confidence fuzzy overlap (`title+benefit` 2-gram Jaccard >= 0.72 with title Jaccard >= 0.55, or >= 0.80 overall)
     ///    with identical numeric fingerprints and no conflicting specific card product names.
     public static func deterministicOfferMatch(
         for target: CandidateTarget,
@@ -262,24 +355,43 @@ public enum HardCandidateFilter {
     ) -> OfferRecord? {
         guard !candidates.isEmpty else { return nil }
         let targetIssuerKey = IssuerRegistry.canonicalKey(for: target.issuer)
-        let normTargetTitle = normalizeTitleForDedup(target.title)
+        let normTargetTitle = normalizeTitleForComparison(target.title, issuer: target.issuer)
         guard !targetIssuerKey.isEmpty, normTargetTitle.count >= 4 else { return nil }
 
-        let targetCanonicalText = normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(60)))")
+        let targetCanonicalText = normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(80)))")
+        let targetBenefitCanonical = normalizeChineseNumerals(String(benefit.prefix(80)))
         let targetNums = extractNumericFingerprints(normalizeChineseNumerals("\(target.title) \(benefit)"))
+        let targetBenefitNums = extractNumericFingerprints(benefit)
         let targetGrams = extractCJK2GramsAndTokens(targetCanonicalText)
+        let targetBenefitGrams = extractCJK2GramsAndTokens(targetBenefitCanonical)
         let targetTitleGrams = extractCJK2GramsAndTokens(normTargetTitle)
         let targetProducts = extractDistinctCardProductTokens(target.title)
+        let targetSpecificURLs = Set(target.urls.map { EntryNormalizer.normalizeURL($0) }.filter(isSpecificCampaignURL))
+        let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(benefit)")
 
         let matching = candidates.filter { cand in
             guard IssuerRegistry.canonicalKey(for: cand.issuer) == targetIssuerKey else { return false }
             guard deadlinesCompatibleForDedup(target.deadline, cand.deadline) else { return false }
 
-            let normCandTitle = normalizeTitleForDedup(cand.title)
+            let candRegion = inferExplicitRegion(from: "\(cand.title) \(cand.benefit) \(cand.path ?? "")")
+            if let tReg = targetRegion, let cReg = candRegion, tReg != cReg {
+                return false
+            }
+
+            let candProducts = extractDistinctCardProductTokens(cand.title)
+            let productsConflict = (!targetProducts.isEmpty || !candProducts.isEmpty) && targetProducts != candProducts
+
+            let normCandTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
             let candNums = extractNumericFingerprints(normalizeChineseNumerals("\(cand.title) \(cand.benefit)"))
 
-            // Exact normalized title match path
+            // Path 1: Exact normalized title match
             if normCandTitle == normTargetTitle {
+                guard !productsConflict else { return false }
+                let candBenefitNums = extractNumericFingerprints(cand.benefit)
+                if !targetBenefitNums.isEmpty && !candBenefitNums.isEmpty
+                    && targetBenefitNums.isDisjoint(with: candBenefitNums) {
+                    return false
+                }
                 if !targetNums.isEmpty && !candNums.isEmpty {
                     if targetNums == candNums { return true }
                     if targetNums.isDisjoint(with: candNums) { return false }
@@ -287,22 +399,59 @@ public enum HardCandidateFilter {
                 if benefit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return true
                 }
-                let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
+                let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(80)))")
                 let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
-                return jaccardSimilarity(targetGrams, candGrams) >= 0.45
-            }
-
-            // High-confidence fuzzy match path: short-circuit on distinct card products and numeric fingerprints
-            // BEFORE allocating n-grams / running NLTokenizer.
-            let candProducts = extractDistinctCardProductTokens(cand.title)
-            if (!targetProducts.isEmpty || !candProducts.isEmpty) && targetProducts != candProducts {
+                if jaccardSimilarity(targetGrams, candGrams) >= 0.45 {
+                    return true
+                }
+                if !targetBenefitNums.isEmpty && !candBenefitNums.isEmpty,
+                   (targetBenefitNums.isSubset(of: candBenefitNums) || candBenefitNums.isSubset(of: targetBenefitNums)) {
+                    let candBenefitGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals(String(cand.benefit.prefix(80))))
+                    return containmentSimilarity(targetBenefitGrams, candBenefitGrams) >= 0.45
+                }
                 return false
             }
+
+            guard !productsConflict else { return false }
+
+            // Path 2: Exact specific campaign landing URL match with compatible numeric thresholds
+            if !targetSpecificURLs.isEmpty {
+                let candSpecificURLs = Set(
+                    cand.entries
+                        .filter { $0.kind == .url }
+                        .map { EntryNormalizer.normalizeURL($0.value) }
+                        .filter(isSpecificCampaignURL)
+                )
+                if !targetSpecificURLs.isDisjoint(with: candSpecificURLs) {
+                    let numbersCompatible: Bool
+                    if targetNums.isEmpty || candNums.isEmpty {
+                        numbersCompatible = true
+                    } else if targetNums.isDisjoint(with: candNums) {
+                        numbersCompatible = false
+                    } else {
+                        numbersCompatible = (targetNums == candNums)
+                            || targetNums.isSubset(of: candNums)
+                            || candNums.isSubset(of: targetNums)
+                            || jaccardSimilarity(targetNums, candNums) >= 0.40
+                    }
+                    if numbersCompatible {
+                        let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(80)))")
+                        let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
+                        let candTitleGrams = extractCJK2GramsAndTokens(normCandTitle)
+                        if jaccardSimilarity(targetTitleGrams, candTitleGrams) >= 0.25
+                            || blendedSimilarity(targetGrams, candGrams) >= 0.40 {
+                            return true
+                        }
+                    }
+                }
+            }
+
+            // Path 3: High-confidence fuzzy match (requires identical numeric fingerprints)
             if !targetNums.isEmpty || !candNums.isEmpty {
                 guard targetNums == candNums else { return false }
             }
 
-            let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
+            let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(80)))")
             let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
             let overallJacc = jaccardSimilarity(targetGrams, candGrams)
             if overallJacc >= 0.80 { return true }
@@ -320,15 +469,59 @@ public enum HardCandidateFilter {
         }
     }
 
+    /// Lightweight pre-filter for offline AI library deduplication: returns `true` only when a candidate
+    /// has enough lexical, URL, or title overlap with the target to merit calling `d3-flash-oQ4e`.
+    public static func isPlausibleAIDedupCandidate(
+        target: CandidateTarget,
+        benefit: String,
+        candidate: OfferRecord
+    ) -> Bool {
+        guard deadlinesCompatibleForDedup(target.deadline, candidate.deadline) else { return false }
+        if sharesSpecificCampaignURL(urls: target.urls, with: candidate) { return true }
+
+        let targetNormTitle = normalizeTitleForComparison(target.title, issuer: target.issuer)
+        let candNormTitle = normalizeTitleForComparison(candidate.title, issuer: candidate.issuer)
+        if !targetNormTitle.isEmpty && targetNormTitle == candNormTitle { return true }
+
+        let targetNums = extractNumericFingerprints(normalizeChineseNumerals("\(target.title) \(benefit)"))
+        let candNums = extractNumericFingerprints(normalizeChineseNumerals("\(candidate.title) \(candidate.benefit)"))
+        let disjointNumbers = !targetNums.isEmpty && !candNums.isEmpty && targetNums.isDisjoint(with: candNums)
+
+        let targetTitleGrams = extractCJK2GramsAndTokens(targetNormTitle)
+        let candTitleGrams = extractCJK2GramsAndTokens(candNormTitle)
+        let titleSim = blendedSimilarity(targetTitleGrams, candTitleGrams)
+        if titleSim >= (disjointNumbers ? 0.55 : 0.38) { return true }
+
+        guard !disjointNumbers else { return false }
+
+        let targetGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(100)))"))
+        let candGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals("\(candidate.title) \(String(candidate.benefit.prefix(100)))"))
+        return jaccardSimilarity(targetGrams, candGrams) >= 0.28 || containmentSimilarity(targetGrams, candGrams) >= 0.48
+    }
+
     private static let dedupAnnotationRegex = try! NSRegularExpression(
         pattern: #"[（(]\s*(?:受邀|特邀|限时|邀约|专享)\s*[）)]"#
     )
+    private static let commaInNumberRegex = try! NSRegularExpression(
+        pattern: #"(?<=\d),(?=\d{3}\b)"#
+    )
     private static let chineseNumeralSubstitutions: [(String, String)] = [
+        ("十万", "100000"), ("10万", "100000"),
+        ("五万", "50000"), ("5万", "50000"),
+        ("三万", "30000"), ("3万", "30000"),
+        ("两万", "20000"), ("二万", "20000"), ("2万", "20000"),
         ("满万", "满10000"), ("一万", "10000"), ("1万", "10000"),
-        ("五千", "5000"), ("三千", "3000"), ("两千", "2000"), ("二千", "2000"), ("一千", "1000"), ("满千", "满1000"),
+        ("五千", "5000"), ("5千", "5000"),
+        ("三千", "3000"), ("3千", "3000"),
+        ("两千", "2000"), ("二千", "2000"), ("2千", "2000"),
+        ("一千", "1000"), ("1千", "1000"), ("满千", "满1000"),
+        ("二十五", "25"), ("十五", "15"),
         ("五十", "50"), ("三十", "30"), ("二十", "20"),
         ("十倍", "10倍"), ("六倍", "6倍"), ("五倍", "5倍"), ("三倍", "3倍"), ("双倍", "2倍"),
         ("五折", "5折"), ("半价", "5折"),
+    ]
+    private static let genericTitleSuffixes: [String] = [
+        "优惠活动", "专项活动", "活动", "优惠",
     ]
     private static let distinctCardProductMarkers: [String] = [
         "兴青年", "车主", "商旅", "健康", "尊然", "鼎致", "经典白", "百夫长", "safari",
@@ -338,7 +531,8 @@ public enum HardCandidateFilter {
     ]
 
     public static func normalizeChineseNumerals(_ text: String) -> String {
-        var result = text
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var result = commaInNumberRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
         for (src, dst) in chineseNumeralSubstitutions {
             if result.contains(src) {
                 result = result.replacingOccurrences(of: src, with: dst)
@@ -359,6 +553,30 @@ public enum HardCandidateFilter {
         return String(String.UnicodeScalarView(stripped))
     }
 
+    /// Strips redundant leading bank name/alias prefixes (e.g. "农行云闪付满2000减50" -> "云闪付满2000减50")
+    /// and generic trailing nouns ("活动", "优惠") when comparing two titles from the same issuer.
+    static func normalizeTitleForComparison(_ title: String, issuer: String) -> String {
+        var norm = normalizeTitleForDedup(title)
+        guard norm.count >= 6 else { return norm }
+
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer) {
+            let prefixes = ([known.canonicalName] + known.aliases)
+                .map { normalizeTitleForDedup($0) }
+                .filter { $0.count >= 2 }
+                .sorted { $0.count > $1.count }
+            for prefix in prefixes where norm.hasPrefix(prefix) && norm.count - prefix.count >= 4 {
+                norm = String(norm.dropFirst(prefix.count))
+                break
+            }
+        }
+
+        for suffix in genericTitleSuffixes where norm.hasSuffix(suffix) && norm.count - suffix.count >= 4 {
+            norm = String(norm.dropLast(suffix.count))
+            break
+        }
+        return norm
+    }
+
     private static func extractDistinctCardProductTokens(_ title: String) -> Set<String> {
         let lowered = title.lowercased()
         return Set(distinctCardProductMarkers.filter { lowered.contains($0) })
@@ -376,6 +594,30 @@ public enum HardCandidateFilter {
         return Double(overlap) / Double(unionCount)
     }
 
+    private static func containmentSimilarity(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return 0.0 }
+        let (smaller, larger) = lhs.count <= rhs.count ? (lhs, rhs) : (rhs, lhs)
+        var overlap = 0
+        for item in smaller where larger.contains(item) {
+            overlap += 1
+        }
+        return Double(overlap) / Double(smaller.count)
+    }
+
+    private static func blendedSimilarity(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return 0.0 }
+        let (smaller, larger) = lhs.count <= rhs.count ? (lhs, rhs) : (rhs, lhs)
+        var overlap = 0
+        for item in smaller where larger.contains(item) {
+            overlap += 1
+        }
+        let unionCount = lhs.count + rhs.count - overlap
+        guard unionCount > 0 else { return 0.0 }
+        let jacc = Double(overlap) / Double(unionCount)
+        let contain = Double(overlap) / Double(smaller.count)
+        return 0.5 * jacc + 0.5 * contain
+    }
+
     private static func deadlinesCompatibleForDedup(_ lhs: String?, _ rhs: String?) -> Bool {
         let a = lhs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let b = rhs?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -390,15 +632,25 @@ public enum HardCandidateFilter {
     private static let numberRegex = try! NSRegularExpression(pattern: #"\d+(?:\.\d+)?%?"#)
 
     public static func extractNumericFingerprints(_ text: String) -> Set<String> {
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let normalized = normalizeChineseNumerals(text)
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
         var out = Set<String>()
-        for match in numberRegex.matches(in: text, range: range) {
-            if let r = Range(match.range, in: text) {
-                let val = String(text[r])
-                // Ignore trivial single digits like "1" or calendar years "2026"
-                if val.count >= 2 && val != "2025" && val != "2026" && val != "2027" {
-                    out.insert(val)
+        for match in numberRegex.matches(in: normalized, range: range) {
+            if let r = Range(match.range, in: normalized) {
+                let val = String(normalized[r])
+                // Ignore trivial single digits like "1" or calendar years
+                guard val.count >= 2 && val != "2024" && val != "2025" && val != "2026" && val != "2027" && val != "2028" else {
+                    continue
                 }
+                // Ignore bare calendar month/day tokens (e.g. "12月", "31日", "10号") so unrelated December promos don't collide.
+                if r.upperBound < normalized.endIndex {
+                    let nextChar = normalized[r.upperBound]
+                    if (nextChar == "月" || nextChar == "日" || nextChar == "号" || nextChar == "年")
+                        && !val.contains("%") && !val.contains(".") {
+                        continue
+                    }
+                }
+                out.insert(val)
             }
         }
         return out

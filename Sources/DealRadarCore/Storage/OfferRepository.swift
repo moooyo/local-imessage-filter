@@ -335,14 +335,42 @@ public final class OfferRepository: Sendable {
     }
 
     /// The immutable source revision is the unit of retry, not the model's output order.
+    /// When `knownOfferIDs` is supplied by concurrent pipeline workers and this commit would insert at least
+    /// one new offer, verifies inside the write transaction that no concurrently inserted active offer shares
+    /// an entity key with the new offer; if one appeared mid-flight, throws `WriteConflict.stale("concurrent_insert")`
+    /// so the caller can run dedup against just the delta without re-running extraction.
     public func commitDiscovery(
         _ plans: [DiscoveryPlan], source: SourceRecord, entries: [OfferEntry], attachments: [AttachmentRef],
+        knownOfferIDs: Set<String>? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> (created: [String], merged: [String]) {
         try db.write { db in
             let projection = try projectDiscovery(plans, source: source, entries: entries, attachments: attachments, now: now, in: db)
             let current = projection.source
             if current.discoverStatus == .done { return ([], []) }
+
+            if let knownOfferIDs {
+                let newItems = projection.offers.filter { $0.previous == nil }
+                if !newItems.isEmpty {
+                    let newKeys = Set(newItems.flatMap { $0.proposed.entityKeys })
+                    if !newKeys.isEmpty {
+                        let activeRows = try Row.fetchAll(
+                            db,
+                            sql: "SELECT id, entity_keys_json FROM offers WHERE deleted_at IS NULL"
+                        )
+                        for row in activeRows {
+                            let id: String = row["id"]
+                            guard !knownOfferIDs.contains(id) else { continue }
+                            let rawJSON: String = row["entity_keys_json"] ?? "[]"
+                            let keys = CoreJSON.decode([String].self, from: rawJSON, default: [])
+                            if !newKeys.isDisjoint(with: keys) {
+                                throw WriteConflict.stale("concurrent_insert")
+                            }
+                        }
+                    }
+                }
+            }
+
             var created: [String] = [], merged: [String] = []
             for item in projection.offers {
                 let row = item.proposed

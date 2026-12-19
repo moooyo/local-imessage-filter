@@ -18,6 +18,8 @@ public struct MatchCandidate: Equatable, Hashable, Sendable {
 public enum MatchCodec {
     private static let labels = ["A", "B", "C", "D", "E", "F", "G", "H"]
     public static let defaultDecisionMinProbability: Double = 0.50
+    public static let offerDedupMinTotalProbability: Double = 0.55
+    public static let offerDedupMinBestProbability: Double = 0.25
 
     /// Strict attribution prompt for personal receipt facts: MUST abstain (`NONE`) whenever >=2 candidates
     /// could match so a receipt is never misattributed to the wrong campaign.
@@ -36,10 +38,12 @@ public enum MatchCodec {
     判断「新发现的活动」是否与下方某一个已有活动记录实质上是同一个活动（重复转发、换说法或不同截图）。\
     必须逐项核对：机构/银行、卡种（借记卡 vs 信用卡）、分行地区（如上海 vs 深圳）、\
     明确不同的活动期次/月份（如“11月期”vs“12月期”，但若双方都未写截止日或只是不同日期转发同一长期/循环活动，仍属于同一活动）、\
-    以及核心优惠门槛与奖励类型。\
+    以及核心优惠门槛与奖励类型。若候选标注了「同活动链接」且核心门槛/奖励不冲突，通常是同一活动。\
+    若核心满减门槛或奖励金额明确不同（如满1000减50 vs 满2000减50、满1500减5 vs 满3000减5、6万积分 vs 10万积分），\
+    属于不同档位或不同活动，必须选择 NONE。\
     重要：如果下方候选列表里本身已经存在两个及以上高度相似的同一活动历史副本，\
     绝对不要因此弃权 NONE，而应直接选择信息最完整或发布日期最新的那个候选字母进行合并！\
-    仅当目标确实是全新活动、不同期次/月份、或卡种/地区/核心规则明显不同时，才选择 NONE。
+    仅当目标确实是全新活动、不同期次/月份、或卡种/地区/核心门槛与奖励明显不同时，才选择 NONE。
     """
 
     public static let systemPrompt = """
@@ -131,6 +135,61 @@ public enum MatchCodec {
                 return nil
             case .choice(_, let rawChoice, let confidence, let probabilities):
                 let normalized = rawChoice.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if isOfferDedup {
+                    // For offer deduplication, probability mass frequently splits across 2+ existing duplicate
+                    // copies (e.g. A=0.34, C=0.22, D=0.17, NONE=0.24 => 76% duplicate probability).
+                    // Evaluate duplicate vs. new using total non-NONE mass (`1 - P(NONE)`) instead of
+                    // requiring a single copy to clear 0.50 on its own.
+                    let rankedCandidates: [(label: String, prob: Double)] = {
+                        if !probabilities.isEmpty {
+                            return probabilities
+                                .compactMap { key, val -> (String, Double)? in
+                                    let up = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                                    guard labelToID[up] != nil else { return nil }
+                                    return (up, val)
+                                }
+                                .sorted { lhs, rhs in
+                                    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                                    return lhs.0 < rhs.0
+                                }
+                        }
+                        if normalized != "NONE", labelToID[normalized] != nil {
+                            return [(normalized, confidence)]
+                        }
+                        return []
+                    }()
+                    guard let best = rankedCandidates.first else { return nil }
+                    let noneProb: Double = {
+                        if !probabilities.isEmpty {
+                            if let p = probabilities["NONE"] ?? probabilities["none"] { return p }
+                            let candSum = rankedCandidates.reduce(0.0) { $0 + $1.prob }
+                            return max(0.0, 1.0 - candSum)
+                        }
+                        return normalized == "NONE" ? confidence : max(0.0, 1.0 - confidence)
+                    }()
+                    let totalMatchProb = max(0.0, 1.0 - noneProb)
+                    let minTotal = (minDecisionProbability == defaultDecisionMinProbability)
+                        ? offerDedupMinTotalProbability
+                        : minDecisionProbability
+
+                    if normalized == "NONE" {
+                        // Only override NONE when >=2 historical copies split the match probability mass.
+                        guard rankedCandidates.count >= 2 else { return nil }
+                        let second = rankedCandidates[1]
+                        guard totalMatchProb >= 0.50,
+                              best.prob >= offerDedupMinBestProbability,
+                              second.prob >= 0.15,
+                              (best.prob + second.prob) >= 0.50 else {
+                            return nil
+                        }
+                        return labelToID[best.label]
+                    }
+
+                    guard totalMatchProb >= minTotal, best.prob >= offerDedupMinBestProbability else {
+                        return nil
+                    }
+                    return labelToID[best.label]
+                }
                 if normalized == "NONE" { return nil }
                 let topProb = probabilities[rawChoice] ?? probabilities[normalized] ?? confidence
                 if topProb < minDecisionProbability {

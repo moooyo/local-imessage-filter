@@ -320,10 +320,27 @@ public enum DiscoverCodec {
     private static func resolveSponsoringBankIssuer(rawIssuer: String, title: String, benefit: String) -> String {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = trimmed == "微信" ? "微信支付" : trimmed
-        let isPaymentChannelIssuer = (IssuerRegistry.inferDomain(for: normalized) == .payment)
+
+        // Collapse composite channel+bank labels like "银联/农业银行" or "支付宝/建设银行" to the single sponsoring bank.
+        if normalized.contains("/") || normalized.contains("×") || normalized.contains("+") || normalized.contains("、") {
+            let parts = normalized
+                .split(whereSeparator: { ["/", "×", "+", "、"].contains(String($0)) })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let matchedIssuers = parts.compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0) }
+            let banks = matchedIssuers.filter { $0.domain == .bank }
+            let allNonBankPartsAreChannelOrNetwork = matchedIssuers.count == parts.count
+                && matchedIssuers.allSatisfy { $0.domain == .bank || $0.domain == .payment || $0.domain == .cardNetwork }
+            if banks.count == 1 && allNonBankPartsAreChannelOrNetwork {
+                return banks[0].canonicalName
+            }
+        }
+
+        let domain = IssuerRegistry.inferDomain(for: normalized)
+        let isChannelOrNetworkIssuer = (domain == .payment || domain == .cardNetwork)
             || normalized == "京东金融"
             || normalized == "中国银联"
-        guard isPaymentChannelIssuer else { return normalized }
+        guard isChannelOrNetworkIssuer else { return normalized }
 
         let text = "\(title) \(benefit)"
         if multiBankGenericMarkers.contains(where: { text.contains($0) }) {
@@ -581,8 +598,9 @@ public enum DiscoverCodec {
         if CalendarPlanner.isLongTermDeadline(trimmed) {
             return "长期"
         }
+        let refDate = receivedAt.flatMap { ISO8601Timestamp.civilDate(from: $0) }
         if let civil = CivilDate(isoString: trimmed) {
-            return civil.isoString
+            return repairHallucinatedDeadlineYear(civil, reference: refDate).isoString
         }
         if ISO8601Timestamp.date(from: trimmed) != nil {
             return trimmed
@@ -592,9 +610,9 @@ public enum DiscoverCodec {
            let ry = Range(m.range(at: 1), in: trimmed),
            let rm = Range(m.range(at: 2), in: trimmed),
            let y = Int(trimmed[ry]), let mo = Int(trimmed[rm]), (1...12).contains(mo) {
-            return endOfMonthISO(year: y, month: mo)
+            let eom = endOfMonthCivilDate(year: y, month: mo)
+            return repairHallucinatedDeadlineYear(eom, reference: refDate).isoString
         }
-        let refDate = receivedAt.flatMap { ISO8601Timestamp.civilDate(from: $0) }
         if ["当月底", "本月末", "本月底"].contains(trimmed), let refDate {
             return endOfMonthISO(year: refDate.year, month: refDate.month)
         }
@@ -610,14 +628,56 @@ public enum DiscoverCodec {
         return nil
     }
 
-    private static func endOfMonthISO(year: Int, month: Int) -> String {
+    /// Corrects LLM prior-year hallucinations when a source omits the explicit year (e.g. a Dec 2026
+    /// message saying "至12月31日" extracted as `2025-12-31`, or a Dec 2026 promo for Jan 2027 extracted
+    /// as `2026-01-31`). Genuine recent-past expiries (e.g. 1-2 months ago in the same year) stay untouched.
+    private static func repairHallucinatedDeadlineYear(_ civil: CivilDate, reference: CivilDate?) -> CivilDate {
+        guard let ref = reference,
+              let civilInstant = civil.date(hour: 12, minute: 0),
+              let refInstant = ref.date(hour: 12, minute: 0) else {
+            return civil
+        }
+        let daysBeforeRef = refInstant.timeIntervalSince(civilInstant) / 86_400.0
+        guard daysBeforeRef > 180.0 else { return civil }
+
+        // Case A: Prior calendar year (e.g. 2025-12-31 on a 2026-12-07 message -> 2026-12-31).
+        if civil.year == ref.year - 1 {
+            let maxDay = lastDayOfMonth(year: ref.year, month: civil.month)
+            let shifted = CivilDate(year: ref.year, month: civil.month, day: min(civil.day, maxDay))
+            if let shiftedInstant = shifted.date(hour: 12, minute: 0) {
+                let shiftedDaysFromRef = shiftedInstant.timeIntervalSince(refInstant) / 86_400.0
+                if shiftedDaysFromRef >= -14.0 && shiftedDaysFromRef <= 366.0 {
+                    return shifted
+                }
+            }
+        }
+
+        // Case B: Late-year message (Nov/Dec) referencing Jan/Feb of the upcoming year, hallucinated as same year.
+        if civil.year == ref.year && ref.month >= 11 && civil.month <= 2 {
+            let nextYear = ref.year + 1
+            let maxDay = lastDayOfMonth(year: nextYear, month: civil.month)
+            return CivilDate(year: nextYear, month: civil.month, day: min(civil.day, maxDay))
+        }
+
+        return civil
+    }
+
+    private static func lastDayOfMonth(year: Int, month: Int) -> Int {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = TimeZone(secondsFromGMT: 0)!
         guard let start = cal.date(from: DateComponents(year: year, month: month, day: 1)),
               let dayRange = cal.range(of: .day, in: .month, for: start) else {
-            return CivilDate(year: year, month: month, day: 28).isoString
+            return 28
         }
-        return CivilDate(year: year, month: month, day: dayRange.count).isoString
+        return dayRange.count
+    }
+
+    private static func endOfMonthCivilDate(year: Int, month: Int) -> CivilDate {
+        CivilDate(year: year, month: month, day: lastDayOfMonth(year: year, month: month))
+    }
+
+    private static func endOfMonthISO(year: Int, month: Int) -> String {
+        endOfMonthCivilDate(year: year, month: month).isoString
     }
 
     private static func decodeValidatedCards(

@@ -1,0 +1,510 @@
+import DealRadarAI
+import DealRadarCore
+import DealRadarMacEngine
+import Foundation
+import Testing
+
+@Suite("Offer Deduplication & Recall Hardening")
+struct OfferDeduplicationRegressionTests {
+
+    private final class StubChatTransport: AIInferenceTransport, @unchecked Sendable {
+        let handler: @Sendable (AIChatRequest) throws -> AIChatResponse
+        init(_ handler: @escaping @Sendable (AIChatRequest) throws -> AIChatResponse) {
+            self.handler = handler
+        }
+        func probeHealth() async -> OMLXHealthStatus { .ready(loadedModels: ["test"]) }
+        func send(_ request: AIChatRequest) async throws -> AIChatResponse { try handler(request) }
+    }
+
+    private final class StubDecisionTransport: AIDecisionTransport, @unchecked Sendable {
+        let handler: @Sendable (AIDecisionRequest) throws -> AIDecisionResponse
+        init(_ handler: @escaping @Sendable (AIDecisionRequest) throws -> AIDecisionResponse) {
+            self.handler = handler
+        }
+        func decide(_ request: AIDecisionRequest) async throws -> AIDecisionResponse { try handler(request) }
+    }
+
+    @Test("Stage-1 excludes unrelated banks sharing payment rails and Stage-2 ranks exact-title same-bank candidate #1 despite category mismatch")
+    func paymentRailPollutionDoesNotEvictSameBankDuplicate() {
+        let pingAnExisting = OfferRecord(
+            id: "pab-master",
+            issuer: "平安银行",
+            title: "微信支付升级礼",
+            benefit: "微信支付满减券包，含80元（单笔满25000元可用）、40元（单笔满20000元可用）、20元（单笔满15000元可用）、10元（单笔满10000元可用）微信立减金",
+            category: .timedDrop,
+            deadline: "2026-12-20",
+            publishedAt: "2026-12-01T02:34:40Z"
+        )
+
+        // Flood pool with 12 unrelated banks that all share `wechatpay`, `task_campaign`, and common numbers (10/20/80).
+        let competingBanks = [
+            "中国农业银行", "中国建设银行", "中国银行", "中国工商银行", "招商银行", "交通银行",
+            "兴业银行", "中信银行", "浦发银行", "广发银行", "中国光大银行", "中国民生银行",
+        ]
+        var pool: [OfferRecord] = [pingAnExisting]
+        for (idx, bank) in competingBanks.enumerated() {
+            pool.append(OfferRecord(
+                id: "other-\(idx)",
+                issuer: bank,
+                title: "微信支付达标领立减金",
+                benefit: "微信支付消费达标可领80元、40元、20元、10元微信立减金",
+                category: .taskCampaign,
+                deadline: "2026-12-20",
+                publishedAt: "2026-12-02T06:00:00Z"
+            ))
+        }
+        // Also include a payment-platform candidate (not a conflicting bank) so cross-channel recall still works.
+        let wechatPlatformOffer = OfferRecord(
+            id: "wxpay-platform",
+            issuer: "微信支付",
+            title: "微信支付通用立减金",
+            benefit: "使用微信支付领80元、40元、20元、10元立减金",
+            category: .taskCampaign,
+            deadline: "2026-12-20",
+            publishedAt: "2026-12-02T06:00:00Z"
+        )
+        pool.append(wechatPlatformOffer)
+
+        let target = CandidateTarget(
+            issuer: "平安信用卡",
+            title: "微信支付升级礼",
+            text: "微信支付达标可获80元、40元、20元、10元微信立减金",
+            category: .taskCampaign,
+            deadline: "2026-12-20",
+            receivedAt: "2026-12-02T06:29:36Z"
+        )
+
+        let selected = HardCandidateFilter.selectCandidates(for: target, from: pool, mode: .offerDedup)
+        #expect(selected.contains { $0.id == "pab-master" })
+        #expect(selected.contains { $0.id == "wxpay-platform" })
+        #expect(!selected.contains { $0.id.hasPrefix("other-") })
+
+        // Short group-chat paraphrase matches detailed official offer via deterministic subset + containment.
+        let fast = HardCandidateFilter.deterministicOfferMatch(
+            for: target,
+            benefit: "微信支付达标可获80元、40元、20元、10元微信立减金",
+            from: selected
+        )
+        #expect(fast?.id == "pab-master")
+    }
+
+    @Test("Enhanced deterministicOfferMatch merges issuer-prefixed titles, Chinese numerals, and specific campaign URLs while keeping distinct tiers separate")
+    func deterministicMatchHandlesPrefixesNumeralsAndCampaignURLs() {
+        // 1. Issuer prefix & suffix normalization ("农行云闪付满2000减50" == "云闪付满2000减50")
+        let abcExisting = OfferRecord(
+            id: "abc-ysf",
+            issuer: "中国农业银行",
+            title: "云闪付满2000减50",
+            benefit: "使用云闪付APP付款码支付，满2000元立减50元，单月限享1次",
+            category: .directDiscount,
+            deadline: "2026-12-31",
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        let abcMatch = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(
+                issuer: "农业银行",
+                title: "农行云闪付满2000减50活动",
+                text: "使用云闪付APP付款码支付，满2000元立减50元",
+                deadline: "2026-12-31"
+            ),
+            benefit: "使用云闪付APP付款码支付，满2000元立减50元",
+            from: [abcExisting]
+        )
+        #expect(abcMatch?.id == "abc-ysf")
+
+        // 2. Expanded Chinese numerals & comma normalization ("满五千返二十五" == "满5,000返25")
+        let zfbExisting = OfferRecord(
+            id: "abc-zfb2",
+            issuer: "中国农业银行",
+            title: "支付宝消费满5000返25",
+            benefit: "单笔消费满5,000元返25元刷卡金，名额限4千份",
+            category: .taskCampaign,
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        let zfbMatch = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(
+                issuer: "中国农业银行",
+                title: "支付宝消费满五千返二十五",
+                text: "单笔消费满5000元返25元刷卡金，名额限4000份"
+            ),
+            benefit: "单笔消费满5000元返25元刷卡金，名额限4000份",
+            from: [zfbExisting]
+        )
+        #expect(zfbMatch?.id == "abc-zfb2")
+
+        // 3. Specific campaign landing URL merges phrasing variants with compatible amounts
+        let campaignURL = "https://wx.abchina.com/webank/main-view/openTagForZHSes?id=Oid7Eqt&dynamicData=YL2TOKEN"
+        let yl2Existing = OfferRecord(
+            id: "abc-yl2",
+            issuer: "中国农业银行",
+            title: "消费满5万返100刷卡金",
+            benefit: "收到短信邀约（含YL2活动码）的银联标识农行信用卡主卡持卡人，报名后12月累计消费满5万元，可获1张100元刷卡金券",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            entries: [OfferEntry(label: "活动链接", kind: .url, value: campaignURL, purpose: .lookup)],
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        let yl2Match = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(
+                issuer: "农业银行",
+                title: "银联信用卡消费满5万返100",
+                text: "收到短信邀约且含[YL2]活动码的银联标识农行信用卡主卡持卡人，12月累计消费满5万元，可获1张100元刷卡金券",
+                deadline: "2026-12-31",
+                urls: [campaignURL]
+            ),
+            benefit: "收到短信邀约且含[YL2]活动码的银联标识农行信用卡主卡持卡人，12月累计消费满5万元，可获1张100元刷卡金券",
+            from: [yl2Existing]
+        )
+        #expect(yl2Match?.id == "abc-yl2")
+
+        // 4. Distinct tiers sharing the same URL (e.g. 3000->30 vs 10000->50) must NOT merge
+        let tier3k = OfferRecord(
+            id: "abc-mc-3k",
+            issuer: "中国农业银行",
+            title: "万事达线下消费达标礼",
+            benefit: "使用万事达芯片信用卡线下单笔消费满3000元，有机会领取30元支付宝立减金",
+            category: .taskCampaign,
+            deadline: "2027-01-31",
+            entries: [OfferEntry(label: "活动链接", kind: .url, value: campaignURL, purpose: .lookup)],
+            publishedAt: "2026-12-05T00:00:00Z"
+        )
+        let tier10kAttempt = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(
+                issuer: "中国农业银行",
+                title: "万事达线下消费达标礼",
+                text: "使用万事达芯片信用卡线下累计消费满1万元，有机会领取50元支付宝立减金",
+                deadline: "2027-01-31",
+                urls: [campaignURL]
+            ),
+            benefit: "使用万事达芯片信用卡线下累计消费满1万元，有机会领取50元支付宝立减金",
+            from: [tier3k]
+        )
+        #expect(tier10kAttempt == nil)
+
+        // 5. WeChat official roundup article URL is NOT treated as a specific campaign landing URL
+        #expect(!HardCandidateFilter.isSpecificCampaignURL("https://mp.weixin.qq.com/s?__biz=123&mid=456&idx=1&sn=abc"))
+        #expect(HardCandidateFilter.isSpecificCampaignURL(campaignURL))
+    }
+
+    @Test("MatchCodec offerDedup merges when probability mass splits across duplicate copies, while personal_fact keeps strict abstention")
+    func matchCodecOfferDedupProbabilitySplit() async throws {
+        let unusedChat = StubChatTransport { _ in
+            Issue.record("Chat fallback must not run when Decision API is active")
+            return AIChatResponse(content: #"{"match":"NONE"}"#)
+        }
+        let candidates = [
+            MatchCandidate(id: "copy-1", summary: "[平安银行] 微信支付升级礼 | 满25000减80/满20000减40/满15000减20/满10000减10"),
+            MatchCandidate(id: "copy-2", summary: "[平安银行] 微信支付升级礼券包 | 共150元微信立减金"),
+            MatchCandidate(id: "copy-3", summary: "[平安银行] 领券中心多档立减金 | 满20000减40/满15000减20/满10000减10"),
+        ]
+
+        // Case 1: Probability split across 3 existing copies (A=0.34, B=0.22, C=0.17, NONE=0.24 => total match 0.76)
+        let splitChosen = StubDecisionTransport { _ in
+            AIDecisionResponse(answers: [
+                "match": .choice(
+                    name: "match",
+                    choice: "A",
+                    confidence: 0.34,
+                    probabilities: ["A": 0.34, "B": 0.22, "C": 0.17, "NONE": 0.24]
+                ),
+            ])
+        }
+        let merged1 = try await MatchCodec.match(
+            targetKind: "discover_offer",
+            sourceKind: .wxGroup,
+            receivedAt: "2026-12-02T00:00:00Z",
+            targetText: "[平安银行] 领券中心阶梯满减券 | 满25000减80...",
+            candidates: candidates,
+            transport: unusedChat,
+            decisionTransport: splitChosen
+        )
+        #expect(merged1 == "copy-1")
+
+        // Case 2: NONE barely edged out individually only because 2 historical copies split 0.52 mass (A=0.28, B=0.24, NONE=0.48)
+        let splitNone = StubDecisionTransport { _ in
+            AIDecisionResponse(answers: [
+                "match": .choice(
+                    name: "match",
+                    choice: "NONE",
+                    confidence: 0.48,
+                    probabilities: ["A": 0.28, "B": 0.24, "C": 0.00, "NONE": 0.48]
+                ),
+            ])
+        }
+        let merged2 = try await MatchCodec.match(
+            targetKind: "discover_offer",
+            sourceKind: .wxGroup,
+            receivedAt: "2026-12-02T00:00:00Z",
+            targetText: "[浦发银行] 周三景区门票5折",
+            candidates: candidates,
+            transport: unusedChat,
+            decisionTransport: splitNone
+        )
+        #expect(merged2 == "copy-1")
+
+        // Case 3: Genuine NONE with only 1 weak candidate (NONE=0.49, A=0.44, B=0.02) stays nil
+        let weakSingleNone = StubDecisionTransport { _ in
+            AIDecisionResponse(answers: [
+                "match": .choice(
+                    name: "match",
+                    choice: "NONE",
+                    confidence: 0.49,
+                    probabilities: ["A": 0.44, "B": 0.02, "C": 0.05, "NONE": 0.49]
+                ),
+            ])
+        }
+        let stayedNew = try await MatchCodec.match(
+            targetKind: "discover_offer",
+            sourceKind: .wxGroup,
+            receivedAt: "2026-12-02T00:00:00Z",
+            targetText: "[浦发银行] 全新餐饮活动",
+            candidates: candidates,
+            transport: unusedChat,
+            decisionTransport: weakSingleNone
+        )
+        #expect(stayedNew == nil)
+
+        // Case 4: Personal receipt attribution STILL abstains under the exact same split probabilities!
+        let personalAbstain = try await MatchCodec.match(
+            targetKind: "personal_fact",
+            sourceKind: .messages,
+            receivedAt: "2026-12-02T00:00:00Z",
+            targetText: "您获赠的立减金已到账",
+            candidates: candidates,
+            transport: unusedChat,
+            decisionTransport: splitChosen
+        )
+        #expect(personalAbstain == nil)
+    }
+
+    @Test("DiscoverCodec repairs hallucinated prior-year deadlines and collapses composite channel+bank issuers")
+    func discoverCodecYearRepairAndCompositeIssuer() {
+        // Prior-year hallucination on Dec 2026 message -> 2026-12-31
+        #expect(DiscoverCodec.normalizeDeadline("2025-12-31", receivedAt: "2026-12-07T08:00:00Z") == "2026-12-31")
+        // Late-year message referencing Jan promo hallucinated as same year -> 2027-01-31
+        #expect(DiscoverCodec.normalizeDeadline("2026-01-31", receivedAt: "2026-12-03T08:00:00Z") == "2027-01-31")
+        // Genuine recent past expiry (same year, ~1 month prior) stays untouched
+        #expect(DiscoverCodec.normalizeDeadline("2026-09-30", receivedAt: "2026-11-06T08:00:00Z") == "2026-09-30")
+
+        // Composite "银联/农业银行" -> "中国农业银行"
+        let composite = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "银联/农业银行",
+            title: "银联手机Pay消费返现",
+            benefit: "使用银联品牌信用卡通过手机Pay消费享1%刷卡金返现",
+            category: .directDiscount,
+            audience: .all
+        ))
+        #expect(composite?.issuer == "中国农业银行")
+
+        // Card-network issuer mentioning a single bank -> bank canonical name
+        let singleBankMC = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "万事达",
+            title: "万事达线下消费达标礼",
+            benefit: "使用农行万事达芯片信用卡线下消费满1万元领50元支付宝立减金",
+            category: .taskCampaign,
+            audience: .all
+        ))
+        #expect(singleBankMC?.issuer == "中国农业银行")
+
+        // Multi-bank card-network promo stays on card network
+        let multiBankMC = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "万事达",
+            title: "境外消费笔笔返现",
+            benefit: "各行万事达卡境外线下消费享3%返现",
+            category: .directDiscount,
+            audience: .all
+        ))
+        #expect(multiBankMC?.issuer == "万事达")
+    }
+
+    @Test("OfferRepository.commitDiscovery detects concurrent inserts via knownOfferIDs and PipelineOrchestrator deduplicates across concurrent workers")
+    func concurrentInsertTriggersDeltaMatchInsteadOfDuplicate() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-concurrent-dedup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let sourceRepo = SourceRepository(container: db)
+        let attachments = try AttachmentStore(libraryRoot: dir)
+
+        let src1 = try sourceRepo.captureSource(SourceRecord(
+            id: "src-race-1",
+            kind: .wxGroup,
+            streamKey: "wxdb:g1",
+            upstreamId: "r1",
+            receivedAt: "2026-12-18T10:00:00Z",
+            rawText: "广发天天利8倍积分，单笔消费满500享8倍积分"
+        ))
+        let src2 = try sourceRepo.captureSource(SourceRecord(
+            id: "src-race-2",
+            kind: .wxGroup,
+            streamKey: "wxdb:g1",
+            upstreamId: "r2",
+            receivedAt: "2026-12-18T10:00:05Z",
+            rawText: "天天利8倍积分日，广发卡单笔满500享8倍积分"
+        ))
+
+        // Verify OfferRepository throws `WriteConflict.stale("concurrent_insert")` when another offer with overlapping
+        // entity keys was inserted after the caller's snapshot.
+        let card1 = DiscoverCard(
+            issuer: "广发银行",
+            title: "广发天天利8倍积分",
+            benefit: "单笔消费满500元享8倍积分",
+            category: .pointsBonus,
+            audience: .all
+        )
+        let card2 = DiscoverCard(
+            issuer: "广发银行",
+            title: "天天利8倍积分日",
+            benefit: "单笔消费满500元享8倍积分",
+            category: .pointsBonus,
+            audience: .all
+        )
+        let emptySnapshot: Set<String> = []
+        let firstCommit = try offerRepo.commitDiscovery(
+            [.init(card: card1, target: nil, fit: nil)],
+            source: src1,
+            entries: [],
+            attachments: [],
+            knownOfferIDs: emptySnapshot
+        )
+        #expect(firstCommit.created.count == 1)
+
+        var sawConcurrentInsertConflict = false
+        do {
+            _ = try offerRepo.commitDiscovery(
+                [.init(card: card2, target: nil, fit: nil)],
+                source: src2,
+                entries: [],
+                attachments: [],
+                knownOfferIDs: emptySnapshot
+            )
+        } catch WriteConflict.stale("concurrent_insert") {
+            sawConcurrentInsertConflict = true
+        }
+        #expect(sawConcurrentInsertConflict)
+
+        // End-to-end PipelineOrchestrator: intra-source duplicate cards collapse into 1 offer.
+        let srcMulti = try sourceRepo.captureSource(SourceRecord(
+            id: "src-intra-1",
+            kind: .wxGroup,
+            streamKey: "wxdb:g1",
+            upstreamId: "m1",
+            receivedAt: "2026-12-18T11:00:00Z",
+            rawText: "浦发银行周三抢景区门票5折券，50元封顶"
+        ))
+        let chat = StubChatTransport { req in
+            if req.schemaName == "discover_offers" {
+                return AIChatResponse(content: """
+                {"offers":[
+                  {"issuer":"浦发银行","title":"浦发周三景区门票5折","benefit":"景区门票5折，50元封顶","category":"timed_drop","audience":"all","cadence":"每周三","deadline":"2026-12-31","path":null},
+                  {"issuer":"浦发银行","title":"周三景区门票5折活动","benefit":"景区门票5折，50元封顶","category":"timed_drop","audience":"all","cadence":"每周三","deadline":"2026-12-31","path":null}
+                ]}
+                """)
+            }
+            return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
+        }
+        let decision = StubDecisionTransport { req in
+            if req.questions.contains(where: { $0.name == "hasOffer" }) {
+                return AIDecisionResponse(answers: [
+                    "hasOffer": .predicate(name: "hasOffer", probability: 0.95),
+                    "isSpam": .predicate(name: "isSpam", probability: 0.01),
+                    "isGimmick": .predicate(name: "isGimmick", probability: 0.01),
+                ])
+            }
+            return AIDecisionResponse(answers: [
+                "match": .choice(name: "match", choice: "NONE", confidence: 0.99, probabilities: ["NONE": 0.99]),
+            ])
+        }
+        let orchestrator = PipelineOrchestrator(
+            offerRepository: offerRepo,
+            sourceRepository: sourceRepo,
+            attachmentStore: attachments,
+            transport: chat,
+            decisionTransport: decision
+        )
+        let outcome = try await orchestrator.processSource(srcMulti, priority: .live)
+        #expect(outcome.discoveredOfferIds.count == 1)
+    }
+
+    @Test("LibraryMaintenanceService.cleanupExistingLibraryWithAI repairs wrong-year deadlines and consolidates phrasing-variant duplicates via Decision API")
+    func aiLibraryCleanupConsolidatesHistoricalDuplicates() async throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+
+        // Pair 1: Wrong-year deadline (2025-12-31 on Dec 2026 offer) repaired in Phase 1, then merged deterministically in Phase 2a.
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "abc-pts-good",
+            issuer: "中国农业银行",
+            title: "微信支付3倍积分券",
+            benefit: "领微信支付3倍积分券，领券后至12月31日期间通过微信消费享3倍积分，最高2万分",
+            category: .pointsBonus,
+            deadline: "2026-12-31",
+            sourceIds: ["s1", "s2"],
+            publishedAt: "2026-12-08T08:00:00Z"
+        ))
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "abc-pts-badyear",
+            issuer: "中国农业银行",
+            title: "微信支付3倍积分券",
+            benefit: "领微信支付3倍积分券，领券后至12月31日期间通过微信消费享3倍积分，最高2万分",
+            category: .pointsBonus,
+            deadline: "2025-12-31",
+            sourceIds: ["s3"],
+            publishedAt: "2026-12-02T01:00:00Z"
+        ))
+
+        // Pair 2: Phrasing-variant duplicate missed by deterministic rules, merged in Phase 2b by Decision API.
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "spdb-ticket-1",
+            issuer: "浦发银行",
+            title: "周三抢景区门票5折券",
+            benefit: "景区门票5折，50元封顶",
+            category: .timedDrop,
+            cadence: "每周三10点开抢，9-12月共限1次",
+            deadline: "2026-12-31",
+            sourceIds: ["s4", "s5"],
+            publishedAt: "2026-12-16T01:00:00Z"
+        ))
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "spdb-ticket-2",
+            issuer: "浦发银行",
+            title: "浦发半价趣游门票优惠",
+            benefit: "景区门票5折，50元封顶，限1次",
+            category: .directDiscount,
+            cadence: "每周三10点",
+            deadline: "2026-12-31",
+            sourceIds: ["s6"],
+            publishedAt: "2026-11-25T01:00:00Z"
+        ))
+
+        let decision = StubDecisionTransport { req in
+            if req.input.contains("浦发半价趣游门票优惠") {
+                return AIDecisionResponse(answers: [
+                    "match": .choice(name: "match", choice: "A", confidence: 0.92, probabilities: ["A": 0.92, "NONE": 0.08]),
+                ])
+            }
+            return AIDecisionResponse(answers: [
+                "match": .choice(name: "match", choice: "NONE", confidence: 0.95, probabilities: ["NONE": 0.95]),
+            ])
+        }
+
+        let report = try await LibraryMaintenanceService.cleanupExistingLibraryWithAI(
+            container: db,
+            decisionTransport: decision
+        )
+        #expect(report.initialActiveOffers == 4)
+        #expect(report.normalizedDeadlines == 1)
+        #expect(report.mergedDuplicateOffers == 2)
+        #expect(report.finalActiveOffers == 2)
+
+        let remaining = try offerRepo.fetchActiveOffers()
+        #expect(remaining.count == 2)
+        let abcMerged = try #require(remaining.first { $0.id == "abc-pts-good" })
+        #expect(Set(abcMerged.sourceIds) == ["s1", "s2", "s3"])
+        let spdbMerged = try #require(remaining.first { $0.id == "spdb-ticket-1" })
+        #expect(Set(spdbMerged.sourceIds) == ["s4", "s5", "s6"])
+    }
+}

@@ -150,8 +150,8 @@ public enum LibraryMaintenanceService {
             }
         }
 
-        // Phase 2: Deterministic duplicate consolidation reusing Phase 1 survivors + PreparedCandidate buckets
-        // (avoids second full-table SQLite reload and O(B^2) repeated JSONDecoder/extractEntityKeys per bucket).
+        // Phase 2: Deterministic duplicate consolidation reusing Phase 1 survivors + PreparedCandidate index
+        // (avoids second full-table SQLite reload and O(N^2) repeated JSONDecoder/extractEntityKeys).
         let deletedIDSet = Set(toSoftDelete)
         let updatedByID = Dictionary(uniqueKeysWithValues: toUpdate.map { ($0.id, $0) })
         let remainingOffers = initialOffers
@@ -159,36 +159,33 @@ public enum LibraryMaintenanceService {
                 guard !deletedIDSet.contains(offer.id) else { return nil }
                 return updatedByID[offer.id] ?? offer
             }
-            .sorted { lhs, rhs in
-                if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
-                if lhs.benefit.count != rhs.benefit.count { return lhs.benefit.count > rhs.benefit.count }
-                return lhs.id < rhs.id
-            }
+            .sorted(by: preferredMasterOrder)
 
-        var survivorsByIssuerKey: [String: [HardCandidateFilter.PreparedCandidate]] = [:]
-        var survivorIndexByID: [String: (issuerKey: String, idx: Int)] = [:]
-        var survivorCount = 0
+        var survivors: [HardCandidateFilter.PreparedCandidate] = []
+        survivors.reserveCapacity(remainingOffers.count)
+        var survivorIndicesByEntityKey: [String: [Int]] = [:]
+        var survivorIndexByID: [String: Int] = [:]
         var mergedCount = 0
 
         for candidate in remainingOffers {
             let preparedCandidate = HardCandidateFilter.PreparedCandidate(candidate)
-            let issuerKey = preparedCandidate.canonicalIssuerKey
-            let bucket = survivorsByIssuerKey[issuerKey] ?? []
-            if !bucket.isEmpty {
-                let target = CandidateTarget(
+            let candidateKeys = Set(
+                IssuerRegistry.extractEntityKeys(
                     issuer: candidate.issuer,
                     title: candidate.title,
-                    text: "\(candidate.benefit) \(candidate.path ?? "")",
-                    category: candidate.category,
-                    deadline: candidate.deadline,
-                    urls: candidate.entries.filter { $0.kind == .url }.map(\.value),
-                    receivedAt: candidate.publishedAt,
-                    sourceId: candidate.sourceIds.first,
-                    excludeOfferIds: [candidate.id]
+                    text: "\(candidate.benefit) \(candidate.path ?? "")"
                 )
+            ).union(candidate.entityKeys)
+            let relevantSurvivors = collectSurvivors(
+                forKeys: candidateKeys,
+                survivors: survivors,
+                indexByKey: survivorIndicesByEntityKey
+            )
+            if !relevantSurvivors.isEmpty {
+                let target = makeDedupTarget(for: candidate)
                 let pool = HardCandidateFilter.selectCandidates(
                     for: target,
-                    fromPrepared: bucket,
+                    fromPrepared: relevantSurvivors,
                     mode: .offerDedup
                 )
                 if let master = HardCandidateFilter.deterministicOfferMatch(
@@ -203,7 +200,9 @@ public enum LibraryMaintenanceService {
                             now: now
                         )
                         if let loc = survivorIndexByID[mergedMaster.id] {
-                            survivorsByIssuerKey[loc.issuerKey]?[loc.idx] = HardCandidateFilter.PreparedCandidate(mergedMaster)
+                            let updatedPrepared = HardCandidateFilter.PreparedCandidate(mergedMaster)
+                            survivors[loc] = updatedPrepared
+                            indexSurvivor(at: loc, offer: mergedMaster, into: &survivorIndicesByEntityKey)
                         }
                         mergedCount += 1
                         continue
@@ -212,10 +211,10 @@ public enum LibraryMaintenanceService {
                     }
                 }
             }
-            let nextIdx = survivorsByIssuerKey[issuerKey, default: []].count
-            survivorsByIssuerKey[issuerKey, default: []].append(preparedCandidate)
-            survivorIndexByID[candidate.id] = (issuerKey, nextIdx)
-            survivorCount += 1
+            let nextIdx = survivors.count
+            survivors.append(preparedCandidate)
+            survivorIndexByID[candidate.id] = nextIdx
+            indexSurvivor(at: nextIdx, offer: candidate, into: &survivorIndicesByEntityKey)
         }
 
         // Phase 3: Soft-delete obvious non-reward claimable entitlements (card upgrade marketing / gift card binds).
@@ -238,7 +237,7 @@ public enum LibraryMaintenanceService {
             }
         }
 
-        let finalCount = survivorCount
+        let finalCount = survivors.count
         return LibraryCleanupReport(
             initialActiveOffers: initialCount,
             softDeletedNoiseOffers: softDeletedNoise,
@@ -249,5 +248,282 @@ public enum LibraryMaintenanceService {
             softDeletedFalseClaimEntitlements: softDeletedEntitlements,
             finalActiveOffers: finalCount
         )
+    }
+
+    /// Extended library cleanup that runs the deterministic pass first and then invokes the local Decision API
+    /// (`d3-flash-oQ4e`) over remaining plausible duplicate pairs to consolidate phrasing-variant historical copies.
+    @discardableResult
+    public static func cleanupExistingLibraryWithAI(
+        container: DatabaseContainer,
+        decisionTransport: (any AIDecisionTransport)?,
+        now: String = ISO8601Timestamp.string()
+    ) async throws -> LibraryCleanupReport {
+        let baseReport = try cleanupExistingLibrary(container: container, now: now)
+        guard let decisionTransport else { return baseReport }
+
+        let offerRepo = OfferRepository(container: container)
+        let activeOffers = try offerRepo.fetchActiveOffers().sorted(by: preferredMasterOrder)
+
+        // Stage-1 guarantees distinct known banks/airlines never match each other, so we can consolidate
+        // each bank/airline bucket concurrently (up to 4 in-flight Decision API calls) and then run a final
+        // lightweight pass for cross-channel offers (payment platforms, card networks, open-world issuers).
+        var bankBuckets: [String: [OfferRecord]] = [:]
+        var crossChannelOffers: [OfferRecord] = []
+        for offer in activeOffers {
+            if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: offer.issuer),
+               known.domain == .bank || known.domain == .airline {
+                bankBuckets[known.key, default: []].append(offer)
+            } else {
+                crossChannelOffers.append(offer)
+            }
+        }
+
+        // Largest buckets first to keep concurrency saturated without tail stragglers.
+        let orderedBuckets = bankBuckets.values.sorted { $0.count > $1.count }
+        let maxConcurrency = 4
+        var aiMergedCount = 0
+
+        aiMergedCount += try await withThrowingTaskGroup(of: Int.self) { group in
+            var iterator = orderedBuckets.makeIterator()
+            var inFlight = 0
+            var total = 0
+
+            while inFlight < maxConcurrency, let bucket = iterator.next() {
+                inFlight += 1
+                group.addTask {
+                    try await consolidateOfferGroupWithAI(
+                        offers: bucket,
+                        existingSurvivors: [],
+                        offerRepo: offerRepo,
+                        decisionTransport: decisionTransport,
+                        now: now
+                    )
+                }
+            }
+            while let count = try await group.next() {
+                inFlight -= 1
+                total += count
+                if let bucket = iterator.next() {
+                    inFlight += 1
+                    group.addTask {
+                        try await consolidateOfferGroupWithAI(
+                            offers: bucket,
+                            existingSurvivors: [],
+                            offerRepo: offerRepo,
+                            decisionTransport: decisionTransport,
+                            now: now
+                        )
+                    }
+                }
+            }
+            return total
+        }
+
+        if !crossChannelOffers.isEmpty {
+            let postBankActive = try offerRepo.fetchActiveOffers().sorted(by: preferredMasterOrder)
+            let crossIDs = Set(crossChannelOffers.map(\.id))
+            let bankSurvivors = postBankActive.filter { !crossIDs.contains($0.id) }
+            let liveCrossOffers = postBankActive.filter { crossIDs.contains($0.id) }
+            aiMergedCount += try await consolidateOfferGroupWithAI(
+                offers: liveCrossOffers,
+                existingSurvivors: bankSurvivors,
+                offerRepo: offerRepo,
+                decisionTransport: decisionTransport,
+                now: now
+            )
+        }
+
+        return LibraryCleanupReport(
+            initialActiveOffers: baseReport.initialActiveOffers,
+            softDeletedNoiseOffers: baseReport.softDeletedNoiseOffers,
+            normalizedCategories: baseReport.normalizedCategories,
+            normalizedDeadlines: baseReport.normalizedDeadlines,
+            normalizedIssuers: baseReport.normalizedIssuers,
+            mergedDuplicateOffers: baseReport.mergedDuplicateOffers + aiMergedCount,
+            softDeletedFalseClaimEntitlements: baseReport.softDeletedFalseClaimEntitlements,
+            finalActiveOffers: max(0, baseReport.finalActiveOffers - aiMergedCount)
+        )
+    }
+
+    private static func consolidateOfferGroupWithAI(
+        offers: [OfferRecord],
+        existingSurvivors: [OfferRecord],
+        offerRepo: OfferRepository,
+        decisionTransport: any AIDecisionTransport,
+        now: String
+    ) async throws -> Int {
+        var survivors: [HardCandidateFilter.PreparedCandidate] = []
+        survivors.reserveCapacity(existingSurvivors.count + offers.count)
+        var survivorIndicesByEntityKey: [String: [Int]] = [:]
+        var survivorIndexByID: [String: Int] = [:]
+        for existing in existingSurvivors {
+            let idx = survivors.count
+            survivors.append(HardCandidateFilter.PreparedCandidate(existing))
+            survivorIndexByID[existing.id] = idx
+            indexSurvivor(at: idx, offer: existing, into: &survivorIndicesByEntityKey)
+        }
+
+        var mergedCount = 0
+        let unusedChat = UnusedChatTransport()
+
+        for candidate in offers {
+            try Task.checkCancellation()
+            let preparedCandidate = HardCandidateFilter.PreparedCandidate(candidate)
+            if candidate.isManual {
+                let nextIdx = survivors.count
+                survivors.append(preparedCandidate)
+                survivorIndexByID[candidate.id] = nextIdx
+                indexSurvivor(at: nextIdx, offer: candidate, into: &survivorIndicesByEntityKey)
+                continue
+            }
+
+            let candidateKeys = Set(
+                IssuerRegistry.extractEntityKeys(
+                    issuer: candidate.issuer,
+                    title: candidate.title,
+                    text: "\(candidate.benefit) \(candidate.path ?? "")"
+                )
+            ).union(candidate.entityKeys)
+            let relevantSurvivors = collectSurvivors(
+                forKeys: candidateKeys,
+                survivors: survivors,
+                indexByKey: survivorIndicesByEntityKey
+            )
+
+            var merged = false
+            if !relevantSurvivors.isEmpty {
+                let target = makeDedupTarget(for: candidate)
+                let pool = HardCandidateFilter.selectCandidates(
+                    for: target,
+                    fromPrepared: relevantSurvivors,
+                    mode: .offerDedup
+                )
+                let plausible = pool.filter {
+                    HardCandidateFilter.isPlausibleAIDedupCandidate(
+                        target: target,
+                        benefit: candidate.benefit,
+                        candidate: $0
+                    )
+                }
+                if !plausible.isEmpty {
+                    let matchCandidates = plausible.map { cand in
+                        MatchCandidate(
+                            id: cand.id,
+                            summary: HardCandidateFilter.formatMatchSummary(
+                                for: cand,
+                                sharedSpecificURL: HardCandidateFilter.sharesSpecificCampaignURL(urls: target.urls, with: cand)
+                            )
+                        )
+                    }
+                    do {
+                        let matchedID = try await MatchCodec.match(
+                            targetKind: "discover_offer",
+                            sourceKind: .wxGroup,
+                            receivedAt: candidate.publishedAt,
+                            targetText: HardCandidateFilter.formatMatchSummary(for: candidate),
+                            candidates: matchCandidates,
+                            transport: unusedChat,
+                            decisionTransport: decisionTransport
+                        )
+                        if let matchedID,
+                           let master = plausible.first(where: { $0.id == matchedID }) {
+                            do {
+                                let mergedMaster = try offerRepo.mergeOffers(
+                                    sourceOfferId: candidate.id,
+                                    into: master.id,
+                                    now: now
+                                )
+                                if let loc = survivorIndexByID[mergedMaster.id] {
+                                    survivors[loc] = HardCandidateFilter.PreparedCandidate(mergedMaster)
+                                    indexSurvivor(at: loc, offer: mergedMaster, into: &survivorIndicesByEntityKey)
+                                }
+                                mergedCount += 1
+                                merged = true
+                            } catch {
+                                // Preserve offer untouched on personal-field conflict or explicit split boundary.
+                            }
+                        }
+                    } catch OMLXClientError.networkError {
+                        // Local decision server went offline mid-pass: keep completed merges and return cleanly.
+                        break
+                    } catch {
+                        // Skip single decode/transient item error without aborting the pass.
+                    }
+                }
+            }
+
+            if !merged {
+                let nextIdx = survivors.count
+                survivors.append(preparedCandidate)
+                survivorIndexByID[candidate.id] = nextIdx
+                indexSurvivor(at: nextIdx, offer: candidate, into: &survivorIndicesByEntityKey)
+            }
+        }
+        return mergedCount
+    }
+
+    // MARK: - Helpers
+
+    private struct UnusedChatTransport: AIInferenceTransport {
+        func probeHealth() async -> OMLXHealthStatus { .offline(reason: "unused") }
+        func send(_ request: AIChatRequest) async throws -> AIChatResponse {
+            throw OMLXClientError.decisionModelUnconfigured
+        }
+    }
+
+    private static func preferredMasterOrder(_ lhs: OfferRecord, _ rhs: OfferRecord) -> Bool {
+        if lhs.sourceIds.count != rhs.sourceIds.count { return lhs.sourceIds.count > rhs.sourceIds.count }
+        if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
+        if lhs.benefit.count != rhs.benefit.count { return lhs.benefit.count > rhs.benefit.count }
+        return lhs.id < rhs.id
+    }
+
+    private static func makeDedupTarget(for candidate: OfferRecord) -> CandidateTarget {
+        CandidateTarget(
+            issuer: candidate.issuer,
+            title: candidate.title,
+            text: "\(candidate.benefit) \(candidate.path ?? "")",
+            category: candidate.category,
+            deadline: candidate.deadline,
+            urls: candidate.entries.filter { $0.kind == .url }.map(\.value),
+            receivedAt: candidate.publishedAt,
+            sourceId: candidate.sourceIds.first,
+            excludeOfferIds: [candidate.id]
+        )
+    }
+
+    private static func indexSurvivor(
+        at index: Int,
+        offer: OfferRecord,
+        into indexByKey: inout [String: [Int]]
+    ) {
+        let keys = Set(
+            IssuerRegistry.extractEntityKeys(
+                issuer: offer.issuer,
+                title: offer.title,
+                text: "\(offer.benefit) \(offer.path ?? "")"
+            )
+        ).union(offer.entityKeys).union(offer.providerKeys)
+        for key in keys {
+            if indexByKey[key]?.last != index {
+                indexByKey[key, default: []].append(index)
+            }
+        }
+    }
+
+    private static func collectSurvivors(
+        forKeys keys: Set<String>,
+        survivors: [HardCandidateFilter.PreparedCandidate],
+        indexByKey: [String: [Int]]
+    ) -> [HardCandidateFilter.PreparedCandidate] {
+        var seen = Set<Int>()
+        var result: [HardCandidateFilter.PreparedCandidate] = []
+        for key in keys {
+            guard let indices = indexByKey[key] else { continue }
+            for idx in indices where seen.insert(idx).inserted {
+                result.append(survivors[idx])
+            }
+        }
+        return result
     }
 }

@@ -284,6 +284,17 @@ public final class MacEngineRuntime {
         self.onStatsChanged = handler
     }
 
+    /// Returns the local oMLX decision transport (`d3-flash-oQ4e`) when configured and currently reachable.
+    public func activeLocalDecisionTransport() async -> (any AIDecisionTransport)? {
+        guard let client = omlxClient, client.config.decisionModel != nil else {
+            return nil
+        }
+        let health = await client.probeHealth()
+        if aiHealth != health { aiHealth = health }
+        guard health.isReady else { return nil }
+        return client
+    }
+
     // MARK: - Lifecycle & Health Probes
 
     public func start() async {

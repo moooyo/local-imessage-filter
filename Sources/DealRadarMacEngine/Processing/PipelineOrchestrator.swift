@@ -318,15 +318,68 @@ public final class PipelineOrchestrator: Sendable {
                         }
                     }
 
-                    let existingOffers = cards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
+                    var dedupedCards: [DiscoverCard] = []
+                    var dedupedPosterEntries: [[OfferEntry]] = []
+                    if cards.count > 1 {
+                        // Collapse intra-source duplicate cards (e.g. repeated across multi-poster attachments or blocks)
+                        // before concurrent Match + ExtractFit so sibling cards cannot spawn duplicate offers.
+                        var siblingDrafts: [HardCandidateFilter.PreparedCandidate] = []
+                        var siblingIndexByID: [String: Int] = [:]
+                        for (idx, card) in cards.enumerated() {
+                            let entries = posterEntriesByCard[idx]
+                            let draft = offerRepo.discoveryDraft(
+                                card,
+                                source: source,
+                                entries: EntryNormalizer.mergeAndSort(entries + sharedTextEntries),
+                                attachments: posterAttachments
+                            )
+                            let target = CandidateTarget(
+                                issuer: draft.issuer,
+                                title: draft.title,
+                                text: "\(draft.benefit) \(draft.path ?? "")",
+                                category: draft.category,
+                                deadline: draft.deadline,
+                                urls: draft.entries.filter { $0.kind == .url }.map(\.value),
+                                receivedAt: source.receivedAt,
+                                sourceId: source.id,
+                                excludeOfferIds: [draft.id]
+                            )
+                            let pool = HardCandidateFilter.selectCandidates(
+                                for: target,
+                                fromPrepared: siblingDrafts,
+                                mode: .offerDedup
+                            )
+                            if let matched = HardCandidateFilter.deterministicOfferMatch(
+                                for: target,
+                                benefit: draft.benefit,
+                                from: pool
+                            ), let existingIdx = siblingIndexByID[matched.id] {
+                                dedupedPosterEntries[existingIdx] = EntryNormalizer.mergeAndSort(
+                                    dedupedPosterEntries[existingIdx] + entries
+                                )
+                                continue
+                            }
+                            let newIdx = dedupedCards.count
+                            dedupedCards.append(card)
+                            dedupedPosterEntries.append(entries)
+                            siblingDrafts.append(HardCandidateFilter.PreparedCandidate(draft))
+                            siblingIndexByID[draft.id] = newIdx
+                        }
+                    } else {
+                        dedupedCards = cards
+                        dedupedPosterEntries = posterEntriesByCard
+                    }
+
+                    let existingOffers = dedupedCards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
+                    var knownOfferIDs = Set(existingOffers.map(\.id))
                     let preparedCandidates = HardCandidateFilter.prepareCandidates(existingOffers)
                     let offerRepo = self.offerRepo
                     let plans: [OfferRepository.DiscoveryPlan]
-                    if cards.count > 1 {
+                    if dedupedCards.count > 1 {
                         // Run per-card Match + ExtractFit concurrently (bounded by decisionQueue/queue) while preserving card order.
                         let indexedPlans = try await withThrowingTaskGroup(of: (Int, OfferRepository.DiscoveryPlan).self) { group in
-                            for (idx, card) in cards.enumerated() {
-                                let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[idx] + sharedTextEntries)
+                            for (idx, card) in dedupedCards.enumerated() {
+                                let cardEntries = EntryNormalizer.mergeAndSort(dedupedPosterEntries[idx] + sharedTextEntries)
                                 group.addTask {
                                     let plan = try await Self.buildDiscoveryPlan(
                                         card: card,
@@ -346,15 +399,15 @@ public final class PipelineOrchestrator: Sendable {
                                 }
                             }
                             var collected: [(Int, OfferRepository.DiscoveryPlan)] = []
-                            collected.reserveCapacity(cards.count)
+                            collected.reserveCapacity(dedupedCards.count)
                             for try await item in group {
                                 collected.append(item)
                             }
                             return collected.sorted { $0.0 < $1.0 }.map(\.1)
                         }
                         plans = indexedPlans
-                    } else if let card = cards.first {
-                        let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[0] + sharedTextEntries)
+                    } else if let card = dedupedCards.first {
+                        let cardEntries = EntryNormalizer.mergeAndSort(dedupedPosterEntries[0] + sharedTextEntries)
                         plans = [
                             try await Self.buildDiscoveryPlan(
                                 card: card,
@@ -381,7 +434,11 @@ public final class PipelineOrchestrator: Sendable {
                     for attempt in 0..<4 {
                         do {
                             (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
-                                currentPlans, source: source, entries: sharedTextEntries, attachments: posterAttachments
+                                currentPlans,
+                                source: source,
+                                entries: sharedTextEntries,
+                                attachments: posterAttachments,
+                                knownOfferIDs: knownOfferIDs
                             )
                             commitSucceeded = true
                             break
@@ -396,6 +453,51 @@ public final class PipelineOrchestrator: Sendable {
                                     fit: plan.fit,
                                     scopedEntries: plan.scopedEntries
                                 )
+                            }
+                            try Task.checkCancellation()
+                        } catch WriteConflict.stale("concurrent_insert") where attempt < 3 {
+                            // Another concurrent worker inserted a new active offer with overlapping entity keys
+                            // while this worker's inference was in flight. Run fast dedup against ONLY the delta.
+                            let latestOffers = try offerRepo.fetchActiveOffers()
+                            let delta = latestOffers.filter { !knownOfferIDs.contains($0.id) }
+                            knownOfferIDs.formUnion(latestOffers.map(\.id))
+                            if !delta.isEmpty {
+                                let deltaPrepared = HardCandidateFilter.prepareCandidates(delta)
+                                var updatedPlans: [OfferRepository.DiscoveryPlan] = []
+                                updatedPlans.reserveCapacity(currentPlans.count)
+                                for plan in currentPlans {
+                                    if plan.target != nil {
+                                        let freshTarget = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }
+                                        updatedPlans.append(.init(
+                                            card: plan.card,
+                                            target: freshTarget,
+                                            fit: plan.fit,
+                                            scopedEntries: plan.scopedEntries
+                                        ))
+                                        continue
+                                    }
+                                    let cardEntries = plan.scopedEntries ?? sharedTextEntries
+                                    let matchedDelta = try await Self.matchCardAgainstCandidates(
+                                        card: plan.card,
+                                        cardEntries: cardEntries,
+                                        source: source,
+                                        posterAttachments: posterAttachments,
+                                        preparedCandidates: deltaPrepared,
+                                        offerRepo: offerRepo,
+                                        transport: transport,
+                                        decisionTransport: decisionTransport,
+                                        queue: queue,
+                                        decisionQueue: decisionQueue,
+                                        priority: priority
+                                    )
+                                    updatedPlans.append(.init(
+                                        card: plan.card,
+                                        target: matchedDelta,
+                                        fit: plan.fit,
+                                        scopedEntries: plan.scopedEntries
+                                    ))
+                                }
+                                currentPlans = updatedPlans
                             }
                             try Task.checkCancellation()
                         }
@@ -561,6 +663,73 @@ public final class PipelineOrchestrator: Sendable {
         }
     }
 
+    private static func matchCardAgainstCandidates(
+        card: DiscoverCard,
+        cardEntries: [OfferEntry],
+        source: SourceRecord,
+        posterAttachments: [AttachmentRef],
+        preparedCandidates: [HardCandidateFilter.PreparedCandidate],
+        offerRepo: OfferRepository,
+        transport: any AIInferenceTransport,
+        decisionTransport: (any AIDecisionTransport)?,
+        queue: InferenceQueue,
+        decisionQueue: InferenceQueue,
+        priority: InferencePriority
+    ) async throws -> OfferRecord? {
+        let created = offerRepo.discoveryDraft(
+            card, source: source, entries: cardEntries, attachments: posterAttachments
+        )
+        // Keep CandidateTarget.text scoped to this card's own fields so multi-bank roundup articles
+        // never pollute Stage-1 entity pruning or force NLTokenizer over 16KB rawText per card.
+        let targetURLs = created.entries.filter { $0.kind == .url }.map(\.value)
+        let target = CandidateTarget(
+            issuer: created.issuer,
+            title: created.title,
+            text: "\(created.benefit) \(created.path ?? "")",
+            category: created.category,
+            deadline: created.deadline,
+            urls: targetURLs,
+            receivedAt: source.receivedAt,
+            sourceId: source.id,
+            excludeOfferIds: [created.id]
+        )
+        let candidates = HardCandidateFilter.selectCandidates(
+            for: target,
+            fromPrepared: preparedCandidates,
+            mode: .offerDedup
+        )
+        if let fastMatch = HardCandidateFilter.deterministicOfferMatch(
+            for: target,
+            benefit: created.benefit,
+            from: candidates
+        ) {
+            return fastMatch
+        }
+        guard !candidates.isEmpty else { return nil }
+        let matchCandidates = candidates.map { cand in
+            MatchCandidate(
+                id: cand.id,
+                summary: HardCandidateFilter.formatMatchSummary(
+                    for: cand,
+                    sharedSpecificURL: HardCandidateFilter.sharesSpecificCampaignURL(urls: targetURLs, with: cand)
+                )
+            )
+        }
+        let matchQueue = decisionTransport != nil ? decisionQueue : queue
+        let matchedID = try await matchQueue.enqueue(priority: priority) { [transport, decisionTransport] in
+            try await MatchCodec.match(
+                targetKind: "discover_offer",
+                sourceKind: source.kind,
+                receivedAt: source.receivedAt,
+                targetText: HardCandidateFilter.formatMatchSummary(for: created),
+                candidates: matchCandidates,
+                transport: transport,
+                decisionTransport: decisionTransport
+            )
+        }
+        return candidates.first { $0.id == matchedID }
+    }
+
     private static func buildDiscoveryPlan(
         card: DiscoverCard,
         cardEntries: [OfferEntry],
@@ -578,49 +747,19 @@ public final class PipelineOrchestrator: Sendable {
         let created = offerRepo.discoveryDraft(
             card, source: source, entries: cardEntries, attachments: posterAttachments
         )
-        // Keep CandidateTarget.text scoped to this card's own fields so multi-bank roundup articles
-        // never pollute Stage-1 entity pruning or force NLTokenizer over 16KB rawText per card.
-        let target = CandidateTarget(
-            issuer: created.issuer,
-            title: created.title,
-            text: "\(created.benefit) \(created.path ?? "")",
-            category: created.category,
-            deadline: created.deadline,
-            urls: created.entries.filter { $0.kind == .url }.map(\.value),
-            receivedAt: source.receivedAt,
-            sourceId: source.id,
-            excludeOfferIds: [created.id]
+        let match = try await matchCardAgainstCandidates(
+            card: card,
+            cardEntries: cardEntries,
+            source: source,
+            posterAttachments: posterAttachments,
+            preparedCandidates: preparedCandidates,
+            offerRepo: offerRepo,
+            transport: transport,
+            decisionTransport: decisionTransport,
+            queue: queue,
+            decisionQueue: decisionQueue,
+            priority: priority
         )
-        let candidates = HardCandidateFilter.selectCandidates(
-            for: target,
-            fromPrepared: preparedCandidates,
-            mode: .offerDedup
-        )
-        var match: OfferRecord?
-        if let fastMatch = HardCandidateFilter.deterministicOfferMatch(
-            for: target,
-            benefit: created.benefit,
-            from: candidates
-        ) {
-            match = fastMatch
-        } else if !candidates.isEmpty {
-            let matchCandidates = candidates.map {
-                MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
-            }
-            let matchQueue = decisionTransport != nil ? decisionQueue : queue
-            let matchedID = try await matchQueue.enqueue(priority: priority) { [transport, decisionTransport] in
-                try await MatchCodec.match(
-                    targetKind: "discover_offer",
-                    sourceKind: source.kind,
-                    receivedAt: source.receivedAt,
-                    targetText: HardCandidateFilter.formatMatchSummary(for: created),
-                    candidates: matchCandidates,
-                    transport: transport,
-                    decisionTransport: decisionTransport
-                )
-            }
-            match = candidates.first { $0.id == matchedID }
-        }
         var fit: FitPredicate?
         let skipRedundantGroupFit = (match != nil && match?.fitJSON != nil && source.kind == .wxGroup)
         if !skipRedundantGroupFit && !OfferVisibility.hasEnded(match ?? created, now: now) {
