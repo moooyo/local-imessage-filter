@@ -32,7 +32,7 @@ public enum WorkspaceDetailAction: Equatable, Sendable {
 public final class PreviewUIActions {
     var settingsTab: SettingsTab = .operations
     public var showAIRecognize = false
-    enum ToolbarPanel { case pending, add }
+    enum ToolbarPanel { case pending, add, more }
     var toolbarPanel: ToolbarPanel?
     public var manualCreateKind: ManualCreateKind? = nil
     public var showReprocessSheet = false
@@ -637,54 +637,81 @@ public struct MacRootView: View {
             case .discovery, .cardApply:
                 if let offerId = store.selectedOfferId,
                    let toolbarState = store.offerToolbarState(offerId: offerId) {
+                    let isMorePresented = toolbarPanelBinding(.more)
                     DRToolbarGlassGroup {
                         Button {
                             _ = store.toggleFavorite(offerId: toolbarState.id)
                         } label: {
                             if toolbarState.isFavorite {
                                 Image(systemName: "star.fill")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(DRColor.gold)
                             } else {
                                 Image(systemName: "star")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(DRColor.ink)
                             }
                         }
-                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 13))
                         .help(toolbarState.isFavorite ? "取消收藏" : "收藏")
                         .accessibilityLabel(toolbarState.isFavorite ? "取消收藏" : "收藏")
 
-                        Menu {
-                            Button("编辑字段…") { ui.triggerDetailAction(.editOffer(toolbarState.id)) }
-                            Button("我的笔记…") { ui.triggerDetailAction(.offerNotes(toolbarState.id)) }
-                            if store.runtime != nil || toolbarState.hasAISummary {
-                                Button("AI 总结") { ui.triggerDetailAction(.offerSummary(toolbarState.id)) }
-                            }
-                            Divider()
-                            Button("合并 / 拆分来源…") { ui.triggerDetailAction(.offerMergeSplit(toolbarState.id)) }
-                            Button("重新分析原始来源") { store.requeueOfferSources(offerId: toolbarState.id) }
-                            Divider()
-                            Button("不感兴趣（隐藏单条）") {
-                                _ = try? store.setOfferDismissed(offerId: toolbarState.id, dismissed: true)
-                            }
-                            Button("永久忽略此系列…") { ui.triggerDetailAction(.offerIgnoreSeries(toolbarState.id)) }
-                            Divider()
-                            Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(toolbarState.id)) }
+                        DRToolbarPillDivider()
+
+                        Button {
+                            isMorePresented.wrappedValue.toggle()
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(DRColor.ink)
-                                .frame(width: 34, height: 36)
-                                .contentShape(Rectangle())
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .focusEffectDisabled()
-                        .fixedSize()
-                        .padding(.trailing, 5)
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 15))
                         .help("更多操作")
                         .accessibilityLabel("更多操作")
+                        .popover(isPresented: isMorePresented, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                AddMenuRow(title: "编辑字段…", systemImage: "pencil") {
+                                    ui.toolbarPanel = nil
+                                    ui.triggerDetailAction(.editOffer(toolbarState.id))
+                                }
+                                AddMenuRow(title: "我的笔记…", systemImage: "note.text") {
+                                    ui.toolbarPanel = nil
+                                    ui.triggerDetailAction(.offerNotes(toolbarState.id))
+                                }
+                                if store.runtime != nil || toolbarState.hasAISummary {
+                                    AddMenuRow(title: "AI 总结", systemImage: "sparkles") {
+                                        ui.toolbarPanel = nil
+                                        ui.triggerDetailAction(.offerSummary(toolbarState.id))
+                                    }
+                                }
+                                menuPopoverDivider
+                                AddMenuRow(title: "合并 / 拆分来源…", systemImage: "arrow.triangle.merge") {
+                                    ui.toolbarPanel = nil
+                                    ui.triggerDetailAction(.offerMergeSplit(toolbarState.id))
+                                }
+                                AddMenuRow(title: "重新分析原始来源", systemImage: "arrow.clockwise") {
+                                    ui.toolbarPanel = nil
+                                    store.requeueOfferSources(offerId: toolbarState.id)
+                                }
+                                menuPopoverDivider
+                                AddMenuRow(title: "不感兴趣（隐藏单条）", systemImage: "eye.slash") {
+                                    ui.toolbarPanel = nil
+                                    _ = try? store.setOfferDismissed(offerId: toolbarState.id, dismissed: true)
+                                }
+                                AddMenuRow(title: "永久忽略此系列…", systemImage: "nosign") {
+                                    ui.toolbarPanel = nil
+                                    ui.triggerDetailAction(.offerIgnoreSeries(toolbarState.id))
+                                }
+                                menuPopoverDivider
+                                AddMenuRow(title: "移入回收站…", systemImage: "trash", isDestructive: true) {
+                                    ui.toolbarPanel = nil
+                                    ui.triggerDetailAction(.offerDelete(toolbarState.id))
+                                }
+                            }
+                            .padding(6)
+                            .frame(width: 212)
+                            .background(DRColor.sheetBackground)
+                            .presentationBackground(DRColor.sheetBackground)
+                        }
                     }
 
                     if toolbarState.isTracked {
@@ -719,6 +746,7 @@ public struct MacRootView: View {
                     let remLevel = row.currentParticipation.reminderLevel
                     let remOn = remLevel != .off
                     let remLabel = remLevel == .mustGrab ? "必抢提醒" : (remOn ? "提醒 · 开" : "提醒 · 关")
+                    let isMorePresented = toolbarPanelBinding(.more)
                     DRToolbarGlassGroup {
                         if !row.isStopped {
                             Button {
@@ -736,31 +764,48 @@ public struct MacRootView: View {
                             DRToolbarPillDivider()
                         }
 
-                        Menu {
-                            if !row.isStopped && row.offer.category == .taskCampaign {
-                                Button("记录进度…") { ui.triggerDetailAction(.trackingProgress(row.id)) }
-                            }
-                            if !row.isStopped {
-                                Button("提醒设置…") { ui.triggerDetailAction(.trackingReminder(row.id)) }
-                            }
-                            Divider()
-                            Button(row.isStopped ? "恢复跟踪" : "停止后续跟踪", role: row.isStopped ? nil : .destructive) {
-                                _ = store.toggleTracking(offerId: row.id)
-                            }
+                        Button {
+                            isMorePresented.wrappedValue.toggle()
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(DRColor.ink)
-                                .frame(width: 34, height: 36)
-                                .contentShape(Rectangle())
+                                .font(.system(size: 13, weight: .medium))
+                                .frame(width: row.isStopped ? 36 : nil, height: 36)
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .focusEffectDisabled()
-                        .fixedSize()
-                        .padding(.horizontal, 4)
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(
+                            leadingPadding: row.isStopped ? 0 : 12,
+                            trailingPadding: row.isStopped ? 0 : 14
+                        ))
                         .help("更多操作")
                         .accessibilityLabel("更多操作")
+                        .popover(isPresented: isMorePresented, arrowEdge: .bottom) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                if !row.isStopped && row.offer.category == .taskCampaign {
+                                    AddMenuRow(title: "记录进度…", systemImage: "chart.bar.doc.horizontal") {
+                                        ui.toolbarPanel = nil
+                                        ui.triggerDetailAction(.trackingProgress(row.id))
+                                    }
+                                }
+                                if !row.isStopped {
+                                    AddMenuRow(title: "提醒设置…", systemImage: "bell") {
+                                        ui.toolbarPanel = nil
+                                        ui.triggerDetailAction(.trackingReminder(row.id))
+                                    }
+                                    menuPopoverDivider
+                                }
+                                AddMenuRow(
+                                    title: row.isStopped ? "恢复跟踪" : "停止后续跟踪",
+                                    systemImage: row.isStopped ? "arrow.uturn.backward" : "stop.circle",
+                                    isDestructive: !row.isStopped
+                                ) {
+                                    ui.toolbarPanel = nil
+                                    _ = store.toggleTracking(offerId: row.id)
+                                }
+                            }
+                            .padding(6)
+                            .frame(width: 176)
+                            .background(DRColor.sheetBackground)
+                            .presentationBackground(DRColor.sheetBackground)
+                        }
                     }
 
                     Button("查看原活动") {
@@ -815,7 +860,7 @@ public struct MacRootView: View {
 
                     case .pointsMilesAccount:
                         DRToolbarGlassGroup {
-                            walletToolbarMoreMenu(ent)
+                            walletToolbarMoreMenu(ent, standalone: true)
                         }
                         Button("校准里程") {
                             ui.triggerDetailAction(.walletCalibrate(ent.id))
@@ -824,7 +869,7 @@ public struct MacRootView: View {
 
                     default:
                         DRToolbarGlassGroup {
-                            walletToolbarMoreMenu(ent)
+                            walletToolbarMoreMenu(ent, standalone: true)
                         }
                         if ent.state == .claimable {
                             Button("我已领取") {
@@ -843,38 +888,61 @@ public struct MacRootView: View {
         }
     }
 
-    private func walletToolbarMoreMenu(_ ent: EntitlementRecord) -> some View {
-        Menu {
-            if canToggleWalletMute(ent) {
-                Button(ent.muted ? "开启到期提醒" : "关闭到期提醒") {
-                    try? store.toggleEntitlementMute(id: ent.id)
-                    store.scheduleNotificationReconcile()
-                }
-            }
-            if ent.family == .pointsMilesAccount {
-                Button("会员账户") { openAirlineAccount(ent.id) }
-            } else {
-                if canToggleWalletMute(ent) {
-                    Divider()
-                }
-                Button("移入回收站…", role: .destructive) {
-                    ui.triggerDetailAction(.walletDelete(ent.id))
-                }
-            }
+    private var menuPopoverDivider: some View {
+        Rectangle()
+            .fill(DRColor.line)
+            .frame(height: 1)
+            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+    }
+
+    private func walletToolbarMoreMenu(_ ent: EntitlementRecord, standalone: Bool = false) -> some View {
+        let isMorePresented = toolbarPanelBinding(.more)
+        return Button {
+            isMorePresented.wrappedValue.toggle()
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(DRColor.ink)
-                .frame(width: 34, height: 36)
-                .contentShape(Rectangle())
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: standalone ? 36 : nil, height: 36)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .focusEffectDisabled()
-        .fixedSize()
-        .padding(.horizontal, 4)
+        .buttonStyle(DRToolbarGroupSegmentButtonStyle(
+            leadingPadding: standalone ? 0 : 12,
+            trailingPadding: standalone ? 0 : 14
+        ))
         .help("更多操作")
         .accessibilityLabel("更多操作")
+        .popover(isPresented: isMorePresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 1) {
+                if canToggleWalletMute(ent) {
+                    AddMenuRow(
+                        title: ent.muted ? "开启到期提醒" : "关闭到期提醒",
+                        systemImage: ent.muted ? "bell" : "bell.slash"
+                    ) {
+                        ui.toolbarPanel = nil
+                        try? store.toggleEntitlementMute(id: ent.id)
+                        store.scheduleNotificationReconcile()
+                    }
+                }
+                if ent.family == .pointsMilesAccount {
+                    AddMenuRow(title: "会员账户", systemImage: "person") {
+                        ui.toolbarPanel = nil
+                        openAirlineAccount(ent.id)
+                    }
+                } else {
+                    if canToggleWalletMute(ent) {
+                        menuPopoverDivider
+                    }
+                    AddMenuRow(title: "移入回收站…", systemImage: "trash", isDestructive: true) {
+                        ui.toolbarPanel = nil
+                        ui.triggerDetailAction(.walletDelete(ent.id))
+                    }
+                }
+            }
+            .padding(6)
+            .frame(width: 172)
+            .background(DRColor.sheetBackground)
+            .presentationBackground(DRColor.sheetBackground)
+        }
     }
 
     private func toolbarPanelBinding(_ panel: PreviewUIActions.ToolbarPanel) -> Binding<Bool> {
@@ -1081,6 +1149,7 @@ public struct MacRootView: View {
                 .background(DRColor.solid, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .accessibilityIdentifier("workspace.create.ai")
 
             Rectangle()
@@ -1971,12 +2040,14 @@ private struct IdentifiableID: Identifiable {
 private struct AddMenuRow: View {
     let title: String
     let systemImage: String?
+    let isDestructive: Bool
     let action: () -> Void
     @State private var isHovered = false
 
-    init(title: String, systemImage: String? = nil, action: @escaping () -> Void) {
+    init(title: String, systemImage: String? = nil, isDestructive: Bool = false, action: @escaping () -> Void) {
         self.title = title
         self.systemImage = systemImage
+        self.isDestructive = isDestructive
         self.action = action
     }
 
@@ -1986,22 +2057,26 @@ private struct AddMenuRow: View {
                 if let systemImage {
                     Image(systemName: systemImage)
                         .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(DRColor.dim)
+                        .foregroundStyle(isDestructive ? DRColor.danger : DRColor.dim)
                         .frame(width: 15)
                 } else {
                     Color.clear.frame(width: 15, height: 1)
                 }
                 Text(title)
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(DRColor.ink)
+                    .foregroundStyle(isDestructive ? DRColor.danger : DRColor.ink)
                 Spacer()
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
-            .background(isHovered ? DRColor.hover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(
+                isHovered ? (isDestructive ? DRColor.danger.opacity(0.12) : DRColor.hover) : .clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { isHovered = $0 }
     }
 }
