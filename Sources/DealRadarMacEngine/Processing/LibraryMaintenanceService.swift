@@ -487,7 +487,17 @@ public enum LibraryMaintenanceService {
         }
     }
 
+    private static func deadlineSortKey(_ deadline: String?) -> String {
+        let trimmed = deadline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty { return "" }
+        if CalendarPlanner.isLongTermDeadline(trimmed) { return "9999-12-31" }
+        return trimmed
+    }
+
     private static func preferredMasterOrder(_ lhs: OfferRecord, _ rhs: OfferRecord) -> Bool {
+        let ldl = deadlineSortKey(lhs.deadline)
+        let rdl = deadlineSortKey(rhs.deadline)
+        if ldl != rdl { return ldl > rdl }
         if lhs.sourceIds.count != rhs.sourceIds.count { return lhs.sourceIds.count > rhs.sourceIds.count }
         if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
         if lhs.benefit.count != rhs.benefit.count { return lhs.benefit.count > rhs.benefit.count }

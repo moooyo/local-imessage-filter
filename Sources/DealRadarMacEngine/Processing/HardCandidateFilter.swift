@@ -150,7 +150,8 @@ public enum HardCandidateFilter {
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
         let targetIsUndated = (target.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let targetNormTitleForWindow = (mode == .offerDedup && targetIsUndated)
+        let targetHasExplicitDate = !targetIsUndated && !CalendarPlanner.isLongTermDeadline(target.deadline)
+        let targetNormTitleForWindow = (mode == .offerDedup)
             ? normalizeTitleForComparison(target.title, issuer: target.issuer)
             : ""
         let targetTitleGramsForWindow = targetNormTitleForWindow.isEmpty
@@ -205,25 +206,38 @@ public enum HardCandidateFilter {
             }
 
             // Time window check (known long-term validity, overlapping deadline, recent 60d / 120d,
-            // or title-gated evergreen/180d recall for undated standing/recurring offers such as annual birthday
-            // or year-round VIP perks, without loosening 60d pruning for ordinary undated campaigns).
+            // cross-period dated renewals of the same campaign, or title-gated evergreen recall for
+            // undated standing/recurring offers without loosening 60d pruning for ordinary undated campaigns).
             if entry.isLongTerm { return true }
             if let candPub = entry.publishedDate {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
                 if deltaDays <= windowDays { return true }
-                if mode == .offerDedup,
-                   targetIsUndated,
-                   (cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-                   !targetNormTitleForWindow.isEmpty,
-                   Self.isStandingUndatedOffer(cand) {
-                    let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
-                    if candNormTitle == targetNormTitleForWindow {
-                        return true
-                    }
-                    if deltaDays <= 180.0 && !candNormTitle.isEmpty {
-                        let candGrams = extractCJK2GramsAndTokens(candNormTitle)
-                        if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.55 {
+                if mode == .offerDedup && !targetNormTitleForWindow.isEmpty {
+                    let candIsUndated = cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+                    if targetIsUndated && candIsUndated && Self.isStandingUndatedOffer(cand) {
+                        let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                        if candNormTitle == targetNormTitleForWindow {
                             return true
+                        }
+                        if deltaDays <= 180.0 && !candNormTitle.isEmpty {
+                            let candGrams = extractCJK2GramsAndTokens(candNormTitle)
+                            if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.55 {
+                                return true
+                            }
+                        }
+                    } else if targetHasExplicitDate && entry.deadlineEndDate != nil
+                        && entry.canonicalIssuerKey == targetPrimaryKey {
+                        // Recall prior dated periods of the same recurring campaign (e.g. monthly/quarterly renewals
+                        // like "天天返现活动" or "京东农行日双倍积分") so they consolidate into one card with history.
+                        let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                        if candNormTitle == targetNormTitleForWindow {
+                            return true
+                        }
+                        if deltaDays <= 400.0 && !candNormTitle.isEmpty {
+                            let candGrams = extractCJK2GramsAndTokens(candNormTitle)
+                            if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.70 {
+                                return true
+                            }
                         }
                     }
                 }
@@ -396,7 +410,6 @@ public enum HardCandidateFilter {
 
         let matching = candidates.filter { cand in
             guard IssuerRegistry.canonicalKey(for: cand.issuer) == targetIssuerKey else { return false }
-            guard deadlinesCompatibleForDedup(target.deadline, cand.deadline) else { return false }
 
             let candRegion = inferExplicitRegion(from: "\(cand.title) \(cand.benefit) \(cand.path ?? "")")
             if let tReg = targetRegion, let cReg = candRegion, tReg != cReg {
@@ -501,7 +514,6 @@ public enum HardCandidateFilter {
         benefit: String,
         candidate: OfferRecord
     ) -> Bool {
-        guard deadlinesCompatibleForDedup(target.deadline, candidate.deadline) else { return false }
         if sharesSpecificCampaignURL(urls: target.urls, with: candidate) { return true }
 
         let targetNormTitle = normalizeTitleForComparison(target.title, issuer: target.issuer)

@@ -1538,12 +1538,16 @@ public struct OfferDetailView: View {
     // MARK: - 6. Official Evidence & Source Chips
 
     private func officialEvidenceSection(_ detail: OfferDetailProjection) -> some View {
-        let allEvidence = detail.officialEvidence + detail.communityEvidence
-        let primaryNote = detail.officialEvidence.first?.note ?? detail.communityEvidence.first?.note
+        let allEvidence = (detail.officialEvidence + detail.communityEvidence).sorted { lhs, rhs in
+            if lhs.observedAt != rhs.observedAt { return lhs.observedAt > rhs.observedAt }
+            if lhs.kind != rhs.kind { return lhs.kind == .official }
+            return lhs.dedupKey < rhs.dedupKey
+        }
+        let primaryNote = allEvidence.first?.note
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text("官方原文")
+                Text(allEvidence.count > 1 ? "原文与各期记录" : "官方原文")
                     .font(DRFont.bodyStrong)
                     .foregroundStyle(DRColor.ink)
                 if !allEvidence.isEmpty {
@@ -1566,7 +1570,13 @@ public struct OfferDetailView: View {
             }
 
             VStack(alignment: .leading, spacing: 10) {
-                if let primaryNote {
+                if let primaryItem = allEvidence.first, let primaryNote {
+                    if allEvidence.count > 1 {
+                        Text("\(String(primaryItem.observedAt.prefix(10))) · \(primaryItem.kind == .official ? "官方条款" : "社区反馈 · \(primaryItem.speaker ?? "群友")")")
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
                     Text(highlightedEvidenceText(primaryNote, benefit: detail.offer.benefit))
                         .font(DRFont.body)
                         .foregroundStyle(DRColor.ink)
@@ -1579,11 +1589,10 @@ public struct OfferDetailView: View {
                         ForEach(Array(allEvidence.dropFirst()), id: \.dedupKey) { item in
                             Rectangle().fill(DRColor.line).frame(height: 1)
                             VStack(alignment: .leading, spacing: 4) {
-                                if item.kind == .community {
-                                    Text("社区反馈 · \(item.speaker ?? "群友") · \(String(item.observedAt.prefix(10)))")
-                                        .font(DRFont.captionStrong)
-                                        .foregroundStyle(DRColor.dim)
-                                }
+                                Text("\(String(item.observedAt.prefix(10))) · \(item.kind == .official ? "官方条款" : "社区反馈 · \(item.speaker ?? "群友")")")
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
                                 Text(item.note)
                                     .font(DRFont.body)
                                     .foregroundStyle(item.kind == .community ? DRColor.dim : DRColor.ink)

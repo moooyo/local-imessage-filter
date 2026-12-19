@@ -727,7 +727,8 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(tieredOffer.id, "dedup-active-tiered")
         store.reload()
 
-        // HardCandidateFilter hard exclusions prevent false positives on distinct period, card type, region, or disjoint numbers.
+        // Same campaign in a renewed period consolidates into the existing card, while hard exclusions still
+        // protect distinct card type, region, or disjoint numbers.
         XCTAssertEqual(
             store.detectOfferDedupStatus(
                 issuer: "招商银行",
@@ -736,7 +737,7 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
                 category: .taskCampaign,
                 deadline: "2027-01-31"
             ),
-            .new
+            .merge(existingOfferId: "dedup-active-1", title: "信用卡满10000返百")
         )
         XCTAssertEqual(
             store.detectOfferDedupStatus(

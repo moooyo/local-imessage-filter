@@ -660,4 +660,65 @@ struct OfferDeduplicationRegressionTests {
             category: .directDiscount, audience: .all
         )) == nil)
     }
+
+    @Test("Cross-period recurring renewals consolidate into one offer, roll deadline forward, and preserve chronological evidence")
+    func crossPeriodRenewalsConsolidateAndRollDeadlineForward() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+
+        // Older period (Oct) and newer period (Dec) of the same recurring campaign
+        let octOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "abc-daily-oct",
+            issuer: "中国农业银行",
+            title: "天天返现活动",
+            benefit: "报名后每日首笔满18元线上消费可享随机金额返现",
+            category: .taskCampaign,
+            deadline: "2026-10-31",
+            evidence: [OfferEvidence(sourceId: "s-oct", kind: .community, note: "10月天天返现活动报名入口", observedAt: "2026-10-05T08:00:00Z")],
+            sourceIds: ["s-oct"],
+            publishedAt: "2026-10-05T08:00:00Z"
+        ))
+        let decOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "abc-daily-dec",
+            issuer: "中国农业银行",
+            title: "天天返现活动",
+            benefit: "报名后每日首笔满18元线上消费可享随机金额返现，名额有限",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            evidence: [OfferEvidence(sourceId: "s-dec", kind: .community, note: "12月天天返现活动已开启", observedAt: "2026-12-02T08:00:00Z")],
+            sourceIds: ["s-dec"],
+            publishedAt: "2026-12-02T08:00:00Z"
+        ))
+
+        // 1. Direct merge in old -> new direction rolls deadline forward even for community-only evidence
+        let directMerged = try offerRepo.mergeOffers(sourceOfferId: decOffer.id, into: octOffer.id)
+        #expect(directMerged.deadline == "2026-12-31")
+        #expect(Set(directMerged.sourceIds) == ["s-oct", "s-dec"])
+        #expect(directMerged.evidence.count == 2)
+        #expect(directMerged.changeHistory.contains { $0.field == "deadline" && $0.previous == "2026-10-31" && $0.current == "2026-12-31" })
+
+        // 2. LibraryMaintenanceService consolidates multi-month renewals into the latest-deadline master
+        let db2 = try DatabaseContainer(inMemory: true)
+        let repo2 = OfferRepository(container: db2)
+        _ = try repo2.insertOffer(OfferRecord(
+            id: "citic-w1", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
+            category: .timedDrop, deadline: "2026-10-11", sourceIds: ["w1"], publishedAt: "2026-10-08T00:00:00Z"
+        ))
+        _ = try repo2.insertOffer(OfferRecord(
+            id: "citic-w2", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
+            category: .timedDrop, deadline: "2026-10-25", sourceIds: ["w2", "w2b"], publishedAt: "2026-10-20T00:00:00Z"
+        ))
+        _ = try repo2.insertOffer(OfferRecord(
+            id: "citic-w3", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
+            category: .timedDrop, deadline: "2026-11-01", sourceIds: ["w3"], publishedAt: "2026-10-27T00:00:00Z"
+        ))
+
+        let report = try LibraryMaintenanceService.cleanupExistingLibrary(container: db2)
+        #expect(report.mergedDuplicateOffers == 2)
+        #expect(report.finalActiveOffers == 1)
+        let master = try #require(try repo2.fetchActiveOffers().first)
+        #expect(master.id == "citic-w3")
+        #expect(master.deadline == "2026-11-01")
+        #expect(Set(master.sourceIds) == ["w1", "w2", "w2b", "w3"])
+    }
 }

@@ -337,7 +337,15 @@ extension OfferRepository {
                 absorbedEvidence: incomingEvidence
             )
         let sameSourceRevisionAmendment = sameSourceOfficialRevision || sameSourceCommunityRevision
-        let preferAbsorbedTerms = upgradeNonOfficial || newerOfficialAmendment || sameSourceRevisionAmendment
+        let targetLatestCommunity = latestTimestamp(in: existingEvidence.filter { $0.kind == .community })
+        let absorbedLatestCommunity = latestTimestamp(in: incomingEvidence.filter { $0.kind == .community })
+        let absorbedHasLaterDeadline = Self.isStrictlyLaterDeadline(absorbed.deadline, than: target.deadline)
+        let newerCommunityRenewal: Bool = {
+            guard targetIsCommunityOnly && absorbedIsCommunityOnly && absorbedHasLaterDeadline else { return false }
+            guard let incoming = absorbedLatestCommunity, let existing = targetLatestCommunity else { return true }
+            return FieldClock.key(incoming) >= FieldClock.key(existing)
+        }()
+        let preferAbsorbedTerms = upgradeNonOfficial || newerOfficialAmendment || sameSourceRevisionAmendment || newerCommunityRenewal
 
         // 1. Absorb arrays via deterministic set union (evidence support is reconciled after field promotion)
         target.entries = EntryNormalizer.mergeAndSort(target.entries + absorbed.entries)
@@ -396,7 +404,10 @@ extension OfferRepository {
                       target[keyPath: path] == nil || preferAbsorbedTerms else { return }
                 applyPromoted(key, path, value: value) { $0 }
             }
-            promoteOptional("deadline", \.deadline)
+            if let incomingDeadline = absorbed.deadline, !incomingDeadline.isEmpty,
+               target.deadline == nil || preferAbsorbedTerms || absorbedHasLaterDeadline {
+                applyPromoted("deadline", \.deadline, value: incomingDeadline) { $0 }
+            }
             promoteOptional("cadence", \.cadence)
             promoteOptional("path", \.path)
 
@@ -524,6 +535,28 @@ extension OfferRepository {
             .reduce(nil as String?) { current, next in
                 FieldClock.latest(current, next)
             }
+    }
+
+    /// Returns `true` when `incoming` represents a strictly later campaign end date than `existing`
+    /// (so merging a renewed period into an existing campaign rolls the card's active deadline forward).
+    private static func isStrictlyLaterDeadline(_ incoming: String?, than existing: String?) -> Bool {
+        let a = incoming?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let b = existing?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !a.isEmpty else { return false }
+        guard !b.isEmpty else { return true }
+        if CalendarPlanner.isLongTermDeadline(a) {
+            return !CalendarPlanner.isLongTermDeadline(b)
+        }
+        if CalendarPlanner.isLongTermDeadline(b) {
+            return false
+        }
+        if let da = CivilDate(isoString: a), let db = CivilDate(isoString: b) {
+            return da > db
+        }
+        if let ta = ISO8601Timestamp.date(from: a), let tb = ISO8601Timestamp.date(from: b) {
+            return ta > tb
+        }
+        return false
     }
 
     static func refreshEntityKeys(on offer: inout OfferRecord) {
