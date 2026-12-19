@@ -127,14 +127,36 @@ public final class PipelineOrchestrator: Sendable {
 
         let decisionTransport = activeDecisionTransport
 
+        // Pre-Discover zero-AI short-circuit for exact cross-group text/poster reposts within 14 days:
+        // avoids re-running JointGate + 4B LLM/VLM extraction on identical forwards that would otherwise
+        // risk wording drift and spawn duplicate offers. Personal Fact lane (Lane 2) still runs normally.
+        var discoverAlreadyShortCircuited = false
+        if source.discoverStatus == .pending,
+           let dupMatch = try sourceRepo.findRecentIdenticalDiscoveredSource(for: source) {
+            try Task.checkCancellation()
+            let dupAttachments: [AttachmentRef] = source.assetHashes.compactMap { raw in
+                let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".", maxSplits: 1)
+                guard parts.count == 2 else { return nil }
+                return AttachmentRef(sha256: String(parts[0]), ext: String(parts[1]), role: .poster, sourceId: source.id)
+            }
+            if let attached = try offerRepo.attachDuplicateSourceEvidence(
+                source: source,
+                toOfferIds: dupMatch.activeOfferIds,
+                attachments: dupAttachments
+            ) {
+                mergedIDs = attached
+                discoverAlreadyShortCircuited = true
+            }
+        }
+
         // Load poster attachments off Swift's cooperative pool before JointGate so sources with readable posters
         // skip redundant `hasOffer` / `JointGate` work when neither predicate is needed (e.g., wx_group + poster).
         var preloadedPosters: (attachments: [AttachmentRef], loadedPosters: [PosterImageMaterial], missingNames: [String])?
-        if source.discoverStatus == .pending {
+        if source.discoverStatus == .pending && !discoverAlreadyShortCircuited {
             preloadedPosters = await loadPosterAttachmentsAsync(for: source)
         }
         let hasReadablePosters = !(preloadedPosters?.loadedPosters.isEmpty ?? true)
-        let needsOfferGate = (source.discoverStatus == .pending) && !hasReadablePosters
+        let needsOfferGate = (source.discoverStatus == .pending) && !discoverAlreadyShortCircuited && !hasReadablePosters
         let needsFactGate = (source.factStatus == .pending)
             && source.kind != .wxGroup
             && !TrivialGroupNoiseFilter.shouldForceFactGatePass(source)
@@ -175,7 +197,7 @@ public final class PipelineOrchestrator: Sendable {
 
         // Lane 1: Discover (commits BEFORE same-source FactRead runs so mixed "receipt + new offer" resolves cleanly!)
         var cachedActiveOffersAfterDiscover: [OfferRecord]?
-        if source.discoverStatus == .pending {
+        if source.discoverStatus == .pending && !discoverAlreadyShortCircuited {
             do {
                 let (posterAttachments, initialPosters, missingAttachmentNames) = preloadedPosters ?? ([], [], [])
                 var loadedPosters = initialPosters

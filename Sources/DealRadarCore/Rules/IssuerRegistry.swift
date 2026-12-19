@@ -92,7 +92,7 @@ public enum IssuerRegistry {
                         aliases: ["汇丰", "汇丰中国", "汇丰香港", "滙豐", "滙豐銀行", "滙豐香港", "匯豐", "匯豐銀行", "hsbc"],
                         smsShortcodes: ["95366"]),
         CanonicalIssuer(key: "scb", canonicalName: "渣打银行", domain: .bank,
-                        aliases: ["渣打", "渣打中国", "渣打香港", "渣打銀行", "standard chartered", "scb"],
+                        aliases: ["渣打", "渣打中国", "中国渣打银行", "中国渣打", "渣打香港", "渣打銀行", "standard chartered", "scb"],
                         smsShortcodes: ["956083"]),
         CanonicalIssuer(key: "hangseng", canonicalName: "恒生银行", domain: .bank,
                         aliases: ["恒生", "恒生中国", "恒生香港", "恒生銀行", "恆生", "恆生銀行", "hang seng"],

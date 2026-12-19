@@ -398,6 +398,71 @@ public final class OfferRepository: Sendable {
         }
     }
 
+    /// Zero-AI repost fast path: attaches a duplicate forwarded source's evidence & attachments onto the
+    /// already-discovered active offers from a recent identical source, marking the new source's Discover lane done.
+    /// Returns the attached offer IDs (or `nil` if every target offer was deleted or explicitly split away,
+    /// signaling the caller to fall back to normal extraction).
+    public func attachDuplicateSourceEvidence(
+        source: SourceRecord,
+        toOfferIds offerIds: [String],
+        attachments: [AttachmentRef],
+        now: String = ISO8601Timestamp.string()
+    ) throws -> [String]? {
+        try db.write { db in
+            guard let current = try SourceRecord.fetchOne(db, key: source.id) else {
+                throw SourceRepositoryError.sourceNotFound(source.id)
+            }
+            guard current.revision == source.revision else { throw WriteConflict.stale("source") }
+            if current.discoverStatus == .done { return [] }
+            guard current.discoverStatus == .pending else { throw WriteConflict.stale("discovery") }
+
+            var attachedIDs: [String] = []
+            if !offerIds.isEmpty {
+                let evidence = OfferEvidence(
+                    sourceId: current.id,
+                    blockId: current.blocks.first?.id,
+                    kind: current.kind == .wxGroup ? .community : .official,
+                    speaker: current.blocks.first?.author ?? current.senderId,
+                    note: current.rawText,
+                    assetHash: attachments.first?.sha256,
+                    observedAt: current.receivedAt
+                )
+                for offerId in offerIds {
+                    guard var offer = try OfferRecord.fetchOne(db, key: offerId),
+                          offer.deletedAt == nil,
+                          !offer.splitFromSourceIds.contains(current.id) else {
+                        continue
+                    }
+                    offer.evidence = LocalMerge.mergeEvidence(offer.evidence, [evidence])
+                    offer.attachments = LocalMerge.mergeAttachments(offer.attachments, attachments)
+                    offer.sourceIds = Array(Set(offer.sourceIds + [current.id])).sorted()
+                    offer.publishedAt = FieldClock.earliest(offer.publishedAt, current.receivedAt)
+                    try offer.update(db)
+
+                    let resultID = DeterministicUUID.make(name: "dup-source:\(current.id):\(offer.id)")
+                    try db.execute(
+                        sql: "INSERT OR IGNORE INTO discovery_results(result_id, source_id, offer_id) VALUES (?, ?, ?)",
+                        arguments: [resultID, current.id, offer.id]
+                    )
+                    attachedIDs.append(offer.id)
+                }
+                if attachedIDs.isEmpty {
+                    return nil
+                }
+            }
+
+            try db.execute(
+                sql: """
+                    UPDATE sources
+                    SET discovered_revision = ?, discover_status = ?, failure_reason = NULL, updated_at = ?
+                    WHERE id = ?
+                """,
+                arguments: [current.revision, LaneStatus.done.rawValue, now, current.id]
+            )
+            return attachedIDs
+        }
+    }
+
     @discardableResult
     public func insertOffer(_ offer: OfferRecord) throws -> OfferRecord {
         try db.write { db in

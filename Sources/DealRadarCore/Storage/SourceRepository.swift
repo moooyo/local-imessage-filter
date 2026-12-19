@@ -1074,4 +1074,103 @@ public final class SourceRepository: Sendable {
         }
         return summaries
     }
+
+    public struct RecentDuplicateSourceMatch: Equatable, Sendable {
+        public let matchedSourceId: String
+        public let activeOfferIds: [String]
+
+        public init(matchedSourceId: String, activeOfferIds: [String]) {
+            self.matchedSourceId = matchedSourceId
+            self.activeOfferIds = activeOfferIds
+        }
+    }
+
+    /// Finds a recently discovered source (`discover_status = 'done'`, `error_flag = 0`, within `±windowDays`)
+    /// carrying the exact same non-trivial text (>= 30 normalized chars, no posters) OR the exact same poster
+    /// attachment hash set with identical text. Used by `PipelineOrchestrator` to short-circuit redundant
+    /// cross-group reposts without re-running 4B LLM/VLM extraction.
+    public func findRecentIdenticalDiscoveredSource(
+        for source: SourceRecord,
+        windowDays: Double = 14.0
+    ) throws -> RecentDuplicateSourceMatch? {
+        guard source.kind != .manual, source.discoveredRevision == 0 else { return nil }
+        let normText = Self.normalizeTextForExactRepostMatch(source.rawText)
+        let targetAssets = Set(source.assetHashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        if targetAssets.isEmpty && normText.count < 30 {
+            return nil
+        }
+
+        return try db.read { db in
+            let sql: String
+            let args: StatementArguments
+            if !targetAssets.isEmpty {
+                sql = """
+                    SELECT id, raw_text, asset_hashes_json
+                    FROM sources
+                    WHERE id != ?
+                      AND discover_status = 'done'
+                      AND error_flag = 0
+                      AND asset_hashes_json != '[]'
+                      AND julianday(received_at) BETWEEN julianday(?) - ? AND julianday(?) + ?
+                    ORDER BY julianday(received_at) DESC
+                    LIMIT 200
+                    """
+                args = [source.id, source.receivedAt, windowDays, source.receivedAt, windowDays]
+            } else {
+                sql = """
+                    SELECT id, raw_text, asset_hashes_json
+                    FROM sources
+                    WHERE id != ?
+                      AND discover_status = 'done'
+                      AND error_flag = 0
+                      AND asset_hashes_json = '[]'
+                      AND raw_text = ?
+                      AND julianday(received_at) BETWEEN julianday(?) - ? AND julianday(?) + ?
+                    ORDER BY julianday(received_at) DESC
+                    LIMIT 20
+                    """
+                args = [source.id, source.rawText, source.receivedAt, windowDays, source.receivedAt, windowDays]
+            }
+
+            let rows = try Row.fetchAll(db, sql: sql, arguments: args)
+            var matchedSourceID: String?
+            for row in rows {
+                guard let candID: String = row["id"] else { continue }
+                let candRaw: String = row["raw_text"] ?? ""
+                guard Self.normalizeTextForExactRepostMatch(candRaw) == normText else { continue }
+                if !targetAssets.isEmpty {
+                    let rawAssetsJSON: String = row["asset_hashes_json"] ?? "[]"
+                    let candAssets = Set(
+                        CoreJSON.decode([String].self, from: rawAssetsJSON, default: [])
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                    )
+                    guard candAssets == targetAssets else { continue }
+                }
+                matchedSourceID = candID
+                break
+            }
+
+            guard let matchedSourceID else { return nil }
+            let offerRows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT DISTINCT dr.offer_id
+                    FROM discovery_results dr
+                    JOIN offers o ON o.id = dr.offer_id
+                    WHERE dr.source_id = ?
+                      AND dr.offer_id IS NOT NULL
+                      AND o.deleted_at IS NULL
+                    """,
+                arguments: [matchedSourceID]
+            )
+            let activeIDs = offerRows.compactMap { $0["offer_id"] as String? }.sorted()
+            return RecentDuplicateSourceMatch(matchedSourceId: matchedSourceID, activeOfferIds: activeIDs)
+        }
+    }
+
+    private static func normalizeTextForExactRepostMatch(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+    }
 }

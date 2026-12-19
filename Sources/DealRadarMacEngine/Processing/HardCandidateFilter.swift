@@ -149,6 +149,13 @@ public enum HardCandidateFilter {
 
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
+        let targetIsUndated = (target.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let targetNormTitleForWindow = (mode == .offerDedup && targetIsUndated)
+            ? normalizeTitleForComparison(target.title, issuer: target.issuer)
+            : ""
+        let targetTitleGramsForWindow = targetNormTitleForWindow.isEmpty
+            ? Set<String>()
+            : extractCJK2GramsAndTokens(targetNormTitleForWindow)
         let targetCardType = target.cardType ?? inferCardType(from: "\(target.title) \(target.text)")
         let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(target.text)")
         let factTargetBankKey: String? = (mode == .factAttribution)
@@ -197,11 +204,29 @@ public enum HardCandidateFilter {
                 return false
             }
 
-            // Time window check (known long-term validity, overlapping deadline, or recent 60d / 120d)
+            // Time window check (known long-term validity, overlapping deadline, recent 60d / 120d,
+            // or title-gated evergreen/180d recall for undated standing/recurring offers such as annual birthday
+            // or year-round VIP perks, without loosening 60d pruning for ordinary undated campaigns).
             if entry.isLongTerm { return true }
             if let candPub = entry.publishedDate {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
                 if deltaDays <= windowDays { return true }
+                if mode == .offerDedup,
+                   targetIsUndated,
+                   (cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   !targetNormTitleForWindow.isEmpty,
+                   Self.isStandingUndatedOffer(cand) {
+                    let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                    if candNormTitle == targetNormTitleForWindow {
+                        return true
+                    }
+                    if deltaDays <= 180.0 && !candNormTitle.isEmpty {
+                        let candGrams = extractCJK2GramsAndTokens(candNormTitle)
+                        if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.55 {
+                            return true
+                        }
+                    }
+                }
             }
             if let dlDate = entry.deadlineEndDate, targetDate <= dlDate.addingTimeInterval(35 * 86_400) {
                 return true
@@ -696,6 +721,20 @@ public enum HardCandidateFilter {
             if types.count == 1 { return types.first }
         }
         return inferCardType(from: "\(offer.title) \(offer.benefit) \(offer.path ?? "")")
+    }
+
+    private static let standingOfferMarkers = [
+        "每周", "每月", "每日", "每天", "每年", "每逢", "逢周", "生日", "全年", "常驻",
+    ]
+    private static let monthPeriodTitleRegex = try! NSRegularExpression(pattern: #"(?:1[0-2]|[1-9])月"#)
+
+    private static func isStandingUndatedOffer(_ offer: OfferRecord) -> Bool {
+        let titleRange = NSRange(offer.title.startIndex..<offer.title.endIndex, in: offer.title)
+        if monthPeriodTitleRegex.firstMatch(in: offer.title, range: titleRange) != nil {
+            return false
+        }
+        let combined = "\(offer.cadence ?? "") \(offer.title) \(offer.benefit)"
+        return standingOfferMarkers.contains { combined.contains($0) }
     }
 
     private static func inferExplicitRegion(from text: String) -> String? {

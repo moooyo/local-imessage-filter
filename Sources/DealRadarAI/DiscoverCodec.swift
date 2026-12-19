@@ -319,9 +319,23 @@ public enum DiscoverCodec {
 
     private static func resolveSponsoringBankIssuer(rawIssuer: String, title: String, benefit: String) -> String {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = trimmed == "微信" ? "微信支付" : trimmed
+        var normalized = trimmed == "微信" ? "微信支付" : trimmed
 
-        // Collapse composite channel+bank labels like "银联/农业银行" or "支付宝/建设银行" to the single sponsoring bank.
+        // Trim leaked card-product suffixes from open-world bank names (e.g. "哈尔滨银行运通超然白金卡" -> "哈尔滨银行").
+        if normalized.count > 6,
+           normalized.hasSuffix("卡"),
+           !normalized.contains("/"),
+           !normalized.contains("×"),
+           let bankRange = normalized.range(of: "银行"),
+           bankRange.upperBound < normalized.endIndex {
+            let prefix = String(normalized[..<bankRange.upperBound])
+            if prefix.count >= 4 {
+                normalized = prefix
+            }
+        }
+
+        // Collapse composite labels like "银联/农业银行", "中国建设银行×美团", "京东/平安银行",
+        // or "瑞幸咖啡 × 浙商银行" to their single sponsoring bank.
         if normalized.contains("/") || normalized.contains("×") || normalized.contains("+") || normalized.contains("、") {
             let parts = normalized
                 .split(whereSeparator: { ["/", "×", "+", "、"].contains(String($0)) })
@@ -329,9 +343,11 @@ public enum DiscoverCodec {
                 .filter { !$0.isEmpty }
             let matchedIssuers = parts.compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0) }
             let banks = matchedIssuers.filter { $0.domain == .bank }
-            let allNonBankPartsAreChannelOrNetwork = matchedIssuers.count == parts.count
-                && matchedIssuers.allSatisfy { $0.domain == .bank || $0.domain == .payment || $0.domain == .cardNetwork }
-            if banks.count == 1 && allNonBankPartsAreChannelOrNetwork {
+            let allNonBankPartsAreChannelOrMerchant = matchedIssuers.count == parts.count
+                && matchedIssuers.allSatisfy {
+                    $0.domain == .bank || $0.domain == .payment || $0.domain == .cardNetwork || $0.domain == .merchant
+                }
+            if banks.count == 1 && allNonBankPartsAreChannelOrMerchant {
                 return banks[0].canonicalName
             }
         }
@@ -356,8 +372,27 @@ public enum DiscoverCodec {
         return bank.canonicalName
     }
     private static let exactVagueIssuers: Set<String> = [
-        "银行", "未知", "未明确", "未知银行", "未明确银行", "信用卡", "借记卡", "积分礼遇", "活动", "暂无", "无", "商户", "商家",
+        "银行", "银行APP", "银行app", "银行/信用卡", "信用卡/借记卡", "手机银行",
+        "未知", "未明确", "未知银行", "未明确银行", "未知机构",
+        "信用卡", "借记卡", "积分礼遇", "活动", "暂无", "无", "商户", "商家",
     ]
+    private static let bareCityOrRegionIssuers: Set<String> = Set(
+        IssuerRegistry.chineseExplicitRegions + [
+            "昆明", "连云港", "哈尔滨", "乌鲁木齐", "西安", "郑州", "济南", "合肥", "福州", "南昌",
+            "贵阳", "南宁", "海口", "沈阳", "长春", "太原", "石家庄", "兰州", "银川", "西宁",
+            "呼和浩特", "拉萨", "珠海", "佛山", "东莞", "无锡", "常州", "南通", "温州", "嘉兴",
+            "泉州", "烟台", "潍坊", "洛阳", "宜昌", "襄阳", "岳阳", "株洲", "宿迁", "深圳前海",
+        ]
+    )
+    private static func isBareCityOrRegionIssuer(_ issuer: String) -> Bool {
+        var stripped = issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return false }
+        for suffix in ["地区", "市", "省", "区"] where stripped.hasSuffix(suffix) && stripped.count > suffix.count {
+            stripped = String(stripped.dropLast(suffix.count))
+            break
+        }
+        return bareCityOrRegionIssuers.contains(stripped)
+    }
     private static let vagueIssuerSubstrings = [
         "未明确", "未知银行", "具体名称未", "海报未显示", "疑为", "合资格信用卡", "合資格信用卡", "信用卡皇冠会员",
         "发卡银行",
@@ -447,6 +482,7 @@ public enum DiscoverCodec {
             && IssuerRegistry.matchKnownIssuer(rawIssuer: issuer) == nil
         if issuer.isEmpty
             || exactVagueIssuers.contains(issuer)
+            || isBareCityOrRegionIssuer(issuer)
             || isOrphanBranch
             || vagueIssuerSubstrings.contains(where: { issuer.contains($0) })
             || vagueBenefitSubstrings.contains(where: { benefit.contains($0) }) {

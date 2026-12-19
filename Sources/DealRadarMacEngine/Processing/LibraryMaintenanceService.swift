@@ -278,21 +278,37 @@ public enum LibraryMaintenanceService {
             }
         }
 
-        // Largest buckets first to keep concurrency saturated without tail stragglers.
-        let orderedBuckets = bankBuckets.values.sorted { $0.count > $1.count }
+        // Partition large bank/airline buckets into independent connected components of the fast lexical/URL
+        // plausibility graph so mega-banks (e.g. ABC with 290+ offers) run across all 4 workers in parallel
+        // and singleton offers skip AI completely.
+        var workUnits: [[OfferRecord]] = []
+        for bucket in bankBuckets.values {
+            guard bucket.count >= 2 else { continue }
+            if bucket.count > 24 {
+                let components = splitIntoPlausibleComponents(bucket)
+                for comp in components where comp.count >= 2 {
+                    workUnits.append(comp)
+                }
+            } else {
+                workUnits.append(bucket)
+            }
+        }
+
+        // Largest components first to keep concurrency saturated without tail stragglers.
+        workUnits.sort { $0.count > $1.count }
         let maxConcurrency = 4
         var aiMergedCount = 0
 
         aiMergedCount += try await withThrowingTaskGroup(of: Int.self) { group in
-            var iterator = orderedBuckets.makeIterator()
+            var iterator = workUnits.makeIterator()
             var inFlight = 0
             var total = 0
 
-            while inFlight < maxConcurrency, let bucket = iterator.next() {
+            while inFlight < maxConcurrency, let unit = iterator.next() {
                 inFlight += 1
                 group.addTask {
                     try await consolidateOfferGroupWithAI(
-                        offers: bucket,
+                        offers: unit,
                         existingSurvivors: [],
                         offerRepo: offerRepo,
                         decisionTransport: decisionTransport,
@@ -303,11 +319,11 @@ public enum LibraryMaintenanceService {
             while let count = try await group.next() {
                 inFlight -= 1
                 total += count
-                if let bucket = iterator.next() {
+                if let unit = iterator.next() {
                     inFlight += 1
                     group.addTask {
                         try await consolidateOfferGroupWithAI(
-                            offers: bucket,
+                            offers: unit,
                             existingSurvivors: [],
                             offerRepo: offerRepo,
                             decisionTransport: decisionTransport,
@@ -525,5 +541,57 @@ public enum LibraryMaintenanceService {
             }
         }
         return result
+    }
+
+    /// Partitions a large same-bank bucket into independent connected components under the fast
+    /// `HardCandidateFilter` plausibility graph so mega-banks parallelize across workers and singletons skip AI.
+    private static func splitIntoPlausibleComponents(_ bucket: [OfferRecord]) -> [[OfferRecord]] {
+        let count = bucket.count
+        guard count >= 2 else { return [bucket] }
+        let prepared = bucket.map { HardCandidateFilter.PreparedCandidate($0) }
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(count)
+        for (idx, offer) in bucket.enumerated() {
+            indexByID[offer.id] = idx
+        }
+
+        var parent = Array(0..<count)
+        func find(_ x: Int) -> Int {
+            var cur = x
+            while parent[cur] != cur {
+                parent[cur] = parent[parent[cur]]
+                cur = parent[cur]
+            }
+            return cur
+        }
+        func unite(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[ra] = rb }
+        }
+
+        for (idx, offer) in bucket.enumerated() {
+            guard !offer.isManual else { continue }
+            let target = makeDedupTarget(for: offer)
+            let pool = HardCandidateFilter.selectCandidates(
+                for: target,
+                fromPrepared: prepared,
+                mode: .offerDedup
+            )
+            for cand in pool where HardCandidateFilter.isPlausibleAIDedupCandidate(
+                target: target,
+                benefit: offer.benefit,
+                candidate: cand
+            ) {
+                if let otherIdx = indexByID[cand.id] {
+                    unite(idx, otherIdx)
+                }
+            }
+        }
+
+        var grouped: [Int: [OfferRecord]] = [:]
+        for (idx, offer) in bucket.enumerated() {
+            grouped[find(idx), default: []].append(offer)
+        }
+        return Array(grouped.values)
     }
 }

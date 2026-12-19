@@ -507,4 +507,157 @@ struct OfferDeduplicationRegressionTests {
         let spdbMerged = try #require(remaining.first { $0.id == "spdb-ticket-1" })
         #expect(Set(spdbMerged.sourceIds) == ["s4", "s5", "s6"])
     }
+
+    @Test("Pre-Discover exact repost short-circuit skips 4B/Decision AI and attaches evidence onto existing offers")
+    func preDiscoverExactRepostSkipsAIAndAttachesEvidence() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-repost-shortcircuit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: db)
+        let sourceRepo = SourceRepository(container: db)
+        let attachments = try AttachmentStore(libraryRoot: dir)
+
+        let text = "【招商银行】周五满100元立减20元活动来啦，每周五10点在掌上生活App领取资格券即可参与。"
+        let src1 = try sourceRepo.captureSource(SourceRecord(
+            id: "src-repost-1",
+            kind: .wxGroup,
+            streamKey: "wxdb:roomA",
+            upstreamId: "u1",
+            receivedAt: "2026-12-18T08:00:00Z",
+            rawText: text,
+            blocks: [SourceBlock(id: "B1", author: "群友A", text: text)]
+        ))
+        let card = DiscoverCard(
+            issuer: "招商银行",
+            title: "周五满100减20",
+            benefit: "每周五10点掌上生活领券满100元立减20元",
+            category: .timedDrop,
+            audience: .all
+        )
+        let commit1 = try offerRepo.commitDiscovery(
+            [.init(card: card, target: nil, fit: nil)],
+            source: src1,
+            entries: [],
+            attachments: []
+        )
+        #expect(commit1.created.count == 1)
+
+        // Second WeChat group forwards the exact same text 2 days later -> zero AI calls!
+        let src2 = try sourceRepo.captureSource(SourceRecord(
+            id: "src-repost-2",
+            kind: .wxGroup,
+            streamKey: "wxdb:roomB",
+            upstreamId: "u2",
+            receivedAt: "2026-12-20T09:00:00Z",
+            rawText: text,
+            blocks: [SourceBlock(id: "B1", author: "群友B", text: text)]
+        ))
+
+        let failingChat = StubChatTransport { _ in
+            Issue.record("Chat AI must not be called on exact cross-group text repost")
+            return AIChatResponse(content: #"{"offers":[]}"#)
+        }
+        let failingDecision = StubDecisionTransport { _ in
+            Issue.record("Decision AI must not be called on exact cross-group text repost")
+            return AIDecisionResponse(answers: [:])
+        }
+        let orchestrator = PipelineOrchestrator(
+            offerRepository: offerRepo,
+            sourceRepository: sourceRepo,
+            attachmentStore: attachments,
+            transport: failingChat,
+            decisionTransport: failingDecision
+        )
+        let outcome = try await orchestrator.processSource(src2, priority: .live)
+        #expect(outcome.discoveredOfferIds.isEmpty)
+        #expect(outcome.mergedIntoOfferIds == commit1.created)
+
+        let merged = try #require(try offerRepo.fetchOffer(id: commit1.created[0]))
+        #expect(Set(merged.sourceIds) == ["src-repost-1", "src-repost-2"])
+        #expect(merged.evidence.count == 2)
+        let src2Done = try #require(try sourceRepo.fetchSource(id: src2.id))
+        #expect(src2Done.discoverStatus == .done)
+    }
+
+    @Test("Undated standing offers relax 60-day dedup window (180d / exact-title evergreen) and dirty issuers normalize or drop")
+    func undatedWindowAndDirtyIssuerCleanup() {
+        // 1. Undated offers > 60d apart still recall in Stage 1 (80d apart and >1y apart with exact title)
+        let unionPay62Old = OfferRecord(
+            id: "up-62-old",
+            issuer: "中国银联",
+            title: "62VIP开通赠15元券",
+            benefit: "开通62VIP即赠15元通用券，全年享87元优惠",
+            category: .directDiscount,
+            deadline: nil,
+            publishedAt: "2024-08-30T00:00:00Z"
+        )
+        let cmbBdayOld = OfferRecord(
+            id: "cmb-bday-old",
+            issuer: "招商银行",
+            title: "白金卡生日10倍积分",
+            benefit: "生日当天指定交易累计10倍积分",
+            category: .pointsBonus,
+            deadline: nil,
+            publishedAt: "2023-12-27T00:00:00Z"
+        )
+
+        let upTarget = CandidateTarget(
+            issuer: "中国银联",
+            title: "62VIP开通赠券优惠",
+            text: "开通62VIP即赠15元通用券，全年享87元优惠",
+            deadline: nil,
+            receivedAt: "2024-11-02T00:00:00Z"
+        )
+        let upPool = HardCandidateFilter.selectCandidates(for: upTarget, from: [unionPay62Old], mode: .offerDedup)
+        #expect(upPool.map(\.id) == ["up-62-old"])
+
+        let cmbTarget = CandidateTarget(
+            issuer: "招商银行",
+            title: "白金卡生日10倍积分",
+            text: "生日当天指定交易累计10倍积分",
+            deadline: nil,
+            receivedAt: "2025-01-01T00:00:00Z"
+        )
+        let cmbPool = HardCandidateFilter.selectCandidates(for: cmbTarget, from: [cmbBdayOld], mode: .offerDedup)
+        #expect(cmbPool.map(\.id) == ["cmb-bday-old"])
+
+        // 2. Dirty issuer normalization & bare city/generic rejection
+        #expect(IssuerRegistry.canonicalKey(for: "中国渣打银行") == "scb")
+        #expect(IssuerRegistry.canonicalName(for: "中国渣打银行") == "渣打银行")
+
+        let ccbMeituan = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国建设银行×美团", title: "美团满50减10", benefit: "建行卡美团支付满50减10",
+            category: .directDiscount, audience: .all
+        ))
+        #expect(ccbMeituan?.issuer == "中国建设银行")
+
+        let jdPab = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "京东/平安银行", title: "京东满100减15", benefit: "平安银行卡京东支付满100减15",
+            category: .directDiscount, audience: .all
+        ))
+        #expect(jdPab?.issuer == "平安银行")
+
+        let hrbCard = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "哈尔滨银行运通超然白金卡", title: "高端卡满减", benefit: "单笔满200减30",
+            category: .directDiscount, audience: .all
+        ))
+        #expect(hrbCard?.issuer == "哈尔滨银行")
+
+        // Bare city names and vague app placeholders drop cleanly
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "上海", title: "上海50E卡", benefit: "消费达标送50元E卡",
+            category: .taskCampaign, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "银行APP", title: "随机立减", benefit: "付款满20减5",
+            category: .directDiscount, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "银行/信用卡", title: "满减优惠", benefit: "满100减10",
+            category: .directDiscount, audience: .all
+        )) == nil)
+    }
 }
