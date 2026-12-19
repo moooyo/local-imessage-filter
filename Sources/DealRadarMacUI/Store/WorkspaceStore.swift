@@ -2982,14 +2982,16 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
+    private static let maxCachedSourceRecords = 128
+
     public func sourceRecord(id sourceId: String) -> SourceRecord? {
         guard !sourceId.isEmpty else { return nil }
         if let cached = cachedSourceRecordsByID[sourceId] {
             return cached
         }
         let fetched = try? sourceRepo.fetchSource(id: sourceId)
-        if cachedSourceRecordsByID.count >= 512 {
-            cachedSourceRecordsByID.removeAll(keepingCapacity: true)
+        if cachedSourceRecordsByID.count >= Self.maxCachedSourceRecords {
+            cachedSourceRecordsByID.removeAll(keepingCapacity: false)
         }
         cachedSourceRecordsByID[sourceId] = fetched
         return fetched
@@ -3008,8 +3010,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         if !missing.isEmpty {
             let fetched = (try? sourceRepo.fetchSources(ids: missing)) ?? [:]
-            if cachedSourceRecordsByID.count + missing.count >= 512 {
-                cachedSourceRecordsByID.removeAll(keepingCapacity: true)
+            if cachedSourceRecordsByID.count + missing.count >= Self.maxCachedSourceRecords {
+                cachedSourceRecordsByID.removeAll(keepingCapacity: false)
             }
             for id in missing {
                 let rec = fetched[id]
@@ -3776,6 +3778,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
         if reverted {
             reload()
+            if consumedUndoIds.count >= 256 {
+                consumedUndoIds.removeAll(keepingCapacity: false)
+            }
             consumedUndoIds.insert(token.id)
             activeToast = WorkspaceToast(message: "已撤销刚才的操作", undoToken: nil)
         }

@@ -740,8 +740,7 @@ public struct TrackingCalendarView: View {
     }
 
     private func buildMonthCells(year: Int, month: Int) -> [CalendarCellDate] {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .gmt
+        let cal = DRCalendar.gmt
         guard let firstOfMonth = cal.date(from: DateComponents(year: year, month: month, day: 1)),
               let range = cal.range(of: .day, in: .month, for: firstOfMonth) else {
             return []
@@ -1078,8 +1077,7 @@ public struct TrackingCalendarDayAgendaView: View {
     }
 
     private func formattedDayHeading(_ day: CivilDate) -> String {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .gmt
+        let cal = DRCalendar.gmt
         let weekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
         if let date = cal.date(from: DateComponents(year: day.year, month: day.month, day: day.day)) {
             let wd = cal.component(.weekday, from: date)
@@ -1089,13 +1087,7 @@ public struct TrackingCalendarDayAgendaView: View {
     }
 
     private func relativeDaySuffix(_ day: CivilDate, today: CivilDate) -> String {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .gmt
-        guard let s = cal.date(from: DateComponents(year: today.year, month: today.month, day: today.day)),
-              let e = cal.date(from: DateComponents(year: day.year, month: day.month, day: day.day)),
-              let diff = cal.dateComponents([.day], from: s, to: e).day else {
-            return ""
-        }
+        let diff = DRCalendar.dayDistance(from: today, to: day)
         switch diff {
         case 0: return " · 今天"
         case 1: return " · 明天"
@@ -1261,7 +1253,7 @@ public struct TrackingDetailView: View {
                             .foregroundStyle(DRColor.ink)
                             .id(slotPeriodKey ?? "slots")
 
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(slots.enumerated()), id: \.element.id.stableID) { idx, slot in
                                 scheduleSlotRow(slot, row: row)
                                     .id(slot.id.stableID)
@@ -2107,13 +2099,7 @@ private func formatTrackingPeriodRange(periodKey: String, fallback: String) -> S
 }
 
 private func calendarDaysBetween(_ from: CivilDate, _ to: CivilDate) -> Int? {
-    var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = .gmt
-    guard let s = cal.date(from: DateComponents(year: from.year, month: from.month, day: from.day)),
-          let e = cal.date(from: DateComponents(year: to.year, month: to.month, day: to.day)) else {
-        return nil
-    }
-    return cal.dateComponents([.day], from: s, to: e).day
+    DRCalendar.dayDistance(from: from, to: to)
 }
 
 private func ruleReminderDescription(for offer: OfferRecord) -> String {

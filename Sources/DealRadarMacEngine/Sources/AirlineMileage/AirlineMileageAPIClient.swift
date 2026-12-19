@@ -132,10 +132,19 @@ public enum AirlineMileageAPIClient {
     }
 
     /// Refreshes mileage balance and expiry batches directly via `URLSession` using the Keychain credential
+    /// Dedicated cacheless ephemeral session so airline direct API calls don't pollute `URLSession.shared` disk cache.
+    public static let defaultSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: cfg)
+    }()
+
     /// and the airline's registered `AirlineMileageAdapter`.
     public static func refreshDirectly(
         credential initialCredential: AirlineAuthSessionCredential,
-        session: URLSession = .shared,
+        session: URLSession = defaultSession,
         timeoutSeconds: TimeInterval = 20
     ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
         let startedAt = Date()
@@ -148,25 +157,19 @@ public enum AirlineMileageAPIClient {
 
         let adapter = AirlineMileageAdapterRegistry.adapter(for: issuerName)
         let referenceDate = Date()
-        var parsedSnapshots: [ParsedMileageSnapshot] = []
-        var authFailureDetected = false
-        var lastErrorMessage: String?
-        var succeededCount = 0
 
-        for endpoint in targetEndpoints {
+        var preparedRequests: [(index: Int, url: URL, request: URLRequest)] = []
+        for (idx, endpoint) in targetEndpoints.enumerated() {
             guard let url = URL(string: endpoint.urlString),
                   isAllowedAirlineURL(url, for: issuerName) else {
                 continue
             }
-
             var request = URLRequest(url: url)
             request.httpMethod = endpoint.method
             request.timeoutInterval = timeoutSeconds
             request.httpShouldHandleCookies = false
             request.setValue(credential.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-
-            // Apply credential-level auth headers first, then endpoint-specific headers.
             for (k, v) in credential.authHeaders {
                 request.setValue(v, forHTTPHeaderField: k)
             }
@@ -184,60 +187,104 @@ public enum AirlineMileageAPIClient {
                 request.httpBody = body.data(using: .utf8)
             }
             adapter.decorateRequest(&request, endpoint: endpoint, credential: credential)
+            preparedRequests.append((idx, url, request))
+        }
 
-            do {
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else { continue }
+        struct EndpointFetchResult: Sendable {
+            let index: Int
+            let url: URL
+            let data: Data?
+            let response: HTTPURLResponse?
+            let errorMessage: String?
+        }
 
-                // Capture any rolling Set-Cookie headers to keep the Keychain session fresh.
-                if let headerFields = http.allHeaderFields as? [String: String],
-                   let respURL = http.url {
-                    let responseCookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
-                    credential.mergeResponseCookies(responseCookies)
-                }
-
-                if http.statusCode == 401 || http.statusCode == 403 {
-                    authFailureDetected = true
-                    continue
-                }
-                if let respURL = http.url {
-                    let wasRedirected = respURL.host?.lowercased() != url.host?.lowercased()
-                        || respURL.path.lowercased() != url.path.lowercased()
-                    let finalURL = respURL.absoluteString.lowercased()
-                    if wasRedirected && (finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("passport") || finalURL.contains("oauth")) {
-                        authFailureDetected = true
-                        continue
+        let fetched: [EndpointFetchResult] = await withTaskGroup(of: EndpointFetchResult.self) { group in
+            for item in preparedRequests {
+                group.addTask {
+                    do {
+                        let (data, response) = try await session.data(for: item.request)
+                        return EndpointFetchResult(
+                            index: item.index,
+                            url: item.url,
+                            data: data,
+                            response: response as? HTTPURLResponse,
+                            errorMessage: nil
+                        )
+                    } catch {
+                        return EndpointFetchResult(
+                            index: item.index,
+                            url: item.url,
+                            data: nil,
+                            response: nil,
+                            errorMessage: error.localizedDescription
+                        )
                     }
                 }
-                guard (200...299).contains(http.statusCode),
-                      let text = String(data: data, encoding: .utf8) else {
-                    lastErrorMessage = "接口返回 HTTP \(http.statusCode)"
-                    continue
-                }
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.hasPrefix("<!") || trimmed.lowercased().hasPrefix("<html") {
-                    // HTML response on a JSON API endpoint almost always indicates an SSO login redirect or WAF challenge.
+            }
+            var results: [EndpointFetchResult] = []
+            results.reserveCapacity(preparedRequests.count)
+            for await r in group { results.append(r) }
+            return results.sorted { $0.index < $1.index }
+        }
+
+        var parsedSnapshots: [ParsedMileageSnapshot] = []
+        var authFailureDetected = false
+        var lastErrorMessage: String?
+        var succeededCount = 0
+
+        for res in fetched {
+            let url = res.url
+            if let errMsg = res.errorMessage {
+                lastErrorMessage = errMsg
+                continue
+            }
+            guard let http = res.response, let data = res.data else { continue }
+
+            // Capture any rolling Set-Cookie headers to keep the Keychain session fresh.
+            if let headerFields = http.allHeaderFields as? [String: String],
+               let respURL = http.url {
+                let responseCookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
+                credential.mergeResponseCookies(responseCookies)
+            }
+
+            if http.statusCode == 401 || http.statusCode == 403 {
+                authFailureDetected = true
+                continue
+            }
+            if let respURL = http.url {
+                let wasRedirected = respURL.host?.lowercased() != url.host?.lowercased()
+                    || respURL.path.lowercased() != url.path.lowercased()
+                let finalURL = respURL.absoluteString.lowercased()
+                if wasRedirected && (finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("passport") || finalURL.contains("oauth")) {
                     authFailureDetected = true
                     continue
                 }
-                if adapter.isAuthExpiredResponse(statusCode: http.statusCode, finalURL: http.url, bodyText: trimmed)
-                    || isAuthExpiredJSONResponse(trimmed) {
-                    authFailureDetected = true
-                    continue
-                }
-                let unwrapped = AirlineJSONParser.unwrapJSONP(trimmed)
-                if unwrapped.hasPrefix("{") || unwrapped.hasPrefix("[") {
-                    let parsed = parseResponsePayload(
-                        unwrapped,
-                        for: issuerName,
-                        endpointURL: url,
-                        referenceDate: referenceDate
-                    )
-                    parsedSnapshots.append(parsed)
-                    succeededCount += 1
-                }
-            } catch {
-                lastErrorMessage = error.localizedDescription
+            }
+            guard (200...299).contains(http.statusCode),
+                  let text = String(data: data, encoding: .utf8) else {
+                lastErrorMessage = "接口返回 HTTP \(http.statusCode)"
+                continue
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("<!") || trimmed.lowercased().hasPrefix("<html") {
+                authFailureDetected = true
+                continue
+            }
+            if adapter.isAuthExpiredResponse(statusCode: http.statusCode, finalURL: http.url, bodyText: trimmed)
+                || isAuthExpiredJSONResponse(trimmed) {
+                authFailureDetected = true
+                continue
+            }
+            let unwrapped = AirlineJSONParser.unwrapJSONP(trimmed)
+            if unwrapped.hasPrefix("{") || unwrapped.hasPrefix("[") {
+                let parsed = parseResponsePayload(
+                    unwrapped,
+                    for: issuerName,
+                    endpointURL: url,
+                    referenceDate: referenceDate
+                )
+                parsedSnapshots.append(parsed)
+                succeededCount += 1
             }
         }
 

@@ -16,6 +16,7 @@ public struct AIRecognizeSheetView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var draft = AIRecognitionDraft()
+    @State private var detectedURLs: [String] = []
     @State private var attachedImageHasQRCode = false
     #if canImport(AppKit)
     @State private var attachedThumbnail: NSImage?
@@ -27,7 +28,7 @@ public struct AIRecognizeSheetView: View {
     @State private var errorMessage: String?
     @State private var qrScanTask: Task<Void, Never>?
 
-    private static let linkDetector: NSDataDetector? = try? NSDataDetector(
+    private nonisolated static let linkDetector: NSDataDetector? = try? NSDataDetector(
         types: NSTextCheckingResult.CheckingType.link.rawValue
     )
 
@@ -61,6 +62,7 @@ public struct AIRecognizeSheetView: View {
         self.store = store
         self.onOpenSettingsTab = onOpenSettingsTab
         _draft = State(initialValue: draft)
+        _detectedURLs = State(initialValue: Self.extractDetectedURLs(from: draft.text))
         _attachedImageHasQRCode = State(initialValue: Self.detectQRCode(in: draft.imageData))
         #if canImport(AppKit)
         _attachedThumbnail = State(initialValue: draft.imageData.flatMap { PosterImageCache.decodeThumbnail(from: $0, maxPixelSize: 120) })
@@ -77,14 +79,14 @@ public struct AIRecognizeSheetView: View {
         return false
     }
 
-    private var detectedURLs: [String] {
-        guard !draft.text.isEmpty, let detector = Self.linkDetector else {
+    private nonisolated static func extractDetectedURLs(from text: String) -> [String] {
+        guard !text.isEmpty, let detector = Self.linkDetector else {
             return []
         }
-        let range = NSRange(draft.text.startIndex..<draft.text.endIndex, in: draft.text)
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var seen: Set<String> = []
         var result: [String] = []
-        for match in detector.matches(in: draft.text, options: [], range: range) {
+        for match in detector.matches(in: text, options: [], range: range) {
             guard let url = match.url, let host = url.host else { continue }
             let path = url.path
             let display = path.isEmpty || path == "/" ? host : "\(host)\(path.prefix(12))…"
@@ -491,8 +493,7 @@ public struct AIRecognizeSheetView: View {
                 }
             }
 
-            let urls = detectedURLs
-            if draft.imageName != nil || !urls.isEmpty {
+            if draft.imageName != nil || !detectedURLs.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         if let imageName = draft.imageName {
@@ -544,7 +545,7 @@ public struct AIRecognizeSheetView: View {
                             .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
 
-                        ForEach(urls, id: \.self) { urlLabel in
+                        ForEach(detectedURLs, id: \.self) { urlLabel in
                             HStack(spacing: 6) {
                                 Image(systemName: "link")
                                     .font(.system(size: 11, weight: .semibold))
@@ -622,6 +623,20 @@ public struct AIRecognizeSheetView: View {
                     .strokeBorder(DRColor.line, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
+        }
+        .task(id: draft.text) {
+            let text = draft.text
+            if text.isEmpty {
+                detectedURLs = []
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let parsed = await Task.detached(priority: .userInitiated) {
+                Self.extractDetectedURLs(from: text)
+            }.value
+            guard !Task.isCancelled else { return }
+            detectedURLs = parsed
         }
         .onPasteCommand(of: [.image]) { providers in
             guard !isRunningRealAI else { return }

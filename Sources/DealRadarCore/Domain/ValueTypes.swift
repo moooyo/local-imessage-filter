@@ -52,6 +52,7 @@ public enum DeterministicUUID {
 
 public enum ISO8601Timestamp {
     private static let formatterLock = NSLock()
+    private static let calendarLock = NSLock()
     private static let utcTimeZone = TimeZone(secondsFromGMT: 0)!
     static let shanghaiTimeZone = TimeZone(identifier: "Asia/Shanghai") ?? utcTimeZone
 
@@ -79,7 +80,7 @@ public enum ISO8601Timestamp {
         if timeZone == shanghaiTimeZone { return shanghaiGregorianCalendar }
         if timeZone == utcTimeZone { return utcGregorianCalendar }
         let id = timeZone.identifier
-        return formatterLock.withLock {
+        return calendarLock.withLock {
             if let cached = calendarCache[id] { return cached }
             var cal = Calendar(identifier: .gregorian)
             cal.timeZone = timeZone
@@ -92,7 +93,7 @@ public enum ISO8601Timestamp {
     static func gregorianCalendar(forIdentifier timeZoneIdentifier: String) -> Calendar {
         if timeZoneIdentifier == "Asia/Shanghai" { return shanghaiGregorianCalendar }
         if timeZoneIdentifier == "UTC" || timeZoneIdentifier == "GMT" { return utcGregorianCalendar }
-        return formatterLock.withLock {
+        return calendarLock.withLock {
             if let cached = calendarCache[timeZoneIdentifier] { return cached }
             let tz = TimeZone(identifier: timeZoneIdentifier) ?? utcTimeZone
             var cal = Calendar(identifier: .gregorian)
@@ -125,10 +126,17 @@ public enum ISO8601Timestamp {
 
     public static func date(from string: String) -> Date? {
         // RFC3339 internet date-time requires at least 19 characters (e.g. "2026-12-01T00:00:00Z").
-        // Short-circuiting skips the global lock & two failing formatter parses on date-only strings.
-        guard string.utf8.count >= 19 else { return nil }
+        // Short-circuiting skips the lock on date-only strings, and branching on `.` avoids a failing
+        // fractional-second parse on every whole-second timestamp.
+        let utf8 = string.utf8
+        guard utf8.count >= 19 else { return nil }
+        let hasFraction = utf8.contains(UInt8(ascii: "."))
         return formatterLock.withLock {
-            fractionalFormatter.date(from: string) ?? wholeSecondFormatter.date(from: string)
+            if hasFraction {
+                return fractionalFormatter.date(from: string) ?? wholeSecondFormatter.date(from: string)
+            } else {
+                return wholeSecondFormatter.date(from: string) ?? fractionalFormatter.date(from: string)
+            }
         }
     }
 

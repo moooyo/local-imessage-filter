@@ -134,6 +134,39 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    /// Captures a batch of sources and advances the optional stream cursor inside a single SQLite write transaction,
+    /// eliminating N+1 write transactions & WAL commits during sleep-wake or burst message polling.
+    @discardableResult
+    public func captureSourcesBatch(
+        _ sources: [SourceRecord],
+        cursorKey: String? = nil,
+        cursorValue: Int64? = nil,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> [SourceRecord] {
+        guard !sources.isEmpty || (cursorKey != nil && cursorValue != nil) else { return [] }
+        return try db.write { db in
+            var savedList: [SourceRecord] = []
+            savedList.reserveCapacity(sources.count)
+            for source in sources {
+                if let uid = source.upstreamId,
+                   let existing = try SourceRecord
+                    .filter(Column("stream_key") == source.streamKey && Column("upstream_id") == uid)
+                    .fetchOne(db) {
+                    savedList.append(existing)
+                } else {
+                    var inserted = source
+                    inserted.pendingFacts = []
+                    try inserted.insert(db)
+                    savedList.append(inserted)
+                }
+            }
+            if let cursorKey, let cursorValue {
+                try LocalKVStore.writeCodable(cursorValue, key: cursorKey, in: db, now: now)
+            }
+            return savedList
+        }
+    }
+
     /// Batch-fetches `SourceRecord`s by ID in a single SQLite read transaction.
     public func fetchSources(ids: [String]) throws -> [String: SourceRecord] {
         let unique = Array(Set(ids))

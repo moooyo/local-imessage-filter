@@ -411,7 +411,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
         // Download image attachments (posters/screenshots) into local AttachmentStore & retain wx-db OCR excerpts.
         var assetHashes: [String] = []
-        for att in row.attachments {
+        var blobJobs: [(index: Int, sha: String, mime: String?, filename: String?)] = []
+        for (idx, att) in row.attachments.enumerated() {
             if let ocr = att.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
                 appendBlock(author: "图片文字", quoted: false, text: ocr)
             }
@@ -423,11 +424,41 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                   att.quality != "thumb",
                   let sha = att.blobSha256,
                   !sha.isEmpty,
-                  let attachmentStore else { continue }
-
-            if let storedHash = await downloadBlobIfAvailable(sha256: sha, mime: att.mime, filename: att.filename, config: config, store: attachmentStore) {
-                if !assetHashes.contains(storedHash) {
+                  attachmentStore != nil else { continue }
+            blobJobs.append((idx, sha, att.mime, att.filename))
+        }
+        if let attachmentStore, !blobJobs.isEmpty {
+            if blobJobs.count == 1, let job = blobJobs.first {
+                if let storedHash = await downloadBlobIfAvailable(
+                    sha256: job.sha, mime: job.mime, filename: job.filename, config: config, store: attachmentStore
+                ) {
                     assetHashes.append(storedHash)
+                }
+            } else {
+                let downloaded: [(Int, String)] = await withTaskGroup(of: (Int, String?).self) { group in
+                    var next = 0
+                    let limit = min(4, blobJobs.count)
+                    func addNext() {
+                        guard next < blobJobs.count else { return }
+                        let job = blobJobs[next]
+                        next += 1
+                        group.addTask {
+                            let h = await self.downloadBlobIfAvailable(
+                                sha256: job.sha, mime: job.mime, filename: job.filename, config: config, store: attachmentStore
+                            )
+                            return (job.index, h)
+                        }
+                    }
+                    for _ in 0..<limit { addNext() }
+                    var collected: [(Int, String)] = []
+                    while let (i, hash) = await group.next() {
+                        if let hash { collected.append((i, hash)) }
+                        addNext()
+                    }
+                    return collected.sorted { $0.0 < $1.0 }
+                }
+                for (_, h) in downloaded where !assetHashes.contains(h) {
+                    assetHashes.append(h)
                 }
             }
         }
@@ -533,27 +564,53 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             return lhs.firstSeenTs > rhs.firstSeenTs
         }
 
+        // Select due trackers up to `maxPendingArticleChecksPerPoll` and fetch them with bounded concurrency (4).
+        var dueTrackers: [PendingArticleTracker] = []
         for var item in orderedTrackers {
-            // Drop expired or exhausted trackers (e.g. ~2% unsigned long URLs skipped by wx-db scheduler).
             if nowTs - item.firstSeenTs >= Self.pendingArticleTTLSeconds || item.attempts >= Self.maxPendingArticleAttempts {
                 continue
             }
-
             let backoff = Self.backoffSeconds(forAttempt: item.attempts)
             if checksPerformed >= Self.maxPendingArticleChecksPerPoll || (nowTs - item.lastCheckedTs) < backoff {
                 remaining.append(item)
                 continue
             }
-
             checksPerformed += 1
             item.lastCheckedTs = nowTs
             item.attempts += 1
+            dueTrackers.append(item)
+        }
 
-            guard let article = try? await fetchArticle(id: item.articleId, config: config) else {
+        let fetchedArticles: [(PendingArticleTracker, RenderedArticleResponse?)] = await withTaskGroup(
+            of: (Int, PendingArticleTracker, RenderedArticleResponse?).self
+        ) { group in
+            var next = 0
+            let maxConcurrent = min(4, dueTrackers.count)
+            func enqueueNext() {
+                guard next < dueTrackers.count else { return }
+                let idx = next
+                let item = dueTrackers[idx]
+                next += 1
+                group.addTask {
+                    let article = try? await self.fetchArticle(id: item.articleId, config: config)
+                    return (idx, item, article)
+                }
+            }
+            for _ in 0..<maxConcurrent { enqueueNext() }
+            var results: [(Int, PendingArticleTracker, RenderedArticleResponse?)] = []
+            results.reserveCapacity(dueTrackers.count)
+            while let row = await group.next() {
+                results.append(row)
+                enqueueNext()
+            }
+            return results.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+        }
+
+        for (item, article) in fetchedArticles {
+            guard let article else {
                 remaining.append(item)
                 continue
             }
-
             if article.captureState == "complete" || article.captureState == "partial" {
                 let plain = Self.extractPlainText(fromSafeHTML: article.safeHtml)
                 if !plain.isEmpty, let existing = try sourceRepo.fetchSource(id: item.sourceId) {
@@ -575,11 +632,9 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                     )
                     updatedSources.append(revised)
                 }
-                // Captured — remove from pending tracker.
             } else if article.captureState == "pending" {
                 remaining.append(item)
             }
-            // Terminal `blocked` / `failed` states are dropped without endless polling.
         }
 
         if remaining != trackers {
@@ -787,55 +842,108 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         ("&yen;", "¥"),
     ]
 
-    /// Converts wx-db's sanitized offline `safe_html` into clean paragraph-separated plain text for AI analysis.
+    private static let blockTagNames: Set<String> = [
+        "br", "p", "div", "section", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "article", "blockquote",
+    ]
+
+    /// Converts wx-db's sanitized offline `safe_html` into clean paragraph-separated plain text in a single
+    /// streaming pass that stops immediately at `maxArticlePlainTextChars` (avoiding 3x full-document regex copies).
     public static func extractPlainText(fromSafeHTML html: String) -> String {
         guard !html.isEmpty else { return "" }
-        var text = html
-        // Drop script/style content defensively (precompiled regex).
-        text = scriptStyleHTMLRegex.stringByReplacingMatches(
-            in: text,
-            range: NSRange(text.startIndex..<text.endIndex, in: text),
-            withTemplate: ""
-        )
-        // Preserve semantic block boundaries as newlines.
-        text = blockBoundaryHTMLRegex.stringByReplacingMatches(
-            in: text,
-            range: NSRange(text.startIndex..<text.endIndex, in: text),
-            withTemplate: "\n"
-        )
-        // Strip remaining HTML tags.
-        text = stripTagsHTMLRegex.stringByReplacingMatches(
-            in: text,
-            range: NSRange(text.startIndex..<text.endIndex, in: text),
-            withTemplate: ""
-        )
-        // Decode common HTML entities only when `&` is present.
-        if text.contains("&") {
-            for (entity, replacement) in htmlEntities where text.contains(entity) {
-                text = text.replacingOccurrences(of: entity, with: replacement)
+        var out = ""
+        out.reserveCapacity(min(html.count, maxArticlePlainTextChars))
+        var pendingSpace = false
+        var pendingNewline = false
+        var skippingTag: String? = nil
+
+        let scalars = html.unicodeScalars
+        var i = scalars.startIndex
+        let end = scalars.endIndex
+
+        func emit(_ ch: UnicodeScalar) {
+            if ch == "\n" || ch == "\r" {
+                pendingNewline = true
+                pendingSpace = false
+                return
             }
-        }
-        // Normalize horizontal whitespace and collapse excessive blank lines, stopping early at budget.
-        var outLines: [String] = []
-        var totalChars = 0
-        for rawLine in text.components(separatedBy: .newlines) {
-            let collapsed = horizontalWhitespaceRegex.stringByReplacingMatches(
-                in: rawLine,
-                range: NSRange(rawLine.startIndex..<rawLine.endIndex, in: rawLine),
-                withTemplate: " "
-            ).trimmingCharacters(in: .whitespaces)
-            guard !collapsed.isEmpty else { continue }
-            outLines.append(collapsed)
-            totalChars += collapsed.count + 1
-            if totalChars >= maxArticlePlainTextChars + 256 {
-                break
+            if ch == " " || ch == "\t" || ch == "\u{00A0}" || ch == "\u{000C}" {
+                if !out.isEmpty && !pendingNewline {
+                    pendingSpace = true
+                }
+                return
             }
+            if pendingNewline {
+                if !out.isEmpty { out.append("\n") }
+                pendingNewline = false
+                pendingSpace = false
+            } else if pendingSpace {
+                out.append(" ")
+                pendingSpace = false
+            }
+            out.unicodeScalars.append(ch)
         }
-        let joined = outLines.joined(separator: "\n")
-        if joined.count > maxArticlePlainTextChars {
-            return String(joined.prefix(maxArticlePlainTextChars))
+
+        while i < end && out.count < maxArticlePlainTextChars {
+            let c = scalars[i]
+            if c == "<" {
+                let tagStart = scalars.index(after: i)
+                var tagEnd = tagStart
+                while tagEnd < end && scalars[tagEnd] != ">" {
+                    tagEnd = scalars.index(after: tagEnd)
+                }
+                let rawTag = String(scalars[tagStart..<tagEnd])
+                let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isClosing = trimmed.hasPrefix("/")
+                let nameBody = isClosing ? trimmed.dropFirst() : Substring(trimmed)
+                let tagName = nameBody.prefix(while: { $0.isLetter || $0.isNumber }).lowercased()
+
+                if let activeSkip = skippingTag {
+                    if isClosing && tagName == activeSkip {
+                        skippingTag = nil
+                    }
+                } else if !isClosing && (tagName == "script" || tagName == "style") {
+                    skippingTag = tagName
+                } else if blockTagNames.contains(tagName) {
+                    pendingNewline = true
+                    pendingSpace = false
+                }
+                i = tagEnd < end ? scalars.index(after: tagEnd) : end
+                continue
+            }
+
+            if skippingTag != nil {
+                i = scalars.index(after: i)
+                continue
+            }
+
+            if c == "&" {
+                var semi = scalars.index(after: i)
+                var steps = 0
+                while semi < end && scalars[semi] != ";" && steps < 10 {
+                    semi = scalars.index(after: semi)
+                    steps += 1
+                }
+                if semi < end && scalars[semi] == ";" {
+                    let entity = String(scalars[i...semi])
+                    if let (_, replacement) = htmlEntities.first(where: { $0.0 == entity }) {
+                        for repScalar in replacement.unicodeScalars {
+                            emit(repScalar)
+                            if out.count >= maxArticlePlainTextChars { break }
+                        }
+                        i = scalars.index(after: semi)
+                        continue
+                    }
+                }
+            }
+
+            emit(c)
+            i = scalars.index(after: i)
         }
-        return joined
+
+        if out.count > maxArticlePlainTextChars {
+            return String(out.prefix(maxArticlePlainTextChars))
+        }
+        return out
     }
 
     private static func fileExtension(mime: String?, filename: String?) -> String {

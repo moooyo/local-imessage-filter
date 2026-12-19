@@ -241,6 +241,10 @@ public struct SettingsSplitView: View {
             editingErrorSourceId = nil
             consumedTableVisibleLimit = 10
         }
+        .onDisappear {
+            // Release up to 1,000 cached WeChat room summaries when Settings closes.
+            store.runtime?.clearCachedWxDBRooms()
+        }
         .onChange(of: store.consumedFlaggedOnly) {
             editingErrorSourceId = nil
             consumedTableVisibleLimit = 10
@@ -2270,8 +2274,7 @@ public struct SettingsSplitView: View {
         guard let deletedAt, let deletedDate = ISO8601Timestamp.date(from: deletedAt) else {
             return "30 天内可恢复"
         }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .current
+        let cal = DRCalendar.local()
         let refComps = DateComponents(year: store.referenceDate.year, month: store.referenceDate.month, day: store.referenceDate.day)
         let refDate = cal.date(from: refComps) ?? Date()
         let elapsedDays = cal.dateComponents([.day], from: cal.startOfDay(for: deletedDate), to: refDate).day ?? 0

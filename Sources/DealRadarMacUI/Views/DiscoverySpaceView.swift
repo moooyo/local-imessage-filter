@@ -272,8 +272,7 @@ public struct DiscoveryOfferRowView: View {
         let iso = summary.offer.publishedAt
         if hideIssuerLogo {
             if let date = ISO8601Timestamp.date(from: iso) {
-                let cal = Calendar(identifier: .gregorian)
-                let c = cal.dateComponents(in: .current, from: date)
+                let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
                 let day = CalendarPlanner.civilDate(of: date, in: .current)
                 let refDay = store?.referenceDate ?? CalendarPlanner.civilDate(of: Date(), in: .current)
                 if day == refDay, let h = c.hour, let m = c.minute {
@@ -287,7 +286,7 @@ public struct DiscoveryOfferRowView: View {
             return shortMonthDay(iso)
         }
         if let date = ISO8601Timestamp.date(from: iso) {
-            let c = Calendar(identifier: .gregorian).dateComponents(in: .current, from: date)
+            let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
             if let h = c.hour, let m = c.minute {
                 return String(format: "%02d:%02d", h, m)
             }
@@ -321,7 +320,7 @@ public struct DiscoveryOfferRowView: View {
             }
             if let parsed = CalendarPlanner.parseDeadline(occ.deadlineLabel) ?? CalendarPlanner.parseDeadline(summary.deadlineDisplay),
                case .timed(let dt) = parsed {
-                let c = Calendar(identifier: .gregorian).dateComponents(in: .current, from: dt)
+                let c = DRCalendar.gregorian.dateComponents(in: .current, from: dt)
                 let dropDay = CalendarPlanner.civilDate(of: dt, in: .current)
                 let timeStr = String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
                 if let ref, dropDay == ref {
@@ -344,24 +343,35 @@ public struct DiscoveryOfferRowView: View {
         }()
         guard !effectiveRaw.isEmpty, !Self.hiddenDeadlinePlaceholders.contains(effectiveRaw) else { return nil }
 
+        let parsedEffective = CalendarPlanner.parseDeadline(effectiveRaw)
+        let effectiveCivil: CivilDate? = parsedEffective.map { parsed in
+            switch parsed {
+            case .dateOnly(let day): return day
+            case .timed(let dt): return CalendarPlanner.civilDate(of: dt, in: .current)
+            }
+        }
+
         let isSoon: Bool = {
             guard let ref else { return false }
             let candidate = (enrollRaw?.isEmpty == false ? enrollRaw : nil) ?? summary.offer.deadline ?? effectiveRaw
-            guard let parsed = CalendarPlanner.parseDeadline(candidate) else { return false }
-            let day: CivilDate = switch parsed {
-            case .dateOnly(let d): d
-            case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
+            let day: CivilDate?
+            if candidate == effectiveRaw {
+                day = effectiveCivil
+            } else if let parsed = CalendarPlanner.parseDeadline(candidate) {
+                day = switch parsed {
+                case .dateOnly(let d): d
+                case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
+                }
+            } else {
+                day = nil
             }
+            guard let day else { return false }
             let diff = daysBetween(ref, day)
             return diff >= 0 && diff <= 7
         }()
 
         // 2. Concise deadline ("今天截止" or "M/d 截止")
-        if let parsed = CalendarPlanner.parseDeadline(effectiveRaw) {
-            let d: CivilDate = switch parsed {
-            case .dateOnly(let day): day
-            case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
-            }
+        if let d = effectiveCivil {
             if let ref, d == ref {
                 return ("今天截止", true)
             }
@@ -1231,7 +1241,10 @@ public struct OfferDetailView: View {
     }
 
     private func airlineTravelOrCabinFact(_ detail: OfferDetailProjection) -> (label: String, value: String)? {
-        let isAirline = IssuerRegistry.matchKnownIssuer(rawIssuer: detail.offer.issuer)?.domain == .airline
+        // Short-circuit immediately for non-airline offers so bank/payment details never join evidence and run 3 regexes.
+        guard IssuerRegistry.matchKnownIssuer(rawIssuer: detail.offer.issuer)?.domain == .airline else {
+            return nil
+        }
         let corpus = ([
             detail.offer.title,
             detail.offer.benefit,
@@ -1245,7 +1258,7 @@ public struct OfferDetailView: View {
         if let cabin = Self.extractCabinClassFact(from: corpus) {
             return ("适用舱位", cabin)
         }
-        if isAirline, let flightHint = detail.ruleFacts.first(where: { $0.label.contains("舱") || $0.label.contains("航线") || $0.label.contains("乘机") }) {
+        if let flightHint = detail.ruleFacts.first(where: { $0.label.contains("舱") || $0.label.contains("航线") || $0.label.contains("乘机") }) {
             return (flightHint.label, flightHint.value)
         }
         return nil
@@ -1831,8 +1844,7 @@ private func formatFriendlyChineseDeadline(_ raw: String) -> String {
     case .dateOnly(let day):
         return "\(day.month)月\(day.day)日"
     case .timed(let date):
-        let cal = Calendar(identifier: .gregorian)
-        let c = cal.dateComponents(in: .current, from: date)
+        let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
         return String(format: "%d月%d日 %02d:%02d", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
     case nil:
         return raw
@@ -1988,13 +2000,7 @@ private func quotaAndCapSummary(_ detail: OfferDetailProjection) -> String? {
 }
 
 private func daysBetween(_ start: CivilDate, _ end: CivilDate) -> Int {
-    var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = .gmt
-    guard let s = cal.date(from: DateComponents(year: start.year, month: start.month, day: start.day)),
-          let e = cal.date(from: DateComponents(year: end.year, month: end.month, day: end.day)) else {
-        return 0
-    }
-    return cal.dateComponents([.day], from: s, to: e).day ?? 0
+    DRCalendar.dayDistance(from: start, to: end)
 }
 
 // MARK: - Offer Detail Sheets (Opaque Surfaces)

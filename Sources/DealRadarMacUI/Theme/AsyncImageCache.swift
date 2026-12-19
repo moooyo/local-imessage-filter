@@ -1,5 +1,32 @@
+import DealRadarCore
 import Foundation
 import ImageIO
+
+/// Shared Gregorian calendars and pure-integer CivilDate day-distance helpers to eliminate
+/// per-row `Calendar(identifier: .gregorian)` allocations across SwiftUI list views.
+enum DRCalendar {
+    static let gregorian = Calendar(identifier: .gregorian)
+    static let gmt: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .gmt
+        return cal
+    }()
+
+    static func local() -> Calendar {
+        var cal = gregorian
+        cal.timeZone = .current
+        return cal
+    }
+
+    static func dayDistance(from start: CivilDate, to end: CivilDate) -> Int {
+        guard let s = gmt.date(from: DateComponents(year: start.year, month: start.month, day: start.day)),
+              let e = gmt.date(from: DateComponents(year: end.year, month: end.month, day: end.day)) else {
+            return 0
+        }
+        return gmt.dateComponents([.day], from: s, to: e).day ?? 0
+    }
+}
+
 #if canImport(AppKit)
 import AppKit
 

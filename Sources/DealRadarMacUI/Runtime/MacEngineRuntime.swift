@@ -547,6 +547,12 @@ public final class MacEngineRuntime {
         }
     }
 
+    public func clearCachedWxDBRooms() {
+        if !availableWxDBRooms.isEmpty {
+            availableWxDBRooms = []
+        }
+    }
+
     public func resolveWxDBContextURL(for source: SourceRecord) async -> URL? {
         await wxDBAdapter.resolveContextWebURL(for: source)
     }
@@ -705,8 +711,11 @@ public final class MacEngineRuntime {
         defer { isProcessingQueue = false }
 
         var anyContentDeltaAcrossRun = false
+        var drainBatches = 0
+        let maxDrainBatches = 5
         repeat {
             needsAnotherQueuePass = false
+            drainBatches += 1
             do {
                 let chatConcurrency = aiPreferences.effectiveChatConcurrency
                 await orchestrator.setChatConcurrency(chatConcurrency)
@@ -804,7 +813,10 @@ public final class MacEngineRuntime {
                         onStatsChanged?()
                     }
                 }
-                if pending.count < limit && !needsAnotherQueuePass {
+                if pending.count == limit && drainBatches < maxDrainBatches {
+                    // Continue draining bursts > `limit` immediately instead of waiting for the next 30-60s timer tick.
+                    needsAnotherQueuePass = true
+                } else if pending.count < limit && !needsAnotherQueuePass {
                     let stillHasPending = await Task.detached(priority: .utility) {
                         (try? repo.hasPendingSources()) ?? false
                     }.value

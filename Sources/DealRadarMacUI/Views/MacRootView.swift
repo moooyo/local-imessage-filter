@@ -1443,8 +1443,7 @@ public struct MacRootView: View {
     }
 
     private func formatExpiryDateHeading(_ day: CivilDate) -> String {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .gmt
+        let cal = DRCalendar.gmt
         let weekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
         if let date = cal.date(from: DateComponents(year: day.year, month: day.month, day: day.day)) {
             let wd = cal.component(.weekday, from: date)
@@ -1454,13 +1453,7 @@ public struct MacRootView: View {
     }
 
     private func expiryBucketRemaining(_ target: CivilDate, today: CivilDate) -> (text: String, isSoon: Bool) {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = .gmt
-        guard let s = cal.date(from: DateComponents(year: today.year, month: today.month, day: today.day)),
-              let e = cal.date(from: DateComponents(year: target.year, month: target.month, day: target.day)),
-              let diff = cal.dateComponents([.day], from: s, to: e).day else {
-            return ("", false)
-        }
+        let diff = DRCalendar.dayDistance(from: today, to: target)
         if diff <= 0 { return ("今天到期", true) }
         if diff <= 14 { return ("还剩 \(diff) 天", true) }
         return ("\(diff) 天后", false)

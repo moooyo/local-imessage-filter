@@ -375,10 +375,12 @@ public enum AirlineWebScraper {
             endpointsByKey["\(method) \(urlStr)"] = ep
         }
 
-        // Preserve any previously verified endpoints for this airline account if this capture only visited one sub-page
-        // (e.g., user visited "balance" on one click and "expiry list" on another).
+        // Preserve any previously verified endpoints for this airline account off `@MainActor` (avoids synchronous Keychain IPC).
         let keychainKey = entitlementId ?? IssuerRegistry.canonicalName(for: issuerName)
-        if let existing = AirlineKeychainStore.load(entitlementId: keychainKey) {
+        let existing = await Task.detached(priority: .userInitiated) {
+            AirlineKeychainStore.load(entitlementId: keychainKey)
+        }.value
+        if let existing {
             for oldEP in existing.endpoints {
                 let key = "\(oldEP.method) \(oldEP.urlString)"
                 if endpointsByKey[key] == nil {

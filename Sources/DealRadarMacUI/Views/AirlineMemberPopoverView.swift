@@ -498,7 +498,7 @@ public struct AirlineMemberPopoverView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
             } else {
                 let byYear = Dictionary(grouping: filtered, by: { $0.localDate.year })
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     ForEach(byYear.keys.sorted(), id: \.self) { year in
                         let byDate = Dictionary(grouping: byYear[year] ?? [], by: \.localDate)
                         VStack(alignment: .leading, spacing: 0) {
@@ -671,13 +671,7 @@ public struct AirlineMemberPopoverView: View {
     }
 
     private func dayDistance(from start: CivilDate, to end: CivilDate) -> Int? {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .gmt
-        return calendar.dateComponents(
-            [.day],
-            from: DateComponents(year: start.year, month: start.month, day: start.day),
-            to: DateComponents(year: end.year, month: end.month, day: end.day)
-        ).day
+        DRCalendar.dayDistance(from: start, to: end)
     }
 
     private func nearLabel(_ date: CivilDate, today: CivilDate) -> String? {

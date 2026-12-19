@@ -101,10 +101,11 @@ public struct WalletEntitlementRowView: View {
                     }
                 }
 
+                let expiringBatch = earliestAirlineExpiringBatch
                 HStack(spacing: 6) {
                     if row.entitlement.family == .pointsMilesAccount && row.entitlement.airlineMetadata.sessionNeedsReauth {
                         SemanticTag("需重新登录", tone: .warning)
-                    } else if let batch = earliestAirlineExpiringBatch, batch.daysRemaining <= 60 {
+                    } else if let batch = expiringBatch, batch.daysRemaining <= 60 {
                         let urgencyLabel = batch.daysRemaining == 0
                             ? "今天到期"
                             : (batch.daysRemaining <= 30 ? "\(batch.daysRemaining) 天后" : "即将到期")
@@ -115,7 +116,7 @@ public struct WalletEntitlementRowView: View {
                         EntitlementStateBadge(state: row.entitlement.state)
                     }
 
-                    if let desc = subtitleLine {
+                    if let desc = subtitleLine(expiringBatch: expiringBatch) {
                         Text(desc)
                             .font(DRFont.footnote)
                             .foregroundStyle(DRColor.dim)
@@ -293,7 +294,7 @@ public struct WalletEntitlementRowView: View {
             .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
-    private var subtitleLine: String? {
+    private func subtitleLine(expiringBatch: (date: CivilDate, quantity: ScaledQuantity, daysRemaining: Int)?) -> String? {
         if row.sharedCardCount > 1 {
             let primaryId = row.entitlement.linkedHoldingIds.first
             if row.contextHoldingId == nil || row.contextHoldingId == primaryId {
@@ -306,7 +307,7 @@ public struct WalletEntitlementRowView: View {
             }
             return "与主卡共享"
         }
-        if let batch = earliestAirlineExpiringBatch {
+        if let batch = expiringBatch {
             let amount = batch.quantity.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
             return "\(amount) 里程 \(batch.date.month)月\(batch.date.day)日到期"
         }
@@ -431,11 +432,13 @@ public struct WalletExpiryRowView: View {
                 : "\(event.accountTitle) · 合并为 1 项"
         }
         let cardLabel: String = {
-            if case .entitlement(let ent) = row.source, ent.linkedHoldingIds.isEmpty {
-                return "独立权益"
-            }
-            if let card = store?.entitlementDetail(entitlementId: row.entitlementID, contextHoldingId: nil)?.linkedHoldings.first {
-                return "\(card.name)\(card.last4.map { " ··\($0)" } ?? "")"
+            if case .entitlement(let ent) = row.source {
+                let linkedIDs = ent.linkedHoldingIds
+                if linkedIDs.isEmpty { return "独立权益" }
+                if let firstID = linkedIDs.first,
+                   let card = store?.holdings.first(where: { $0.id == firstID }) {
+                    return "\(card.name)\(card.last4.map { " ··\($0)" } ?? "")"
+                }
             }
             return row.issuer
         }()
@@ -859,7 +862,7 @@ public struct WalletDetailView: View {
                         let balanceWidth: CGFloat = 64
                         let basisLeadingPadding: CGFloat = 8
 
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             // Header row
                             HStack(spacing: colSpacing) {
                                 Text("日期")
@@ -1327,8 +1330,7 @@ private func walletDateDisplay(_ raw: String) -> String {
     switch CalendarPlanner.parseDeadline(raw) {
     case .dateOnly(let day): return "\(day.month)月\(day.day)日"
     case .timed(let date):
-        let cal = Calendar(identifier: .gregorian)
-        let c = cal.dateComponents(in: .current, from: date)
+        let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
         return String(format: "%d月%d日 %02d:%02d", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
     case nil: return raw
     }
@@ -1377,13 +1379,7 @@ private func walletPeriodDisplay(_ raw: String) -> String? {
 }
 
 private func civilDayDistance(from start: CivilDate, to end: CivilDate) -> Int? {
-    var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = .gmt
-    guard let s = cal.date(from: DateComponents(year: start.year, month: start.month, day: start.day)),
-          let e = cal.date(from: DateComponents(year: end.year, month: end.month, day: end.day)) else {
-        return nil
-    }
-    return cal.dateComponents([.day], from: s, to: e).day
+    DRCalendar.dayDistance(from: start, to: end)
 }
 
 private func walletRemainingDays(_ raw: String, today: CivilDate) -> String? {

@@ -210,15 +210,19 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         }
         statLock.withLock { lastEmptyPoll = nil }
 
-        var captured: [SourceRecord] = []
+        var prepared: [SourceRecord] = []
+        prepared.reserveCapacity(rows.count)
         for row in rows {
-            if let source = try buildAndCaptureSource(row: row, cursorKey: liveKey, cursorValue: row.rowID) {
-                captured.append(source)
+            if let source = buildSourceRecord(row: row) {
+                prepared.append(source)
             }
         }
-        if maxRowID > afterRowID {
-            try sourceRepo.writeCursor(key: liveKey, value: maxRowID)
-        }
+        let nextCursor = maxRowID > afterRowID ? maxRowID : nil
+        let captured = try sourceRepo.captureSourcesBatch(
+            prepared,
+            cursorKey: nextCursor != nil ? liveKey : nil,
+            cursorValue: nextCursor
+        )
         return SourcePageResult(capturedSources: captured, rawRowCount: rows.count, reachedEnd: rows.count < limit)
     }
 
@@ -335,7 +339,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         let attachmentPaths: [String]
     }
 
-    private func buildAndCaptureSource(row: RawMessageRow, cursorKey: String?, cursorValue: Int64?) throws -> SourceRecord? {
+    private func buildSourceRecord(row: RawMessageRow) -> SourceRecord? {
         guard !row.text.isEmpty || !row.attachmentPaths.isEmpty else { return nil }
         let sourceID = DeterministicUUID.make(name: "source:\(streamKey):\(row.guid.isEmpty ? String(row.rowID) : row.guid)")
         let receivedISO = ISO8601Timestamp.string(from: row.date)
@@ -363,7 +367,8 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         }
 
         let block = SourceBlock(id: "B1", author: row.sender, quoted: false, text: row.text)
-        let source = SourceRecord(
+        let nowISO = ISO8601Timestamp.string()
+        return SourceRecord(
             id: sourceID,
             kind: .messages,
             streamKey: streamKey,
@@ -378,10 +383,9 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             blocks: [block],
             visionCodes: visionCodes,
             assetHashes: assetHashes,
-            createdAt: ISO8601Timestamp.string(),
-            updatedAt: ISO8601Timestamp.string()
+            createdAt: nowISO,
+            updatedAt: nowISO
         )
-        return try sourceRepo.captureSource(source, cursorKey: cursorKey, cursorValue: cursorValue)
     }
 
     private func ingestImageAttachmentWithData(atPath path: String, sourceId: String) throws -> (AttachmentRef, Data) {
