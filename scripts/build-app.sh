@@ -3,7 +3,42 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DISPLAY_NAME="Rewards Filter"
-RAW_CONFIG="${1:-Release}"
+RAW_CONFIG="Release"
+INSTALL_TO_APPS="${INSTALL_TO_APPLICATIONS:-0}"
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/build-app.sh [Debug|Release] [--install|-i]
+
+Options:
+  Debug|Release   Xcode build configuration (default: Release)
+  --install, -i   Quit any running app, copy signed bundle to /Applications, and verify signature
+  --help, -h      Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install|-i)
+            INSTALL_TO_APPS=1
+            shift
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "Error: Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+        *)
+            RAW_CONFIG="$1"
+            shift
+            ;;
+    esac
+done
+
 case "$(echo "$RAW_CONFIG" | tr '[:upper:]' '[:lower:]')" in
     debug)   XCODE_CONFIG="Debug" ;;
     release) XCODE_CONFIG="Release" ;;
@@ -62,3 +97,13 @@ fi
 
 codesign --verify --deep --strict "$APP_BUNDLE"
 echo "Packaged: $APP_BUNDLE"
+
+if [[ "$INSTALL_TO_APPS" == "1" ]]; then
+    INSTALLED_APP="/Applications/$DISPLAY_NAME.app"
+    osascript -e "tell application \"$DISPLAY_NAME\" to quit" 2>/dev/null || true
+    sleep 0.5
+    rm -rf "$INSTALLED_APP"
+    ditto "$APP_BUNDLE" "$INSTALLED_APP"
+    codesign --verify --deep --strict "$INSTALLED_APP"
+    echo "Installed: $INSTALLED_APP"
+fi
