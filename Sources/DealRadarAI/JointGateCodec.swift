@@ -82,66 +82,80 @@ public enum JointGateCodec {
     public static func evaluate(
         source: SourceRecord,
         decisionTransport: any AIDecisionTransport,
+        includeOfferQuestions: Bool = true,
+        includeFactQuestion: Bool = true,
         offerThreshold: Double = defaultOfferThreshold,
         factThreshold: Double = defaultFactThreshold,
         spamThreshold: Double = defaultSpamThreshold,
         gimmickThreshold: Double = defaultGimmickThreshold
     ) async throws -> JointGateDecision {
+        var questions: [AIDecisionQuestion] = []
+        if includeOfferQuestions {
+            questions.append(.predicate(name: "hasOffer", instructions: hasOfferInstructions))
+        }
+        if includeFactQuestion {
+            questions.append(.predicate(name: "hasFact", instructions: hasFactInstructions))
+        }
+        if includeOfferQuestions {
+            questions.append(.predicate(name: "isSpam", instructions: isSpamInstructions))
+            questions.append(.predicate(name: "isGimmick", instructions: isGimmickInstructions))
+        }
+        guard !questions.isEmpty else {
+            return JointGateDecision(hasOffer: false, offerProbability: 0, hasFact: false, factProbability: 0)
+        }
+
         let req = AIDecisionRequest(
             input: OMLXClient.formatSourceInput(source),
-            questions: [
-                .predicate(name: "hasOffer", instructions: hasOfferInstructions),
-                .predicate(name: "hasFact", instructions: hasFactInstructions),
-                .predicate(name: "isSpam", instructions: isSpamInstructions),
-                .predicate(name: "isGimmick", instructions: isGimmickInstructions),
-            ]
+            questions: questions
         )
         let resp = try await decisionTransport.decide(req)
 
         let offerProb: Double
-        switch resp.answers["hasOffer"] {
-        case .predicate(_, let p):
-            offerProb = p
-        case .refusal:
+        if includeOfferQuestions {
+            switch resp.answers["hasOffer"] {
+            case .predicate(_, let p):
+                offerProb = p
+            case .refusal:
+                offerProb = 1.0
+            default:
+                throw OMLXClientError.decodeFailed("missing_joint_gate_answer:hasOffer")
+            }
+        } else {
             offerProb = 1.0
-        default:
-            throw OMLXClientError.decodeFailed("missing_joint_gate_answer:hasOffer")
         }
 
         let factProb: Double
-        switch resp.answers["hasFact"] {
-        case .predicate(_, let p):
-            factProb = p
-        case .refusal:
-            factProb = 1.0
-        default:
-            throw OMLXClientError.decodeFailed("missing_joint_gate_answer:hasFact")
+        if includeFactQuestion {
+            switch resp.answers["hasFact"] {
+            case .predicate(_, let p):
+                factProb = p
+            case .refusal:
+                factProb = 1.0
+            default:
+                throw OMLXClientError.decodeFailed("missing_joint_gate_answer:hasFact")
+            }
+        } else {
+            factProb = 0.0
         }
 
         let spamProb: Double
-        switch resp.answers["isSpam"] {
-        case .predicate(_, let p):
+        if includeOfferQuestions, case .predicate(_, let p) = resp.answers["isSpam"] {
             spamProb = p
-        case .refusal, .none:
-            spamProb = 0.0
-        default:
+        } else {
             spamProb = 0.0
         }
 
         let gimmickProb: Double
-        switch resp.answers["isGimmick"] {
-        case .predicate(_, let p):
+        if includeOfferQuestions, case .predicate(_, let p) = resp.answers["isGimmick"] {
             gimmickProb = p
-        case .refusal, .none:
-            gimmickProb = 0.0
-        default:
+        } else {
             gimmickProb = 0.0
         }
 
-        let isSpam = spamProb >= spamThreshold
-        let isGimmick = gimmickProb >= gimmickThreshold
-        let hasFact = factProb >= factThreshold
-        let hasOffer = (offerProb >= offerThreshold) && !isSpam && !isGimmick
+        let isSpam = includeOfferQuestions && (spamProb >= spamThreshold)
+        let isGimmick = includeOfferQuestions && (gimmickProb >= gimmickThreshold)
+        let hasFact = includeFactQuestion && (factProb >= factThreshold)
+        let hasOffer = includeOfferQuestions ? ((offerProb >= offerThreshold) && !isSpam && !isGimmick) : true
 
         return JointGateDecision(
             hasOffer: hasOffer,

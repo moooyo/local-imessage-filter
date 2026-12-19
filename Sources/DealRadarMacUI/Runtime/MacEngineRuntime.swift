@@ -170,12 +170,14 @@ public final class MacEngineRuntime {
     @ObservationIgnored private let useSystemKeychain: Bool
     @ObservationIgnored private var isStarted: Bool = false
     @ObservationIgnored private var hasLoadedKeychainToken: Bool = false
+    @ObservationIgnored private var cachedWxDBToken: String?
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
     @ObservationIgnored private var wxDBPollInFlight: Bool = false
     @ObservationIgnored private var messagesPollInFlight: Bool = false
     @ObservationIgnored private var wxDBConsecutiveFailures: Int = 0
     @ObservationIgnored private var queueKnownEmpty: Bool = false
     @ObservationIgnored private var needsAnotherQueuePass: Bool = false
+    @ObservationIgnored private var lastNotificationReconcileAt: Date?
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
 
@@ -290,9 +292,9 @@ public final class MacEngineRuntime {
         queueKnownEmpty = false
 
         // Check local Messages permission & load deferred Keychain secret concurrently off @MainActor
-        // so live SMS monitoring starts immediately without blocking cold launch before first frame.
+        // (skipping Keychain IPC completely at cold launch when wx-db is disabled).
         let adapter = self.messagesAdapter
-        let needsKeychain = self.useSystemKeychain && !self.hasLoadedKeychainToken
+        let needsKeychain = self.useSystemKeychain && !self.hasLoadedKeychainToken && self.wxDBPreferences.enabled
         let tokenAccount = Self.wxDBAPITokenAccount
         async let permTask = Task.detached(priority: .userInitiated) { adapter.checkPermission() }.value
         async let tokenTask: String? = needsKeychain
@@ -304,6 +306,7 @@ public final class MacEngineRuntime {
         let (initialPerm, loadedToken) = await (permTask, tokenTask)
         if needsKeychain {
             hasLoadedKeychainToken = true
+            cachedWxDBToken = loadedToken
             let hasToken = (loadedToken?.isEmpty == false)
             if hasStoredWxDBToken != hasToken { hasStoredWxDBToken = hasToken }
             wxDBAdapter.config = wxDBPreferences.resolvedConfig(apiToken: loadedToken)
@@ -317,13 +320,17 @@ public final class MacEngineRuntime {
         }
 
         await refreshDiagnostics(skipMessagesPermissionCheck: true)
+        let startedAt = Date()
         if !isPaused {
             await pollMessagesAndProcessPending()
             if wxDBStatus.isAvailable && !wxDBPreferences.selectedRooms.isEmpty {
                 await pollWxDBAndProcessPending()
             }
         }
-        await reconcileNotifications()
+        // Avoid a duplicate full-DB notification reconcile if startup queue processing just ran one.
+        if lastNotificationReconcileAt == nil || lastNotificationReconcileAt! < startedAt {
+            await reconcileNotifications()
+        }
     }
 
     public func stop() {
@@ -418,6 +425,27 @@ public final class MacEngineRuntime {
         }
     }
 
+    private static func deriveDecisionHealth(
+        from chatHealth: OMLXHealthStatus,
+        decisionModel: String?
+    ) -> OMLXHealthStatus {
+        guard let decModel = decisionModel, !decModel.isEmpty else {
+            return .offline(reason: "decision_model_unconfigured")
+        }
+        switch chatHealth {
+        case .ready(let loaded):
+            return (loaded.isEmpty || loaded.contains(decModel))
+                ? .ready(loadedModels: loaded)
+                : .modelMissing(expected: decModel, loadedModels: loaded)
+        case .modelMissing(let missing, let loaded) where missing != decModel:
+            return loaded.contains(decModel)
+                ? .ready(loadedModels: loaded)
+                : .modelMissing(expected: decModel, loadedModels: loaded)
+        case .modelMissing, .offline:
+            return chatHealth
+        }
+    }
+
     public func saveAIPreferences(_ next: AIRuntimePreferences) async {
         aiPreferences = next
         defaults.set(next.localBaseURLString, forKey: DefaultsKey.localBaseURL)
@@ -426,15 +454,12 @@ public final class MacEngineRuntime {
 
         if let omlxClient {
             omlxClient.config = next.resolvedEndpointConfig()
-            aiHealth = await omlxClient.probeHealth()
-            if omlxClient.config.decisionModel != nil {
-                let decHealth = await omlxClient.probeDecisionHealth()
-                localDecisionHealth = decHealth
-                localDecisionAvailable.withLock { $0 = decHealth.isReady }
-            } else {
-                localDecisionHealth = .offline(reason: "decision_model_unconfigured")
-                localDecisionAvailable.withLock { $0 = false }
-            }
+            // Single `/v1/models` probe derives both chat and decision model readiness.
+            let chatHealth = await omlxClient.probeHealth()
+            aiHealth = chatHealth
+            let decHealth = Self.deriveDecisionHealth(from: chatHealth, decisionModel: omlxClient.config.decisionModel)
+            localDecisionHealth = decHealth
+            localDecisionAvailable.withLock { $0 = decHealth.isReady }
         }
         await orchestrator.setChatConcurrency(next.effectiveChatConcurrency)
         lastRuntimeNote = "已应用本机 oMLX 配置"
@@ -443,6 +468,9 @@ public final class MacEngineRuntime {
     // MARK: - wx-db Configuration, Room Selection & Sync
 
     public func saveWxDBPreferences(_ next: WxDBRuntimePreferences, newAPIToken: String? = nil) async {
+        let connectionChanged = wxDBPreferences.enabled != next.enabled
+            || wxDBPreferences.baseURLString != next.baseURLString
+            || newAPIToken != nil
         wxDBPreferences = next
         defaults.set(next.enabled, forKey: DefaultsKey.wxdbEnabled)
         defaults.set(next.baseURLString, forKey: DefaultsKey.wxdbBaseURL)
@@ -450,14 +478,33 @@ public final class MacEngineRuntime {
             defaults.set(encoded, forKey: DefaultsKey.wxdbSelectedRooms)
         }
 
-        if let newAPIToken, useSystemKeychain {
-            KeychainSecretStore.save(newAPIToken, account: Self.wxDBAPITokenAccount)
+        let tokenAccount = Self.wxDBAPITokenAccount
+        let token: String?
+        if let newAPIToken {
+            cachedWxDBToken = newAPIToken
+            hasLoadedKeychainToken = true
+            if useSystemKeychain {
+                await Task.detached(priority: .userInitiated) {
+                    KeychainSecretStore.save(newAPIToken, account: tokenAccount)
+                }.value
+            }
+            token = newAPIToken
+        } else if useSystemKeychain && !hasLoadedKeychainToken && next.enabled {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                KeychainSecretStore.load(account: tokenAccount)
+            }.value
+            cachedWxDBToken = loaded
+            hasLoadedKeychainToken = true
+            token = loaded
+        } else {
+            token = cachedWxDBToken
         }
-        let token = useSystemKeychain ? KeychainSecretStore.load(account: Self.wxDBAPITokenAccount) : newAPIToken
         hasStoredWxDBToken = (token?.isEmpty == false)
 
         wxDBAdapter.config = next.resolvedConfig(apiToken: token)
-        wxDBStatus = await wxDBAdapter.probeStatus()
+        if connectionChanged || !wxDBStatus.isAvailable {
+            wxDBStatus = await wxDBAdapter.probeStatus()
+        }
 
         if isStarted && !isPaused {
             startWxDBPollingIfEnabled()
@@ -475,8 +522,13 @@ public final class MacEngineRuntime {
     }
 
     public func clearWxDBToken() async {
+        cachedWxDBToken = nil
+        hasLoadedKeychainToken = true
         if useSystemKeychain {
-            KeychainSecretStore.delete(account: Self.wxDBAPITokenAccount)
+            let tokenAccount = Self.wxDBAPITokenAccount
+            await Task.detached(priority: .userInitiated) {
+                KeychainSecretStore.delete(account: tokenAccount)
+            }.value
         }
         hasStoredWxDBToken = false
         await saveWxDBPreferences(wxDBPreferences, newAPIToken: nil)
@@ -910,6 +962,7 @@ public final class MacEngineRuntime {
     public func reconcileNotifications(now: Date = Date()) async -> NotificationReconcileSummary? {
         do {
             let summary = try await reconciler.reconcile(now: now, localTimeZone: .current)
+            lastNotificationReconcileAt = now
             lastReconcileSummary = summary
             return summary
         } catch {

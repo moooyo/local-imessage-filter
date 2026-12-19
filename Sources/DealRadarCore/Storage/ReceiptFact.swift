@@ -243,13 +243,22 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         return false
     }
 
-    /// Narrow both actual ownership and unresolved candidates before decoding review payloads.
+    /// Narrow both actual ownership (`idx_facts_offer`) and unresolved candidates (`idx_facts_pending`)
+    /// using separate indexed lookups instead of an `OR` that degrades SQLite to a full table scan.
     static func referencing(_ offerID: String, in db: Database) throws -> [ReceiptFact] {
-        try filter(sql: """
-            offer_id = ? OR (decision = 'pending' AND EXISTS (
+        let owned = try filter(Column("offer_id") == offerID).fetchAll(db)
+        let pending = try filter(sql: """
+            decision = 'pending' AND EXISTS (
                 SELECT 1 FROM json_each(review_json, '$.candidateOfferIds') WHERE value = ?
-            ))
-            """, arguments: [offerID, offerID]).fetchAll(db)
+            )
+            """, arguments: [offerID]).fetchAll(db)
+        if pending.isEmpty { return owned }
+        var seen = Set(owned.map(\.id))
+        var merged = owned
+        for row in pending where seen.insert(row.id).inserted {
+            merged.append(row)
+        }
+        return merged
     }
 
     static func reassign(from old: String, to new: String, sourceIDs: Set<String>?, now: String, in db: Database) throws {
@@ -280,22 +289,34 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         try retire(offerIDs: [offerID], in: db)
     }
 
-    /// Batch-retires a set of offer IDs in one pass over referencing `receipt_facts` (avoids O(T * F) scans in trash purge).
+    /// Batch-retires a set of offer IDs using indexed `offer_id IN (...)` (`idx_facts_offer`)
+    /// plus `decision = 'pending'` (`idx_facts_pending`) instead of a full-table `OR` scan.
     static func retire(offerIDs: Set<String>, in db: Database) throws {
         guard !offerIDs.isEmpty else { return }
-        let rows: [ReceiptFact]
+        var rowsByID: [String: ReceiptFact] = [:]
         if offerIDs.count == 1, let single = offerIDs.first {
-            rows = try referencing(single, in: db)
+            for row in try referencing(single, in: db) {
+                rowsByID[row.id] = row
+            }
         } else {
             let idList = Array(offerIDs)
-            let placeholders = Array(repeating: "?", count: idList.count).joined(separator: ",")
-            rows = try ReceiptFact.fetchAll(db, sql: """
-                SELECT * FROM receipt_facts
-                WHERE offer_id IN (\(placeholders))
-                   OR decision = 'pending'
-                """, arguments: StatementArguments(idList))
+            let chunkSize = 400
+            for start in stride(from: 0, to: idList.count, by: chunkSize) {
+                let chunk = Array(idList[start..<min(start + chunkSize, idList.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let owned = try ReceiptFact.fetchAll(
+                    db,
+                    sql: "SELECT * FROM receipt_facts WHERE offer_id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                for row in owned { rowsByID[row.id] = row }
+            }
+            let pending = try ReceiptFact
+                .filter(Column("decision") == Decision.pending.rawValue)
+                .fetchAll(db)
+            for row in pending { rowsByID[row.id] = row }
         }
-        for var row in rows {
+        for var row in rowsByID.values {
             let matchesOwner = row.offerID.map { offerIDs.contains($0) } ?? false
             let matchesCandidate = row.review.candidateOfferIds.contains { offerIDs.contains($0) }
             guard matchesOwner || matchesCandidate else { continue }
@@ -317,15 +338,61 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         try retire(entitlementIDs: [entitlementID], in: db)
     }
 
-    /// Batch-retires a set of entitlement IDs in one pass over candidate `receipt_facts` (avoids O(T * F) `json_each` scans).
+    /// Batch-retires a set of entitlement IDs using indexed `source_id` lookup (`idx_facts_source`)
+    /// plus `decision = 'pending'` (`idx_facts_pending`), falling back only if an entitlement lacks recorded `source_ids`.
     static func retire(entitlementIDs: Set<String>, in db: Database) throws {
         guard !entitlementIDs.isEmpty else { return }
-        let rows = try ReceiptFact.fetchAll(db, sql: """
-            SELECT * FROM receipt_facts
-            WHERE entitlement_ids != '[]'
-               OR decision = 'pending'
-            """)
-        for var row in rows {
+        let idList = Array(entitlementIDs)
+        let chunkSize = 400
+        var candidateSourceIDs: Set<String> = []
+        var missingEntitlementSources = false
+
+        for start in stride(from: 0, to: idList.count, by: chunkSize) {
+            let chunk = Array(idList[start..<min(start + chunkSize, idList.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let entRows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, source_ids_json FROM entitlements WHERE id IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            if entRows.count < chunk.count {
+                missingEntitlementSources = true
+            }
+            for row in entRows {
+                let rawJSON: String = row["source_ids_json"] ?? "[]"
+                let sids = CoreJSON.decode([String].self, from: rawJSON, default: [])
+                if sids.isEmpty {
+                    missingEntitlementSources = true
+                } else {
+                    candidateSourceIDs.formUnion(sids)
+                }
+            }
+        }
+
+        var rowsByID: [String: ReceiptFact] = [:]
+        if missingEntitlementSources {
+            // Fallback when an entitlement row was already deleted or created without `source_ids`.
+            for row in try ReceiptFact.fetchAll(db, sql: "SELECT * FROM receipt_facts WHERE entitlement_ids != '[]'") {
+                rowsByID[row.id] = row
+            }
+        } else if !candidateSourceIDs.isEmpty {
+            let sourceList = Array(candidateSourceIDs)
+            for start in stride(from: 0, to: sourceList.count, by: chunkSize) {
+                let chunk = Array(sourceList[start..<min(start + chunkSize, sourceList.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let facts = try ReceiptFact.fetchAll(
+                    db,
+                    sql: "SELECT * FROM receipt_facts WHERE source_id IN (\(placeholders)) AND entitlement_ids != '[]'",
+                    arguments: StatementArguments(chunk)
+                )
+                for row in facts { rowsByID[row.id] = row }
+            }
+        }
+        for row in try ReceiptFact.filter(Column("decision") == Decision.pending.rawValue).fetchAll(db) {
+            rowsByID[row.id] = row
+        }
+
+        for var row in rowsByID.values {
             let hitsApplied = row.entitlementIDs.contains { entitlementIDs.contains($0) }
             let hitsCandidate = row.review.candidateEntitlementIds.contains { entitlementIDs.contains($0) }
             guard hitsApplied || hitsCandidate else { continue }

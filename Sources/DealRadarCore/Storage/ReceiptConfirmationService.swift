@@ -488,7 +488,8 @@ public final class ReceiptConfirmationService: Sendable {
         }
     }
 
-    /// Bulk-dismisses stale pending receipts whose observed timestamp is older than `days` before `now`.
+    /// Bulk-dismisses stale pending receipts whose observed timestamp is older than `days` before `now`
+    /// using a single LEFT JOIN + batched narrow UPDATE (no N+1 full `SourceRecord` loads).
     @discardableResult
     public func dismissPendingReceiptsOlderThan(
         days: Int = 30,
@@ -496,16 +497,41 @@ public final class ReceiptConfirmationService: Sendable {
     ) throws -> Int {
         let cutoff = now.addingTimeInterval(-Double(max(1, days)) * 86_400)
         return try db.write { db in
-            let pending = try ReceiptFact
-                .filter(Column("decision") == ReceiptFact.Decision.pending.rawValue)
-                .fetchAll(db)
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT rf.id, COALESCE(s.received_at, json_extract(rf.review_json, '$.createdAt')) AS observed_at
+                    FROM receipt_facts rf
+                    LEFT JOIN sources s ON s.id = rf.source_id
+                    WHERE rf.decision = ?
+                """,
+                arguments: [ReceiptFact.Decision.pending.rawValue]
+            )
+            var expiredIDs: [String] = []
+            for row in rows {
+                guard let id: String = row["id"],
+                      let rawDate: String = row["observed_at"],
+                      let ts = ISO8601Timestamp.date(from: rawDate),
+                      ts < cutoff else { continue }
+                expiredIDs.append(id)
+            }
+            guard !expiredIDs.isEmpty else { return 0 }
+            let chunkSize = 400
             var dismissedCount = 0
-            for var record in pending {
-                let rawDate = (try SourceRecord.fetchOne(db, key: record.sourceID))?.receivedAt
-                    ?? record.review.createdAt
-                guard let ts = ISO8601Timestamp.date(from: rawDate), ts < cutoff else { continue }
-                try record.transition(to: .dismissed, in: db)
-                dismissedCount += 1
+            for start in stride(from: 0, to: expiredIDs.count, by: chunkSize) {
+                let chunk = Array(expiredIDs[start..<min(start + chunkSize, expiredIDs.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                var args: [any DatabaseValueConvertible] = [ReceiptFact.Decision.dismissed.rawValue]
+                args.append(contentsOf: chunk)
+                try db.execute(
+                    sql: """
+                        UPDATE receipt_facts
+                        SET decision = ?, version = version + 1
+                        WHERE decision = 'pending' AND id IN (\(placeholders))
+                    """,
+                    arguments: StatementArguments(args)
+                )
+                dismissedCount += db.changesCount
             }
             return dismissedCount
         }

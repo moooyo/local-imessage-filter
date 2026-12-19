@@ -244,6 +244,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var needsAnotherAsyncReload: Bool = false
     @ObservationIgnored private var asyncStatsTask: Task<Void, Never>?
     @ObservationIgnored private var hasStartedProductionRuntime: Bool = false
+    @ObservationIgnored private var productionStartupTask: Task<Void, Never>?
     @ObservationIgnored private var notificationReconcileTask: Task<Void, Never>?
     @ObservationIgnored private var needsAnotherNotificationReconcile: Bool = false
 
@@ -2740,6 +2741,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         (try? LibraryExporter.exportMarkdown(container: container, now: nextTimestamp())) ?? ""
     }
 
+    /// Exports the full library off `@MainActor` so Settings preview / copy never stalls the UI thread.
+    public func exportLibraryAsync(asJSON: Bool) async -> String {
+        let db = container
+        let stamp = nextTimestamp()
+        return await Task.detached(priority: .userInitiated) {
+            if asJSON {
+                return (try? LibraryExporter.exportJSON(container: db, now: stamp)) ?? "{}"
+            } else {
+                return (try? LibraryExporter.exportMarkdown(container: db, now: stamp)) ?? ""
+            }
+        }.value
+    }
+
     // MARK: - Non-Jumping New Arrival Banner
 
     public func simulateNewArrival() {
@@ -2847,19 +2861,37 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     // MARK: - Production Engine Actions (AI Recognition, AI Summary, Posters, Native File Export, Notification Routing)
 
     public func startProductionRuntime() async {
+        if let existing = productionStartupTask {
+            await existing.value
+            return
+        }
         guard !hasStartedProductionRuntime else { return }
-        hasStartedProductionRuntime = true
-        if isInitialLoading {
-            await reloadAsync()
-            populateInitialSelectionsIfNeeded()
-            isInitialLoading = false
-        }
-        await runtime?.start()
-        if let runtime {
-            if isRecognitionPaused != runtime.isPaused {
-                isRecognitionPaused = runtime.isPaused
+        // Run startup in an app-scoped Task so closing the main window mid-launch cannot cancel
+        // initial snapshot loading and strand `isInitialLoading == true`.
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let needsInitialLoad = self.isInitialLoading
+            if needsInitialLoad {
+                // Run initial SQLite snapshot load concurrently with runtime permission/diagnostic startup.
+                async let snapshotTask: Void = self.reloadAsync()
+                async let runtimeTask: Void = self.runtime?.start() ?? ()
+                await snapshotTask
+                self.populateInitialSelectionsIfNeeded()
+                self.isInitialLoading = false
+                await runtimeTask
+            } else {
+                await self.runtime?.start()
             }
+            if let runtime = self.runtime {
+                if self.isRecognitionPaused != runtime.isPaused {
+                    self.isRecognitionPaused = runtime.isPaused
+                }
+            }
+            self.hasStartedProductionRuntime = true
+            self.productionStartupTask = nil
         }
+        productionStartupTask = task
+        await task.value
     }
 
     public func triggerLiveMessageScan() async {
@@ -3213,6 +3245,34 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         let count = try sourceRepo.requeueSourcesForReanalysis(ids: ids, now: nextTimestamp())
         refreshSourceHealthStats()
+        if count > 0 {
+            revision += 1
+            if let runtime {
+                runtime.markPendingQueueDirty()
+                Task { await runtime.processPendingQueue() }
+            }
+        }
+        return count
+    }
+
+    /// Requeues sources in a date range off `@MainActor` so large range queries never block the UI thread.
+    public func requeueSourcesInDateRangeAsync(from startDate: Date, to endDate: Date) async throws -> Int {
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: startDate)
+        let end = calendar.startOfDay(for: endDate)
+        let nextDay = calendar.date(byAdding: .day, value: 1, to: end)!
+        let startISO = ISO8601Timestamp.string(from: start)
+        let nextDayISO = ISO8601Timestamp.string(from: nextDay)
+        let repo = sourceRepo
+        let stamp = nextTimestamp()
+        let count = try await Task.detached(priority: .userInitiated) {
+            let matching = try repo.fetchSources(from: startISO, to: nextDayISO)
+            let ids = matching.compactMap { source in
+                ISO8601Timestamp.date(from: source.receivedAt) == nextDay ? nil : source.id
+            }
+            return try repo.requeueSourcesForReanalysis(ids: ids, now: stamp)
+        }.value
+        scheduleAsyncStatsRefresh()
         if count > 0 {
             revision += 1
             if let runtime {

@@ -153,31 +153,19 @@ public struct SettingsSplitView: View {
     }
 
     public var body: some View {
-        let attentionCount = operationsAttentionCount
-
         NavigationSplitView {
-            List(SettingsTab.allCases, selection: sidebarSelection) { tab in
-                HStack(spacing: 10) {
-                    Image(systemName: tab.systemImage)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 22, height: 22)
-                        .background(tabIconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    Text(tab.title)
-                        .font(DRFont.body)
-                        .lineLimit(1)
-                }
-                .badge(tab == .operations ? attentionCount : 0)
-                .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
-                .tag(tab)
-            }
+            SettingsSidebarListView(
+                store: store,
+                selection: sidebarSelection,
+                iconColor: tabIconColor
+            )
             .listStyle(.sidebar)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .toolbar(removing: .sidebarToggle)
             .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 260)
         } detail: {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     switch activeTab {
                     case .operations:
                         operationsDashboardPane
@@ -233,7 +221,7 @@ public struct SettingsSplitView: View {
                 }
             }
             if showExportPreview && cachedExportPreviewText.isEmpty {
-                refreshExportPreview()
+                refreshExportPreviewAsync()
             }
             DispatchQueue.main.async {
                 hasLoadedNotificationPrefs = true
@@ -399,6 +387,24 @@ public struct SettingsSplitView: View {
         }
     }
 
+    private func settingsLazySection<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(DRFont.footnoteStrong)
+                .foregroundStyle(DRColor.dim)
+                .monospacedDigit()
+                .padding(.leading, 4)
+
+            LazyVStack(alignment: .leading, spacing: 0) {
+                content()
+            }
+            .drElevatedCard(cornerRadius: 14)
+        }
+    }
+
     private var settingsCardDivider: some View {
         Rectangle().fill(DRColor.line).frame(height: 1)
     }
@@ -484,16 +490,6 @@ public struct SettingsSplitView: View {
             return "\(civil.month)月\(civil.day)日 \(iso[timeStart..<timeEnd])"
         }
         return iso
-    }
-
-    private var operationsAttentionCount: Int {
-        var count = 0
-        if store.runtime?.messagesPermission == .denied { count += 1 }
-        if store.sourceHealthStats.failedCount > 0 { count += 1 }
-        if store.sourceHealthStats.pendingAttachmentRetryCount > 0 { count += 1 }
-        let staleAirlines = store.airlineAccounts(forInstitutionKey: nil).filter { $0.entitlement.airlineMetadata.sessionNeedsReauth }
-        count += staleAirlines.count
-        return count
     }
 
     // MARK: - Tab 1: Operations & Health (Settings.dc.html)
@@ -675,8 +671,12 @@ public struct SettingsSplitView: View {
             }
 
             // 3. 需要处理
-            if operationsAttentionCount > 0 {
-                settingsSection("需要处理 · \(operationsAttentionCount)") {
+            let attentionCount = (store.runtime?.messagesPermission == .denied ? 1 : 0)
+                + (stats.failedCount > 0 ? 1 : 0)
+                + (stats.pendingAttachmentRetryCount > 0 ? 1 : 0)
+                + staleAirlines.count
+            if attentionCount > 0 {
+                settingsSection("需要处理 · \(attentionCount)") {
                     let permissionDenied = store.runtime?.messagesPermission == .denied
 
                     if let runtime = store.runtime, permissionDenied {
@@ -942,7 +942,7 @@ public struct SettingsSplitView: View {
                 .frame(minHeight: 160)
                 .drElevatedCard(cornerRadius: 14)
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     HStack(spacing: 10) {
                         Text("接收时间").frame(width: 92, alignment: .leading)
                         Text(store.consumedChannel == .wechat ? "会话" : "发送方").frame(width: 196, alignment: .leading)
@@ -1617,12 +1617,12 @@ public struct SettingsSplitView: View {
             }
 
             if !runtime.availableWxDBRooms.isEmpty {
-                let query = wxDBRoomSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let query = wxDBRoomSearch.trimmingCharacters(in: .whitespacesAndNewlines)
                 let filtered = runtime.availableWxDBRooms.filter { room in
                     let kindOK = wxDBRoomKindFilter == nil || room.roomKind == wxDBRoomKindFilter
                     let queryOK = query.isEmpty
-                        || room.title.lowercased().contains(query)
-                        || room.roomId.lowercased().contains(query)
+                        || room.title.localizedCaseInsensitiveContains(query)
+                        || room.roomId.localizedCaseInsensitiveContains(query)
                     return kindOK && queryOK
                 }
 
@@ -1950,11 +1950,12 @@ public struct SettingsSplitView: View {
                     }
 
                     Button {
-                        if !showExportPreview || cachedExportPreviewText.isEmpty {
-                            refreshExportPreview()
+                        let format = exportFormat
+                        Task {
+                            let full = await store.exportLibraryAsync(asJSON: format == .json)
+                            copyTextToPasteboard(full)
+                            store.showToast("已复制 \(format.rawValue) 到剪贴板")
                         }
-                        copyTextToPasteboard(cachedExportPreviewText)
-                        store.showToast("已复制 \(exportFormat.rawValue) 到剪贴板")
                     } label: {
                         Label("复制 \(exportFormat.rawValue)", systemImage: "doc.on.doc")
                     }
@@ -1963,7 +1964,7 @@ public struct SettingsSplitView: View {
                     Button(showExportPreview ? "收起预览" : "生成预览") {
                         showExportPreview.toggle()
                         if showExportPreview {
-                            refreshExportPreview()
+                            refreshExportPreviewAsync()
                         }
                     }
                     .buttonStyle(.drCompactNeutral)
@@ -1997,7 +1998,7 @@ public struct SettingsSplitView: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
                 exportFormat = format
                 if showExportPreview {
-                    refreshExportPreview(for: format)
+                    refreshExportPreviewAsync(for: format)
                 } else {
                     cachedExportPreviewText = ""
                 }
@@ -2021,11 +2022,20 @@ public struct SettingsSplitView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func refreshExportPreview(for format: ExportFormat? = nil) {
+    private static let maxInlineExportPreviewChars = 32_000
+
+    private func refreshExportPreviewAsync(for format: ExportFormat? = nil) {
         let targetFormat = format ?? exportFormat
-        cachedExportPreviewText = targetFormat == .markdown
-            ? store.exportLibraryMarkdown()
-            : store.exportLibraryJSON()
+        Task {
+            let full = await store.exportLibraryAsync(asJSON: targetFormat == .json)
+            guard exportFormat == targetFormat else { return }
+            if full.count > Self.maxInlineExportPreviewChars {
+                let prefix = String(full.prefix(Self.maxInlineExportPreviewChars))
+                cachedExportPreviewText = prefix + "\n\n…（预览已截断，完整内容共 \(full.count) 字符，请使用「保存文件」或「复制」获取全量）"
+            } else {
+                cachedExportPreviewText = full
+            }
+        }
     }
 
     // MARK: - Tab 6: Hidden, Ignored Series & Full 30-Day Trash
@@ -2033,19 +2043,20 @@ public struct SettingsSplitView: View {
     private var hiddenAndTrashPane: some View {
         let totalPicked = selectedTrashOfferIds.count + selectedTrashEntitlementIds.count
         let trashEmpty = store.trashedOffers.isEmpty && store.trashedEntitlements.isEmpty
+        let dismissedOffers = store.dismissedOffers
 
         return Group {
             settingsPageHeader("隐藏与回收站")
 
-            settingsSection("不感兴趣（单条隐藏） · \(store.dismissedOffers.count) 条") {
-                if store.dismissedOffers.isEmpty {
+            settingsLazySection("不感兴趣（单条隐藏） · \(dismissedOffers.count) 条") {
+                if dismissedOffers.isEmpty {
                     Text("暂无单条隐藏的活动。")
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
                 } else {
-                    ForEach(Array(store.dismissedOffers.enumerated()), id: \.element.id) { idx, offer in
+                    ForEach(Array(dismissedOffers.enumerated()), id: \.element.id) { idx, offer in
                         if idx > 0 { settingsCardDivider }
                         HStack(spacing: 10) {
                             IssuerMarkView(issuer: offer.issuer, size: 22)
@@ -2069,7 +2080,7 @@ public struct SettingsSplitView: View {
                 }
             }
 
-            settingsSection("永久忽略系列 · \(store.ignoredSeriesKeys.count) 个") {
+            settingsLazySection("永久忽略系列 · \(store.ignoredSeriesKeys.count) 个") {
                 if store.ignoredSeriesKeys.isEmpty {
                     Text("暂无永久忽略的系列。可在活动右键菜单选择「永久忽略此系列」。")
                         .font(DRFont.footnote)
@@ -2102,7 +2113,7 @@ public struct SettingsSplitView: View {
                 }
             }
 
-            settingsSection("回收站 · 保留 30 天") {
+            settingsLazySection("回收站 · 保留 30 天") {
                 if trashEmpty {
                     Text("回收站为空。已删除的活动与独立权益会在这里保留 30 天。")
                         .font(DRFont.footnote)
@@ -2302,3 +2313,43 @@ public struct SettingsSplitView: View {
         }
     }
 }
+
+/// Isolated Settings sidebar list so typing or toggling inside any Settings detail pane
+/// never recomputes `operationsAttentionCount` / `airlineAccounts` or invalidates the sidebar.
+private struct SettingsSidebarListView: View {
+    let store: WorkspaceStore
+    let selection: Binding<SettingsTab?>
+    let iconColor: (SettingsTab) -> Color
+
+    private var operationsAttentionCount: Int {
+        var count = 0
+        if store.runtime?.messagesPermission == .denied { count += 1 }
+        if store.sourceHealthStats.failedCount > 0 { count += 1 }
+        if store.sourceHealthStats.pendingAttachmentRetryCount > 0 { count += 1 }
+        let staleAirlines = store.airlineAccounts(forInstitutionKey: nil).filter {
+            $0.entitlement.airlineMetadata.sessionNeedsReauth
+        }
+        count += staleAirlines.count
+        return count
+    }
+
+    var body: some View {
+        let attentionCount = operationsAttentionCount
+        List(SettingsTab.allCases, selection: selection) { tab in
+            HStack(spacing: 10) {
+                Image(systemName: tab.systemImage)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+                    .background(iconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Text(tab.title)
+                    .font(DRFont.body)
+                    .lineLimit(1)
+            }
+            .badge(tab == .operations ? attentionCount : 0)
+            .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+            .tag(tab)
+        }
+    }
+}
+

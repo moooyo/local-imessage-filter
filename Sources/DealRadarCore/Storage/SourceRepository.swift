@@ -354,17 +354,29 @@ public final class SourceRepository: Sendable {
         now: String = ISO8601Timestamp.string()
     ) throws {
         try db.write { db in
-            guard var src = try SourceRecord.fetchOne(db, key: sourceId) else {
+            guard let row = try Row.fetchOne(
+                db,
+                sql: "SELECT revision, discover_status, fact_status FROM sources WHERE id = ?",
+                arguments: [sourceId]
+            ) else {
                 throw SourceRepositoryError.sourceNotFound(sourceId)
             }
-            if let expectedRevision, src.revision != expectedRevision { return }
-            if discoverStatus == .failed && src.discoverStatus != .pending { return }
-            if factStatus == .failed && src.factStatus != .pending { return }
-            if let d = discoverStatus { src.discoverStatus = d }
-            if let f = factStatus { src.factStatus = f }
-            src.failureReason = failureReason
-            src.updatedAt = now
-            try src.update(db)
+            let currentRevision: Int = row["revision"]
+            let currentDiscover: String = row["discover_status"]
+            let currentFact: String = row["fact_status"]
+            if let expectedRevision, currentRevision != expectedRevision { return }
+            if discoverStatus == .failed && currentDiscover != LaneStatus.pending.rawValue { return }
+            if factStatus == .failed && currentFact != LaneStatus.pending.rawValue { return }
+            let nextDiscover = discoverStatus?.rawValue ?? currentDiscover
+            let nextFact = factStatus?.rawValue ?? currentFact
+            try db.execute(
+                sql: """
+                    UPDATE sources
+                    SET discover_status = ?, fact_status = ?, failure_reason = ?, updated_at = ?
+                    WHERE id = ?
+                """,
+                arguments: [nextDiscover, nextFact, failureReason, now, sourceId]
+            )
         }
     }
 
@@ -538,35 +550,57 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    /// Resets failed `discover_status` / `fact_status` lanes back to `.pending` and clears `failure_reason`.
+    /// Resets failed `discover_status` / `fact_status` lanes back to `.pending` and clears `failure_reason`
+    /// using narrow column-only `UPDATE` statements (avoiding WAL rewrite of multi-KB `raw_text`/`blocks_json`).
     @discardableResult
     public func retryFailedSources(
         ids: [String]? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> Int {
         try db.write { db in
-            var req = SourceRecord.filter(
-                Column("discover_status") == LaneStatus.failed.rawValue
-                    || Column("fact_status") == LaneStatus.failed.rawValue
-            )
             if let ids {
                 let unique = Array(Set(ids))
                 guard !unique.isEmpty else { return 0 }
-                req = req.filter(unique.contains(Column("id")))
+                var total = 0
+                let chunkSize = 400
+                for start in stride(from: 0, to: unique.count, by: chunkSize) {
+                    let chunk = Array(unique[start..<min(start + chunkSize, unique.count)])
+                    let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                    var args: [any DatabaseValueConvertible] = [now]
+                    args.append(contentsOf: chunk)
+                    try db.execute(
+                        sql: """
+                            UPDATE sources
+                            SET discover_status = CASE WHEN discover_status = 'failed' THEN 'pending' ELSE discover_status END,
+                                fact_status = CASE WHEN fact_status = 'failed' THEN 'pending' ELSE fact_status END,
+                                failure_reason = NULL,
+                                updated_at = ?
+                            WHERE (discover_status = 'failed' OR fact_status = 'failed')
+                              AND id IN (\(placeholders))
+                        """,
+                        arguments: StatementArguments(args)
+                    )
+                    total += db.changesCount
+                }
+                return total
             }
-            let failed = try req.fetchAll(db)
-            for var src in failed {
-                if src.discoverStatus == .failed { src.discoverStatus = .pending }
-                if src.factStatus == .failed { src.factStatus = .pending }
-                src.failureReason = nil
-                src.updatedAt = now
-                try src.update(db)
-            }
-            return failed.count
+            try db.execute(
+                sql: """
+                    UPDATE sources
+                    SET discover_status = CASE WHEN discover_status = 'failed' THEN 'pending' ELSE discover_status END,
+                        fact_status = CASE WHEN fact_status = 'failed' THEN 'pending' ELSE fact_status END,
+                        failure_reason = NULL,
+                        updated_at = ?
+                    WHERE discover_status = 'failed' OR fact_status = 'failed'
+                """,
+                arguments: [now]
+            )
+            return db.changesCount
         }
     }
 
-    /// Requeues existing sources for reanalysis on the requested lane(s), clearing any prior `failure_reason`.
+    /// Requeues existing sources for reanalysis on the requested lane(s), clearing any prior `failure_reason`
+    /// using narrow column-only `UPDATE` statements.
     @discardableResult
     public func requeueSourcesForReanalysis(
         ids: [String],
@@ -578,15 +612,27 @@ public final class SourceRepository: Sendable {
         let unique = Array(Set(ids))
         guard !unique.isEmpty else { return 0 }
         return try db.write { db in
-            let sources = try SourceRecord.filter(unique.contains(Column("id"))).fetchAll(db)
-            for var src in sources {
-                if resetDiscover { src.discoverStatus = .pending }
-                if resetFact { src.factStatus = .pending }
-                src.failureReason = nil
-                src.updatedAt = now
-                try src.update(db)
+            var setClauses: [String] = []
+            if resetDiscover { setClauses.append("discover_status = 'pending'") }
+            if resetFact { setClauses.append("fact_status = 'pending'") }
+            setClauses.append("failure_reason = NULL")
+            setClauses.append("updated_at = ?")
+            let setSQL = setClauses.joined(separator: ", ")
+
+            var total = 0
+            let chunkSize = 400
+            for start in stride(from: 0, to: unique.count, by: chunkSize) {
+                let chunk = Array(unique[start..<min(start + chunkSize, unique.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                var args: [any DatabaseValueConvertible] = [now]
+                args.append(contentsOf: chunk)
+                try db.execute(
+                    sql: "UPDATE sources SET \(setSQL) WHERE id IN (\(placeholders))",
+                    arguments: StatementArguments(args)
+                )
+                total += db.changesCount
             }
-            return sources.count
+            return total
         }
     }
 
@@ -823,7 +869,7 @@ public final class SourceRepository: Sendable {
         limit: Int?,
         in db: Database
     ) throws -> [ConsumedSourceSummary] {
-        var req = SourceRecord.all()
+        var baseReq = SourceRecord.all()
         if let channel {
             let kinds: [String] = switch channel {
             case .sms:
@@ -833,121 +879,165 @@ public final class SourceRepository: Sendable {
             case .manualImport:
                 [SourceKind.manual.rawValue, SourceKind.poster.rawValue]
             }
-            req = req.filter(kinds.contains(Column("kind")))
+            baseReq = baseReq.filter(kinds.contains(Column("kind")))
         }
         if flaggedOnly {
-            req = req.filter(Column("error_flag") == true)
+            baseReq = baseReq.filter(Column("error_flag") == true)
         }
-        req = req.order(sql: "julianday(received_at) DESC, id ASC")
-        if outcome == nil, let limit {
-            req = req.limit(limit)
-        }
-
-        let sources = try req.fetchAll(db)
-        guard !sources.isEmpty else { return [] }
-
-        let sourceIDs = Set(sources.map(\.id))
-        let sourceIDList = Array(sourceIDs)
-        var offerIDsBySource: [String: Set<String>] = [:]
-        var factIDsBySource: [String: Set<String>] = [:]
-
-        // Chunk IN-clauses to stay well below SQLite's parameter limit while avoiding full-table scans.
-        let chunkSize = 400
-        // 1. Linked offers from discovery_results (indexed via idx_discovery_source)
-        for start in stride(from: 0, to: sourceIDList.count, by: chunkSize) {
-            let chunk = Array(sourceIDList[start..<min(start + chunkSize, sourceIDList.count)])
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            let discoveryRows = try Row.fetchAll(
-                db,
-                sql: "SELECT source_id, offer_id FROM discovery_results WHERE offer_id IS NOT NULL AND source_id IN (\(placeholders))",
-                arguments: StatementArguments(chunk)
+        // Push lane-status outcome predicates into SQL to avoid materializing non-matching rows.
+        let sqlExactOutcome: Bool
+        switch outcome {
+        case nil:
+            sqlExactOutcome = true
+        case .failed:
+            baseReq = baseReq.filter(
+                Column("discover_status") == LaneStatus.failed.rawValue
+                    || Column("fact_status") == LaneStatus.failed.rawValue
             )
-            for row in discoveryRows {
-                guard let srcId: String = row["source_id"],
-                      let offerId: String = row["offer_id"] else { continue }
-                offerIDsBySource[srcId, default: []].insert(offerId)
-            }
+            sqlExactOutcome = true
+        case .pending:
+            baseReq = baseReq.filter(
+                Column("discover_status") != LaneStatus.failed.rawValue
+                    && Column("fact_status") != LaneStatus.failed.rawValue
+                    && (Column("discover_status") == LaneStatus.pending.rawValue
+                        || Column("fact_status") == LaneStatus.pending.rawValue)
+            )
+            sqlExactOutcome = true
+        case .ingested, .merged, .filteredOut:
+            baseReq = baseReq.filter(
+                Column("discover_status") != LaneStatus.failed.rawValue
+                    && Column("fact_status") != LaneStatus.failed.rawValue
+                    && Column("discover_status") != LaneStatus.pending.rawValue
+                    && Column("fact_status") != LaneStatus.pending.rawValue
+            )
+            sqlExactOutcome = false
         }
+        baseReq = baseReq.order(sql: "julianday(received_at) DESC, id ASC")
 
-        // 2. Linked offers from offers.source_ids_json (track primary source ID to distinguish merged vs newly ingested)
+        // Build offer -> source_ids map in a single O(O) scan instead of O((S/400) * O) repeated full-table json_each scans.
+        var offerIDsBySourceAll: [String: Set<String>] = [:]
         var primarySourceByOffer: [String: String] = [:]
-        for start in stride(from: 0, to: sourceIDList.count, by: chunkSize) {
-            let chunk = Array(sourceIDList[start..<min(start + chunkSize, sourceIDList.count)])
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+        var loadedOfferLinks = false
+        func ensureOfferLinksLoaded() throws {
+            guard !loadedOfferLinks else { return }
+            loadedOfferLinks = true
             let offerRows = try Row.fetchAll(
                 db,
-                sql: """
-                    SELECT o.id, je.value AS matched_source_id, json_extract(o.source_ids_json, '$[0]') AS primary_source_id
-                    FROM offers o, json_each(o.source_ids_json) je
-                    WHERE o.source_ids_json != '[]' AND je.value IN (\(placeholders))
-                """,
-                arguments: StatementArguments(chunk)
+                sql: "SELECT id, source_ids_json FROM offers WHERE source_ids_json != '[]'"
             )
             for row in offerRows {
                 guard let offerId: String = row["id"],
-                      let srcId: String = row["matched_source_id"] else { continue }
-                if let primary: String = row["primary_source_id"] {
+                      let rawJSON: String = row["source_ids_json"] else { continue }
+                let srcIDs = CoreJSON.decode([String].self, from: rawJSON, default: [])
+                if let primary = srcIDs.first {
                     primarySourceByOffer[offerId] = primary
                 }
-                offerIDsBySource[srcId, default: []].insert(offerId)
+                for srcId in srcIDs {
+                    offerIDsBySourceAll[srcId, default: []].insert(offerId)
+                }
             }
         }
 
-        // 3. Linked receipt_facts (indexed via idx_facts_source)
-        for start in stride(from: 0, to: sourceIDList.count, by: chunkSize) {
-            let chunk = Array(sourceIDList[start..<min(start + chunkSize, sourceIDList.count)])
-            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
-            let factRows = try Row.fetchAll(
-                db,
-                sql: "SELECT id, source_id FROM receipt_facts WHERE source_id IN (\(placeholders))",
-                arguments: StatementArguments(chunk)
-            )
-            for row in factRows {
-                guard let factId: String = row["id"],
-                      let srcId: String = row["source_id"] else { continue }
-                factIDsBySource[srcId, default: []].insert(factId)
+        let chunkSize = 400
+        func enrichAndAppend(
+            _ page: [SourceRecord],
+            into summaries: inout [ConsumedSourceSummary]
+        ) throws {
+            guard !page.isEmpty else { return }
+            try ensureOfferLinksLoaded()
+            let pageIDs = page.map(\.id)
+            var discoveryOffersBySource: [String: Set<String>] = [:]
+            var factIDsBySource: [String: Set<String>] = [:]
+
+            for start in stride(from: 0, to: pageIDs.count, by: chunkSize) {
+                let chunk = Array(pageIDs[start..<min(start + chunkSize, pageIDs.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let discoveryRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT source_id, offer_id FROM discovery_results WHERE offer_id IS NOT NULL AND source_id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                for row in discoveryRows {
+                    guard let srcId: String = row["source_id"],
+                          let offerId: String = row["offer_id"] else { continue }
+                    discoveryOffersBySource[srcId, default: []].insert(offerId)
+                }
+                let factRows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT id, source_id FROM receipt_facts WHERE source_id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                for row in factRows {
+                    guard let factId: String = row["id"],
+                          let srcId: String = row["source_id"] else { continue }
+                    factIDsBySource[srcId, default: []].insert(factId)
+                }
+            }
+
+            for src in page {
+                var mergedOfferSet = offerIDsBySourceAll[src.id] ?? []
+                if let disc = discoveryOffersBySource[src.id] {
+                    mergedOfferSet.formUnion(disc)
+                }
+                let linkedOffers = mergedOfferSet.sorted()
+                let linkedFacts = (factIDsBySource[src.id] ?? []).sorted()
+                let computedOutcome: SourceConsumptionOutcome
+                if src.discoverStatus == .failed || src.factStatus == .failed {
+                    computedOutcome = .failed
+                } else if src.discoverStatus == .pending || src.factStatus == .pending {
+                    computedOutcome = .pending
+                } else if !linkedOffers.isEmpty || !linkedFacts.isEmpty {
+                    let allMergedIntoExistingOffer = linkedFacts.isEmpty
+                        && !linkedOffers.isEmpty
+                        && linkedOffers.allSatisfy { offerId in
+                            if let primary = primarySourceByOffer[offerId] {
+                                return primary != src.id
+                            }
+                            return false
+                        }
+                    computedOutcome = allMergedIntoExistingOffer ? .merged : .ingested
+                } else {
+                    computedOutcome = .filteredOut
+                }
+                if let outcome, computedOutcome != outcome {
+                    continue
+                }
+                summaries.append(
+                    ConsumedSourceSummary(
+                        source: src,
+                        channel: src.kind.consumedChannel,
+                        outcome: computedOutcome,
+                        linkedOfferIds: linkedOffers,
+                        linkedReceiptFactIds: linkedFacts
+                    )
+                )
+                if let limit, summaries.count >= limit {
+                    return
+                }
             }
         }
 
         var summaries: [ConsumedSourceSummary] = []
-        summaries.reserveCapacity(limit.map { min($0, sources.count) } ?? sources.count)
+        if sqlExactOutcome || limit == nil {
+            let req = limit.map { baseReq.limit($0) } ?? baseReq
+            let sources = try req.fetchAll(db)
+            summaries.reserveCapacity(limit.map { min($0, sources.count) } ?? sources.count)
+            try enrichAndAppend(sources, into: &summaries)
+            return summaries
+        }
 
-        for src in sources {
-            let linkedOffers = Array(offerIDsBySource[src.id] ?? []).sorted()
-            let linkedFacts = Array(factIDsBySource[src.id] ?? []).sorted()
-            let computedOutcome: SourceConsumptionOutcome
-            if src.discoverStatus == .failed || src.factStatus == .failed {
-                computedOutcome = .failed
-            } else if src.discoverStatus == .pending || src.factStatus == .pending {
-                computedOutcome = .pending
-            } else if !linkedOffers.isEmpty || !linkedFacts.isEmpty {
-                let allMergedIntoExistingOffer = linkedFacts.isEmpty
-                    && !linkedOffers.isEmpty
-                    && linkedOffers.allSatisfy { offerId in
-                        if let primary = primarySourceByOffer[offerId] {
-                            return primary != src.id
-                        }
-                        return false
-                    }
-                computedOutcome = allMergedIntoExistingOffer ? .merged : .ingested
-            } else {
-                computedOutcome = .filteredOut
-            }
-            if let outcome, computedOutcome != outcome {
-                continue
-            }
-            summaries.append(
-                ConsumedSourceSummary(
-                    source: src,
-                    channel: src.kind.consumedChannel,
-                    outcome: computedOutcome,
-                    linkedOfferIds: linkedOffers,
-                    linkedReceiptFactIds: linkedFacts
-                )
-            )
-            if let limit, summaries.count >= limit {
-                break
-            }
+        // Bounded paging for derived outcomes (`.ingested`, `.merged`, `.filteredOut`) with a `limit`
+        // so we stop reading `sources` as soon as `limit` matching rows are collected.
+        let targetLimit = limit!
+        summaries.reserveCapacity(targetLimit)
+        let pageSize = max(targetLimit * 2, 200)
+        var offset = 0
+        while summaries.count < targetLimit {
+            let page = try baseReq.limit(pageSize, offset: offset).fetchAll(db)
+            if page.isEmpty { break }
+            try enrichAndAppend(page, into: &summaries)
+            if page.count < pageSize { break }
+            offset += page.count
         }
         return summaries
     }

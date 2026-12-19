@@ -616,4 +616,118 @@ struct DecisionHybridPipelineTests {
         #expect(paths.allSatisfy { $0.hasSuffix("/chat/completions") })
         #expect(!paths.contains { $0.hasSuffix("/decisions") })
     }
+
+    @Test("WeChat group prunes JointGate predicates and skips LinkSafety when Discover yields zero offers")
+    func testWxGroupJointGatePruningAndZeroOfferLinkPreviewSkip() async throws {
+        let stack = try makeTestStack()
+        defer { try? FileManager.default.removeItem(at: stack.tempDir) }
+
+        // 1. Pure-text wx_group omits `hasFact`, and when Discover returns [], LinkSafety is skipped completely.
+        let textGroupSrc = try stack.sourceRepo.captureSource(SourceRecord(
+            id: "wx-group-text-link",
+            kind: .wxGroup,
+            streamKey: "wxdb:g1",
+            receivedAt: "2026-12-19T08:00:00Z",
+            rawText: "招行活动链接 https://promo.cmbchina.example/campaign 看看还有没有名额",
+            blocks: [SourceBlock(id: "B1", author: "member1", text: "招行活动链接 https://promo.cmbchina.example/campaign 看看还有没有名额")]
+        ))
+
+        let decision1 = RecordingDecisionTransport { req, _ in
+            #expect(req.questions.map(\.name) == ["hasOffer", "isSpam", "isGimmick"])
+            return AIDecisionResponse(answers: [
+                "hasOffer": .predicate(name: "hasOffer", probability: 0.90),
+                "isSpam": .predicate(name: "isSpam", probability: 0.05),
+                "isGimmick": .predicate(name: "isGimmick", probability: 0.05),
+            ])
+        }
+        let chat1 = RecordingChatTransport { req, _ in
+            if req.schemaName == "discover_offers" {
+                return AIChatResponse(content: "[]")
+            }
+            Issue.record("Unexpected chat call after zero-card Discover: \(req.schemaName)")
+            return AIChatResponse(content: "{}")
+        }
+        let orchestrator1 = PipelineOrchestrator(
+            offerRepository: stack.offerRepo,
+            sourceRepository: stack.sourceRepo,
+            attachmentStore: stack.attachments,
+            transport: chat1,
+            decisionTransport: decision1
+        )
+        let out1 = try await orchestrator1.processSource(textGroupSrc)
+        #expect(out1.discoveredOfferIds.isEmpty)
+        #expect(decision1.calls.count == 1)
+
+        // 2. wx_group with a readable poster skips JointGate completely (0 decision calls).
+        let tinyPNG = Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x01, 0x2C,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        let posterRef = try stack.attachments.store(data: tinyPNG, ext: "png", role: .poster, sourceId: "wx-group-poster")
+        let posterGroupSrc = try stack.sourceRepo.captureSource(SourceRecord(
+            id: "wx-group-poster",
+            kind: .wxGroup,
+            streamKey: "wxdb:g1",
+            receivedAt: "2026-12-19T08:05:00Z",
+            rawText: "OCR 文本：招行周五满100减20",
+            blocks: [SourceBlock(id: "B1", author: "member2", text: "OCR 文本：招行周五满100减20")],
+            assetHashes: [posterRef.filename]
+        ))
+        let decision2 = RecordingDecisionTransport { req, _ in
+            Issue.record("JointGate must be skipped for wx_group with readable poster: \(req.questions.map(\.name))")
+            return AIDecisionResponse(answers: [:])
+        }
+        let chat2 = RecordingChatTransport { req, _ in
+            if req.schemaName == "discover_offers" {
+                return AIChatResponse(content: "[]")
+            }
+            return AIChatResponse(content: "{}")
+        }
+        let orchestrator2 = PipelineOrchestrator(
+            offerRepository: stack.offerRepo,
+            sourceRepository: stack.sourceRepo,
+            attachmentStore: stack.attachments,
+            transport: chat2,
+            decisionTransport: decision2
+        )
+        _ = try await orchestrator2.processSource(posterGroupSrc)
+        #expect(decision2.calls.isEmpty)
+    }
+
+    @Test("SourceRepository.listConsumedSources pages derived outcomes accurately with limit")
+    func testConsumedSourcesPagedOutcomeFiltering() throws {
+        let stack = try makeTestStack()
+        defer { try? FileManager.default.removeItem(at: stack.tempDir) }
+
+        for i in 1...6 {
+            let src = try stack.sourceRepo.captureSource(SourceRecord(
+                id: "s-page-\(i)",
+                kind: .messages,
+                streamKey: "messages:default",
+                receivedAt: String(format: "2026-12-19T08:%02d:00Z", i),
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: "msg \(i)"
+            ))
+            if i % 2 == 0 {
+                _ = try stack.offerRepo.insertOffer(OfferRecord(
+                    id: "offer-page-\(i)",
+                    issuer: "招商银行",
+                    title: "活动 \(i)",
+                    benefit: "满100减20",
+                    category: .directDiscount,
+                    sourceIds: [src.id],
+                    publishedAt: src.receivedAt
+                ))
+            }
+        }
+
+        let ingestedLimited = try stack.sourceRepo.fetchConsumedSources(channel: .sms, outcome: .ingested, limit: 2)
+        #expect(ingestedLimited.map(\.source.id) == ["s-page-6", "s-page-4"])
+
+        let filteredLimited = try stack.sourceRepo.fetchConsumedSources(channel: .sms, outcome: .filteredOut, limit: 2)
+        #expect(filteredLimited.map(\.source.id) == ["s-page-5", "s-page-3"])
+    }
 }

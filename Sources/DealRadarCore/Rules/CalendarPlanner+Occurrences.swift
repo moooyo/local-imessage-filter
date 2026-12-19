@@ -204,6 +204,9 @@ extension CalendarPlanner {
         )
         var results: [TrackedOccurrence] = []
 
+        let utcStartCivil = civilDate(of: startDate, in: .gmt).addingDays(-1)
+        let utcEndCivil = civilDate(of: endDate, in: .gmt).addingDays(1)
+
         for part in participations {
             guard let offer = offerByID[part.offerId] else { continue }
             if !forDetailDisplay {
@@ -211,14 +214,26 @@ extension CalendarPlanner {
                       !isCampaignExplicitlyStopped(offer) else { continue }
             }
 
-            let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
-            let planning = offer.planningRules
-            let effectiveEnrollmentMode = planning?.enrollmentMode ?? .unknown
+            // Early-exit historical participations whose period bounds cannot overlap [startDate, endDate]
+            // (with ±1 day timezone margin) before decoding `fit_json`, `planning_json`, or `occurrence_states_json`.
             let pBounds = periodBounds(for: part.periodKey)
-            let offerValidity = offer.deadline.flatMap(parseDeadline)
+            if !forDetailDisplay, let pBounds,
+               (pBounds.end < utcStartCivil || pBounds.start > utcEndCivil) {
+                continue
+            }
+
+            let planning = offer.planningRules
             let govTZ = governingTimeZone(for: planning)
             let govStartCivil = civilDate(of: startDate, in: govTZ)
             let govEndCivil = civilDate(of: endDate, in: govTZ)
+            if !forDetailDisplay, let pBounds,
+               (pBounds.end < govStartCivil || pBounds.start > govEndCivil) {
+                continue
+            }
+
+            let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
+            let effectiveEnrollmentMode = planning?.enrollmentMode ?? .unknown
+            let offerValidity = offer.deadline.flatMap(parseDeadline)
             let occurrenceStates = part.occurrenceStates
 
             // 1. Enrollment windows (independent from timed drops; never created for .auto or .none;
@@ -421,8 +436,18 @@ extension CalendarPlanner {
         offers: [OfferRecord],
         participations: [ParticipationRecord]
     ) -> QuotaIndex {
+        // Only participations with recorded quota uses can ever populate QuotaIndex;
+        // skip decoding `planning_json` across all library offers when no quota uses exist.
+        var quotaOfferIDs = Set<String>()
+        for part in participations where part.quotaUseIdsJSON != "[]" {
+            quotaOfferIDs.insert(part.offerId)
+        }
+        guard !quotaOfferIDs.isEmpty else {
+            return QuotaIndex(participations: [], periodsByOfferID: [:])
+        }
         var periodsByOfferID: [String: QuotaPeriod] = [:]
-        for offer in offers where offer.deletedAt == nil {
+        periodsByOfferID.reserveCapacity(quotaOfferIDs.count)
+        for offer in offers where offer.deletedAt == nil && quotaOfferIDs.contains(offer.id) {
             if let period = offer.planningRules?.periodQuota?.period {
                 periodsByOfferID[offer.id] = period
             }
@@ -529,7 +554,7 @@ extension CalendarPlanner {
             // Strict no-fabrication & explicit period-bound guards (Participation.md / ARCHITECTURE.md):
             // Never expand recurring drops without explicit period bounds, never expand nil/empty weekly
             // weekdays into daily, and never fabricate day 1 for nil monthly dayOfMonth.
-            guard periodBounds != nil else { return [] }
+            guard let pBounds = periodBounds else { return [] }
             if drop.cadence == .weekly {
                 guard let weekdays = drop.weekdays, !weekdays.isEmpty else { return [] }
             }
@@ -537,31 +562,66 @@ extension CalendarPlanner {
                 guard let day = drop.dayOfMonth, (1...31).contains(day) else { return [] }
             }
 
-            var cursor = cal.startOfDay(for: start)
-            while cursor <= end {
-                let comps = cal.dateComponents([.year, .month, .day, .weekday], from: cursor)
-                guard let y = comps.year, let m = comps.month, let d = comps.day else { break }
-                let civil = CivilDate(year: y, month: m, day: d)
-                // Gregorian weekday: 1=Sun, 2=Mon...7=Sat -> ISO 1=Mon...7=Sun
-                let isoWeekday = comps.weekday == 1 ? 7 : ((comps.weekday ?? 2) - 1)
+            // Clamp iteration strictly to the intersection of [start, end], periodBounds, and offerValidity.
+            let startCivil = max(civilDate(of: start, in: tz), pBounds.start)
+            var endCivil = min(civilDate(of: end, in: tz), pBounds.end)
+            if case .dateOnly(let maxCivil) = offerValidity {
+                endCivil = min(endCivil, maxCivil)
+            } else if case .timed(let maxInstant) = offerValidity {
+                endCivil = min(endCivil, civilDate(of: maxInstant, in: tz))
+            }
+            guard startCivil <= endCivil else { return [] }
 
-                let matches: Bool
-                switch drop.cadence {
-                case .daily:
-                    matches = true
-                case .weekly:
-                    matches = drop.weekdays?.contains(isoWeekday) ?? false
-                case .monthly:
-                    matches = (d == drop.dayOfMonth)
-                case .oneTime:
-                    matches = false
+            if drop.cadence == .monthly, let targetDay = drop.dayOfMonth {
+                var y = startCivil.year
+                var m = startCivil.month
+                while y < endCivil.year || (y == endCivil.year && m <= endCivil.month) {
+                    let maxDay: Int = switch m {
+                    case 1, 3, 5, 7, 8, 10, 12: 31
+                    case 4, 6, 9, 11: 30
+                    default: ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 29 : 28
+                    }
+                    if targetDay <= maxDay {
+                        let civil = CivilDate(year: y, month: m, day: targetDay)
+                        if civil >= startCivil && civil <= endCivil {
+                            var fireComps = DateComponents()
+                            fireComps.year = civil.year
+                            fireComps.month = civil.month
+                            fireComps.day = civil.day
+                            fireComps.hour = drop.hour
+                            fireComps.minute = drop.minute
+                            if let dt = cal.date(from: fireComps), isWithinBounds(civil: civil, instant: dt) {
+                                results.append(
+                                    DropOpening(
+                                        instant: dt,
+                                        civil: civil,
+                                        hour: drop.hour,
+                                        minute: drop.minute,
+                                        timeZoneID: tz.identifier
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    m += 1
+                    if m > 12 { m = 1; y += 1 }
                 }
+                return results
+            }
 
+            // Compute initial ISO weekday once via Calendar, then step using zero-ICU CivilDate.addingDays(1).
+            guard let startAnchor = startCivil.date(in: tz.identifier, hour: 12) else { return [] }
+            let rawWeekday = cal.component(.weekday, from: startAnchor)
+            var isoWeekday = rawWeekday == 1 ? 7 : (rawWeekday - 1)
+            let weekdaySet = drop.weekdays.map(Set.init) ?? []
+            var civil = startCivil
+            while civil <= endCivil {
+                let matches = (drop.cadence == .daily) || weekdaySet.contains(isoWeekday)
                 if matches {
                     var fireComps = DateComponents()
-                    fireComps.year = y
-                    fireComps.month = m
-                    fireComps.day = d
+                    fireComps.year = civil.year
+                    fireComps.month = civil.month
+                    fireComps.day = civil.day
                     fireComps.hour = drop.hour
                     fireComps.minute = drop.minute
                     if let dt = cal.date(from: fireComps), isWithinBounds(civil: civil, instant: dt) {
@@ -576,9 +636,8 @@ extension CalendarPlanner {
                         )
                     }
                 }
-
-                guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
-                cursor = next
+                civil = civil.addingDays(1)
+                isoWeekday = (isoWeekday == 7) ? 1 : (isoWeekday + 1)
             }
         }
 

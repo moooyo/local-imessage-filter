@@ -333,6 +333,7 @@ extension CalendarPlanner {
 
                 let existingRuleFires = ruleFireDatesByParticipation[part.id] ?? []
                 let existingRuleFiresByKey = ruleFireDatesByOccurrenceKey[part.id] ?? [:]
+                let occurrenceStates = part.occurrenceStates
                 var emittedPersonalFires: [Date] = []
                 for pr in activePersonalReminders {
                     guard let rawFire = ISO8601Timestamp.date(from: pr.fireAt),
@@ -346,7 +347,7 @@ extension CalendarPlanner {
                         kind: .personalReminder,
                         slotKey: pr.id
                     )
-                    if let st = part.occurrenceState(for: occID)?.status, st == .skipped || st == .enrolled {
+                    if let st = occurrenceStates[occID.stateKey]?.status, st == .skipped || st == .enrolled {
                         continue
                     }
                     guard let finalFire = adjustOrdinaryReminderForQuietHours(

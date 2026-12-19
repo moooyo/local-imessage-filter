@@ -127,14 +127,31 @@ public final class PipelineOrchestrator: Sendable {
 
         let decisionTransport = activeDecisionTransport
 
-        // Pre-gate: run single-forward `JointGate` when local Decision API is active on text sources.
+        // Load poster attachments off Swift's cooperative pool before JointGate so sources with readable posters
+        // skip redundant `hasOffer` / `JointGate` work when neither predicate is needed (e.g., wx_group + poster).
+        var preloadedPosters: (attachments: [AttachmentRef], loadedPosters: [PosterImageMaterial], missingNames: [String])?
+        if source.discoverStatus == .pending {
+            preloadedPosters = await loadPosterAttachmentsAsync(for: source)
+        }
+        let hasReadablePosters = !(preloadedPosters?.loadedPosters.isEmpty ?? true)
+        let needsOfferGate = (source.discoverStatus == .pending) && !hasReadablePosters
+        let needsFactGate = (source.factStatus == .pending)
+            && source.kind != .wxGroup
+            && !TrivialGroupNoiseFilter.shouldForceFactGatePass(source)
+
+        // Pre-gate: run single-forward `JointGate` only for predicates that downstream lanes will actually consume.
         var jointGate: JointGateDecision?
         if let decisionTransport,
            hasTextMaterial,
-           (source.discoverStatus == .pending || source.factStatus == .pending) {
+           (needsOfferGate || needsFactGate) {
             do {
                 jointGate = try await decisionQueue.enqueue(priority: priority) {
-                    try await JointGateCodec.evaluate(source: source, decisionTransport: decisionTransport)
+                    try await JointGateCodec.evaluate(
+                        source: source,
+                        decisionTransport: decisionTransport,
+                        includeOfferQuestions: needsOfferGate,
+                        includeFactQuestion: needsFactGate
+                    )
                 }
             } catch {
                 if source.discoverStatus == .pending {
@@ -157,9 +174,12 @@ public final class PipelineOrchestrator: Sendable {
         }
 
         // Lane 1: Discover (commits BEFORE same-source FactRead runs so mixed "receipt + new offer" resolves cleanly!)
+        var cachedActiveOffersAfterDiscover: [OfferRecord]?
         if source.discoverStatus == .pending {
             do {
-                var (posterAttachments, loadedPosters, missingAttachmentNames) = await loadPosterAttachmentsAsync(for: source)
+                let (posterAttachments, initialPosters, missingAttachmentNames) = preloadedPosters ?? ([], [], [])
+                var loadedPosters = initialPosters
+                preloadedPosters = nil
                 if !hasTextMaterial {
                     if loadedPosters.isEmpty && source.attachmentRetryAttempts > 0 {
                         throw PipelineDiscoveryError.missingPosterMaterial("pending_attachment_download")
@@ -215,33 +235,24 @@ public final class PipelineOrchestrator: Sendable {
                         }
                     }
 
-                    // Extract URL entries from source text and scope Vision-verified poster QR codes per offer.
-                    let textURLs = IssuerRegistry.extractOrderedURLs(from: source.rawText)
-                    var textEntries: [OfferEntry] = []
-                    for url in textURLs {
-                        let preview = await linkAdapter.fetchPreviewIfSafe(
-                                url: url,
-                                surroundingText: source.rawText,
-                                sourceKind: source.kind,
-                                sender: source.senderId ?? source.streamKey,
-                                transport: transport,
-                                decisionTransport: decisionTransport
-                            )
-                        textEntries.append(
-                            OfferEntry(
-                                label: preview?.title ?? "活动链接",
-                                kind: .url,
-                                value: EntryNormalizer.normalizeURL(url),
-                                purpose: .lookup,
-                                fromPoster: false,
-                                sourceId: source.id,
-                                previewTitle: preview?.title,
-                                previewDescription: preview?.description
-                            )
-                        )
-                    }
-                    let sharedTextEntries = EntryNormalizer.mergeAndSort(textEntries)
+                    // Extract URL previews only when Discover actually produced offers (zero wasted AI/HTTPS work on empty results),
+                    // running bounded concurrent link fetches overlapped with poster QR attribution.
+                    let textURLs = cards.isEmpty ? [] : IssuerRegistry.extractOrderedURLs(from: source.rawText)
+                    let linkAdapter = self.linkAdapter
+                    let transport = self.transport
+                    let queue = self.queue
+                    let decisionQueue = self.decisionQueue
 
+                    async let textEntriesTask: [OfferEntry] = Self.fetchTextLinkEntriesConcurrently(
+                        urls: textURLs,
+                        source: source,
+                        linkAdapter: linkAdapter,
+                        transport: transport,
+                        decisionTransport: decisionTransport,
+                        inferenceQueue: queue,
+                        decisionQueue: decisionQueue,
+                        priority: priority
+                    )
                     let posterCollection = await collectPosterMaterials(
                         for: source,
                         attachments: posterAttachments,
@@ -250,6 +261,7 @@ public final class PipelineOrchestrator: Sendable {
                     )
                     // Release encoded poster buffers immediately once VLM stages complete, before Match/ExtractFit/DB commit.
                     loadedPosters.removeAll(keepingCapacity: false)
+                    let sharedTextEntries = EntryNormalizer.mergeAndSort(await textEntriesTask)
                     if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
                         throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
                     }
@@ -264,66 +276,62 @@ public final class PipelineOrchestrator: Sendable {
                     }
 
                     let existingOffers = cards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
-                    var plans: [OfferRepository.DiscoveryPlan] = []
-                    for (idx, card) in cards.enumerated() {
-                        let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[idx] + sharedTextEntries)
-                        let created = offerRepo.discoveryDraft(
-                            card, source: source, entries: cardEntries, attachments: posterAttachments
-                        )
-                        let target = CandidateTarget(
-                            issuer: created.issuer,
-                            title: created.title,
-                            text: "\(created.benefit) \(created.path ?? "") \(source.rawText)",
-                            category: created.category,
-                            deadline: created.deadline,
-                            urls: created.entries.filter { $0.kind == .url }.map(\.value),
-                            receivedAt: source.receivedAt,
-                            sourceId: source.id,
-                            excludeOfferIds: [created.id]
-                        )
-                        let candidates = HardCandidateFilter.selectCandidates(
-                            for: target,
-                            from: existingOffers,
-                            mode: .offerDedup
-                        )
-                        var match: OfferRecord?
-                        if let fastMatch = HardCandidateFilter.deterministicOfferMatch(
-                            for: target,
-                            benefit: created.benefit,
-                            from: candidates
-                        ) {
-                            match = fastMatch
-                        } else if !candidates.isEmpty {
-                            let matchCandidates = candidates.map {
-                                MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
+                    let preparedCandidates = HardCandidateFilter.prepareCandidates(existingOffers)
+                    let offerRepo = self.offerRepo
+                    let plans: [OfferRepository.DiscoveryPlan]
+                    if cards.count > 1 {
+                        // Run per-card Match + ExtractFit concurrently (bounded by decisionQueue/queue) while preserving card order.
+                        let indexedPlans = try await withThrowingTaskGroup(of: (Int, OfferRepository.DiscoveryPlan).self) { group in
+                            for (idx, card) in cards.enumerated() {
+                                let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[idx] + sharedTextEntries)
+                                group.addTask {
+                                    let plan = try await Self.buildDiscoveryPlan(
+                                        card: card,
+                                        cardEntries: cardEntries,
+                                        source: source,
+                                        posterAttachments: posterAttachments,
+                                        preparedCandidates: preparedCandidates,
+                                        offerRepo: offerRepo,
+                                        transport: transport,
+                                        decisionTransport: decisionTransport,
+                                        queue: queue,
+                                        decisionQueue: decisionQueue,
+                                        priority: priority,
+                                        now: now
+                                    )
+                                    return (idx, plan)
+                                }
                             }
-                            let matchQueue = decisionTransport != nil ? decisionQueue : queue
-                            let matchedID = try await matchQueue.enqueue(priority: priority) { [transport, decisionTransport] in
-                                try await MatchCodec.match(
-                                    targetKind: "discover_offer",
-                                    sourceKind: source.kind,
-                                    receivedAt: source.receivedAt,
-                                    targetText: HardCandidateFilter.formatMatchSummary(for: created),
-                                    candidates: matchCandidates,
-                                    transport: transport,
-                                    decisionTransport: decisionTransport
-                                )
+                            var collected: [(Int, OfferRepository.DiscoveryPlan)] = []
+                            collected.reserveCapacity(cards.count)
+                            for try await item in group {
+                                collected.append(item)
                             }
-                            match = candidates.first { $0.id == matchedID }
+                            return collected.sorted { $0.0 < $1.0 }.map(\.1)
                         }
-                        var fit: FitPredicate?
-                        let skipRedundantGroupFit = (match != nil && match?.fitJSON != nil && source.kind == .wxGroup)
-                        if !skipRedundantGroupFit && !OfferVisibility.hasEnded(match ?? created, now: now) {
-                            let boundedRawText = source.rawText.count > 2_500
-                                ? String(source.rawText.prefix(2_500)) + "…"
-                                : source.rawText
-                            let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(boundedRawText)"
-                            fit = try? await queue.enqueue(priority: priority) { [transport] in
-                                try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
-                            }
-                        }
-                        plans.append(.init(card: card, target: match, fit: fit, scopedEntries: cardEntries))
+                        plans = indexedPlans
+                    } else if let card = cards.first {
+                        let cardEntries = EntryNormalizer.mergeAndSort(posterEntriesByCard[0] + sharedTextEntries)
+                        plans = [
+                            try await Self.buildDiscoveryPlan(
+                                card: card,
+                                cardEntries: cardEntries,
+                                source: source,
+                                posterAttachments: posterAttachments,
+                                preparedCandidates: preparedCandidates,
+                                offerRepo: offerRepo,
+                                transport: transport,
+                                decisionTransport: decisionTransport,
+                                queue: queue,
+                                decisionQueue: decisionQueue,
+                                priority: priority,
+                                now: now
+                            )
+                        ]
+                    } else {
+                        plans = []
                     }
+
                     try Task.checkCancellation()
                     var currentPlans = plans
                     var commitSucceeded = false
@@ -351,6 +359,10 @@ public final class PipelineOrchestrator: Sendable {
                     }
                     if !commitSucceeded {
                         throw WriteConflict.stale("match")
+                    }
+                    // If Discover changed nothing, Fact lane can reuse `existingOffers` without a second full-table read.
+                    if discoveredIDs.isEmpty && mergedIDs.isEmpty && !existingOffers.isEmpty {
+                        cachedActiveOffersAfterDiscover = existingOffers
                     }
                 }
             } catch {
@@ -384,7 +396,12 @@ public final class PipelineOrchestrator: Sendable {
                     let facts = try await queue.enqueue(priority: priority) { [transport] in
                         try await FactAndExtractCodec.runFactRead(source: source, transport: transport)
                     }
-                    let activeOffers = facts.contains { !$0.category.isPoolReceipt } ? try offerRepo.fetchActiveOffers() : []
+                    let activeOffers: [OfferRecord]
+                    if facts.contains(where: { !$0.category.isPoolReceipt }) {
+                        activeOffers = try cachedActiveOffersAfterDiscover ?? offerRepo.fetchActiveOffers()
+                    } else {
+                        activeOffers = []
+                    }
                     for fact in facts {
                         plans.append(try await planFact(fact, source: source, activeOffers: activeOffers, priority: priority))
                     }
@@ -439,6 +456,162 @@ public final class PipelineOrchestrator: Sendable {
     private struct PosterMaterialCollection {
         let attributedEntries: [AttributedPosterEntry]
         let posterOffers: [String]
+    }
+
+    private static func fetchTextLinkEntriesConcurrently(
+        urls: [String],
+        source: SourceRecord,
+        linkAdapter: LinkMetadataAdapter,
+        transport: any AIInferenceTransport,
+        decisionTransport: (any AIDecisionTransport)?,
+        inferenceQueue: InferenceQueue,
+        decisionQueue: InferenceQueue,
+        priority: InferencePriority
+    ) async -> [OfferEntry] {
+        guard !urls.isEmpty else { return [] }
+        let maxConcurrent = 4
+        let sender = source.senderId ?? source.streamKey
+        return await withTaskGroup(of: (Int, OfferEntry).self) { group in
+            var nextIndex = 0
+            var results: [(Int, OfferEntry)] = []
+            results.reserveCapacity(urls.count)
+
+            func enqueueNext() {
+                guard nextIndex < urls.count else { return }
+                let idx = nextIndex
+                let url = urls[idx]
+                nextIndex += 1
+                group.addTask {
+                    let preview = await linkAdapter.fetchPreviewIfSafe(
+                        url: url,
+                        surroundingText: source.rawText,
+                        sourceKind: source.kind,
+                        sender: sender,
+                        transport: transport,
+                        decisionTransport: decisionTransport,
+                        inferenceQueue: inferenceQueue,
+                        decisionQueue: decisionQueue,
+                        priority: priority
+                    )
+                    let entry = OfferEntry(
+                        label: preview?.title ?? "活动链接",
+                        kind: .url,
+                        value: EntryNormalizer.normalizeURL(url),
+                        purpose: .lookup,
+                        fromPoster: false,
+                        sourceId: source.id,
+                        previewTitle: preview?.title,
+                        previewDescription: preview?.description
+                    )
+                    return (idx, entry)
+                }
+            }
+
+            for _ in 0..<min(maxConcurrent, urls.count) {
+                enqueueNext()
+            }
+            while let item = await group.next() {
+                results.append(item)
+                enqueueNext()
+            }
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+    }
+
+    private static func buildDiscoveryPlan(
+        card: DiscoverCard,
+        cardEntries: [OfferEntry],
+        source: SourceRecord,
+        posterAttachments: [AttachmentRef],
+        preparedCandidates: [HardCandidateFilter.PreparedCandidate],
+        offerRepo: OfferRepository,
+        transport: any AIInferenceTransport,
+        decisionTransport: (any AIDecisionTransport)?,
+        queue: InferenceQueue,
+        decisionQueue: InferenceQueue,
+        priority: InferencePriority,
+        now: Date
+    ) async throws -> OfferRepository.DiscoveryPlan {
+        let created = offerRepo.discoveryDraft(
+            card, source: source, entries: cardEntries, attachments: posterAttachments
+        )
+        // Keep CandidateTarget.text scoped to this card's own fields so multi-bank roundup articles
+        // never pollute Stage-1 entity pruning or force NLTokenizer over 16KB rawText per card.
+        let target = CandidateTarget(
+            issuer: created.issuer,
+            title: created.title,
+            text: "\(created.benefit) \(created.path ?? "")",
+            category: created.category,
+            deadline: created.deadline,
+            urls: created.entries.filter { $0.kind == .url }.map(\.value),
+            receivedAt: source.receivedAt,
+            sourceId: source.id,
+            excludeOfferIds: [created.id]
+        )
+        let candidates = HardCandidateFilter.selectCandidates(
+            for: target,
+            fromPrepared: preparedCandidates,
+            mode: .offerDedup
+        )
+        var match: OfferRecord?
+        if let fastMatch = HardCandidateFilter.deterministicOfferMatch(
+            for: target,
+            benefit: created.benefit,
+            from: candidates
+        ) {
+            match = fastMatch
+        } else if !candidates.isEmpty {
+            let matchCandidates = candidates.map {
+                MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))
+            }
+            let matchQueue = decisionTransport != nil ? decisionQueue : queue
+            let matchedID = try await matchQueue.enqueue(priority: priority) { [transport, decisionTransport] in
+                try await MatchCodec.match(
+                    targetKind: "discover_offer",
+                    sourceKind: source.kind,
+                    receivedAt: source.receivedAt,
+                    targetText: HardCandidateFilter.formatMatchSummary(for: created),
+                    candidates: matchCandidates,
+                    transport: transport,
+                    decisionTransport: decisionTransport
+                )
+            }
+            match = candidates.first { $0.id == matchedID }
+        }
+        var fit: FitPredicate?
+        let skipRedundantGroupFit = (match != nil && match?.fitJSON != nil && source.kind == .wxGroup)
+        if !skipRedundantGroupFit && !OfferVisibility.hasEnded(match ?? created, now: now) {
+            let contextSlice = localizedFitContext(
+                for: created,
+                in: source.rawText,
+                maxChars: 2_500
+            )
+            let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(contextSlice)"
+            fit = try? await queue.enqueue(priority: priority) { [transport] in
+                try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
+            }
+        }
+        return .init(card: card, target: match, fit: fit, scopedEntries: cardEntries)
+    }
+
+    /// Extracts a card-localized window from long multi-offer roundup articles (matching card title or issuer)
+    /// instead of repeating the first 2,500 chars for every card in the roundup.
+    private static func localizedFitContext(for offer: OfferRecord, in rawText: String, maxChars: Int) -> String {
+        guard rawText.count > maxChars else { return rawText }
+        let needles = [offer.title, offer.issuer]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+        for needle in needles {
+            if let range = rawText.range(of: needle) {
+                let half = maxChars / 2
+                let start = rawText.index(range.lowerBound, offsetBy: -half, limitedBy: rawText.startIndex) ?? rawText.startIndex
+                let end = rawText.index(start, offsetBy: maxChars, limitedBy: rawText.endIndex) ?? rawText.endIndex
+                let prefix = start > rawText.startIndex ? "…" : ""
+                let suffix = end < rawText.endIndex ? "…" : ""
+                return prefix + String(rawText[start..<end]) + suffix
+            }
+        }
+        return String(rawText.prefix(maxChars)) + "…"
     }
 
     private func loadPosterAttachmentsAsync(

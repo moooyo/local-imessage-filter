@@ -57,9 +57,61 @@ public struct CandidateTarget: Sendable {
 public enum HardCandidateFilter {
     public static let maxMatchCandidates = 8
 
+    /// Pre-decoded Stage-1 candidate metadata avoiding repeated `JSONDecoder`, `extractEntityKeys`,
+    /// `ISO8601DateFormatter`, and region scans across multi-card articles and `LibraryMaintenanceService`.
+    public struct PreparedCandidate: Sendable {
+        public let offer: OfferRecord
+        let canonicalIssuerKey: String
+        let splitFromSourceIds: Set<String>
+        let splitFromIds: Set<String>
+        let providers: Set<String>
+        let allEntityKeys: Set<String>
+        let issuerProtected: Bool
+        let cardType: CardType?
+        let explicitRegion: String?
+        let publishedDate: Date?
+        let isLongTerm: Bool
+        let deadlineEndDate: Date?
+
+        public init(_ offer: OfferRecord) {
+            self.offer = offer
+            self.canonicalIssuerKey = IssuerRegistry.canonicalKey(for: offer.issuer)
+            self.splitFromSourceIds = Set(offer.splitFromSourceIds)
+            self.splitFromIds = Set(offer.splitFromIds)
+            let currentKeys = IssuerRegistry.extractEntityKeys(
+                issuer: offer.issuer,
+                title: offer.title,
+                text: "\(offer.benefit) \(offer.path ?? "")"
+            )
+            let prov = Set(currentKeys).union(offer.providerKeys)
+            self.providers = prov
+            self.allEntityKeys = prov.union(offer.entityKeys)
+            self.issuerProtected = offer.isFieldProtected("issuer")
+            self.cardType = HardCandidateFilter.inferOfferCardType(offer)
+            self.explicitRegion = HardCandidateFilter.inferExplicitRegion(from: "\(offer.title) \(offer.path ?? "")")
+            self.publishedDate = ISO8601Timestamp.date(from: offer.publishedAt)
+            self.isLongTerm = CalendarPlanner.isLongTermDeadline(offer.deadline)
+            self.deadlineEndDate = offer.deadline.flatMap { CivilDate(isoString: $0)?.date(hour: 23, minute: 59) }
+        }
+    }
+
+    public static func prepareCandidates(_ allOffers: [OfferRecord]) -> [PreparedCandidate] {
+        allOffers.compactMap { offer in
+            offer.deletedAt == nil ? PreparedCandidate(offer) : nil
+        }
+    }
+
     public static func selectCandidates(
         for target: CandidateTarget,
         from allOffers: [OfferRecord],
+        mode: CandidateFilterMode
+    ) -> [OfferRecord] {
+        selectCandidates(for: target, fromPrepared: prepareCandidates(allOffers), mode: mode)
+    }
+
+    public static func selectCandidates(
+        for target: CandidateTarget,
+        fromPrepared prepared: [PreparedCandidate],
         mode: CandidateFilterMode
     ) -> [OfferRecord] {
         let targetKeys = Set(
@@ -72,64 +124,50 @@ public enum HardCandidateFilter {
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
         let targetCardType = target.cardType ?? inferCardType(from: "\(target.title) \(target.text)")
         let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(target.text)")
+        let factTargetBankKey: String? = (mode == .factAttribution)
+            ? IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer).flatMap { $0.domain == .bank ? $0.key : nil }
+            : nil
 
         // Stage 1: Deterministic entity-set pool + hard exclusions
-        let stage1: [(offer: OfferRecord, publishedDate: Date?)] = allOffers.compactMap { cand in
-            guard cand.deletedAt == nil else { return nil }
-            guard !target.excludeOfferIds.contains(cand.id) else { return nil }
+        let stage1: [PreparedCandidate] = prepared.filter { entry in
+            let cand = entry.offer
+            guard !target.excludeOfferIds.contains(cand.id) else { return false }
 
             // Explicit user split exclusions
-            if let sid = target.sourceId, cand.splitFromSourceIds.contains(sid) {
-                return nil
+            if let sid = target.sourceId, entry.splitFromSourceIds.contains(sid) {
+                return false
             }
-            if !target.excludeOfferIds.isDisjoint(with: Set(cand.splitFromIds)) {
-                return nil
+            if !entry.splitFromIds.isEmpty, !target.excludeOfferIds.isDisjoint(with: entry.splitFromIds) {
+                return false
             }
 
-            // Entity-keys intersection: always recall current issuer/visible fields and provider keys,
-            // retaining historical entity_keys as auxiliary aliases (never replacing the current issuer).
-            let currentKeys = IssuerRegistry.extractEntityKeys(
-                issuer: cand.issuer,
-                title: cand.title,
-                text: "\(cand.benefit) \(cand.path ?? "")"
-            )
-            let providers = Set(currentKeys).union(cand.providerKeys)
             // Historical aliases may recall reposts, but cannot alone authorize a receipt
             // from a bank that the user explicitly corrected away.
-            if mode == .factAttribution, cand.isFieldProtected("issuer"),
-               let bank = IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer), bank.domain == .bank,
-               !providers.contains(bank.key) { return nil }
-            guard !targetKeys.isDisjoint(with: providers.union(cand.entityKeys)) else { return nil }
+            if let bankKey = factTargetBankKey, entry.issuerProtected, !entry.providers.contains(bankKey) {
+                return false
+            }
+            guard !targetKeys.isDisjoint(with: entry.allEntityKeys) else { return false }
 
             // Debit vs. credit conflict when both sides explicitly specify card type
-            if let tType = targetCardType,
-               let cType = inferOfferCardType(cand),
-               tType != cType {
-                return nil
+            if let tType = targetCardType, let cType = entry.cardType, tType != cType {
+                return false
             }
 
             // Incompatible regional branches when both sides explicitly name a city/province
-            if let tReg = targetRegion,
-               let cReg = inferExplicitRegion(from: "\(cand.title) \(cand.path ?? "")"),
-               tReg != cReg {
-                return nil
+            if let tReg = targetRegion, let cReg = entry.explicitRegion, tReg != cReg {
+                return false
             }
 
             // Time window check (known long-term validity, overlapping deadline, or recent 60d / 120d)
-            let candPub = ISO8601Timestamp.date(from: cand.publishedAt)
-            if CalendarPlanner.isLongTermDeadline(cand.deadline) {
-                return (cand, candPub)
-            }
-            if let candPub {
+            if entry.isLongTerm { return true }
+            if let candPub = entry.publishedDate {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
-                if deltaDays <= windowDays { return (cand, candPub) }
+                if deltaDays <= windowDays { return true }
             }
-            if let dl = cand.deadline,
-               let dlDate = CivilDate(isoString: dl)?.date(hour: 23, minute: 59),
-               targetDate <= dlDate.addingTimeInterval(35 * 86_400) {
-                return (cand, candPub)
+            if let dlDate = entry.deadlineEndDate, targetDate <= dlDate.addingTimeInterval(35 * 86_400) {
+                return true
             }
-            return nil
+            return false
         }
 
         // Stage 2: Small-pool full pass-through (<= 8 => 100% recall)
@@ -147,17 +185,21 @@ public enum HardCandidateFilter {
             var score = 0.0
 
             // Signal 1: Exact normalized URL / passphrase match (+100)
-            let candURLs = Set(cand.entries.map {
-                $0.kind == .url ? EntryNormalizer.normalizeURL($0.value) : $0.value
-            })
-            if !targetNormURLs.isEmpty && !targetNormURLs.isDisjoint(with: candURLs) {
-                score += 100.0
+            if !targetNormURLs.isEmpty {
+                let candURLs = Set(cand.entries.map {
+                    $0.kind == .url ? EntryNormalizer.normalizeURL($0.value) : $0.value
+                })
+                if !targetNormURLs.isDisjoint(with: candURLs) {
+                    score += 100.0
+                }
             }
 
             // Signal 2: Shared numeric fingerprints (+25)
-            let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit) \(cand.cadence ?? "")")
-            if !targetNums.isEmpty && !targetNums.isDisjoint(with: candNums) {
-                score += 25.0
+            if !targetNums.isEmpty {
+                let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit) \(cand.cadence ?? "")")
+                if !targetNums.isDisjoint(with: candNums) {
+                    score += 25.0
+                }
             }
 
             // Signal 3: Same category (+15)
@@ -165,13 +207,11 @@ public enum HardCandidateFilter {
                 score += 15.0
             }
 
-            // Signal 4: NLTokenizer + CJK 2-gram overlap (+0...30)
-            let candGrams = extractCJK2GramsAndTokens("\(cand.title) \(cand.benefit)")
-            if !targetGrams.isEmpty && !candGrams.isEmpty {
-                let inter = targetGrams.intersection(candGrams).count
-                let union = targetGrams.union(candGrams).count
-                if union > 0 {
-                    score += 30.0 * (Double(inter) / Double(union))
+            // Signal 4: NLTokenizer + CJK 2-gram overlap (+0...30) via zero-allocation jaccardSimilarity
+            if !targetGrams.isEmpty {
+                let candGrams = extractCJK2GramsAndTokens("\(cand.title) \(cand.benefit)")
+                if !candGrams.isEmpty {
+                    score += 30.0 * jaccardSimilarity(targetGrams, candGrams)
                 }
             }
 
@@ -183,7 +223,7 @@ public enum HardCandidateFilter {
 
             // Prefer offers whose current canonical issuer matches the target's primary issuer
             // over historical-only alias matches.
-            if !targetPrimaryKey.isEmpty, IssuerRegistry.canonicalKey(for: cand.issuer) == targetPrimaryKey {
+            if !targetPrimaryKey.isEmpty, entry.canonicalIssuerKey == targetPrimaryKey {
                 score += 5.0
             }
 

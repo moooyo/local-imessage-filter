@@ -320,10 +320,17 @@ extension WalletRepository {
             SELECT * FROM entitlements WHERE canonical_issuer = ? AND family = ? AND
             (credential_code = ? OR id IN (
                 SELECT a.key FROM entitlements AS owner, json_each(owner.metadata_json, '$.voucherGroup.assignments') AS a
-                WHERE owner.deleted_at IS NULL AND owner.canonical_issuer = ?
+                WHERE owner.deleted_at IS NULL AND owner.family = ? AND owner.canonical_issuer = ?
                   AND instr(owner.metadata_json, '"voucherGroup"') > 0 AND a.value = ?
             ))
-            """, arguments: [incoming.canonicalIssuer, WalletFamily.voucherInstance.rawValue, code, incoming.canonicalIssuer, code])
+            """, arguments: [
+                incoming.canonicalIssuer,
+                WalletFamily.voucherInstance.rawValue,
+                code,
+                WalletFamily.voucherInstance.rawValue,
+                incoming.canonicalIssuer,
+                code,
+            ])
         let candidates: [(record: EntitlementRecord, evidence: CredentialEvidence)] = try matches
             .compactMap { cand in
                 if let excludingId, cand.id == excludingId { return nil }

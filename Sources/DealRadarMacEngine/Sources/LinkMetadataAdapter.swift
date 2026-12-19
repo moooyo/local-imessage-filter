@@ -115,9 +115,13 @@ public final class LinkMetadataAdapter: Sendable {
         sourceKind: SourceKind,
         sender: String,
         transport: any AIInferenceTransport,
-        decisionTransport: (any AIDecisionTransport)? = nil
+        decisionTransport: (any AIDecisionTransport)? = nil,
+        inferenceQueue: InferenceQueue? = nil,
+        decisionQueue: InferenceQueue? = nil,
+        priority: InferencePriority = .live
     ) async -> OpenGraphPreview? {
-        let cacheKey = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedKey = EntryNormalizer.normalizeURL(rawURL.trimmingCharacters(in: .whitespacesAndNewlines))
+        let cacheKey = normalizedKey.isEmpty ? rawURL.trimmingCharacters(in: .whitespacesAndNewlines) : normalizedKey
         if let cached = previewCache.withLock({ $0[cacheKey] }) {
             return cached
         }
@@ -128,21 +132,37 @@ public final class LinkMetadataAdapter: Sendable {
             return nil
         }
 
-        // Stage 2: local AI one-time / personal-link gate (fail-closed)
-        let aiSafe = await LinkSafetyCodec.isSafeForOpenGraphPreview(
-            url: rawURL,
-            surroundingText: surroundingText,
-            sourceKind: sourceKind,
-            sender: sender,
-            transport: transport,
-            decisionTransport: decisionTransport
-        )
+        // Stage 2: local AI one-time / personal-link gate (fail-closed), routed through InferenceQueue when provided.
+        let targetQueue = (decisionTransport != nil) ? (decisionQueue ?? inferenceQueue) : inferenceQueue
+        let aiSafe: Bool
+        if let targetQueue {
+            aiSafe = (try? await targetQueue.enqueue(priority: priority) {
+                await LinkSafetyCodec.isSafeForOpenGraphPreview(
+                    url: rawURL,
+                    surroundingText: surroundingText,
+                    sourceKind: sourceKind,
+                    sender: sender,
+                    transport: transport,
+                    decisionTransport: decisionTransport
+                )
+            }) ?? false
+        } else {
+            aiSafe = await LinkSafetyCodec.isSafeForOpenGraphPreview(
+                url: rawURL,
+                surroundingText: surroundingText,
+                sourceKind: sourceKind,
+                sender: sender,
+                transport: transport,
+                decisionTransport: decisionTransport
+            )
+        }
         guard aiSafe, let url = URL(string: rawURL) else {
             storePreviewCache(key: cacheKey, value: nil)
             return nil
         }
 
-        // Stage 3: minimal read-only HTTPS GET streamed and cancelled strictly at 64 KB
+        // Stage 3: minimal read-only HTTPS GET capped strictly at 64 KB using chunked delegate reads
+        // (avoids 65,536 single-byte AsyncBytes suspends while still cancelling oversized responses at 64 KB).
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 8
@@ -150,7 +170,7 @@ public final class LinkMetadataAdapter: Sendable {
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X) RewardsFilter/1.0", forHTTPHeaderField: "User-Agent")
 
         do {
-            let (byteStream, resp) = try await session.bytes(for: req)
+            let (bounded, resp) = try await fetchBoundedChunkedData(for: req, maxBytes: Self.maxHTMLBytes)
             if let finalURL = resp.url?.absoluteString,
                Self.evaluateDeterministicURLGuard(finalURL) != .allowed {
                 storePreviewCache(key: cacheKey, value: nil)
@@ -159,14 +179,6 @@ public final class LinkMetadataAdapter: Sendable {
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 storePreviewCache(key: cacheKey, value: nil)
                 return nil
-            }
-            var bounded = Data()
-            bounded.reserveCapacity(min(Self.maxHTMLBytes, 16_384))
-            for try await byte in byteStream {
-                bounded.append(byte)
-                if bounded.count >= Self.maxHTMLBytes {
-                    break
-                }
             }
             let html = String(data: bounded, encoding: .utf8)
                 ?? String(data: bounded, encoding: .isoLatin1)
@@ -178,6 +190,75 @@ public final class LinkMetadataAdapter: Sendable {
         } catch {
             storePreviewCache(key: cacheKey, value: nil)
             return nil
+        }
+    }
+
+    private func fetchBoundedChunkedData(for request: URLRequest, maxBytes: Int) async throws -> (Data, URLResponse) {
+        final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+            private let maxBytes: Int
+            private let lock = NSLock()
+            private var buffer = Data()
+            private var response: URLResponse?
+            private var hitLimit = false
+            private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+
+            init(maxBytes: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
+                self.maxBytes = maxBytes
+                self.continuation = continuation
+                self.buffer.reserveCapacity(min(maxBytes, 16_384))
+            }
+
+            private func finish(_ result: Result<(Data, URLResponse), Error>) {
+                let cont = lock.withLock { () -> CheckedContinuation<(Data, URLResponse), Error>? in
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }
+                cont?.resume(with: result)
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                dataTask: URLSessionDataTask,
+                didReceive response: URLResponse,
+                completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+            ) {
+                lock.withLock { self.response = response }
+                completionHandler(.allow)
+            }
+
+            func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+                let shouldCancel = lock.withLock { () -> Bool in
+                    let remaining = maxBytes - buffer.count
+                    if remaining > 0 {
+                        buffer.append(data.prefix(remaining))
+                    }
+                    if buffer.count >= maxBytes {
+                        hitLimit = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldCancel {
+                    dataTask.cancel()
+                }
+            }
+
+            func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                let (buf, resp, reachedLimit) = lock.withLock { (buffer, response, hitLimit) }
+                if let resp, reachedLimit || error == nil {
+                    finish(.success((buf, resp)))
+                } else {
+                    finish(.failure(error ?? URLError(.badServerResponse)))
+                }
+            }
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let delegate = BoundedDataDelegate(maxBytes: maxBytes, continuation: continuation)
+            let task = session.dataTask(with: request)
+            task.delegate = delegate
+            task.resume()
         }
     }
 

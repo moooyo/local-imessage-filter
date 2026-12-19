@@ -1790,12 +1790,14 @@ public struct ReprocessDateRangeSheet: View {
                     .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
                 Button("重新排队分析") {
-                    do {
-                        let count = try store.requeueSourcesInDateRange(from: startDate, to: endDate)
-                        store.showToast(count > 0 ? "已将 \(count) 条来源加入重新分析队列" : "该日期范围内暂无可重排来源")
-                        dismiss()
-                    } catch {
-                        errorMessage = error.localizedDescription
+                    Task {
+                        do {
+                            let count = try await store.requeueSourcesInDateRangeAsync(from: startDate, to: endDate)
+                            store.showToast(count > 0 ? "已将 \(count) 条来源加入重新分析队列" : "该日期范围内暂无可重排来源")
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
                     }
                 }
                 .buttonStyle(.drPrimary)

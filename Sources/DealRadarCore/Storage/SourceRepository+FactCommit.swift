@@ -27,7 +27,7 @@ extension SourceRepository {
         _ plans: [FactPlan], source: SourceRecord, now: String = ISO8601Timestamp.string()
     ) throws -> (applied: Int, queued: Int) {
         try db.write { db in
-            guard var current = try SourceRecord.fetchOne(db, key: source.id) else {
+            guard let current = try SourceRecord.fetchOne(db, key: source.id) else {
                 throw SourceRepositoryError.sourceNotFound(source.id)
             }
             guard current.revision == source.revision, current.blocksJSON == source.blocksJSON,
@@ -221,10 +221,14 @@ extension SourceRepository {
             for evidence in pairings.values {
                 try WalletRepository.supplementVoucherGroup(evidence, in: db, now: now)
             }
-            current.factStatus = .done
-            current.failureReason = nil
-            current.updatedAt = now
-            try current.update(db)
+            try db.execute(
+                sql: """
+                    UPDATE sources
+                    SET fact_status = ?, failure_reason = NULL, updated_at = ?
+                    WHERE id = ?
+                """,
+                arguments: [LaneStatus.done.rawValue, now, current.id]
+            )
             return (applied, queued)
         }
     }

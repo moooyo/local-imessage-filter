@@ -160,8 +160,78 @@ public final class WalletRepository: Sendable {
         }
     }
 
+    /// Narrow notification snapshot loading only tracked participations (plus quota-bearing peers),
+    /// their referenced active offers, and active/pending entitlements (plus sibling voucher group units).
     func fetchNotificationSnapshot() throws -> WorkspaceSnapshot {
-        try fetchWorkspaceSnapshot(includePendingSources: false)
+        try db.read { db in
+            let tracked = try ParticipationRecord
+                .filter(Column("tracking_enabled") == true && Column("enrollment_state") != EnrollmentState.skipped.rawValue)
+                .order(Column("period_key").desc, Column("created_at").desc)
+                .fetchAll(db)
+            let trackedOfferIDs = Array(Set(tracked.map(\.offerId)))
+
+            var participationsByID = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0) })
+            var offers: [OfferRecord] = []
+            if !trackedOfferIDs.isEmpty {
+                let chunkSize = 400
+                for start in stride(from: 0, to: trackedOfferIDs.count, by: chunkSize) {
+                    let chunk = Array(trackedOfferIDs[start..<min(start + chunkSize, trackedOfferIDs.count)])
+                    let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                    let offerChunk = try OfferRecord.fetchAll(
+                        db,
+                        sql: "SELECT * FROM offers WHERE deleted_at IS NULL AND id IN (\(placeholders))",
+                        arguments: StatementArguments(chunk)
+                    )
+                    offers.append(contentsOf: offerChunk)
+                    // Include peer participations carrying quota uses for tracked offers so QuotaIndex stays exact.
+                    let quotaPeers = try ParticipationRecord.fetchAll(
+                        db,
+                        sql: "SELECT * FROM participations WHERE quota_use_ids_json != '[]' AND offer_id IN (\(placeholders))",
+                        arguments: StatementArguments(chunk)
+                    )
+                    for peer in quotaPeers where participationsByID[peer.id] == nil {
+                        participationsByID[peer.id] = peer
+                    }
+                }
+            }
+            let participations = Array(participationsByID.values)
+
+            let rawEntitlements = try EntitlementRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM entitlements
+                    WHERE deleted_at IS NULL
+                      AND (
+                          state IN ('available', 'claimable', 'promised')
+                          OR (
+                              issuance_batch_id IS NOT NULL
+                              AND issuance_batch_id IN (
+                                  SELECT DISTINCT issuance_batch_id
+                                  FROM entitlements
+                                  WHERE deleted_at IS NULL
+                                    AND issuance_batch_id IS NOT NULL
+                                    AND state IN ('available', 'claimable', 'promised')
+                              )
+                          )
+                      )
+                    ORDER BY expires_at IS NULL ASC, expires_at ASC, created_at DESC
+                """
+            )
+            let entitlements = Self.sortProjectedEntitlements(Self.projectVoucherGroups(rawEntitlements))
+            let holdings = try HoldingRecord
+                .filter(Column("active") == true)
+                .order(Column("canonical_institution"), Column("name"))
+                .fetchAll(db)
+            let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
+            return WorkspaceSnapshot(
+                offers: offers,
+                participations: participations,
+                entitlements: entitlements,
+                holdings: holdings,
+                profile: profile,
+                sourcesWithPendingFacts: []
+            )
+        }
     }
 
     // MARK: - UserProfile

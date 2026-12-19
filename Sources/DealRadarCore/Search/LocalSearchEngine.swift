@@ -150,6 +150,34 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let text: IndexedText
     }
 
+    private struct IssuerAliasCacheEntry {
+        let simplified: String
+        let pinyinFull: String
+        let pinyinInitials: String
+    }
+
+    private static let issuerAliasCacheLock = NSLock()
+    private nonisolated(unsafe) static var issuerAliasCache: [String: IssuerAliasCacheEntry] = [:]
+
+    private static func cachedIssuerAliases(for canonicalIssuer: String) -> IssuerAliasCacheEntry {
+        if let hit = issuerAliasCacheLock.withLock({ issuerAliasCache[canonicalIssuer] }) {
+            return hit
+        }
+        let raw = IssuerRegistry.aliases(for: canonicalIssuer).joined(separator: " ")
+        let simplified = raw.isEmpty ? "" : toSimplifiedLower(raw)
+        let py = raw.isEmpty ? (full: "", initials: "") : toPinyin(raw)
+        let entry = IssuerAliasCacheEntry(simplified: simplified, pinyinFull: py.full, pinyinInitials: py.initials)
+        issuerAliasCacheLock.withLock {
+            issuerAliasCache[canonicalIssuer] = entry
+        }
+        return entry
+    }
+
+    @inline(__always)
+    private static func literalContains(_ haystack: String, _ needle: String) -> Bool {
+        haystack.range(of: needle, options: .literal) != nil
+    }
+
     private let lock = NSLock()
     private var committedGeneration: UInt64 = 0
     private var index: [IndexedOffer] = []
@@ -405,7 +433,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
             }
         }
 
-        var entitlementPairs: [(hit: EntitlementSearchHit, sortKey: String)] = []
+        var entitlementPairs: [(hit: EntitlementSearchHit, expiresAt: String?, sortKey: String)] = []
         var holdingHits: [HoldingSearchHit] = []
         if !hasOfferOnlyTokens {
             for entry in entitlementsSnap {
@@ -413,11 +441,15 @@ public final class LocalSearchEngine: @unchecked Sendable {
                     continue
                 }
                 guard let score = scoreAllTerms(queryTerms, against: entry.text) else { continue }
-                entitlementPairs.append((EntitlementSearchHit(entitlement: entry.entitlement, score: score), entry.createdSortKey))
+                entitlementPairs.append((
+                    EntitlementSearchHit(entitlement: entry.entitlement, score: score),
+                    entry.entitlement.expiresAt,
+                    entry.createdSortKey
+                ))
             }
             entitlementPairs.sort { lhs, rhs in
                 if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
-                switch (lhs.hit.entitlement.expiresAt, rhs.hit.entitlement.expiresAt) {
+                switch (lhs.expiresAt, rhs.expiresAt) {
                 case let (l?, r?) where l != r: return l < r
                 case (_?, nil): return true
                 case (nil, _?): return false
@@ -600,32 +632,38 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: offer.issuer)
         let fitPredicate = offer.fitPredicate
         let providerKeys = OfferVisibility.providerKeys(for: offer, fitPredicate: fitPredicate)
-        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
+        let cachedAliases = Self.cachedIssuerAliases(for: currentCanonicalIssuer)
         let providerNames = providerKeys
             .compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName }
             .sorted()
             .joined(separator: " ")
         let paymentChannel = offer.planningRules?.paymentChannel ?? ""
-        let rawBlob = [
-            offer.issuer,
-            currentCanonicalIssuer,
-            aliasStrings,
+
+        // Convert each distinct segment once rather than running 3 overlapping Traditional-Simplified passes.
+        let issuerHeaderSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer)")
+        let issuerSimple = cachedAliases.simplified.isEmpty
+            ? issuerHeaderSimple
+            : "\(issuerHeaderSimple) \(cachedAliases.simplified)"
+        let titleOnlySimple = Self.toSimplifiedLower(offer.title)
+        let titleSimple = "\(issuerHeaderSimple) \(titleOnlySimple)"
+        let restBlob = [
             providerNames,
             paymentChannel,
-            offer.title,
             offer.benefit,
             offer.cadence ?? "",
             offer.path ?? "",
             offer.userNotes ?? "",
             offer.evidence.map(\.note).joined(separator: " "),
         ].joined(separator: " ")
+        let restSimple = Self.toSimplifiedLower(restBlob)
+        let simplified = "\(issuerSimple) \(titleOnlySimple) \(restSimple)"
 
-        let simplified = Self.toSimplifiedLower(rawBlob)
-        let titleSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(offer.title)")
-        let issuerSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings)")
-        let py = Self.toPinyin(
-            "\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(providerNames) \(paymentChannel) \(offer.title) \(offer.benefit)"
+        // Reuse cached per-issuer alias pinyin instead of converting bank alias lists 300+ times.
+        let dynamicPy = Self.toPinyin(
+            "\(offer.issuer) \(currentCanonicalIssuer) \(providerNames) \(paymentChannel) \(offer.title) \(offer.benefit)"
         )
+        let pyFull = cachedAliases.pinyinFull.isEmpty ? dynamicPy.full : "\(dynamicPy.full)\(cachedAliases.pinyinFull)"
+        let pyInitials = cachedAliases.pinyinInitials.isEmpty ? dynamicPy.initials : "\(dynamicPy.initials)\(cachedAliases.pinyinInitials)"
 
         return IndexedOffer(
             offer: offer,
@@ -633,8 +671,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
             publishedSortKey: FieldClock.key(offer.publishedAt),
             text: IndexedText(
                 simplifiedLower: simplified,
-                pinyinFull: py.full,
-                pinyinInitials: py.initials,
+                pinyinFull: pyFull,
+                pinyinInitials: pyInitials,
                 titleLower: titleSimple,
                 issuerLower: issuerSimple,
                 providerKeys: providerKeys
@@ -655,11 +693,6 @@ public final class LocalSearchEngine: @unchecked Sendable {
             if !instKey.isEmpty { providerKeys.insert(instKey) }
             if let net = holding.network { providerKeys.insert(net.rawValue) }
         }
-        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
-        let providerNames = providerKeys
-            .compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName }
-            .sorted()
-            .joined(separator: " ")
         let logLabels = participation.logs
             .filter { $0.deletedAt == nil }
             .map { log in
@@ -672,26 +705,41 @@ public final class LocalSearchEngine: @unchecked Sendable {
             .compactMap(\.label)
             .joined(separator: " ")
         let holdingBlob = holding.map { "\($0.institution) \($0.canonicalInstitution) \($0.name) \($0.last4 ?? "")" } ?? ""
-        let rawBlob = [
-            offer.issuer,
-            currentCanonicalIssuer,
-            aliasStrings,
-            providerNames,
-            offer.title,
-            offer.benefit,
-            participation.periodKey,
-            holdingBlob,
-            logLabels,
-            reminderLabels,
-            offer.userNotes ?? "",
-        ].joined(separator: " ")
+        let periodLower = participation.periodKey.lowercased()
 
-        let simplified = Self.toSimplifiedLower(rawBlob)
-        let titleSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(offer.title) \(participation.periodKey)")
-        let issuerSimple = indexedOffer?.text.issuerLower
-            ?? Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings)")
-        let py = Self.toPinyin(
-            "\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(providerNames) \(offer.title) \(offer.benefit) \(holdingBlob) \(logLabels)"
+        if let base = indexedOffer?.text {
+            let extraSimple = Self.toSimplifiedLower("\(holdingBlob) \(logLabels) \(reminderLabels)")
+            let extraPy = Self.toPinyin("\(holdingBlob) \(logLabels)")
+            return IndexedTracking(
+                participation: participation,
+                offer: offer,
+                holding: holding,
+                createdSortKey: FieldClock.key(participation.createdAt),
+                text: IndexedText(
+                    simplifiedLower: "\(base.simplifiedLower) \(periodLower) \(extraSimple)",
+                    pinyinFull: extraPy.full.isEmpty ? base.pinyinFull : "\(base.pinyinFull)\(extraPy.full)",
+                    pinyinInitials: extraPy.initials.isEmpty ? base.pinyinInitials : "\(base.pinyinInitials)\(extraPy.initials)",
+                    titleLower: "\(base.titleLower) \(periodLower)",
+                    issuerLower: base.issuerLower,
+                    providerKeys: providerKeys
+                )
+            )
+        }
+
+        let cachedAliases = Self.cachedIssuerAliases(for: currentCanonicalIssuer)
+        let providerNames = providerKeys
+            .compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0)?.canonicalName }
+            .sorted()
+            .joined(separator: " ")
+        let issuerHeaderSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer)")
+        let issuerSimple = cachedAliases.simplified.isEmpty ? issuerHeaderSimple : "\(issuerHeaderSimple) \(cachedAliases.simplified)"
+        let titleOnlySimple = Self.toSimplifiedLower(offer.title)
+        let titleSimple = "\(issuerHeaderSimple) \(titleOnlySimple) \(periodLower)"
+        let restSimple = Self.toSimplifiedLower(
+            [providerNames, offer.benefit, holdingBlob, logLabels, reminderLabels, offer.userNotes ?? ""].joined(separator: " ")
+        )
+        let dynamicPy = Self.toPinyin(
+            "\(offer.issuer) \(currentCanonicalIssuer) \(providerNames) \(offer.title) \(offer.benefit) \(holdingBlob) \(logLabels)"
         )
         return IndexedTracking(
             participation: participation,
@@ -699,9 +747,9 @@ public final class LocalSearchEngine: @unchecked Sendable {
             holding: holding,
             createdSortKey: FieldClock.key(participation.createdAt),
             text: IndexedText(
-                simplifiedLower: simplified,
-                pinyinFull: py.full,
-                pinyinInitials: py.initials,
+                simplifiedLower: "\(issuerSimple) \(titleOnlySimple) \(periodLower) \(restSimple)",
+                pinyinFull: cachedAliases.pinyinFull.isEmpty ? dynamicPy.full : "\(dynamicPy.full)\(cachedAliases.pinyinFull)",
+                pinyinInitials: cachedAliases.pinyinInitials.isEmpty ? dynamicPy.initials : "\(dynamicPy.initials)\(cachedAliases.pinyinInitials)",
                 titleLower: titleSimple,
                 issuerLower: issuerSimple,
                 providerKeys: providerKeys
@@ -887,12 +935,12 @@ public final class LocalSearchEngine: @unchecked Sendable {
     private func scoreTerm(_ term: PreparedQueryTerm, against entry: IndexedText) -> Double {
         var best = 0.0
 
-        // 1. Direct substring match (title / issuer / full text)
-        if entry.issuerLower.contains(term.text) {
+        // 1. Direct literal substring match (strings are already simplified & lowercased; avoids Unicode grapheme-cluster scans)
+        if Self.literalContains(entry.issuerLower, term.text) {
             return 30.0 // Highest possible tier; short-circuit immediately.
-        } else if entry.titleLower.contains(term.text) {
+        } else if Self.literalContains(entry.titleLower, term.text) {
             best = 25.0
-        } else if entry.simplifiedLower.contains(term.text) {
+        } else if Self.literalContains(entry.simplifiedLower, term.text) {
             best = 15.0
         }
 
@@ -909,9 +957,9 @@ public final class LocalSearchEngine: @unchecked Sendable {
         // 3. Domain synonym expansion (e.g., "贵宾厅" <-> "龙腾", "加油" <-> "中石化")
         if !term.synonyms.isEmpty {
             for norm in term.synonyms {
-                if entry.titleLower.contains(norm) {
+                if Self.literalContains(entry.titleLower, norm) {
                     return 20.0
-                } else if best < 12.0 && entry.simplifiedLower.contains(norm) {
+                } else if best < 12.0 && Self.literalContains(entry.simplifiedLower, norm) {
                     best = 12.0
                 }
             }
@@ -919,9 +967,9 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         // 4. ASCII Pinyin full / initial match (e.g., "zhaohang", "zh", "fanxian", "fx")
         if term.isPinyinEligible && best < 18.0 {
-            if entry.pinyinFull.contains(term.text) {
+            if Self.literalContains(entry.pinyinFull, term.text) {
                 best = 18.0
-            } else if best < 14.0 && entry.pinyinInitials.contains(term.text) {
+            } else if best < 14.0 && Self.literalContains(entry.pinyinInitials, term.text) {
                 best = 14.0
             }
         }

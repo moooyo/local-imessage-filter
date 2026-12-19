@@ -150,21 +150,29 @@ public enum LibraryMaintenanceService {
             }
         }
 
-        // Phase 2: Deterministic duplicate consolidation (bucketed by canonical issuer key to avoid O(N^2) full scans).
-        let remainingOffers = try offerRepo.fetchActiveOffers()
+        // Phase 2: Deterministic duplicate consolidation reusing Phase 1 survivors + PreparedCandidate buckets
+        // (avoids second full-table SQLite reload and O(B^2) repeated JSONDecoder/extractEntityKeys per bucket).
+        let deletedIDSet = Set(toSoftDelete)
+        let updatedByID = Dictionary(uniqueKeysWithValues: toUpdate.map { ($0.id, $0) })
+        let remainingOffers = initialOffers
+            .compactMap { offer -> OfferRecord? in
+                guard !deletedIDSet.contains(offer.id) else { return nil }
+                return updatedByID[offer.id] ?? offer
+            }
             .sorted { lhs, rhs in
                 if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
                 if lhs.benefit.count != rhs.benefit.count { return lhs.benefit.count > rhs.benefit.count }
                 return lhs.id < rhs.id
             }
 
-        var survivorsByIssuerKey: [String: [OfferRecord]] = [:]
+        var survivorsByIssuerKey: [String: [HardCandidateFilter.PreparedCandidate]] = [:]
         var survivorIndexByID: [String: (issuerKey: String, idx: Int)] = [:]
         var survivorCount = 0
         var mergedCount = 0
 
         for candidate in remainingOffers {
-            let issuerKey = IssuerRegistry.canonicalKey(for: candidate.issuer)
+            let preparedCandidate = HardCandidateFilter.PreparedCandidate(candidate)
+            let issuerKey = preparedCandidate.canonicalIssuerKey
             let bucket = survivorsByIssuerKey[issuerKey] ?? []
             if !bucket.isEmpty {
                 let target = CandidateTarget(
@@ -180,7 +188,7 @@ public enum LibraryMaintenanceService {
                 )
                 let pool = HardCandidateFilter.selectCandidates(
                     for: target,
-                    from: bucket,
+                    fromPrepared: bucket,
                     mode: .offerDedup
                 )
                 if let master = HardCandidateFilter.deterministicOfferMatch(
@@ -195,7 +203,7 @@ public enum LibraryMaintenanceService {
                             now: now
                         )
                         if let loc = survivorIndexByID[mergedMaster.id] {
-                            survivorsByIssuerKey[loc.issuerKey]?[loc.idx] = mergedMaster
+                            survivorsByIssuerKey[loc.issuerKey]?[loc.idx] = HardCandidateFilter.PreparedCandidate(mergedMaster)
                         }
                         mergedCount += 1
                         continue
@@ -205,7 +213,7 @@ public enum LibraryMaintenanceService {
                 }
             }
             let nextIdx = survivorsByIssuerKey[issuerKey, default: []].count
-            survivorsByIssuerKey[issuerKey, default: []].append(candidate)
+            survivorsByIssuerKey[issuerKey, default: []].append(preparedCandidate)
             survivorIndexByID[candidate.id] = (issuerKey, nextIdx)
             survivorCount += 1
         }

@@ -341,7 +341,7 @@ public final class OfferRepository: Sendable {
     ) throws -> (created: [String], merged: [String]) {
         try db.write { db in
             let projection = try projectDiscovery(plans, source: source, entries: entries, attachments: attachments, now: now, in: db)
-            var current = projection.source
+            let current = projection.source
             if current.discoverStatus == .done { return ([], []) }
             var created: [String] = [], merged: [String] = []
             for item in projection.offers {
@@ -358,11 +358,14 @@ public final class OfferRepository: Sendable {
                                    arguments: [resultID, current.id, row.id])
                 }
             }
-            current.discoveredRevision = current.revision
-            current.discoverStatus = .done
-            current.failureReason = nil
-            current.updatedAt = now
-            try current.update(db)
+            try db.execute(
+                sql: """
+                    UPDATE sources
+                    SET discovered_revision = ?, discover_status = ?, failure_reason = NULL, updated_at = ?
+                    WHERE id = ?
+                """,
+                arguments: [current.revision, LaneStatus.done.rawValue, now, current.id]
+            )
             return (created, merged)
         }
     }

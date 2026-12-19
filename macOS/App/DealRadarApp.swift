@@ -11,7 +11,7 @@ final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUs
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
-        if let icon = AppIconMarkView.nsImage, NSApp.applicationIconImage == nil {
+        if NSApp.applicationIconImage == nil, let icon = AppIconMarkView.nsImage {
             NSApp.applicationIconImage = icon
         }
     }

@@ -410,6 +410,13 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
                 throw CancellationError()
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .timedOut
+                || urlErr.code == .cannotConnectToHost
+                || urlErr.code == .cannotFindHost
+                || urlErr.code == .notConnectedToInternet {
+                // Never retry slow inference timeouts or offline local endpoints: repeating a 120s VLM/LLM
+                // request stacks duplicate work in local Metal VRAM and stalls InferenceQueue for up to 6 minutes.
+                throw OMLXClientError.networkError(urlErr.localizedDescription)
             } catch let err as OMLXClientError {
                 throw err
             } catch {

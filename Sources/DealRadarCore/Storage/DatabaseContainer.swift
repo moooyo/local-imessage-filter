@@ -319,6 +319,22 @@ public final class DatabaseContainer: Sendable {
                     ON sources(kind, discover_status, fact_status, attachment_retry_attempts, error_flag, received_at, updated_at, stream_key);
             """)
         }
+
+        migrator.registerMigration("v4_p1_expression_and_partial_indexes") { db in
+            // Expression indexes matching julianday(...) ORDER BY / range queries in OfferRepository & SourceRepository
+            // so SQLite avoids full-table scans and temp B-Tree sorts while preserving timezone-offset chronological semantics.
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_offers_active_published_jd
+                    ON offers(deleted_at, julianday(published_at) DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_sources_kind_received_jd
+                    ON sources(kind, julianday(received_at) DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_sources_received_jd
+                    ON sources(julianday(received_at) DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_sources_flagged_jd
+                    ON sources(julianday(received_at) DESC, id ASC)
+                    WHERE error_flag = 1;
+            """)
+        }
         return migrator
     }
 }

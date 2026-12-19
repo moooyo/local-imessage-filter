@@ -52,6 +52,7 @@ extension WalletRepository {
         let rows = try EntitlementRecord.fetchAll(db, sql: """
             SELECT * FROM entitlements
             WHERE deleted_at IS NULL AND family = ? AND canonical_issuer = ?
+              AND instr(metadata_json, '"retiredCodes"') > 0
               AND EXISTS (
                   SELECT 1 FROM json_each(metadata_json, '$.voucherGroup.retiredCodes') WHERE value = ?
               )
