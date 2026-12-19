@@ -306,7 +306,7 @@ public enum VisionPosterAnalyzer {
 
     /// Rejects hallucinated QR IDs outside `allowedCodes` and drops contradictory duplicate attributions
     /// for the same `qrId` instead of arbitrarily guessing an owner.
-    private static func sanitizeAttribution(
+    static func sanitizeAttribution(
         _ rawOffers: [String],
         _ rawEntries: [PosterCodeAttribution],
         allowedCodes: [VisionCodeRegion]

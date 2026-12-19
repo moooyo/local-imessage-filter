@@ -275,27 +275,22 @@ struct PosterMaterialAndBackfillCutoffTests {
 
             let transport = RecordingTransport { req in
                 switch req.schemaName {
-                case "discover_offers":
-                    guard case .multimodalImageAndText(_, let text, _) = req.userContent else {
-                        return AIChatResponse(content: "[]")
-                    }
-                    if text.contains(ref1.filename) {
-                        return AIChatResponse(content: CoreJSON.encode([
-                            DiscoverCard(issuer: "招行", title: "Coffee", benefit: "立减10元", category: .directDiscount, audience: .all)
-                        ]))
-                    }
-                    return AIChatResponse(content: CoreJSON.encode([
-                        DiscoverCard(issuer: "招行", title: "Cinema", benefit: "立减20元", category: .directDiscount, audience: .all)
-                    ]))
-                case "poster_qr_attribution":
+                case "discover_poster_with_qr":
                     guard case .multimodalImageAndText(_, let text, _) = req.userContent else {
                         throw OMLXClientError.decodeFailed("missing_image")
                     }
-                    if text.contains("QR1") && !text.contains("QR2") {
-                        return AIChatResponse(content: #"{"offers":["Coffee"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
+                    if text.contains(ref1.filename) {
+                        #expect(text.contains("QR1") && !text.contains("QR2"))
+                        let offersJSON = CoreJSON.encode([
+                            DiscoverCard(issuer: "招行", title: "Coffee", benefit: "立减10元", category: .directDiscount, audience: .all)
+                        ])
+                        return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[{"qrId":"QR1","captionText":"扫码报名Coffee","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
                     }
                     #expect(text.contains("QR2") && !text.contains("QR1"))
-                    return AIChatResponse(content: #"{"offers":["Cinema"],"qrEntries":[{"qrId":"QR2","purpose":"claim","ownerOffer":"Cinema","isPrimaryAction":true}]}"#)
+                    let offersJSON = CoreJSON.encode([
+                        DiscoverCard(issuer: "招行", title: "Cinema", benefit: "立减20元", category: .directDiscount, audience: .all)
+                    ])
+                    return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[{"qrId":"QR2","captionText":"扫码领Cinema券","purpose":"claim","ownerOffer":"Cinema","isPrimaryAction":true}]}"#)
                 case "fit_predicate":
                     return AIChatResponse(content: CoreJSON.encode(FitPredicate()))
                 default:
@@ -315,16 +310,14 @@ struct PosterMaterialAndBackfillCutoffTests {
             #expect(try store.readData(for: ref1) == jpeg1)
             #expect(try store.readData(for: ref2) == jpeg2)
 
-            let discoverImages: [(String, String)] = transport.requests
-                .filter { $0.schemaName == "discover_offers" }
-                .compactMap { if case .multimodalImageAndText(let b64, _, let mime) = $0.userContent { return (b64, mime) } else { return nil } }
-            let attrImages: [(String, String)] = transport.requests
-                .filter { $0.schemaName == "poster_qr_attribution" }
+            // Single-pass VLM: exactly 2 merged calls (1 per QR poster) and 0 separate poster_qr_attribution calls.
+            let mergedImages: [(String, String)] = transport.requests
+                .filter { $0.schemaName == "discover_poster_with_qr" }
                 .compactMap { if case .multimodalImageAndText(let b64, _, let mime) = $0.userContent { return (b64, mime) } else { return nil } }
 
-            #expect(discoverImages.count == 2 && attrImages.count == 2)
-            #expect(discoverImages.map(\.0) == attrImages.map(\.0))
-            for (b64, mime) in discoverImages {
+            #expect(mergedImages.count == 2)
+            #expect(transport.requests.filter { $0.schemaName == "poster_qr_attribution" }.isEmpty)
+            for (b64, mime) in mergedImages {
                 #expect(mime == "image/jpeg")
                 let decoded = try #require(Data(base64Encoded: b64))
                 #expect(VisionPosterAnalyzer.isJPEGData(decoded))

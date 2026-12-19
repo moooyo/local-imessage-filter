@@ -201,70 +201,113 @@ public final class PipelineOrchestrator: Sendable {
                     )
                 } else {
                     let cards: [DiscoverCard]
-                    if loadedPosters.count > 1 {
-                        // Enqueue each poster separately so `.interactive` requests can preempt between posters
-                        // and `InferenceQueue` concurrency can overlap multi-poster runs without changing prompt text.
+                    let posterCollection: PosterMaterialCollection
+                    if loadedPosters.isEmpty {
+                        cards = try await queue.enqueue(priority: priority) { [transport] in
+                            try await DiscoverCodec.discover(
+                                source: source,
+                                posterImages: [],
+                                transport: transport
+                            )
+                        }
+                        posterCollection = PosterMaterialCollection(attributedEntries: [], posterOffers: [])
+                    } else {
+                        // Resolve Vision QR regions per poster upfront (running off-pool Vision fallback if needed)
+                        // so posters with QR codes execute Discover + QR attribution in a SINGLE VLM pass (Arm B2),
+                        // while QR-free posters use the unchanged Discover prompt.
+                        let codesByPoster = await resolveVisionCodesByPoster(
+                            for: source,
+                            attachments: posterAttachments,
+                            loadedPosters: loadedPosters
+                        )
                         let baseText = OMLXClient.formatSourceInput(source)
                         let total = loadedPosters.count
                         var mergedCards: [DiscoverCard] = []
                         var seenCards: Set<DiscoverCard> = []
+                        var attributedEntries: [AttributedPosterEntry] = []
+                        var inferredPosterOffers: [String] = []
+                        var seenPosterOffers: Set<String> = []
+
                         for (index, poster) in loadedPosters.enumerated() {
-                            let posterCards = try await queue.enqueue(priority: priority) { [transport] in
-                                try await DiscoverCodec.discoverPoster(
-                                    source: source,
-                                    poster: poster,
-                                    index: index,
-                                    total: total,
-                                    baseText: baseText,
-                                    transport: transport
-                                )
-                            }
-                            for card in posterCards where seenCards.insert(card).inserted {
-                                mergedCards.append(card)
+                            let scopedCodes = codesByPoster[index]
+                            if scopedCodes.isEmpty {
+                                let posterCards = try await queue.enqueue(priority: priority) { [transport] in
+                                    try await DiscoverCodec.discoverPoster(
+                                        source: source,
+                                        poster: poster,
+                                        index: index,
+                                        total: total,
+                                        baseText: baseText,
+                                        transport: transport
+                                    )
+                                }
+                                for card in posterCards where seenCards.insert(card).inserted {
+                                    mergedCards.append(card)
+                                }
+                            } else {
+                                let result = try await queue.enqueue(priority: priority) { [transport] in
+                                    try await DiscoverCodec.discoverPosterWithQR(
+                                        source: source,
+                                        poster: poster,
+                                        visionCodes: scopedCodes,
+                                        index: index,
+                                        total: total,
+                                        baseText: baseText,
+                                        transport: transport
+                                    )
+                                }
+                                for card in result.cards where seenCards.insert(card).inserted {
+                                    mergedCards.append(card)
+                                }
+                                var scopedSource = source
+                                scopedSource.visionCodes = scopedCodes
+                                for qr in result.qrEntries {
+                                    if case .accepted(let entry) = EvidenceGuard.validatePosterCode(qr, source: scopedSource) {
+                                        attributedEntries.append(AttributedPosterEntry(ownerOffer: qr.ownerOffer, entry: entry))
+                                        let trimmedOwner = qr.ownerOffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !trimmedOwner.isEmpty,
+                                           trimmedOwner.uppercased() != "NONE",
+                                           seenPosterOffers.insert(trimmedOwner).inserted {
+                                            inferredPosterOffers.append(trimmedOwner)
+                                        }
+                                    }
+                                }
                             }
                         }
                         cards = mergedCards
-                    } else {
-                        let singlePosters = loadedPosters
-                        cards = try await queue.enqueue(priority: priority) { [transport] in
-                            try await DiscoverCodec.discover(
-                                source: source,
-                                posterImages: singlePosters,
-                                transport: transport
-                            )
-                        }
+                        posterCollection = PosterMaterialCollection(
+                            attributedEntries: attributedEntries,
+                            posterOffers: inferredPosterOffers
+                        )
                     }
 
-                    // Extract URL previews only when Discover actually produced offers (zero wasted AI/HTTPS work on empty results),
-                    // running bounded concurrent link fetches overlapped with poster QR attribution.
+                    // Release encoded poster buffers immediately once the single VLM pass finishes,
+                    // before link preview fetches, Match, ExtractFit, and DB commit.
+                    loadedPosters.removeAll(keepingCapacity: false)
+
+                    if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
+                        throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
+                    }
+
+                    // Extract URL previews only when Discover actually produced offers (zero wasted AI/HTTPS work on empty results).
                     let textURLs = cards.isEmpty ? [] : IssuerRegistry.extractOrderedURLs(from: source.rawText)
                     let linkAdapter = self.linkAdapter
                     let transport = self.transport
                     let queue = self.queue
                     let decisionQueue = self.decisionQueue
 
-                    async let textEntriesTask: [OfferEntry] = Self.fetchTextLinkEntriesConcurrently(
-                        urls: textURLs,
-                        source: source,
-                        linkAdapter: linkAdapter,
-                        transport: transport,
-                        decisionTransport: decisionTransport,
-                        inferenceQueue: queue,
-                        decisionQueue: decisionQueue,
-                        priority: priority
+                    let sharedTextEntries = EntryNormalizer.mergeAndSort(
+                        await Self.fetchTextLinkEntriesConcurrently(
+                            urls: textURLs,
+                            source: source,
+                            linkAdapter: linkAdapter,
+                            transport: transport,
+                            decisionTransport: decisionTransport,
+                            inferenceQueue: queue,
+                            decisionQueue: decisionQueue,
+                            priority: priority
+                        )
                     )
-                    let posterCollection = await collectPosterMaterials(
-                        for: source,
-                        attachments: posterAttachments,
-                        loadedPosters: loadedPosters,
-                        priority: priority
-                    )
-                    // Release encoded poster buffers immediately once VLM stages complete, before Match/ExtractFit/DB commit.
-                    loadedPosters.removeAll(keepingCapacity: false)
-                    let sharedTextEntries = EntryNormalizer.mergeAndSort(await textEntriesTask)
-                    if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
-                        throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
-                    }
 
                     var posterEntriesByCard: [[OfferEntry]] = Array(repeating: [], count: cards.count)
                     if !cards.isEmpty {
@@ -661,23 +704,20 @@ public final class PipelineOrchestrator: Sendable {
         }
     }
 
-    /// Attributes Vision-detected QR codes per poster image so multi-image sources pair each image strictly
-    /// with its own codes and never fabricate attribution when attribution fails or lacks evidence.
-    private func collectPosterMaterials(
+    /// Resolves Vision-detected QR/MP regions per poster upfront (running off-pool Vision fallback for images
+    /// materialized via direct retry or manual import without pre-scanned codes) so each QR poster executes
+    /// Discover + QR attribution in a single VLM pass with strict per-image code isolation.
+    private func resolveVisionCodesByPoster(
         for source: SourceRecord,
         attachments: [AttachmentRef],
-        loadedPosters: [PosterImageMaterial],
-        priority: InferencePriority
-    ) async -> PosterMaterialCollection {
-        guard !loadedPosters.isEmpty else {
-            return PosterMaterialCollection(attributedEntries: [], posterOffers: [])
-        }
-
+        loadedPosters: [PosterImageMaterial]
+    ) async -> [[VisionCodeRegion]] {
+        guard !loadedPosters.isEmpty else { return [] }
         let allowUnanchoredFallback = attachments.count == 1 && loadedPosters.count == 1
         var allVisionCodes = source.visionCodes
-        var attributed: [AttributedPosterEntry] = []
-        var posterOffers: [String] = []
-        var seenPosterOffers: Set<String> = []
+        var result: [[VisionCodeRegion]] = []
+        result.reserveCapacity(loadedPosters.count)
+
         for poster in loadedPosters {
             var codesForPoster = allVisionCodes.filter {
                 $0.belongsToAsset(
@@ -686,9 +726,6 @@ public final class PipelineOrchestrator: Sendable {
                     allowUnanchoredFallback: allowUnanchoredFallback
                 )
             }
-
-            // Fallback Vision scan for images materialized via direct retry or manual import without pre-scanned codes.
-            // Run Vision off Swift's cooperative thread pool via VisionPosterAnalyzer.detectSquareQRCodesAsync.
             if codesForPoster.isEmpty,
                let detected = try? await VisionPosterAnalyzer.detectSquareQRCodesAsync(in: poster.imageData, assetHash: poster.assetHash),
                !detected.isEmpty {
@@ -696,40 +733,9 @@ public final class PipelineOrchestrator: Sendable {
                 allVisionCodes = VisionCodeRegion.merging(allVisionCodes, with: detected)
                 codesForPoster = Array(allVisionCodes.dropFirst(beforeCount))
             }
-
-            guard !codesForPoster.isEmpty else { continue }
-            let scopedCodes = codesForPoster
-
-            let attr: PosterVisualAttributionResult
-            do {
-                attr = try await queue.enqueue(priority: priority) { [transport] in
-                    try await VisionPosterAnalyzer.attributePosterCodes(
-                        poster: poster,
-                        visionCodes: scopedCodes,
-                        transport: transport
-                    )
-                }
-            } catch {
-                // Visual attribution failure must leave the QR unattributed rather than fabricating ownership.
-                continue
-            }
-
-            for offerName in attr.offers {
-                let trimmed = offerName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, seenPosterOffers.insert(trimmed).inserted {
-                    posterOffers.append(trimmed)
-                }
-            }
-
-            var scopedSource = source
-            scopedSource.visionCodes = scopedCodes
-            for qr in attr.qrEntries {
-                if case .accepted(let entry) = EvidenceGuard.validatePosterCode(qr, source: scopedSource) {
-                    attributed.append(AttributedPosterEntry(ownerOffer: qr.ownerOffer, entry: entry))
-                }
-            }
+            result.append(codesForPoster)
         }
-        return PosterMaterialCollection(attributedEntries: attributed, posterOffers: posterOffers)
+        return result
     }
 
     /// Resolves a poster QR's `ownerOffer` label to a single `DiscoverCard` index.

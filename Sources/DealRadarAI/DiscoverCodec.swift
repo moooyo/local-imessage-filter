@@ -77,6 +77,77 @@ public enum DiscoverCodec {
     }
     """.utf8)
 
+    /// Combined single-pass output for posters carrying Vision-detected QR/Mini-Program codes.
+    public struct PosterDiscoverResult: Sendable {
+        public let cards: [DiscoverCard]
+        public let qrEntries: [PosterCodeAttribution]
+
+        public init(cards: [DiscoverCard], qrEntries: [PosterCodeAttribution]) {
+            self.cards = cards
+            self.qrEntries = qrEntries
+        }
+    }
+
+    /// Arm B2 merged system prompt used ONLY when a poster carries host-detected Vision QR/MP regions:
+    /// requires visual `captionText` transcription before judging `purpose`, `ownerOffer`, and `isPrimaryAction`,
+    /// eliminating the second full-image VLM prefill while keeping 0 wrong primary actions.
+    public static let mergedPosterQRSystemPrompt: String = systemPrompt + "\n\n" + """
+    8. 附带海报二维码/小程序码归属（仅当用户输入列出宿主 Vision 检测到的 QR#/MP# 时输出 `qrEntries`）：
+       - 必须覆盖输入中列出的每一个码编号（按 `qrId` 一一对应），严禁按数组顺序硬配对！
+       - `captionText`: 如实抄录该码正上方或正下方紧邻的简短标注文字（如“扫码报名”“长按关注公众号”“扫码下载App”）；若码周围无任何专属文字标注，必须填 ""。
+       - `purpose`: 依据 `captionText` 与布局判断，仅限 ["enrollment", "claim", "redemption", "lookup", "support", "follow", "referral", "reference", "unknown"] 之一；下载App填 "reference"，无标注裸码填 "reference" 或 "unknown"。
+       - `ownerOffer`: 仅当 `captionText` 或紧邻区域文字明确指向某个具体活动时，填该活动的简短名称；若为关注公众号、联系客服、推荐邀请、下载App、或 `captionText` 为空/放在两个活动中间无明确归属，必须填 "NONE"。
+       - `isPrimaryAction`: 只有当 `purpose` 为 "enrollment"、"claim" 或 "redemption" 且 `ownerOffer != "NONE"` 时才可为 true；其余一律为 false。
+    """
+
+    public static let mergedPosterQRSchemaJSON: Data = Data("""
+    {
+      "type": "object",
+      "properties": {
+        "offers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "issuer":   {"type": "string"},
+              "title":    {"type": "string"},
+              "benefit":  {"type": "string"},
+              "category": {"type": "string", "enum": ["task_campaign", "timed_drop", "direct_discount", "card_apply", "points_bonus"]},
+              "audience": {"type": "string", "enum": ["all", "new_customer", "existing_customer", "invited", "unknown"]},
+              "cadence":  {"type": ["string", "null"]},
+              "deadline": {"type": ["string", "null"]},
+              "path":     {"type": ["string", "null"]}
+            },
+            "required": ["issuer", "title", "benefit", "category", "audience", "cadence", "deadline", "path"],
+            "additionalProperties": false
+          }
+        },
+        "qrEntries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "qrId":            {"type": "string"},
+              "captionText":     {"type": "string"},
+              "purpose":         {"type": "string", "enum": ["enrollment", "claim", "redemption", "lookup", "support", "follow", "referral", "reference", "unknown"]},
+              "ownerOffer":      {"type": "string"},
+              "isPrimaryAction": {"type": "boolean"}
+            },
+            "required": ["qrId", "captionText", "purpose", "ownerOffer", "isPrimaryAction"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["offers", "qrEntries"],
+      "additionalProperties": false
+    }
+    """.utf8)
+
+    private struct MergedPosterQREnvelope: Decodable {
+        let offers: [DiscoverCard]
+        let qrEntries: [PosterCodeAttribution]
+    }
+
     private struct OffersEnvelope: Decodable {
         let offers: [DiscoverCard]
 
@@ -163,6 +234,65 @@ public enum DiscoverCodec {
         )
         let resp = try await transport.send(req)
         return try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
+    }
+
+    /// Single-pass VLM extraction for a poster that has host-detected Vision QR/MP regions:
+    /// extracts both `DiscoverCard`s and `captionText`-grounded `PosterCodeAttribution`s in one
+    /// visual prefill while withholding decoded semantic URL payloads from the VLM.
+    public static func discoverPosterWithQR(
+        source: SourceRecord,
+        poster: PosterImageMaterial,
+        visionCodes: [VisionCodeRegion],
+        index: Int,
+        total: Int,
+        baseText: String? = nil,
+        transport: any AIInferenceTransport
+    ) async throws -> PosterDiscoverResult {
+        guard !visionCodes.isEmpty else {
+            let cards = try await discoverPoster(
+                source: source,
+                poster: poster,
+                index: index,
+                total: total,
+                baseText: baseText,
+                transport: transport
+            )
+            return PosterDiscoverResult(cards: cards, qrEntries: [])
+        }
+        let resolvedBase = baseText ?? OMLXClient.formatSourceInput(source)
+        let codeLines = visionCodes.map { qr in
+            let kindLabel = (qr.kind == "mini_program") ? "圆形微信小程序码" : "方形二维码"
+            return "- \(qr.id)（\(kindLabel)）: 位于\(VisionPosterAnalyzer.describePosition(qr.bbox))"
+        }
+        let imageText = """
+        \(resolvedBase)
+        posterAttachment: \(index + 1)/\(total) (\(poster.filename))
+        宿主 Vision 在本海报中检测到以下码区域：
+        \(codeLines.joined(separator: "\n"))
+
+        请结合上述文本与附带海报图片提取所有明确正收益的独立优惠到 offers，并先抄录每个码旁标注文字(captionText)，再判断其 purpose、ownerOffer 和 isPrimaryAction 到 qrEntries。若文本为空，请直接从海报图片中提取优惠。
+        """
+        let req = AIChatRequest(
+            systemPrompt: mergedPosterQRSystemPrompt,
+            userContent: .multimodalImageAndText(
+                imageBase64: poster.base64EncodedImage,
+                text: imageText,
+                mimeType: poster.mimeType
+            ),
+            jsonSchema: mergedPosterQRSchemaJSON,
+            schemaName: "discover_poster_with_qr",
+            thinkingBudget: nil,
+            maxTokens: 2048
+        )
+        let resp = try await transport.send(req)
+        let decoded = try OMLXClient.decodeJSONResponse(MergedPosterQREnvelope.self, from: resp)
+        let cards = try validateCards(decoded.offers, receivedAt: source.receivedAt)
+        let sanitized = VisionPosterAnalyzer.sanitizeAttribution(
+            cards.map(\.title),
+            decoded.qrEntries,
+            allowedCodes: visionCodes
+        )
+        return PosterDiscoverResult(cards: cards, qrEntries: sanitized.qrEntries)
     }
 
     private static let terminalSoldOutMarkers = [
@@ -495,6 +625,13 @@ public enum DiscoverCodec {
         receivedAt: String? = nil
     ) throws -> [DiscoverCard] {
         let decoded = try OMLXClient.decodeJSONResponse(OffersEnvelope.self, from: resp).offers
+        return try validateCards(decoded, receivedAt: receivedAt)
+    }
+
+    private static func validateCards(
+        _ decoded: [DiscoverCard],
+        receivedAt: String? = nil
+    ) throws -> [DiscoverCard] {
         // Validate non-blank required fields before publication.
         for card in decoded {
             guard !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

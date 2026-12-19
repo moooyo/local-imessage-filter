@@ -122,15 +122,16 @@ struct AcquisitionAndPosterDiscoveryTests {
     @Test("Multi-offer poster scopes QR entries per offer and never fabricates on ambiguity, conflict, or error")
     func testPerOfferPosterQRAttributionAndNoFabrication() async throws {
         try await withTempDir { root in
-            // 1. Clean 2-offer attribution: Coffee -> QR1 (enrollment), Cinema -> QR2 (claim).
+            // 1. Clean 2-offer single-pass attribution: Coffee -> QR1 (enrollment), Cinema -> QR2 (claim).
             let h1 = try Harness(root: root.appendingPathComponent("scoped"))
             try Data("fixture-poster".utf8).write(to: h1.store.fileURL(sha256: "poster", ext: "png"))
             let scopedTransport = RecordingTransport { req in
                 switch req.schemaName {
-                case "discover_offers":
-                    return AIChatResponse(content: CoreJSON.encode([self.card("Coffee"), self.card("Cinema", benefit: "立减20元")]))
-                case "poster_qr_attribution":
-                    return AIChatResponse(content: #"{"offers":["Coffee","Cinema"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true},{"qrId":"QR2","purpose":"claim","ownerOffer":"Cinema","isPrimaryAction":true}]}"#)
+                case "discover_poster_with_qr":
+                    let offersJSON = CoreJSON.encode([self.card("Coffee"), self.card("Cinema", benefit: "立减20元")])
+                    return AIChatResponse(content: """
+                    {"offers":\(offersJSON),"qrEntries":[{"qrId":"QR1","captionText":"扫码报名Coffee","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true},{"qrId":"QR2","captionText":"扫码领Cinema券","purpose":"claim","ownerOffer":"Cinema","isPrimaryAction":true}]}
+                    """)
                 case "fit_predicate":
                     return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
                 default:
@@ -147,6 +148,9 @@ struct AcquisitionAndPosterDiscoveryTests {
                 assetHashes: ["poster.png"]
             ))
             _ = try await h1.pipeline(scopedTransport).processSource(src1)
+            // Single VLM pass: 1 discover_poster_with_qr call, 0 separate poster_qr_attribution calls.
+            #expect(scopedTransport.requests.filter { $0.schemaName == "discover_poster_with_qr" }.count == 1)
+            #expect(scopedTransport.requests.filter { $0.schemaName == "poster_qr_attribution" }.isEmpty)
             let offers = try h1.offers.fetchActiveOffers().sorted { $0.title < $1.title }
             #expect(offers.map(\.title) == ["Cinema", "Coffee"])
             #expect(offers[0].entries.map { "\($0.value):\($0.purpose.rawValue)" } == ["https://example.invalid/QR2:claim"])
@@ -163,17 +167,20 @@ struct AcquisitionAndPosterDiscoveryTests {
             )
             #expect(sanitized.qrEntries.isEmpty)
 
-            // 3. Ambiguous ("咖啡"), bare bank ("招行"), unmatched ("贵宾厅"), NONE, or transport error -> 0 entries.
-            for simulateError in [false, true] {
-                let h = try Harness(root: root.appendingPathComponent("nofab-\(simulateError)"))
+            // 3. Ambiguous ("咖啡"), bare bank ("招行"), unmatched ("贵宾厅"), NONE, or empty qrEntries -> 0 entries fabricated.
+            for emptyEntries in [false, true] {
+                let h = try Harness(root: root.appendingPathComponent("nofab-\(emptyEntries)"))
                 try Data("mock-poster".utf8).write(to: h.store.fileURL(sha256: "p1", ext: "png"))
                 let tr = RecordingTransport { req in
                     switch req.schemaName {
-                    case "discover_offers":
-                        return AIChatResponse(content: CoreJSON.encode([self.card("周五咖啡"), self.card("周六咖啡", benefit: "满20减8")]))
-                    case "poster_qr_attribution":
-                        if simulateError { throw OMLXClientError.networkError("offline") }
-                        return AIChatResponse(content: #"{"offers":["周五咖啡","周六咖啡"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"咖啡","isPrimaryAction":true},{"qrId":"QR2","purpose":"claim","ownerOffer":"招行","isPrimaryAction":true},{"qrId":"QR3","purpose":"enrollment","ownerOffer":"贵宾厅","isPrimaryAction":true},{"qrId":"QR4","purpose":"enrollment","ownerOffer":"NONE","isPrimaryAction":false}]}"#)
+                    case "discover_poster_with_qr":
+                        let offersJSON = CoreJSON.encode([self.card("周五咖啡"), self.card("周六咖啡", benefit: "满20减8")])
+                        if emptyEntries {
+                            return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[]}"#)
+                        }
+                        return AIChatResponse(content: """
+                        {"offers":\(offersJSON),"qrEntries":[{"qrId":"QR1","captionText":"","purpose":"enrollment","ownerOffer":"咖啡","isPrimaryAction":true},{"qrId":"QR2","captionText":"招行","purpose":"claim","ownerOffer":"招行","isPrimaryAction":true},{"qrId":"QR3","captionText":"贵宾厅","purpose":"enrollment","ownerOffer":"贵宾厅","isPrimaryAction":true},{"qrId":"QR4","captionText":"关注公众号","purpose":"enrollment","ownerOffer":"NONE","isPrimaryAction":false}]}
+                        """)
                     case "fit_predicate":
                         return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
                     default:
@@ -181,7 +188,7 @@ struct AcquisitionAndPosterDiscoveryTests {
                     }
                 }
                 let s = try h.sources.captureSource(SourceRecord(
-                    id: "s-\(simulateError)", kind: .messages, streamKey: "demo", receivedAt: t1, factStatus: .done,
+                    id: "s-\(emptyEntries)", kind: .messages, streamKey: "demo", receivedAt: t1, factStatus: .done,
                     rawText: "招行咖啡海报", blocks: [SourceBlock(id: "B1", author: "bank", text: "招行咖啡海报")],
                     visionCodes: (1...4).map {
                         VisionCodeRegion(id: "QR\($0)", payload: "https://example.invalid/\($0)", bbox: [0, 0, 0.2, 0.2], assetHash: "p1")
@@ -215,8 +222,12 @@ struct AcquisitionAndPosterDiscoveryTests {
                             return AIChatResponse(content: CoreJSON.encode([self.card("Coffee")]))
                         }
                         return AIChatResponse(content: "[]")
-                    case "poster_qr_attribution":
-                        return AIChatResponse(content: #"{"offers":["Coffee"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
+                    case "discover_poster_with_qr":
+                        if case .multimodalImageAndText(let b64, _, _) = req.userContent, b64 == p1B64 {
+                            let offersJSON = CoreJSON.encode([self.card("Coffee")])
+                            return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[{"qrId":"QR1","captionText":"扫码报名Coffee","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
+                        }
+                        return AIChatResponse(content: #"{"offers":[],"qrEntries":[]}"#)
                     case "fit_predicate":
                         return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
                     default:
@@ -235,27 +246,24 @@ struct AcquisitionAndPosterDiscoveryTests {
                 #expect(saved.entries.map(\.value) == (hasQR ? ["https://example.invalid/pass"] : []))
             }
 
-            // 2. Multi-image: both images sent to discover_offers; each poster_qr_attribution gets only its own QR code.
+            // 2. Multi-image: each QR poster makes a single merged VLM call carrying ONLY its own QR code.
             let hm = try Harness(root: root.appendingPathComponent("multi"))
             try p1Bytes.write(to: hm.store.fileURL(sha256: "p1", ext: "png"))
             try p2Bytes.write(to: hm.store.fileURL(sha256: "p2", ext: "png"))
             let multiTr = RecordingTransport { req in
                 switch req.schemaName {
-                case "discover_offers":
-                    guard case .multimodalImageAndText(let b64, _, _) = req.userContent else { return AIChatResponse(content: "[]") }
-                    if b64 == p1B64 { return AIChatResponse(content: CoreJSON.encode([self.card("Coffee")])) }
-                    if b64 == p2B64 { return AIChatResponse(content: CoreJSON.encode([self.card("Cinema", benefit: "满50减20")])) }
-                    return AIChatResponse(content: "[]")
-                case "poster_qr_attribution":
+                case "discover_poster_with_qr":
                     guard case .multimodalImageAndText(let b64, let text, _) = req.userContent else {
                         throw OMLXClientError.decodeFailed("expected_multimodal")
                     }
                     if b64 == p1B64 {
                         #expect(text.contains("QR1") && !text.contains("QR2"))
-                        return AIChatResponse(content: #"{"offers":["Coffee"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
+                        let offersJSON = CoreJSON.encode([self.card("Coffee")])
+                        return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[{"qrId":"QR1","captionText":"扫码报名Coffee","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
                     }
                     #expect(b64 == p2B64 && text.contains("QR2") && !text.contains("QR1"))
-                    return AIChatResponse(content: #"{"offers":["Cinema"],"qrEntries":[{"qrId":"QR2","purpose":"claim","ownerOffer":"Cinema","isPrimaryAction":true}]}"#)
+                    let offersJSON = CoreJSON.encode([self.card("Cinema", benefit: "满50减20")])
+                    return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[{"qrId":"QR2","captionText":"扫码领Cinema券","purpose":"claim","ownerOffer":"Cinema","isPrimaryAction":true}]}"#)
                 case "fit_predicate":
                     return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
                 default:
@@ -275,8 +283,8 @@ struct AcquisitionAndPosterDiscoveryTests {
             ))
             let multiOut = try await hm.pipeline(multiTr).processSource(multiSrc)
             #expect(multiOut.discoveredOfferIds.count == 2)
-            #expect(multiTr.requests.filter { $0.schemaName == "discover_offers" }.count == 2)
-            #expect(multiTr.requests.filter { $0.schemaName == "poster_qr_attribution" }.count == 2)
+            #expect(multiTr.requests.filter { $0.schemaName == "discover_poster_with_qr" }.count == 2)
+            #expect(multiTr.requests.filter { $0.schemaName == "poster_qr_attribution" }.isEmpty)
             let multiOffers = try hm.offers.fetchActiveOffers()
             #expect(multiOffers.first { $0.title == "Coffee" }?.entries.map(\.value) == ["https://example.invalid/p1"])
             #expect(multiOffers.first { $0.title == "Cinema" }?.entries.map(\.value) == ["https://example.invalid/p2"])
@@ -309,8 +317,12 @@ struct AcquisitionAndPosterDiscoveryTests {
                         return AIChatResponse(content: CoreJSON.encode([self.card("延迟海报活动", benefit: "满100返20", issuer: "招商银行")]))
                     }
                     return AIChatResponse(content: "[]")
-                case "poster_qr_attribution":
-                    return AIChatResponse(content: #"{"offers":["延迟海报活动"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"延迟海报活动","isPrimaryAction":true}]}"#)
+                case "discover_poster_with_qr":
+                    if case .multimodalImageAndText = req.userContent {
+                        let offersJSON = CoreJSON.encode([self.card("延迟海报活动", benefit: "满100返20", issuer: "招商银行")])
+                        return AIChatResponse(content: #"{"offers":\#(offersJSON),"qrEntries":[{"qrId":"QR1","captionText":"扫码报名","purpose":"enrollment","ownerOffer":"延迟海报活动","isPrimaryAction":true}]}"#)
+                    }
+                    return AIChatResponse(content: #"{"offers":[],"qrEntries":[]}"#)
                 case "fit_predicate":
                     return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
                 case "fact_gate":
@@ -348,13 +360,12 @@ struct AcquisitionAndPosterDiscoveryTests {
             }
             #expect((try await h.fetchSource(missingSrc.id)).discoverStatus == .failed)
 
-            // 4. discover_offers=[] while poster_qr_attribution.offers=["Coffee"] must NOT silently mark .done or fabricate.
+            // 4. offers=[] while qrEntries attributes a primary action to "Coffee" must NOT silently mark .done or fabricate.
             try Data("img-a".utf8).write(to: h.store.fileURL(sha256: "a", ext: "png"))
             let gapTr = RecordingTransport { req in
                 switch req.schemaName {
-                case "discover_offers": return AIChatResponse(content: "[]")
-                case "poster_qr_attribution":
-                    return AIChatResponse(content: #"{"offers":["Coffee"],"qrEntries":[{"qrId":"QR1","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
+                case "discover_poster_with_qr":
+                    return AIChatResponse(content: #"{"offers":[],"qrEntries":[{"qrId":"QR1","captionText":"扫码报名Coffee","purpose":"enrollment","ownerOffer":"Coffee","isPrimaryAction":true}]}"#)
                 default: return AIChatResponse(content: #"{"match":"NONE"}"#)
                 }
             }
