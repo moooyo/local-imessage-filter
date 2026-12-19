@@ -525,7 +525,7 @@ public struct EntrySplitActionControl: View {
                 }
             }
             .foregroundStyle(prominent ? Color.white : DRColor.accent)
-            .background(prominent ? DRColor.solid : DRColor.paper, in: Capsule())
+            .background(prominent ? DRColor.solid : DRColor.popoverCard, in: Capsule())
             .overlay {
                 if !prominent {
                     Capsule()

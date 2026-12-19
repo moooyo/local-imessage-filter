@@ -2749,7 +2749,7 @@ struct OfferPosterZoomSheet: View {
     }
 
     #if canImport(AppKit)
-    private func fittedPosterBaseSize(for image: NSImage, maxWidth: CGFloat = 420, maxHeight: CGFloat = 560) -> CGSize {
+    private func fittedPosterBaseSize(for image: NSImage, maxWidth: CGFloat = 340, maxHeight: CGFloat = 500) -> CGSize {
         let raw = image.size
         guard raw.width > 0, raw.height > 0 else {
             return CGSize(width: maxWidth, height: maxHeight)
@@ -2811,8 +2811,9 @@ struct OfferPosterZoomSheet: View {
                                     x: zoomPercent > 100 ? panOffset.width + dragDelta.width : 0,
                                     y: zoomPercent > 100 ? panOffset.height + dragDelta.height : 0
                                 )
-                                .padding(24)
-                                .padding(.bottom, 72)
+                                .padding(.horizontal, 28)
+                                .padding(.top, 24)
+                                .padding(.bottom, 64)
                                 .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .center)
                         }
                         .defaultScrollAnchor(.center)
@@ -2895,7 +2896,7 @@ struct OfferPosterZoomSheet: View {
                         Circle().strokeBorder(DRColor.solid, lineWidth: 2)
                     }
                 }
-                .offset(x: -11, y: -11)
+                .offset(x: -8, y: -8)
         }
         .id("poster-region-\(number)")
         .frame(width: rect.width, height: rect.height)
@@ -2911,28 +2912,31 @@ struct OfferPosterZoomSheet: View {
             } label: {
                 Image(systemName: "minus")
                     .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(zoomPercent <= 50 ? DRColor.dim : DRColor.ink)
                     .frame(width: 28, height: 26)
                     .contentShape(Circle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .keyboardShortcut("-", modifiers: .command)
             .disabled(zoomPercent <= 50)
             .accessibilityLabel("缩小")
 
             Text("\(zoomPercent)%")
-                .font(DRFont.footnoteStrong)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(DRColor.ink)
                 .monospacedDigit()
-                .frame(width: 48)
+                .frame(width: 46)
 
             Button {
                 stepZoom(by: 25)
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(zoomPercent >= 200 ? DRColor.dim : DRColor.ink)
                     .frame(width: 28, height: 26)
                     .contentShape(Circle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .keyboardShortcut("=", modifiers: .command)
             .disabled(zoomPercent >= 200)
             .accessibilityLabel("放大")
@@ -2941,20 +2945,22 @@ struct OfferPosterZoomSheet: View {
                 .fill(DRColor.line)
                 .frame(width: 1, height: 16)
 
-            Button("适合窗口") {
+            Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                     zoomPercent = 100
                     panOffset = .zero
                 }
+            } label: {
+                Text("适合窗口")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DRColor.ink)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .contentShape(Capsule())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .keyboardShortcut("0", modifiers: .command)
-            .font(DRFont.footnote)
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .contentShape(Capsule())
         }
-        .foregroundStyle(DRColor.ink)
         .padding(.horizontal, 6)
         .frame(height: 36)
 
@@ -2967,12 +2973,12 @@ struct OfferPosterZoomSheet: View {
                             .strokeBorder(DRColor.line, lineWidth: 0.5)
                             .allowsHitTesting(false)
                     }
-                    .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
             } else {
                 bar
                     .background {
                         Capsule()
-                            .fill(DRColor.popoverCard.opacity(0.82))
+                            .fill(DRColor.popoverCard.opacity(0.86))
                             .glassEffect(.regular, in: Capsule())
                             .allowsHitTesting(false)
                     }
@@ -2981,7 +2987,7 @@ struct OfferPosterZoomSheet: View {
                             .strokeBorder(DRColor.line, lineWidth: 0.5)
                             .allowsHitTesting(false)
                     }
-                    .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                    .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
             }
         }
     }

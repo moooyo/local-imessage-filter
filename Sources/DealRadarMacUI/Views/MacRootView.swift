@@ -2967,6 +2967,7 @@ public struct MenuBarCompanionContentView: View {
                     } label: {
                         Text("查看全部")
                             .font(DRFont.footnoteStrong)
+                            .underline(false)
                             .foregroundStyle(DRColor.accent)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 14)

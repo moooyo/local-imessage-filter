@@ -32,7 +32,13 @@ struct DealRadarMacPreviewApp: App {
             WorkspaceMenuBarView(store: store, ui: ui)
         } label: {
             let count = store.pendingBadgeCount
-            Label(count > 0 ? "\(count)" : "", systemImage: "ticket")
+            HStack(spacing: 4) {
+                Image(systemName: "ticket")
+                if count > 0 {
+                    Text("\(count)")
+                        .monospacedDigit()
+                }
+            }
         }
         .menuBarExtraStyle(.window)
     }
