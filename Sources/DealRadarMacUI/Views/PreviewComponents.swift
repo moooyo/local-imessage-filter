@@ -529,7 +529,7 @@ public struct EntrySplitActionControl: View {
             .clipShape(Capsule())
 
         case .posterSunCode:
-            if let posterImageURL, let poster = NSImage(contentsOf: posterImageURL) {
+            if let posterImageURL {
                 Button {
                     showQRPopover.toggle()
                 } label: {
@@ -537,7 +537,7 @@ public struct EntrySplitActionControl: View {
                 }
                 .buttonStyle(DRPillButtonStyle(prominent ? .primary : .secondary, compact: compact))
                 .popover(isPresented: $showQRPopover, arrowEdge: .top) {
-                    EntryPosterCodeContent(poster: poster, onOpenPoster: onOpenPoster.map { action in
+                    EntryPosterCodeContent(posterURL: posterImageURL, onOpenPoster: onOpenPoster.map { action in
                         { showQRPopover = false; action() }
                     })
                 }
@@ -604,17 +604,43 @@ struct EntryWebQRContent: View {
 }
 
 struct EntryPosterCodeContent: View {
-    let poster: NSImage
+    let poster: NSImage?
+    let posterURL: URL?
     let onOpenPoster: (() -> Void)?
+    @State private var loadedPoster: NSImage?
+
+    init(poster: NSImage, onOpenPoster: (() -> Void)?) {
+        self.poster = poster
+        self.posterURL = nil
+        self.onOpenPoster = onOpenPoster
+        self._loadedPoster = State(initialValue: poster)
+    }
+
+    init(posterURL: URL, onOpenPoster: (() -> Void)?) {
+        self.poster = nil
+        self.posterURL = posterURL
+        self.onOpenPoster = onOpenPoster
+        #if canImport(AppKit)
+        self._loadedPoster = State(initialValue: PosterImageCache.cachedImage(for: posterURL, maxPixelSize: 760))
+        #else
+        self._loadedPoster = State(initialValue: nil)
+        #endif
+    }
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(nsImage: poster)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 236, maxHeight: 380)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityLabel("原始报名海报")
+            if let activeImage = poster ?? loadedPoster {
+                Image(nsImage: activeImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 236, maxHeight: 380)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .accessibilityLabel("原始报名海报")
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 200, height: 200)
+            }
 
             if let onOpenPoster {
                 Button("查看完整海报", action: onOpenPoster)
@@ -622,6 +648,12 @@ struct EntryPosterCodeContent: View {
             }
         }
         .padding(12)
+        .task(id: posterURL) {
+            #if canImport(AppKit)
+            guard poster == nil, let posterURL, loadedPoster == nil else { return }
+            loadedPoster = await PosterImageCache.loadImage(for: posterURL, maxPixelSize: 760)
+            #endif
+        }
     }
 }
 

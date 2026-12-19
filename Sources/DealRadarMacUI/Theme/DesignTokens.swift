@@ -419,12 +419,15 @@ private struct DROutlinedCardModifier: ViewModifier {
 }
 
 private struct AdaptiveDetailLayout: ViewModifier {
+    @State private var isCompact = false
+
     func body(content: Content) -> some View {
-        GeometryReader { proxy in
-            content
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .environment(\.isCompactDetail, proxy.size.width < 360)
-        }
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environment(\.isCompactDetail, isCompact)
+            .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { next in
+                if isCompact != next { isCompact = next }
+            }
     }
 }
 

@@ -332,9 +332,9 @@ struct DealRadarStep2Tests {
         #expect(Set(recalledDedup.map(\.id)) == ["offer-long", "offer-far"])
     }
 
-    // MARK: - 4. InferenceQueue Priority (Live Jumps Ahead of Backfill) & Concurrency Cap
+    // MARK: - 4. InferenceQueue Priority (Interactive Jumps Ahead of Live) & Concurrency Cap
 
-    @Test("InferenceQueue prioritizes live & interactive ahead of backfill while honoring maxConcurrency")
+    @Test("InferenceQueue prioritizes interactive ahead of live while honoring maxConcurrency")
     func testInferenceQueuePriority() async throws {
         final class OrderBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -345,7 +345,7 @@ struct DealRadarStep2Tests {
         let queue = InferenceQueue(maxConcurrency: 1)
         let box = OrderBox()
 
-        // Hold the single slot briefly while enqueueing backfill, live, and interactive tasks
+        // Hold the single slot briefly while enqueueing live and interactive tasks
         let blocker = Task {
             try await queue.enqueue(priority: .live) {
                 box.append("slot-holder")
@@ -354,9 +354,6 @@ struct DealRadarStep2Tests {
         }
         try await Task.sleep(for: .milliseconds(15))
 
-        let tBackfill = Task {
-            try await queue.enqueue(priority: .backfill) { box.append("backfill") }
-        }
         let tLive = Task {
             try await queue.enqueue(priority: .live) { box.append("live") }
         }
@@ -364,8 +361,8 @@ struct DealRadarStep2Tests {
             try await queue.enqueue(priority: .interactive) { box.append("interactive") }
         }
 
-        _ = try await (blocker.value, tBackfill.value, tLive.value, tInteractive.value)
-        #expect(box.snapshot == ["slot-holder", "interactive", "live", "backfill"])
+        _ = try await (blocker.value, tLive.value, tInteractive.value)
+        #expect(box.snapshot == ["slot-holder", "interactive", "live"])
     }
 
     // MARK: - 5. PipelineOrchestrator Same-Source Ordering (Mixed Receipt + New Offer) & Summary Sanitization
@@ -462,9 +459,9 @@ struct DealRadarStep2Tests {
         #expect(!md.contains("javascript:"))
     }
 
-    // MARK: - 6. MessagesAdapter Dual-Cursor Synthetic chat.db & Delayed .icloud Attachment Retry
+    // MARK: - 6. MessagesAdapter Live Cursor Synthetic chat.db & Delayed .icloud Attachment Retry
 
-    @Test("MessagesAdapter pages live & backfill dual cursors, decodes typedstream & retries delayed attachments")
+    @Test("MessagesAdapter pages live cursor, decodes typedstream & retries delayed attachments")
     func testMessagesAdapterSyntheticChatDB() async throws {
         let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("dealradar-chatdb-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
@@ -473,7 +470,7 @@ struct DealRadarStep2Tests {
         let chatDBURL = tmpRoot.appendingPathComponent("chat.db")
         let delayedPosterURL = tmpRoot.appendingPathComponent("poster.png")
 
-        // Create synthetic chat.db with 2 historical rows (one with delayed missing attachment)
+        // Create synthetic chat.db with 2 rows (one with delayed missing attachment)
         var rawDB: OpaquePointer?
         #expect(sqlite3_open(chatDBURL.path, &rawDB) == SQLITE_OK)
         let sql = """
@@ -497,8 +494,9 @@ struct DealRadarStep2Tests {
 
         #expect(adapter.checkPermission() == .authorized)
 
-        // Backfill captures both historical rows; row 20 flags attachmentRetryAttempts = 1 because poster.png isn't on disk yet
-        let page1 = try await adapter.stepBackfill(pageSize: 10)
+        // Seed live cursor at 0 so pollLive captures rows 10 and 20; row 20 flags attachmentRetryAttempts = 1
+        try sourceRepo.writeCursor(key: LocalKVKey.streamLiveCursor(adapter.streamKey), value: 0)
+        let page1 = try await adapter.pollLive(limit: 10)
         #expect(page1.capturedSources.count == 2)
         #expect(page1.reachedEnd == true)
         #expect(try sourceRepo.listAttachmentRetrySources().count == 1)

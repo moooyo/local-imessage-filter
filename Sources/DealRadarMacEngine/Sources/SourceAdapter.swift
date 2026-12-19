@@ -13,13 +13,10 @@ public struct SourcePageResult: Sendable {
     }
 }
 
-/// Dual-cursor incremental + historical backfill paging contract for Mac source adapters.
+/// Incremental live polling contract for Mac source adapters.
 public protocol SourceAdapter: Sendable {
     var streamKey: String { get }
 
     /// Polls new live items strictly ahead of the high-water cursor.
     func pollLive(limit: Int) async throws -> SourcePageResult
-
-    /// Steps one resumable page backward through historical backfill toward the oldest available item.
-    func stepBackfill(pageSize: Int) async throws -> SourcePageResult
 }

@@ -73,18 +73,34 @@ public enum ISO8601Timestamp {
         return cal
     }()
 
+    private nonisolated(unsafe) static var calendarCache: [String: Calendar] = [:]
+
     static func gregorianCalendar(for timeZone: TimeZone) -> Calendar {
         if timeZone == shanghaiTimeZone { return shanghaiGregorianCalendar }
         if timeZone == utcTimeZone { return utcGregorianCalendar }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
-        return cal
+        let id = timeZone.identifier
+        return formatterLock.withLock {
+            if let cached = calendarCache[id] { return cached }
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = timeZone
+            if calendarCache.count >= 64 { calendarCache.removeAll(keepingCapacity: true) }
+            calendarCache[id] = cal
+            return cal
+        }
     }
 
     static func gregorianCalendar(forIdentifier timeZoneIdentifier: String) -> Calendar {
         if timeZoneIdentifier == "Asia/Shanghai" { return shanghaiGregorianCalendar }
         if timeZoneIdentifier == "UTC" || timeZoneIdentifier == "GMT" { return utcGregorianCalendar }
-        return gregorianCalendar(for: TimeZone(identifier: timeZoneIdentifier) ?? utcTimeZone)
+        return formatterLock.withLock {
+            if let cached = calendarCache[timeZoneIdentifier] { return cached }
+            let tz = TimeZone(identifier: timeZoneIdentifier) ?? utcTimeZone
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = tz
+            if calendarCache.count >= 64 { calendarCache.removeAll(keepingCapacity: true) }
+            calendarCache[timeZoneIdentifier] = cal
+            return cal
+        }
     }
 
     private nonisolated(unsafe) static let fractionalFormatter: ISO8601DateFormatter = {
@@ -108,7 +124,10 @@ public enum ISO8601Timestamp {
     }
 
     public static func date(from string: String) -> Date? {
-        formatterLock.withLock {
+        // RFC3339 internet date-time requires at least 19 characters (e.g. "2026-12-01T00:00:00Z").
+        // Short-circuiting skips the global lock & two failing formatter parses on date-only strings.
+        guard string.utf8.count >= 19 else { return nil }
+        return formatterLock.withLock {
             fractionalFormatter.date(from: string) ?? wholeSecondFormatter.date(from: string)
         }
     }
@@ -241,13 +260,25 @@ public struct CivilDate: Codable, Hashable, Comparable, Sendable, CustomStringCo
     }
 
     public func addingDays(_ days: Int) -> CivilDate {
-        let cal = ISO8601Timestamp.utcGregorianCalendar
-        guard let base = cal.date(from: DateComponents(year: year, month: month, day: day, hour: 12)),
-              let next = cal.date(byAdding: .day, value: days, to: base) else {
-            return self
-        }
-        let c = cal.dateComponents([.year, .month, .day], from: next)
-        return CivilDate(year: c.year ?? year, month: c.month ?? month, day: c.day ?? day)
+        guard days != 0 else { return self }
+        // Howard Hinnant's proleptic Gregorian civil<->serial-day arithmetic (zero Foundation/ICU overhead).
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let z = era * 146_097 + doe + days
+
+        let nextEra = (z >= 0 ? z : z - 146_096) / 146_097
+        let nextDoe = z - nextEra * 146_097
+        let nextYoe = (nextDoe - nextDoe / 1_460 + nextDoe / 36_524 - nextDoe / 146_096) / 365
+        let nextY = nextYoe + nextEra * 400
+        let nextDoy = nextDoe - (365 * nextYoe + nextYoe / 4 - nextYoe / 100)
+        let mp = (5 * nextDoy + 2) / 153
+        let nextDay = nextDoy - (153 * mp + 2) / 5 + 1
+        let nextMonth = mp + (mp < 10 ? 3 : -9)
+        let finalYear = nextY + (nextMonth <= 2 ? 1 : 0)
+        return CivilDate(year: finalYear, month: nextMonth, day: nextDay)
     }
 
     public static func < (lhs: CivilDate, rhs: CivilDate) -> Bool {
@@ -467,7 +498,32 @@ public enum CoreJSON {
         return str
     }
 
+    public static func decode<T: Decodable>(_ type: [T].Type, from json: String, default fallback: [T]) -> [T] {
+        if json == "[]" { return [] }
+        if json.isEmpty { return fallback }
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(type, from: data) else {
+            return fallback
+        }
+        return decoded
+    }
+
+    public static func decode<K: Decodable & Hashable, V: Decodable>(
+        _ type: [K: V].Type,
+        from json: String,
+        default fallback: [K: V]
+    ) -> [K: V] {
+        if json == "{}" { return [:] }
+        if json.isEmpty { return fallback }
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(type, from: data) else {
+            return fallback
+        }
+        return decoded
+    }
+
     public static func decode<T: Decodable>(_ type: T.Type, from json: String, default fallback: T) -> T {
+        if json.isEmpty { return fallback }
         guard let data = json.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(type, from: data) else {
             return fallback
@@ -476,7 +532,7 @@ public enum CoreJSON {
     }
 
     public static func decodeOptional<T: Decodable>(_ type: T.Type, from json: String?) -> T? {
-        guard let json, !json.isEmpty, let data = json.data(using: .utf8) else { return nil }
+        guard let json, !json.isEmpty, json != "null", let data = json.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
 }

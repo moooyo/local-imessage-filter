@@ -245,7 +245,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
     }
 
-    // MARK: - SourceAdapter (Live Poll + Resumable Backfill)
+    // MARK: - SourceAdapter (Live Poll)
 
     public func pollLive(limit: Int = 100) async throws -> SourcePageResult {
         guard let cfg = config else { throw WxDBClientError.unconfigured }
@@ -263,7 +263,6 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
         for room in cfg.selectedRooms {
             let liveKey = Self.liveCursorKey(roomId: room.roomId)
-            let backfillKey = Self.backfillCursorKey(roomId: room.roomId)
             let existingLive = try sourceRepo.readKV(MessageCursor.self, key: liveKey)
 
             let rows: [WebMessageRow]
@@ -282,7 +281,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                     config: cfg
                 )
             } else {
-                // First contact for this room: grab the newest page and seed both live & backfill cursors.
+                // First contact for this room: grab the newest page and seed the live cursor.
                 rows = try await fetchRoomMessages(
                     roomId: room.roomId,
                     queryItems: [
@@ -298,14 +297,10 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             }
 
             var maxCursor = existingLive
-            var minCursor: MessageCursor?
             for row in rows {
                 let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
                 if maxCursor == nil || rowCursor > maxCursor! {
                     maxCursor = rowCursor
-                }
-                if minCursor == nil || rowCursor < minCursor! {
-                    minCursor = rowCursor
                 }
                 if let saved = try await ingestMessage(row, room: room, config: cfg, sourceRepo: sourceRepo) {
                     captured.append(saved)
@@ -316,115 +311,12 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             if let maxCursor {
                 try sourceRepo.writeKV(maxCursor, key: liveKey, now: nowISO)
             }
-            if existingLive == nil, let minCursor {
-                try sourceRepo.writeKV(minCursor, key: backfillKey, now: nowISO)
-            }
         }
 
         let refreshedArticles = try await refreshPendingArticles(config: cfg, sourceRepo: sourceRepo)
         captured.append(contentsOf: refreshedArticles)
 
         return SourcePageResult(capturedSources: captured, rawRowCount: totalRaw, reachedEnd: reachedEnd)
-    }
-
-    public func stepBackfill(pageSize: Int = 100) async throws -> SourcePageResult {
-        try await stepBackfill(pageSize: pageSize, minTimestamp: nil)
-    }
-
-    /// Walks backward through selected rooms using `before_ts / before_seq / before_id`.
-    /// When `minTimestamp` (Unix seconds) is set, messages older than `minTimestamp` are skipped and
-    /// each room is marked done as soon as its page reaches across that cutoff.
-    public func stepBackfill(pageSize: Int = 100, minTimestamp: Int64?) async throws -> SourcePageResult {
-        try await stepBackfill(pageSize: pageSize, groupMinTimestamp: minTimestamp, bizMinTimestamp: minTimestamp)
-    }
-
-    /// Walks backward through selected rooms with independent Unix-second cutoffs for WeChat groups
-    /// (`groupMinTimestamp`) and official accounts (`bizMinTimestamp`).
-    public func stepBackfill(
-        pageSize: Int = 100,
-        groupMinTimestamp: Int64?,
-        bizMinTimestamp: Int64?
-    ) async throws -> SourcePageResult {
-        guard let cfg = config else { throw WxDBClientError.unconfigured }
-        guard let sourceRepo else {
-            return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
-        }
-        guard !cfg.selectedRooms.isEmpty else {
-            return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
-        }
-
-        let perRoomLimit = max(1, min(200, pageSize))
-        var captured: [SourceRecord] = []
-        var totalRaw = 0
-        var allRoomsReachedEnd = true
-
-        for room in cfg.selectedRooms {
-            let doneKey = Self.backfillDoneKey(roomId: room.roomId)
-            if (try sourceRepo.readKV(Bool.self, key: doneKey)) == true {
-                continue
-            }
-
-            let roomMinTimestamp = (room.kind == .group) ? groupMinTimestamp : bizMinTimestamp
-            let backfillKey = Self.backfillCursorKey(roomId: room.roomId)
-            let liveKey = Self.liveCursorKey(roomId: room.roomId)
-            let cursor = try sourceRepo.readKV(MessageCursor.self, key: backfillKey)
-
-            // If a prior run already walked past the configured cutoff, finalize immediately without extra HTTP calls.
-            if let cursor, let roomMinTimestamp, cursor.sentTs < roomMinTimestamp {
-                let nowISO = ISO8601Timestamp.string(from: nowProvider())
-                try sourceRepo.writeKV(true, key: doneKey, now: nowISO)
-                continue
-            }
-
-            var queryItems = [URLQueryItem(name: "limit", value: String(perRoomLimit))]
-            if let cursor {
-                queryItems.append(URLQueryItem(name: "before_ts", value: String(cursor.sentTs)))
-                queryItems.append(URLQueryItem(name: "before_seq", value: String(cursor.sortSeq)))
-                queryItems.append(URLQueryItem(name: "before_id", value: String(cursor.id)))
-            }
-
-            let rows = try await fetchRoomMessages(roomId: room.roomId, queryItems: queryItems, config: cfg)
-            totalRaw += rows.count
-
-            var oldest = cursor
-            var newest = try sourceRepo.readKV(MessageCursor.self, key: liveKey)
-            var reachedCutoff = false
-
-            for row in rows {
-                let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
-                if oldest == nil || rowCursor < oldest! {
-                    oldest = rowCursor
-                }
-                if newest == nil || rowCursor > newest! {
-                    newest = rowCursor
-                }
-                if let roomMinTimestamp, row.sentTs < roomMinTimestamp {
-                    reachedCutoff = true
-                    continue
-                }
-                if let saved = try await ingestMessage(row, room: room, config: cfg, sourceRepo: sourceRepo) {
-                    captured.append(saved)
-                }
-            }
-
-            let nowISO = ISO8601Timestamp.string(from: nowProvider())
-            if let oldest {
-                try sourceRepo.writeKV(oldest, key: backfillKey, now: nowISO)
-            }
-            if let newest {
-                try sourceRepo.writeKV(newest, key: liveKey, now: nowISO)
-            }
-            if rows.count < perRoomLimit || reachedCutoff {
-                try sourceRepo.writeKV(true, key: doneKey, now: nowISO)
-            } else {
-                allRoomsReachedEnd = false
-            }
-        }
-
-        let refreshedArticles = (try? await refreshPendingArticles(config: cfg, sourceRepo: sourceRepo)) ?? []
-        captured.append(contentsOf: refreshedArticles)
-
-        return SourcePageResult(capturedSources: captured, rawRowCount: totalRaw, reachedEnd: allRoomsReachedEnd)
     }
 
     // MARK: - Message & Article Ingestion
@@ -807,8 +699,6 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     }
 
     private static func liveCursorKey(roomId: String) -> String { "wxdb:\(roomId):live_cursor" }
-    private static func backfillCursorKey(roomId: String) -> String { "wxdb:\(roomId):backfill_cursor" }
-    private static func backfillDoneKey(roomId: String) -> String { "wxdb:\(roomId):backfill_done" }
     private static let pendingArticlesKey = "wxdb:pending_articles"
 
     static func backoffSeconds(forAttempt attempt: Int) -> Int64 {

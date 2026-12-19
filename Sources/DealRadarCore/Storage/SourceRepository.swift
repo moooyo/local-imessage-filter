@@ -17,6 +17,15 @@ public struct SourceHealthStats: Equatable, Sendable {
     public let pendingAttachmentRetryCount: Int
     public let exhaustedAttachmentCount: Int
     public let latestCapturedAt: String?
+    public let smsCount: Int
+    public let wechatCount: Int
+    public let smsFlaggedCount: Int
+    public let wechatFlaggedCount: Int
+    public let latestSMSReceivedAt: String?
+    public let latestWeChatReceivedAt: String?
+    public let todayProcessedCount: Int
+    public let wechatGroupStreamCount: Int
+    public let wechatOfficialStreamCount: Int
 
     public init(
         totalCount: Int,
@@ -28,7 +37,16 @@ public struct SourceHealthStats: Equatable, Sendable {
         factFailed: Int,
         pendingAttachmentRetryCount: Int,
         exhaustedAttachmentCount: Int,
-        latestCapturedAt: String?
+        latestCapturedAt: String?,
+        smsCount: Int = 0,
+        wechatCount: Int = 0,
+        smsFlaggedCount: Int = 0,
+        wechatFlaggedCount: Int = 0,
+        latestSMSReceivedAt: String? = nil,
+        latestWeChatReceivedAt: String? = nil,
+        todayProcessedCount: Int = 0,
+        wechatGroupStreamCount: Int = 0,
+        wechatOfficialStreamCount: Int = 0
     ) {
         self.totalCount = totalCount
         self.discoverPending = discoverPending
@@ -40,6 +58,15 @@ public struct SourceHealthStats: Equatable, Sendable {
         self.pendingAttachmentRetryCount = pendingAttachmentRetryCount
         self.exhaustedAttachmentCount = exhaustedAttachmentCount
         self.latestCapturedAt = latestCapturedAt
+        self.smsCount = smsCount
+        self.wechatCount = wechatCount
+        self.smsFlaggedCount = smsFlaggedCount
+        self.wechatFlaggedCount = wechatFlaggedCount
+        self.latestSMSReceivedAt = latestSMSReceivedAt
+        self.latestWeChatReceivedAt = latestWeChatReceivedAt
+        self.todayProcessedCount = todayProcessedCount
+        self.wechatGroupStreamCount = wechatGroupStreamCount
+        self.wechatOfficialStreamCount = wechatOfficialStreamCount
     }
 
     public var failedCount: Int { max(discoverFailed, factFailed) }
@@ -104,6 +131,16 @@ public final class SourceRepository: Sendable {
                 try LocalKVStore.writeCodable(cursorValue, key: cursorKey, in: db, now: now)
             }
             return saved
+        }
+    }
+
+    /// Batch-fetches `SourceRecord`s by ID in a single SQLite read transaction.
+    public func fetchSources(ids: [String]) throws -> [String: SourceRecord] {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [:] }
+        return try db.read { db in
+            let rows = try SourceRecord.filter(keys: unique).fetchAll(db)
+            return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         }
     }
 
@@ -253,37 +290,19 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    /// Atomically initializes a stream's live and backfill cursors inside a single write transaction.
-    /// If an interrupted prior state left only one cursor behind, repairs the missing cursor without discarding history.
+    /// Atomically initializes a stream's live cursor inside a single write transaction.
     @discardableResult
-    public func initializeStreamCursorsIfNeeded(
+    public func initializeLiveCursorIfNeeded(
         liveKey: String,
-        backfillKey: String,
         latestRowID: Int64,
         now: String = ISO8601Timestamp.string()
-    ) throws -> (live: Int64, backfill: Int64) {
+    ) throws -> Int64 {
         try db.write { db in
-            let existingLive = try LocalKVStore.readCodable(Int64.self, key: liveKey, in: db)
-            let existingBackfill = try LocalKVStore.readCodable(Int64.self, key: backfillKey, in: db)
-
-            switch (existingLive, existingBackfill) {
-            case (let live?, let backfill?):
-                return (live, backfill)
-            case (nil, nil):
-                let live = latestRowID
-                let backfill = latestRowID + 1
-                try LocalKVStore.writeCodable(live, key: liveKey, in: db, now: now)
-                try LocalKVStore.writeCodable(backfill, key: backfillKey, in: db, now: now)
-                return (live, backfill)
-            case (let live?, nil):
-                let backfill = live + 1
-                try LocalKVStore.writeCodable(backfill, key: backfillKey, in: db, now: now)
-                return (live, backfill)
-            case (nil, let backfill?):
-                let live = backfill > 0 ? (backfill - 1) : latestRowID
-                try LocalKVStore.writeCodable(live, key: liveKey, in: db, now: now)
-                return (live, backfill)
+            if let existingLive = try LocalKVStore.readCodable(Int64.self, key: liveKey, in: db) {
+                return existingLive
             }
+            try LocalKVStore.writeCodable(latestRowID, key: liveKey, in: db, now: now)
+            return latestRowID
         }
     }
 
@@ -293,8 +312,8 @@ public final class SourceRepository: Sendable {
                 db,
                 sql: """
                     SELECT * FROM sources
-                    WHERE discover_status = 'pending'
-                       OR (discover_status IN ('done', 'skipped') AND fact_status = 'pending')
+                    WHERE (discover_status = 'pending' OR fact_status = 'pending')
+                      AND (discover_status = 'pending' OR discover_status IN ('done', 'skipped'))
                     ORDER BY
                         CASE kind
                             WHEN 'manual' THEN 0
@@ -560,8 +579,11 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    public func fetchSourceStats() throws -> SourceHealthStats {
-        try db.read { db in
+    public func fetchSourceStats(
+        todayRange: (startISO: String, endISO: String)? = nil
+    ) throws -> SourceHealthStats {
+        let range = todayRange ?? Self.localDayUTCRange()
+        return try db.read { db in
             let row = try Row.fetchOne(
                 db,
                 sql: """
@@ -575,10 +597,23 @@ public final class SourceRepository: Sendable {
                         SUM(CASE WHEN fact_status = 'failed' THEN 1 ELSE 0 END) AS fact_failed,
                         SUM(CASE WHEN attachment_retry_attempts > 0 AND attachment_retry_attempts <= ? THEN 1 ELSE 0 END) AS pending_attach,
                         SUM(CASE WHEN attachment_retry_attempts > ? THEN 1 ELSE 0 END) AS exhausted_attach,
-                        MAX(received_at) AS latest_captured_at
+                        MAX(received_at) AS latest_captured_at,
+                        SUM(CASE WHEN kind = 'messages' THEN 1 ELSE 0 END) AS sms_count,
+                        SUM(CASE WHEN kind IN ('wx_group', 'wx_official') THEN 1 ELSE 0 END) AS wechat_count,
+                        SUM(CASE WHEN kind = 'messages' AND error_flag = 1 THEN 1 ELSE 0 END) AS sms_flagged,
+                        SUM(CASE WHEN kind IN ('wx_group', 'wx_official') AND error_flag = 1 THEN 1 ELSE 0 END) AS wechat_flagged,
+                        MAX(CASE WHEN kind = 'messages' THEN received_at END) AS latest_sms_at,
+                        MAX(CASE WHEN kind IN ('wx_group', 'wx_official') THEN received_at END) AS latest_wechat_at,
+                        SUM(CASE WHEN kind IN ('messages', 'wx_group', 'wx_official')
+                                  AND (discover_status = 'done' OR fact_status = 'done')
+                                  AND COALESCE(NULLIF(updated_at, ''), received_at) >= ?
+                                  AND COALESCE(NULLIF(updated_at, ''), received_at) < ?
+                                 THEN 1 ELSE 0 END) AS today_processed,
+                        COUNT(DISTINCT CASE WHEN kind = 'wx_group' THEN stream_key END) AS wx_group_streams,
+                        COUNT(DISTINCT CASE WHEN kind = 'wx_official' THEN stream_key END) AS wx_official_streams
                     FROM sources
                 """,
-                arguments: [Self.maxAttachmentRetryAttempts, Self.maxAttachmentRetryAttempts]
+                arguments: [Self.maxAttachmentRetryAttempts, Self.maxAttachmentRetryAttempts, range.startISO, range.endISO]
             )
             return SourceHealthStats(
                 totalCount: row?["total_count"] ?? 0,
@@ -590,9 +625,28 @@ public final class SourceRepository: Sendable {
                 factFailed: row?["fact_failed"] ?? 0,
                 pendingAttachmentRetryCount: row?["pending_attach"] ?? 0,
                 exhaustedAttachmentCount: row?["exhausted_attach"] ?? 0,
-                latestCapturedAt: row?["latest_captured_at"]
+                latestCapturedAt: row?["latest_captured_at"],
+                smsCount: row?["sms_count"] ?? 0,
+                wechatCount: row?["wechat_count"] ?? 0,
+                smsFlaggedCount: row?["sms_flagged"] ?? 0,
+                wechatFlaggedCount: row?["wechat_flagged"] ?? 0,
+                latestSMSReceivedAt: row?["latest_sms_at"],
+                latestWeChatReceivedAt: row?["latest_wechat_at"],
+                todayProcessedCount: row?["today_processed"] ?? 0,
+                wechatGroupStreamCount: row?["wx_group_streams"] ?? 0,
+                wechatOfficialStreamCount: row?["wx_official_streams"] ?? 0
             )
         }
+    }
+
+    public static func localDayUTCRange(
+        for date: CivilDate? = nil,
+        timeZoneIdentifier: String = TimeZone.current.identifier
+    ) -> (startISO: String, endISO: String) {
+        let day = date ?? ISO8601Timestamp.civilDate(from: Date(), timeZoneIdentifier: timeZoneIdentifier)
+        let start = day.date(in: timeZoneIdentifier, hour: 0, minute: 0) ?? Date()
+        let end = day.addingDays(1).date(in: timeZoneIdentifier, hour: 0, minute: 0) ?? start.addingTimeInterval(86_400)
+        return (ISO8601Timestamp.string(from: start), ISO8601Timestamp.string(from: end))
     }
 
     // MARK: - Consumed Message Log (SMS vs WeChat Separated) & Error-Case Tagging
@@ -775,49 +829,66 @@ public final class SourceRepository: Sendable {
         guard !sources.isEmpty else { return [] }
 
         let sourceIDs = Set(sources.map(\.id))
+        let sourceIDList = Array(sourceIDs)
         var offerIDsBySource: [String: Set<String>] = [:]
         var factIDsBySource: [String: Set<String>] = [:]
 
-        // 1. Linked offers from discovery_results
-        let discoveryRows = try Row.fetchAll(
-            db,
-            sql: "SELECT source_id, offer_id FROM discovery_results WHERE offer_id IS NOT NULL"
-        )
-        for row in discoveryRows {
-            guard let srcId: String = row["source_id"],
-                  sourceIDs.contains(srcId),
-                  let offerId: String = row["offer_id"] else { continue }
-            offerIDsBySource[srcId, default: []].insert(offerId)
-        }
-
-        // 2. Linked offers from offers.source_ids_json (track primary source ID to distinguish merged vs newly ingested)
-        var primarySourceByOffer: [String: String] = [:]
-        let offerRows = try Row.fetchAll(
-            db,
-            sql: "SELECT id, source_ids_json FROM offers WHERE source_ids_json != '[]'"
-        )
-        for row in offerRows {
-            guard let offerId: String = row["id"],
-                  let rawJSON: String = row["source_ids_json"] else { continue }
-            let orderedIds = CoreJSON.decode([String].self, from: rawJSON, default: [])
-            if let first = orderedIds.first {
-                primarySourceByOffer[offerId] = first
-            }
-            for srcId in orderedIds where sourceIDs.contains(srcId) {
+        // Chunk IN-clauses to stay well below SQLite's parameter limit while avoiding full-table scans.
+        let chunkSize = 400
+        // 1. Linked offers from discovery_results (indexed via idx_discovery_source)
+        for start in stride(from: 0, to: sourceIDList.count, by: chunkSize) {
+            let chunk = Array(sourceIDList[start..<min(start + chunkSize, sourceIDList.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let discoveryRows = try Row.fetchAll(
+                db,
+                sql: "SELECT source_id, offer_id FROM discovery_results WHERE offer_id IS NOT NULL AND source_id IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            for row in discoveryRows {
+                guard let srcId: String = row["source_id"],
+                      let offerId: String = row["offer_id"] else { continue }
                 offerIDsBySource[srcId, default: []].insert(offerId)
             }
         }
 
-        // 3. Linked receipt_facts
-        let factRows = try Row.fetchAll(
-            db,
-            sql: "SELECT id, source_id FROM receipt_facts"
-        )
-        for row in factRows {
-            guard let factId: String = row["id"],
-                  let srcId: String = row["source_id"],
-                  sourceIDs.contains(srcId) else { continue }
-            factIDsBySource[srcId, default: []].insert(factId)
+        // 2. Linked offers from offers.source_ids_json (track primary source ID to distinguish merged vs newly ingested)
+        var primarySourceByOffer: [String: String] = [:]
+        for start in stride(from: 0, to: sourceIDList.count, by: chunkSize) {
+            let chunk = Array(sourceIDList[start..<min(start + chunkSize, sourceIDList.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let offerRows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT o.id, je.value AS matched_source_id, json_extract(o.source_ids_json, '$[0]') AS primary_source_id
+                    FROM offers o, json_each(o.source_ids_json) je
+                    WHERE o.source_ids_json != '[]' AND je.value IN (\(placeholders))
+                """,
+                arguments: StatementArguments(chunk)
+            )
+            for row in offerRows {
+                guard let offerId: String = row["id"],
+                      let srcId: String = row["matched_source_id"] else { continue }
+                if let primary: String = row["primary_source_id"] {
+                    primarySourceByOffer[offerId] = primary
+                }
+                offerIDsBySource[srcId, default: []].insert(offerId)
+            }
+        }
+
+        // 3. Linked receipt_facts (indexed via idx_facts_source)
+        for start in stride(from: 0, to: sourceIDList.count, by: chunkSize) {
+            let chunk = Array(sourceIDList[start..<min(start + chunkSize, sourceIDList.count)])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let factRows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, source_id FROM receipt_facts WHERE source_id IN (\(placeholders))",
+                arguments: StatementArguments(chunk)
+            )
+            for row in factRows {
+                guard let factId: String = row["id"],
+                      let srcId: String = row["source_id"] else { continue }
+                factIDsBySource[srcId, default: []].insert(factId)
+            }
         }
 
         var summaries: [ConsumedSourceSummary] = []

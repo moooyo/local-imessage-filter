@@ -98,7 +98,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
         for group in domainSynonyms {
             let normalizedGroup = group.map { toSimplifiedLower($0) }
             for term in normalizedGroup {
-                map[term, default: []].append(contentsOf: normalizedGroup)
+                let others = normalizedGroup.filter { $0 != term }
+                map[term, default: []].append(contentsOf: others)
             }
         }
         return map
@@ -122,17 +123,22 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
     private struct IndexedOffer {
         let offer: OfferRecord
+        let publishedSortKey: String
         let text: IndexedText
     }
 
     private struct IndexedTracking {
         let participation: ParticipationRecord
         let offer: OfferRecord
+        let holding: HoldingRecord?
+        let createdSortKey: String
         let text: IndexedText
     }
 
     private struct IndexedEntitlement {
         let entitlement: EntitlementRecord
+        let linkedHoldingSignature: String
+        let createdSortKey: String
         let text: IndexedText
     }
 
@@ -153,9 +159,17 @@ public final class LocalSearchEngine: @unchecked Sendable {
     }
 
     public func rebuild(with offers: [OfferRecord]) {
+        let previousByID = lock.withLock {
+            Dictionary(uniqueKeysWithValues: self.index.map { ($0.offer.id, $0) })
+        }
         let built = offers
             .filter { $0.deletedAt == nil }
-            .map { buildEntry(for: $0) }
+            .map { offer -> IndexedOffer in
+                if let cached = previousByID[offer.id], cached.offer == offer {
+                    return cached
+                }
+                return buildEntry(for: offer)
+            }
         lock.withLock {
             self.index = built
         }
@@ -167,24 +181,64 @@ public final class LocalSearchEngine: @unchecked Sendable {
         entitlements: [EntitlementRecord],
         holdings: [HoldingRecord]
     ) {
+        let (prevOffers, prevTracking, prevEntitlements, prevHoldings) = lock.withLock {
+            (
+                Dictionary(uniqueKeysWithValues: self.index.map { ($0.offer.id, $0) }),
+                Dictionary(uniqueKeysWithValues: self.trackingIndex.map { ($0.participation.id, $0) }),
+                Dictionary(uniqueKeysWithValues: self.entitlementIndex.map { ($0.entitlement.id, $0) }),
+                Dictionary(uniqueKeysWithValues: self.holdingIndex.map { ($0.holding.id, $0) })
+            )
+        }
+
         let activeOffers = offers.filter { $0.deletedAt == nil }
         let activeOffersByID = Dictionary(uniqueKeysWithValues: activeOffers.map { ($0.id, $0) })
         let activeHoldings = holdings.filter(\.active)
         let holdingsByID = Dictionary(uniqueKeysWithValues: activeHoldings.map { ($0.id, $0) })
 
-        let builtOffers = activeOffers.map { buildEntry(for: $0) }
+        let builtOffers = activeOffers.map { offer -> IndexedOffer in
+            if let cached = prevOffers[offer.id], cached.offer == offer {
+                return cached
+            }
+            return buildEntry(for: offer)
+        }
+        let builtOffersByID = Dictionary(uniqueKeysWithValues: builtOffers.map { ($0.offer.id, $0) })
+
         let builtTracking: [IndexedTracking] = participations.compactMap { part in
             guard part.enrollmentState != .skipped,
                   part.trackingEnabled || part.enrollmentState == .enrolled,
                   let offer = activeOffersByID[part.offerId],
                   !offer.trackingState.isExplicitlyStopped else { return nil }
             let linkedHolding = part.subjectHoldingId.flatMap { holdingsByID[$0] }
-            return buildTrackingEntry(participation: part, offer: offer, holding: linkedHolding)
+            if let cached = prevTracking[part.id],
+               cached.participation == part,
+               cached.offer == offer,
+               cached.holding == linkedHolding {
+                return cached
+            }
+            return buildTrackingEntry(
+                participation: part,
+                offer: offer,
+                indexedOffer: builtOffersByID[offer.id],
+                holding: linkedHolding
+            )
         }
         let builtEntitlements = entitlements
             .filter { $0.deletedAt == nil }
-            .map { buildEntitlementEntry(for: $0, holdingsByID: holdingsByID) }
-        let builtHoldings = activeHoldings.map { buildHoldingEntry(for: $0) }
+            .map { ent -> IndexedEntitlement in
+                let sig = Self.linkedHoldingSignature(for: ent, holdingsByID: holdingsByID)
+                if let cached = prevEntitlements[ent.id],
+                   cached.entitlement == ent,
+                   cached.linkedHoldingSignature == sig {
+                    return cached
+                }
+                return buildEntitlementEntry(for: ent, holdingsByID: holdingsByID, holdingSignature: sig)
+            }
+        let builtHoldings = activeHoldings.map { holding -> IndexedHolding in
+            if let cached = prevHoldings[holding.id], cached.holding == holding {
+                return cached
+            }
+            return buildHoldingEntry(for: holding)
+        }
 
         lock.withLock {
             self.index = builtOffers
@@ -234,10 +288,16 @@ public final class LocalSearchEngine: @unchecked Sendable {
         }
         let queryTerms = prepareQueryTerms(query)
 
+        let issuerFilterKeys: [String] = tokens.compactMap {
+            if case .issuer(let raw) = $0 { return IssuerRegistry.canonicalKey(for: raw) }
+            return nil
+        }
+
         let offerHits = searchOffers(
             snapshot: offersSnap,
             queryTerms: queryTerms,
             tokens: tokens,
+            issuerFilterKeys: issuerFilterKeys,
             scope: scope,
             holdings: rawHoldings,
             catalogInitialized: catalogInitialized,
@@ -246,27 +306,28 @@ public final class LocalSearchEngine: @unchecked Sendable {
             now: now
         )
 
-        var trackingHits: [TrackingSearchHit] = []
+        var trackingPairs: [(hit: TrackingSearchHit, sortKey: String)] = []
         for entry in trackingSnap {
             guard matchesOfferTokenFilters(
                 offer: entry.offer,
                 providerKeys: entry.text.providerKeys,
                 tokens: tokens,
+                issuerFilterKeys: issuerFilterKeys,
                 holdings: rawHoldings,
                 catalogInitialized: catalogInitialized,
                 evaluatedFit: nil
             ) else { continue }
             guard let score = scoreAllTerms(queryTerms, against: entry.text) else { continue }
-            trackingHits.append(TrackingSearchHit(participation: entry.participation, offer: entry.offer, score: score))
+            trackingPairs.append((TrackingSearchHit(participation: entry.participation, offer: entry.offer, score: score), entry.createdSortKey))
         }
-        trackingHits.sort { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            if lhs.participation.periodKey != rhs.participation.periodKey {
-                return lhs.participation.periodKey > rhs.participation.periodKey
+        trackingPairs.sort { lhs, rhs in
+            if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
+            if lhs.hit.participation.periodKey != rhs.hit.participation.periodKey {
+                return lhs.hit.participation.periodKey > rhs.hit.participation.periodKey
             }
-            let left = FieldClock.key(lhs.participation.createdAt), right = FieldClock.key(rhs.participation.createdAt)
-            return left == right ? lhs.participation.id < rhs.participation.id : left > right
+            return lhs.sortKey == rhs.sortKey ? lhs.hit.participation.id < rhs.hit.participation.id : lhs.sortKey > rhs.sortKey
         }
+        let trackingHits = trackingPairs.map(\.hit)
 
         let hasOfferOnlyTokens = tokens.contains {
             switch $0 {
@@ -274,12 +335,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
             case .category, .favoriteOnly, .fitStatus: return true
             }
         }
-        let issuerFilterKeys: [String] = tokens.compactMap {
-            if case .issuer(let raw) = $0 { return IssuerRegistry.canonicalKey(for: raw) }
-            return nil
-        }
 
-        var entitlementHits: [EntitlementSearchHit] = []
+        var entitlementPairs: [(hit: EntitlementSearchHit, sortKey: String)] = []
         var holdingHits: [HoldingSearchHit] = []
         if !hasOfferOnlyTokens {
             for entry in entitlementsSnap {
@@ -287,18 +344,17 @@ public final class LocalSearchEngine: @unchecked Sendable {
                     continue
                 }
                 guard let score = scoreAllTerms(queryTerms, against: entry.text) else { continue }
-                entitlementHits.append(EntitlementSearchHit(entitlement: entry.entitlement, score: score))
+                entitlementPairs.append((EntitlementSearchHit(entitlement: entry.entitlement, score: score), entry.createdSortKey))
             }
-            entitlementHits.sort { lhs, rhs in
-                if lhs.score != rhs.score { return lhs.score > rhs.score }
-                switch (lhs.entitlement.expiresAt, rhs.entitlement.expiresAt) {
+            entitlementPairs.sort { lhs, rhs in
+                if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
+                switch (lhs.hit.entitlement.expiresAt, rhs.hit.entitlement.expiresAt) {
                 case let (l?, r?) where l != r: return l < r
                 case (_?, nil): return true
                 case (nil, _?): return false
                 default: break
                 }
-                let left = FieldClock.key(lhs.entitlement.createdAt), right = FieldClock.key(rhs.entitlement.createdAt)
-                return left == right ? lhs.entitlement.id < rhs.entitlement.id : left > right
+                return lhs.sortKey == rhs.sortKey ? lhs.hit.entitlement.id < rhs.hit.entitlement.id : lhs.sortKey > rhs.sortKey
             }
 
             for entry in holdingsSnap {
@@ -321,7 +377,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         return WorkspaceSearchResults(
             offers: offerHits,
             tracking: trackingHits,
-            entitlements: entitlementHits,
+            entitlements: entitlementPairs.map(\.hit),
             holdings: holdingHits
         )
     }
@@ -342,6 +398,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         snapshot: [IndexedOffer],
         queryTerms: [PreparedQueryTerm],
         tokens: [SearchTokenFilter],
+        issuerFilterKeys: [String]? = nil,
         scope: OfferScope,
         holdings: [HoldingRecord],
         catalogInitialized: Bool,
@@ -349,13 +406,25 @@ public final class LocalSearchEngine: @unchecked Sendable {
         ignoredSeriesKeys: Set<String>,
         now: Date
     ) -> [SearchHit] {
+        let resolvedIssuerKeys = issuerFilterKeys ?? tokens.compactMap {
+            if case .issuer(let raw) = $0 { return IssuerRegistry.canonicalKey(for: raw) }
+            return nil
+        }
         let hasFitToken = tokens.contains {
             if case .fitStatus = $0 { return true }
             return false
         }
 
-        var hits: [SearchHit] = []
+        var hits: [(hit: SearchHit, sortKey: String)] = []
         for entry in snapshot {
+            // When a text query is active, score text first so 95%+ of non-matching offers
+            // skip visibility/fit JSON decoding completely.
+            var totalScore = 1.0
+            if !queryTerms.isEmpty {
+                guard let matchedScore = scoreAllTerms(queryTerms, against: entry.text) else { continue }
+                totalScore = matchedScore
+            }
+
             let offer = entry.offer
             let precomputedFit: FitStatus? = (hasFitToken && offer.isDismissed == (scope == .dismissed))
                 ? FitEvaluator.evaluate(
@@ -380,6 +449,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 offer: offer,
                 providerKeys: entry.text.providerKeys,
                 tokens: tokens,
+                issuerFilterKeys: resolvedIssuerKeys,
                 holdings: holdings,
                 catalogInitialized: catalogInitialized,
                 evaluatedFit: precomputedFit
@@ -387,18 +457,17 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 continue
             }
 
-            guard var totalScore = scoreAllTerms(queryTerms, against: entry.text) else { continue }
             if !queryTerms.isEmpty && offer.isFavorite {
                 totalScore += 2.0
             }
-            hits.append(SearchHit(offer: offer, score: totalScore))
+            hits.append((SearchHit(offer: offer, score: totalScore), entry.publishedSortKey))
         }
 
-        return hits.sorted { lhs, rhs in
-            if lhs.score != rhs.score { return lhs.score > rhs.score }
-            let left = FieldClock.key(lhs.offer.publishedAt), right = FieldClock.key(rhs.offer.publishedAt)
-            return left == right ? lhs.offer.id < rhs.offer.id : left > right
+        hits.sort { lhs, rhs in
+            if lhs.hit.score != rhs.hit.score { return lhs.hit.score > rhs.hit.score }
+            return lhs.sortKey == rhs.sortKey ? lhs.hit.offer.id < rhs.hit.offer.id : lhs.sortKey > rhs.sortKey
         }
+        return hits.map(\.hit)
     }
 
     private func scoreAllTerms(_ queryTerms: [PreparedQueryTerm], against text: IndexedText) -> Double? {
@@ -423,22 +492,27 @@ public final class LocalSearchEngine: @unchecked Sendable {
     public static func toPinyin(_ text: String) -> (full: String, initials: String) {
         // Normalize common Chinese bank polyphone "行" (háng vs. default CFStringTransform xíng)
         // so queries like "zhaohang", "gonghang", "yinhang" match reliably.
-        let polyphoneFixed = text
-            .replacingOccurrences(of: "银行", with: "银航")
-            .replacingOccurrences(of: "招行", with: "招航")
-            .replacingOccurrences(of: "工行", with: "工航")
-            .replacingOccurrences(of: "建行", with: "建航")
-            .replacingOccurrences(of: "农行", with: "农航")
-            .replacingOccurrences(of: "中行", with: "中航")
-            .replacingOccurrences(of: "交行", with: "交航")
-            .replacingOccurrences(of: "上行", with: "上航")
+        let polyphoneFixed: String
+        if text.contains("行") {
+            polyphoneFixed = text
+                .replacingOccurrences(of: "银行", with: "银航")
+                .replacingOccurrences(of: "招行", with: "招航")
+                .replacingOccurrences(of: "工行", with: "工航")
+                .replacingOccurrences(of: "建行", with: "建航")
+                .replacingOccurrences(of: "农行", with: "农航")
+                .replacingOccurrences(of: "中行", with: "中航")
+                .replacingOccurrences(of: "交行", with: "交航")
+                .replacingOccurrences(of: "上行", with: "上航")
+        } else {
+            polyphoneFixed = text
+        }
         let mutable = NSMutableString(string: polyphoneFixed)
         CFStringTransform(mutable, nil, kCFStringTransformToLatin, false)
         CFStringTransform(mutable, nil, kCFStringTransformStripCombiningMarks, false)
         let latin = (mutable as String).lowercased()
         let words = latin.split { !$0.isLetter && !$0.isNumber }
         let full = words.joined()
-        let initials = words.compactMap(\.first).map(String.init).joined()
+        let initials = String(words.compactMap(\.first))
         return (full, initials)
     }
 
@@ -474,6 +548,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         return IndexedOffer(
             offer: offer,
+            publishedSortKey: FieldClock.key(offer.publishedAt),
             text: IndexedText(
                 simplifiedLower: simplified,
                 pinyinFull: py.full,
@@ -488,10 +563,11 @@ public final class LocalSearchEngine: @unchecked Sendable {
     private func buildTrackingEntry(
         participation: ParticipationRecord,
         offer: OfferRecord,
+        indexedOffer: IndexedOffer?,
         holding: HoldingRecord?
     ) -> IndexedTracking {
         let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: offer.issuer)
-        var providerKeys = OfferVisibility.providerKeys(for: offer)
+        var providerKeys = indexedOffer?.text.providerKeys ?? OfferVisibility.providerKeys(for: offer)
         if let holding {
             let instKey = IssuerRegistry.canonicalKey(for: holding.institution)
             if !instKey.isEmpty { providerKeys.insert(instKey) }
@@ -530,13 +606,16 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         let simplified = Self.toSimplifiedLower(rawBlob)
         let titleSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(offer.title) \(participation.periodKey)")
-        let issuerSimple = Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings)")
+        let issuerSimple = indexedOffer?.text.issuerLower
+            ?? Self.toSimplifiedLower("\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings)")
         let py = Self.toPinyin(
             "\(offer.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(providerNames) \(offer.title) \(offer.benefit) \(holdingBlob) \(logLabels)"
         )
         return IndexedTracking(
             participation: participation,
             offer: offer,
+            holding: holding,
+            createdSortKey: FieldClock.key(participation.createdAt),
             text: IndexedText(
                 simplifiedLower: simplified,
                 pinyinFull: py.full,
@@ -548,9 +627,21 @@ public final class LocalSearchEngine: @unchecked Sendable {
         )
     }
 
-    private func buildEntitlementEntry(
+    private static func linkedHoldingSignature(
         for entitlement: EntitlementRecord,
         holdingsByID: [String: HoldingRecord]
+    ) -> String {
+        guard entitlement.linkedHoldingIdsJSON != "[]" else { return "" }
+        return entitlement.linkedHoldingIds
+            .compactMap { holdingsByID[$0] }
+            .map { "\($0.id):\($0.institution):\($0.name):\($0.last4 ?? "")" }
+            .joined(separator: "|")
+    }
+
+    private func buildEntitlementEntry(
+        for entitlement: EntitlementRecord,
+        holdingsByID: [String: HoldingRecord],
+        holdingSignature: String
     ) -> IndexedEntitlement {
         let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: entitlement.issuer)
         let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
@@ -603,6 +694,8 @@ public final class LocalSearchEngine: @unchecked Sendable {
         )
         return IndexedEntitlement(
             entitlement: entitlement,
+            linkedHoldingSignature: holdingSignature,
+            createdSortKey: FieldClock.key(entitlement.createdAt),
             text: IndexedText(
                 simplifiedLower: simplified,
                 pinyinFull: py.full,
@@ -714,37 +807,40 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         // 1. Direct substring match (title / issuer / full text)
         if entry.issuerLower.contains(term.text) {
-            best = max(best, 30.0)
+            return 30.0 // Highest possible tier; short-circuit immediately.
         } else if entry.titleLower.contains(term.text) {
-            best = max(best, 25.0)
+            best = 25.0
         } else if entry.simplifiedLower.contains(term.text) {
-            best = max(best, 15.0)
+            best = 15.0
         }
 
         // 2. Unified indexed provider key match (covers issuer aliases, payment channels, fit banks, and explicit keys)
         if !term.providerKey.isEmpty && entry.providerKeys.contains(term.providerKey) {
-            best = max(best, 28.0)
+            return 28.0 // Exceeds synonyms (max 20) and pinyin (max 18).
+        }
+
+        // Remaining stages cap at 20.0 (synonyms) and 18.0 (pinyin); skip if already >= 20.0.
+        if best >= 20.0 {
+            return best
         }
 
         // 3. Domain synonym expansion (e.g., "贵宾厅" <-> "龙腾", "加油" <-> "中石化")
         if !term.synonyms.isEmpty {
             for norm in term.synonyms {
                 if entry.titleLower.contains(norm) {
-                    best = max(best, 20.0)
-                    break
-                } else if entry.simplifiedLower.contains(norm) {
-                    best = max(best, 12.0)
-                    break
+                    return 20.0
+                } else if best < 12.0 && entry.simplifiedLower.contains(norm) {
+                    best = 12.0
                 }
             }
         }
 
         // 4. ASCII Pinyin full / initial match (e.g., "zhaohang", "zh", "fanxian", "fx")
-        if term.isPinyinEligible {
+        if term.isPinyinEligible && best < 18.0 {
             if entry.pinyinFull.contains(term.text) {
-                best = max(best, 18.0)
-            } else if entry.pinyinInitials.contains(term.text) {
-                best = max(best, 14.0)
+                best = 18.0
+            } else if best < 14.0 && entry.pinyinInitials.contains(term.text) {
+                best = 14.0
             }
         }
 
@@ -755,17 +851,20 @@ public final class LocalSearchEngine: @unchecked Sendable {
         offer: OfferRecord,
         providerKeys: Set<String>,
         tokens: [SearchTokenFilter],
+        issuerFilterKeys: [String],
         holdings: [HoldingRecord],
         catalogInitialized: Bool,
         evaluatedFit: FitStatus?
     ) -> Bool {
+        for key in issuerFilterKeys {
+            if key.isEmpty || !providerKeys.contains(key) {
+                return false
+            }
+        }
         for token in tokens {
             switch token {
-            case .issuer(let raw):
-                let key = IssuerRegistry.canonicalKey(for: raw)
-                if key.isEmpty || !providerKeys.contains(key) {
-                    return false
-                }
+            case .issuer:
+                continue
             case .category(let cat):
                 if offer.category != cat { return false }
             case .favoriteOnly:

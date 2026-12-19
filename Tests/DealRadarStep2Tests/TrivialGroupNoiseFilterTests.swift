@@ -488,7 +488,7 @@ struct TrivialGroupNoiseFilterTests {
         )
 
         let saved = try sourceRepo.captureSource(makeSource(text: "[表情]"))
-        let outcome = try await orchestrator.processSource(saved, priority: .backfill)
+        let outcome = try await orchestrator.processSource(saved, priority: .live)
         #expect(outcome.discoveredOfferIds.isEmpty)
         #expect(outcome.factsApplied == 0)
         #expect(mock.calls.withLock { $0 } == 0)
@@ -569,7 +569,7 @@ struct TrivialGroupNoiseFilterTests {
         )
 
         let saved = try sourceRepo.captureSource(makeSource(text: "", assets: [ref.filename]))
-        let outcome = try await orchestrator.processSource(saved, priority: .backfill)
+        let outcome = try await orchestrator.processSource(saved, priority: .live)
         #expect(outcome.discoveredOfferIds.isEmpty)
         #expect(mock.calls.withLock { $0 } == 0)
 

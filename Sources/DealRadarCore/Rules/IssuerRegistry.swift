@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum IssuerDomain: String, Codable, Hashable, CaseIterable, Sendable {
     case bank
@@ -266,6 +267,8 @@ public enum IssuerRegistry {
             .sorted { $0.code.count != $1.code.count ? $0.code.count > $1.code.count : $0.code < $1.code }
     }()
 
+    private static let matchCache = OSAllocatedUnfairLock<[String: CanonicalIssuer?]>(initialState: [:])
+
     public static func matchKnownIssuer(rawIssuer: String) -> CanonicalIssuer? {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -273,6 +276,19 @@ public enum IssuerRegistry {
         let key = normalizeKey(trimmed)
         if let exact = aliasLookup[key] { return exact }
 
+        if let cached = matchCache.withLock({ $0[trimmed] }) {
+            return cached
+        }
+
+        let resolved = matchKnownIssuerFallback(trimmed: trimmed)
+        matchCache.withLock { cache in
+            if cache.count >= 1024 { cache.removeAll(keepingCapacity: true) }
+            cache[trimmed] = resolved
+        }
+        return resolved
+    }
+
+    private static func matchKnownIssuerFallback(trimmed: String) -> CanonicalIssuer? {
         // Strip trailing parenthetical annotations like "中信银行（动卡空间）" or "Cathay Pacific (国泰航空)".
         let parenStripped = stripParentheticalAnnotations(trimmed)
         if parenStripped != trimmed, let matched = aliasLookup[normalizeKey(parenStripped)] {
@@ -344,6 +360,7 @@ public enum IssuerRegistry {
     ]
 
     private static func stripParentheticalAnnotations(_ raw: String) -> String {
+        guard raw.contains("(") || raw.contains("（") else { return raw }
         let stripped = parentheticalRegex.stringByReplacingMatches(
             in: raw,
             range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
@@ -353,6 +370,7 @@ public enum IssuerRegistry {
     }
 
     private static func extractParentheticalContents(_ raw: String) -> [String] {
+        guard raw.contains("(") || raw.contains("（") else { return [] }
         let nsRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         return parentheticalRegex.matches(in: raw, range: nsRange).compactMap { match in
             guard let range = Range(match.range, in: raw) else { return nil }

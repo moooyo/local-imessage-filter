@@ -525,37 +525,36 @@ public struct WalletDetailView: View {
     }
 
     public var body: some View {
-        GeometryReader { outerGeo in
-            let compact = envIsCompact || outerGeo.size.width < 360
-            Group {
-                if let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: contextHoldingId) {
-                    let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
-                        && detail.entitlement.airlineMetadata.sessionNeedsReauth
+        let compact = envIsCompact || measuredCompact
+        Group {
+            if let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: contextHoldingId) {
+                let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
+                    && detail.entitlement.airlineMetadata.sessionNeedsReauth
 
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            detailHeader(detail, isStaleAirline: isStaleAirline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        detailHeader(detail, isStaleAirline: isStaleAirline)
 
-                            heroValueBlock(detail, isStaleAirline: isStaleAirline)
+                        heroValueBlock(detail, isStaleAirline: isStaleAirline)
 
-                            if detail.entitlement.family == .allowancePool {
-                                sharedPoolBody(detail, compact: compact)
-                            } else if detail.entitlement.family == .voucherInstance {
-                                voucherBody(detail)
-                            } else if detail.entitlement.family == .pointsMilesAccount {
-                                airlineBody(detail)
-                            } else {
-                                genericEntitlementBody(detail)
-                            }
-
-                            if canToggleWalletMute(detail.entitlement) {
-                                expiryReminderRow(detail.entitlement)
-                            }
+                        if detail.entitlement.family == .allowancePool {
+                            sharedPoolBody(detail, compact: compact)
+                        } else if detail.entitlement.family == .voucherInstance {
+                            voucherBody(detail)
+                        } else if detail.entitlement.family == .pointsMilesAccount {
+                            airlineBody(detail)
+                        } else {
+                            genericEntitlementBody(detail)
                         }
+
+                        if canToggleWalletMute(detail.entitlement) {
+                            expiryReminderRow(detail.entitlement)
+                        }
+                    }
                         .padding(.horizontal, compact ? 16 : 36)
                         .padding(.top, 18)
                         .padding(.bottom, 28)
-                        .frame(width: outerGeo.size.width, alignment: .leading)
+                        .containerRelativeFrame(.horizontal, alignment: .leading)
                     }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
@@ -629,8 +628,10 @@ public struct WalletDetailView: View {
                     Text("\(detail.entitlement.title) · 将保留 30 天，可在回收站恢复。")
                 }
             }
-            }
-            .environment(\.isCompactDetail, compact)
+        }
+        .environment(\.isCompactDetail, compact)
+        .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { next in
+            if measuredCompact != next { measuredCompact = next }
         }
         .alert("操作提示", isPresented: Binding(
             get: { errorMessage != nil },
@@ -795,7 +796,6 @@ public struct WalletDetailView: View {
 
         // Inline Balance Ledger Table (Handoff §5.5 & Wallet.dc.html)
         if !detail.activeLogs.isEmpty {
-            let ledgerRows = computeLedgerRows(detail.activeLogs)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("余额变动")
@@ -813,8 +813,9 @@ public struct WalletDetailView: View {
                 }
 
                 if showLedgerInline {
+                    let ledgerRows = computeLedgerRows(detail.activeLogs)
                     if compact {
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(ledgerRows.enumerated()), id: \.element.id) { idx, item in
                                 if idx > 0 {
                                     Rectangle().fill(DRColor.line).frame(height: 1)

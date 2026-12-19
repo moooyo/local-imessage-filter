@@ -13,10 +13,14 @@ public final class DatabaseContainer: Sendable {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         var config = Configuration()
+        config.busyMode = .timeout(5.0)
         config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_mode = WAL;")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL;")
-            try db.execute(sql: "PRAGMA busy_timeout = 5000;")
+            if !db.configuration.readonly {
+                try db.execute(sql: "PRAGMA synchronous = NORMAL;")
+            }
+            try db.execute(sql: "PRAGMA cache_size = -16000;")
+            try db.execute(sql: "PRAGMA temp_store = MEMORY;")
+            try db.execute(sql: "PRAGMA mmap_size = 67108864;")
         }
         let pool = try DatabasePool(path: databaseURL.path, configuration: config)
         self.writer = pool
@@ -259,6 +263,35 @@ public final class DatabaseContainer: Sendable {
                 arguments: [now]
             )
         }
+
+        migrator.registerMigration("v2_performance_indexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_sources_stream_received
+                    ON sources(stream_key, received_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_sources_stream_sender_received
+                    ON sources(stream_key, sender_id, received_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_sources_kind_received
+                    ON sources(kind, received_at DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_sources_failed
+                    ON sources(updated_at DESC, received_at DESC)
+                    WHERE discover_status = 'failed' OR fact_status = 'failed';
+                CREATE INDEX IF NOT EXISTS idx_sources_retry
+                    ON sources(received_at DESC)
+                    WHERE attachment_retry_attempts > 0 AND attachment_retry_attempts <= 2;
+                CREATE INDEX IF NOT EXISTS idx_discovery_source
+                    ON discovery_results(source_id);
+                CREATE INDEX IF NOT EXISTS idx_entitlements_offer_period
+                    ON entitlements(linked_offer_id, period_key);
+                CREATE INDEX IF NOT EXISTS idx_entitlements_participation
+                    ON entitlements(linked_participation_id);
+                CREATE INDEX IF NOT EXISTS idx_entitlements_batch
+                    ON entitlements(issuance_batch_id);
+                CREATE INDEX IF NOT EXISTS idx_entitlements_credential
+                    ON entitlements(family, canonical_issuer, credential_code);
+                CREATE INDEX IF NOT EXISTS idx_offers_active_published
+                    ON offers(deleted_at, published_at DESC, id ASC);
+            """)
+        }
         return migrator
     }
 }
@@ -268,10 +301,6 @@ public final class DatabaseContainer: Sendable {
 public enum LocalKVKey {
     public static func streamLiveCursor(_ streamKey: String) -> String {
         "cursor:live:\(streamKey)"
-    }
-
-    public static func streamBackfillCursor(_ streamKey: String) -> String {
-        "cursor:backfill:\(streamKey)"
     }
 }
 

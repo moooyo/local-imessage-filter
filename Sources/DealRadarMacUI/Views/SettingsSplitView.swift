@@ -20,12 +20,15 @@ public struct SettingsSplitView: View {
     let onOpenAI: (() -> Void)?
     let onOpenManualCreate: ((ManualCreateKind) -> Void)?
 
-    // Consumed messages inline error flagging & selection state
+    // Consumed messages inline error flagging, async query cache & selection state
     @State private var selectedConsumedSourceId: String?
     @State private var editingErrorSourceId: String?
     @State private var draftErrorCategory: SourceErrorCategory = .falseNegative
     @State private var draftErrorNote: String = ""
     @State private var consumedTableVisibleLimit: Int = 10
+    @State private var cachedConsumedItems: [ConsumedSourceSummary] = []
+    @State private var cachedJSONLPayload: String = ""
+    @State private var cachedFailedWeChatSample: ConsumedSourceSummary?
     @State private var showJSONLPreview = false
     @State private var jsonlExportScope: ConsumedSourceChannel? = nil
     @State private var launchAtLogin: Bool = false
@@ -49,11 +52,8 @@ public struct SettingsSplitView: View {
     @State private var quietEndHour: Int = 8
     @State private var daytimeReminderHour: Int = 9
 
-    // AI endpoint & temporary remote backfill config state
+    // AI endpoint config state
     @State private var aiPrefs: AIRuntimePreferences = .defaultLocal
-    @State private var remoteAPIKeyInput: String = ""
-    @State private var isStartingBackfill: Bool = false
-    @State private var confirmClearRemoteKey: Bool = false
 
     // wx-db WeChat pull API config & room selection state
     @State private var wxDBPrefs: WxDBRuntimePreferences = .defaultUnconfigured
@@ -73,6 +73,20 @@ public struct SettingsSplitView: View {
         public var id: String { rawValue }
     }
 
+    private struct ConsumedLoadTrigger: Equatable {
+        let tab: SettingsTab
+        let channel: ConsumedSourceChannel
+        let outcome: SourceConsumptionOutcome?
+        let flaggedOnly: Bool
+        let stateVersion: Int
+    }
+
+    private struct JSONLLoadTrigger: Equatable {
+        let visible: Bool
+        let scope: ConsumedSourceChannel?
+        let stateVersion: Int
+    }
+
     private struct PurgeCandidate: Identifiable {
         enum Kind { case offer, entitlement }
         let kind: Kind
@@ -85,7 +99,6 @@ public struct SettingsSplitView: View {
         case flaggedJSONL
         case editingSourceError(SourceRecord)
         case exportPreview(ExportFormat)
-        case remoteBackfill(AIRuntimePreferences)
     }
 
     public init(
@@ -136,8 +149,6 @@ public struct SettingsSplitView: View {
             _cachedExportPreviewText = State(
                 initialValue: format == .markdown ? store.exportLibraryMarkdown() : store.exportLibraryJSON()
             )
-        case .remoteBackfill(let preferences):
-            _aiPrefs = State(initialValue: preferences)
         }
     }
 
@@ -246,18 +257,36 @@ public struct SettingsSplitView: View {
             editingErrorSourceId = nil
             consumedTableVisibleLimit = 10
         }
-        .confirmationDialog("确定清除已保存的远程 API Key？", isPresented: $confirmClearRemoteKey, titleVisibility: .visible) {
-            Button("清除 Key", role: .destructive) {
-                if let runtime = store.runtime {
-                    Task {
-                        await runtime.clearRemoteAPIKey()
-                        store.showToast("已清除远程 API Key")
-                    }
+        .task(id: ConsumedLoadTrigger(
+            tab: activeTab,
+            channel: store.consumedChannel,
+            outcome: store.consumedOutcomeFilter,
+            flaggedOnly: store.consumedFlaggedOnly,
+            stateVersion: store.stateVersion
+        )) {
+            if activeTab == .consumed {
+                cachedConsumedItems = await store.consumedSourcesAsync()
+            } else if activeTab == .operations {
+                if store.sourceHealthStats.failedCount > 0 {
+                    let failedWx = await store.consumedSourcesAsync(
+                        channel: .wechat,
+                        outcome: .failed,
+                        flaggedOnly: false,
+                        limit: 1
+                    )
+                    cachedFailedWeChatSample = failedWx.first
+                } else {
+                    cachedFailedWeChatSample = nil
                 }
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("将从本机钥匙串移除远程回扫 API Key。")
+        }
+        .task(id: JSONLLoadTrigger(
+            visible: activeTab == .consumed && showJSONLPreview,
+            scope: jsonlExportScope,
+            stateVersion: store.stateVersion
+        )) {
+            guard activeTab == .consumed && showJSONLPreview else { return }
+            cachedJSONLPayload = await store.exportFlaggedErrorCasesJSONLAsync(channel: jsonlExportScope)
         }
         .confirmationDialog("确定清除已保存的 wx-db Token？", isPresented: $confirmClearWxDBToken, titleVisibility: .visible) {
             Button("清除 Token", role: .destructive) {
@@ -473,14 +502,12 @@ public struct SettingsSplitView: View {
         let stats = store.sourceHealthStats
         let staleAirlines = store.airlineAccounts(forInstitutionKey: nil).filter { $0.entitlement.airlineMetadata.sessionNeedsReauth }
         let channelCounts = store.consumedChannelCounts()
-        let smsSources = store.consumedSources(channel: .sms, flaggedOnly: false)
-        let wxSources = store.consumedSources(channel: .wechat, flaggedOnly: false)
         let paused = store.isRecognitionPaused
 
         // Live SMS subtitle: "实时监听 · 最近一条 HH:mm" when timestamp exists, falling back to count
         let smsOK = !paused && (store.runtime == nil || store.runtime?.messagesPermission == .authorized)
         let smsCountText = channelCounts.sms.formatted(.number.grouping(.automatic))
-        let latestSMSTime = (smsSources.first?.source.receivedAt ?? (channelCounts.sms > 0 ? stats.latestCapturedAt : nil))
+        let latestSMSTime = (stats.latestSMSReceivedAt ?? (channelCounts.sms > 0 ? stats.latestCapturedAt : nil))
             .flatMap(formattedTimeHHmm)
         let smsSubtitle: String = {
             if paused {
@@ -498,16 +525,16 @@ public struct SettingsSplitView: View {
         // Live WeChat subtitle: distinguish group vs official account count + latest pull time (HH:mm)
         let wxConnected = store.runtime?.wxDBStatus.isAvailable ?? true
         let wxCountText = channelCounts.wechat.formatted(.number.grouping(.automatic))
-        let latestWxTime = wxSources.first.flatMap { formattedTimeHHmm($0.source.receivedAt) }
+        let latestWxTime = stats.latestWeChatReceivedAt.flatMap(formattedTimeHHmm)
         let selectedWxRooms = store.runtime?.wxDBPreferences.selectedRooms ?? []
         let configuredGroups = selectedWxRooms.filter { $0.kind == .group }.count
         let configuredBiz = selectedWxRooms.filter { $0.kind == .biz }.count
         let groupCount = configuredGroups > 0 || configuredBiz > 0
             ? configuredGroups
-            : Set(wxSources.filter { $0.source.kind == .wxGroup }.map(\.source.streamKey)).count
+            : stats.wechatGroupStreamCount
         let bizCount = configuredGroups > 0 || configuredBiz > 0
             ? configuredBiz
-            : Set(wxSources.filter { $0.source.kind == .wxOfficial }.map(\.source.streamKey)).count
+            : stats.wechatOfficialStreamCount
         let wxSubtitle: String = {
             var parts: [String] = []
             if groupCount > 0 { parts.append("\(groupCount) 个群") }
@@ -520,18 +547,10 @@ public struct SettingsSplitView: View {
             return parts.isEmpty ? "经 wx-db API 拉取已选群聊与公众号" : parts.joined(separator: " · ")
         }()
 
-        // Queue subtitle: pending count + today's processed count when available
+        // Queue subtitle: pending count + today's processed count (SQL-aggregated in SourceHealthStats)
         let pendingTotal = max(stats.discoverPending, stats.factPending)
         let doneTotal = max(stats.discoverDone, stats.factDone)
-        let todayDate = store.referenceDate
-        let localTZ = TimeZone.current.identifier
-        let todayProcessedCount = (smsSources + wxSources).filter { item in
-            let src = item.source
-            guard src.discoverStatus == .done || src.factStatus == .done else { return false }
-            let d = ISO8601Timestamp.civilDate(from: src.updatedAt, timeZoneIdentifier: localTZ)
-                ?? ISO8601Timestamp.civilDate(from: src.receivedAt, timeZoneIdentifier: localTZ)
-            return d == todayDate
-        }.count
+        let todayProcessedCount = stats.todayProcessedCount
         let queueSubtitle: String = {
             let pendingText = "\(pendingTotal.formatted(.number.grouping(.automatic))) 项排队"
             if todayProcessedCount > 0 {
@@ -541,20 +560,6 @@ public struct SettingsSplitView: View {
                 return "\(pendingText) · 累计已处理 \(doneTotal.formatted(.number.grouping(.automatic))) 条"
             }
             return "\(pendingText) · 今日已处理 0 条"
-        }()
-
-        // WeChat backfill subtitle: include completion status & latest date when completed
-        let wxBackfillSubtitle: String = {
-            if store.runtime?.oneTimeBackfill.phase == .capturingWeChat || store.runtime?.isRunningWxDBBackfill == true {
-                return "回扫中 · 共 \(wxCountText) 条已消费"
-            }
-            if let completedAt = store.runtime?.oneTimeBackfillCompletedAt {
-                return "已完成 · \(chineseShortDate(completedAt)) · 共 \(wxCountText) 条"
-            }
-            if channelCounts.wechat > 0, let latestWxISO = wxSources.first?.source.receivedAt {
-                return "已完成 · \(chineseShortDate(latestWxISO)) · 共 \(wxCountText) 条"
-            }
-            return "共 \(wxCountText) 条已消费"
         }()
 
         return Group {
@@ -600,77 +605,27 @@ public struct SettingsSplitView: View {
                 )
             }
 
-            // 2. 历史回扫
-            settingsSection("历史回扫") {
-                let bf = store.runtime?.oneTimeBackfill
-                let pct = bf.map { Int(($0.progressFraction * 100).rounded()) } ?? (store.runtime?.oneTimeBackfillCompletedAt != nil ? 100 : 0)
-                HStack(spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("短信与 iMessage")
+            // 2. 数据维护
+            settingsSection("数据维护") {
+                if let onOpenReprocess {
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("按日期重新分析")
                                 .font(DRFont.bodyStrong)
                                 .foregroundStyle(DRColor.ink)
-                            Spacer()
-                            Text(bf?.isRunning == true
-                                 ? "\(bf!.processedCount.formatted(.number.grouping(.automatic))) / \(max(bf!.totalPendingAtStart, bf!.processedCount).formatted(.number.grouping(.automatic))) 条 · \(pct)%"
-                                 : (store.runtime?.oneTimeBackfillCompletedAt != nil ? "已完成 · \(stats.totalCount.formatted(.number.grouping(.automatic))) 条" : "待回扫"))
+                            Text("将指定日期范围内已采集的消息重新送入本机模型识别")
                                 .font(DRFont.footnote)
                                 .foregroundStyle(DRColor.dim)
-                                .monospacedDigit()
                         }
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(DRColor.line).frame(height: 6)
-                                Capsule()
-                                    .fill(DRColor.solid)
-                                    .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0), height: 6)
-                                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: pct)
-                            }
-                        }
-                        .frame(height: 6)
-                    }
-
-                    if let runtime = store.runtime {
-                        if runtime.oneTimeBackfill.isRunning {
-                            Button("暂停") { store.cancelOneTimeInitialBackfill() }
-                                .buttonStyle(.drCompactNeutral)
-                        } else {
-                            Button(runtime.oneTimeBackfillCompletedAt != nil ? "重新回扫" : "开始回扫") {
-                                store.startOneTimeInitialBackfill()
-                            }
-                            .buttonStyle(.drCompactNeutral)
-                        }
-                    } else {
-                        Button("开始回扫") {}
-                            .buttonStyle(.drCompactNeutral)
-                            .disabled(true)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
-
-                settingsCardDivider
-
-                HStack(spacing: 14) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("微信（wx-db）")
-                            .font(DRFont.bodyStrong)
-                            .foregroundStyle(DRColor.ink)
-                        Text(wxBackfillSubtitle)
-                            .font(DRFont.footnote)
-                            .foregroundStyle(DRColor.dim)
-                            .monospacedDigit()
-                    }
-                    Spacer()
-                    if let onOpenReprocess {
+                        Spacer()
                         Button("按日期重新分析…", action: onOpenReprocess)
                             .buttonStyle(.drCompactNeutral)
                     }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 9)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
 
-                settingsCardDivider
+                    settingsCardDivider
+                }
 
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -765,7 +720,7 @@ public struct SettingsSplitView: View {
                     }
 
                     if stats.failedCount > 0 {
-                        let failedWx = store.consumedSources(channel: .wechat, flaggedOnly: false).first(where: { $0.outcome == .failed })
+                        let failedWx = cachedFailedWeChatSample
                         if !staleAirlines.isEmpty || permissionDenied || stats.pendingAttachmentRetryCount > 0 {
                             settingsCardDivider
                         }
@@ -775,7 +730,7 @@ public struct SettingsSplitView: View {
                             subtitle: failedWx.map { "\(displaySender(for: $0.source)) · 可重试或核对" } ?? "可在重试后自动恢复"
                         ) {
                             HStack(spacing: 8) {
-                                if let wxSrc = failedWx, store.isWxDBSource(id: wxSrc.source.id) {
+                                if let wxSrc = failedWx, store.isWxDBSource(wxSrc.source) {
                                     Button {
                                         Task { await store.openWxDBContextInBrowser(sourceId: wxSrc.source.id) }
                                     } label: {
@@ -886,7 +841,7 @@ public struct SettingsSplitView: View {
     private var consumedDashboardPane: some View {
         let counts = store.consumedChannelCounts()
         let flagCounts = store.flaggedErrorCounts()
-        let items = store.consumedSources()
+        let items = cachedConsumedItems
         let activeSelection = items.first(where: { $0.source.id == selectedConsumedSourceId }) ?? items.first
         let selectedIndex = activeSelection.flatMap { sel in items.firstIndex(where: { $0.source.id == sel.source.id }) } ?? 0
         let visibleCount = min(items.count, max(consumedTableVisibleLimit, selectedIndex + 1))
@@ -1138,7 +1093,7 @@ public struct SettingsSplitView: View {
                 }
 
                 // WeChat sources only: open in browser via wx-db (Handoff §8)
-                if store.consumedChannel == .wechat && store.isWxDBSource(id: src.id) {
+                if store.consumedChannel == .wechat && store.isWxDBSource(src) {
                     Button {
                         Task { await store.openWxDBContextInBrowser(sourceId: src.id) }
                     } label: {
@@ -1327,7 +1282,7 @@ public struct SettingsSplitView: View {
     }
 
     private var jsonlPreviewCard: some View {
-        let payload = store.exportFlaggedErrorCasesJSONL(channel: jsonlExportScope)
+        let payload = cachedJSONLPayload
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("错例 JSONL 预览")
@@ -1525,83 +1480,11 @@ public struct SettingsSplitView: View {
                 }
             }
 
-            settingsSection("一次性全量历史回扫") {
-                settingsRow("临时启用高速远程 API") {
-                    Toggle("", isOn: $aiPrefs.remoteBackfillEnabled)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                }
-
-                if aiPrefs.remoteBackfillEnabled {
-                    settingsCardDivider
-                    settingsFieldRow("远程 OpenAI 兼容 Base URL") {
-                        TextField("远程 OpenAI 兼容 Base URL", text: $aiPrefs.remoteBaseURLString)
-                    }
-
-                    settingsCardDivider
-                    settingsFieldRow("远程模型 ID") {
-                        TextField("远程模型 ID", text: $aiPrefs.remoteModel)
-                    }
-
-                    settingsCardDivider
-                    settingsFieldRow("并发提取数") {
-                        HStack(spacing: 8) {
-                            Text("\(aiPrefs.remoteConcurrency)")
-                                .font(DRFont.body)
-                                .foregroundStyle(DRColor.ink)
-                                .monospacedDigit()
-                            Stepper("并发提取数", value: $aiPrefs.remoteConcurrency, in: 1...16)
-                                .fixedSize()
-                        }
-                    }
-
-                    settingsCardDivider
-                    settingsFieldRow("API Key") {
-                        SecureField(
-                            "API Key",
-                            text: $remoteAPIKeyInput,
-                            prompt: Text(store.runtime?.hasStoredRemoteAPIKey == true ? "已存入钥匙串（留空保持不变）" : "存入本机钥匙串")
-                        )
-                    }
-
-                    if store.runtime != nil {
-                        settingsCardDivider
-                        settingsRow("加速模式") {
-                            SemanticTag("远程批量 20 条初筛 + 并发 \(aiPrefs.remoteConcurrency) 提取", tone: .positive)
-                        }
-                    }
-
-                    if let runtime = store.runtime, runtime.hasStoredRemoteAPIKey {
-                        settingsCardDivider
-                        HStack {
-                            Button("清除 Key", role: .destructive) {
-                                confirmClearRemoteKey = true
-                            }
-                            .buttonStyle(DRPillButtonStyle(.destructive, compact: true))
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                    }
-                }
-
-                if let runtime = store.runtime {
-                    settingsCardDivider
-                    oneTimeBackfillControls(runtime)
-                }
-            }
-
             if let runtime = store.runtime {
                 HStack {
                     Button("保存并检测连接") {
-                        let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         Task {
-                            await runtime.saveAIPreferences(
-                                aiPrefs,
-                                newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
-                            )
-                            remoteAPIKeyInput = ""
+                            await runtime.saveAIPreferences(aiPrefs)
                             store.showToast(runtime.lastRuntimeNote)
                         }
                     }
@@ -1613,134 +1496,13 @@ public struct SettingsSplitView: View {
             if let onOpenOnboarding {
                 settingsRow(
                     "首次使用引导",
-                    subtitle: "初始化数据源与扫描流程"
+                    subtitle: "初始化数据源与本机模型配置"
                 ) {
                     Button("打开引导…", action: onOpenOnboarding)
                         .buttonStyle(.drCompactNeutral)
                 }
                 .drElevatedCard(cornerRadius: 14)
             }
-        }
-    }
-
-    @ViewBuilder
-    private func oneTimeBackfillControls(_ runtime: MacEngineRuntime) -> some View {
-        let bf = runtime.oneTimeBackfill
-
-        settingsRow("回扫范围") {
-            Text(
-                runtime.wxDBPreferences.enabled && !runtime.wxDBPreferences.selectedRooms.isEmpty
-                    ? "全部历史短信 + 近 60 天群聊 / 近一年公众号（\(runtime.wxDBPreferences.selectedRooms.count) 个会话）"
-                    : "全部历史短信（未勾选微信会话）"
-            )
-            .font(DRFont.footnote)
-            .foregroundStyle(DRColor.dim)
-            .multilineTextAlignment(.trailing)
-        }
-
-        if let completedAt = runtime.oneTimeBackfillCompletedAt, !bf.isRunning {
-            settingsCardDivider
-            settingsRow(
-                "回扫状态",
-                subtitle: "一次性历史回扫已完成并自动切回本机模型，后续仅增量监听新消息。"
-            ) {
-                SemanticTag(
-                    "已完成 · \(String(completedAt.prefix(16)).replacingOccurrences(of: "T", with: " "))",
-                    tone: .positive
-                )
-            }
-        }
-
-        if bf.phase != .idle {
-            settingsCardDivider
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(oneTimeBackfillPhaseTitle(bf.phase))
-                        .font(DRFont.footnoteStrong)
-                        .foregroundStyle(DRColor.ink)
-                    Spacer()
-                    if !bf.activeChatEndpointLabel.isEmpty {
-                        Text(bf.activeChatEndpointLabel)
-                            .font(DRFont.caption)
-                            .foregroundStyle(DRColor.dim)
-                    }
-                }
-
-                if bf.phase == .processingAI && bf.totalPendingAtStart > 0 {
-                    ProgressView(value: bf.progressFraction)
-                } else if bf.isRunning {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-
-                Text("已拉取：短信 \(bf.smsCaptured) 条 · 微信 \(bf.weChatCaptured) 条 | 已识别 \(bf.processedCount) / \(max(bf.totalPendingAtStart, bf.processedCount))（活动 \(bf.offersDiscovered) · 权益 \(bf.factsApplied)\(bf.failedCount > 0 ? " · 失败 \(bf.failedCount)" : "")）")
-                    .font(DRFont.caption)
-                    .foregroundStyle(DRColor.dim)
-                    .monospacedDigit()
-
-                if let err = bf.errorMessage, !err.isEmpty {
-                    Text(err)
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.danger)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-        }
-
-        if bf.isRunning || runtime.oneTimeBackfillCompletedAt == nil {
-            settingsCardDivider
-            HStack(spacing: 8) {
-                if bf.isRunning {
-                    Button("停止回扫", role: .destructive) {
-                        store.cancelOneTimeInitialBackfill()
-                    }
-                    .buttonStyle(DRPillButtonStyle(.destructive, compact: true))
-                } else if runtime.oneTimeBackfillCompletedAt == nil {
-                    Button {
-                        guard !isStartingBackfill else { return }
-                        isStartingBackfill = true
-                        let nextKey = remoteAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        Task {
-                            defer { isStartingBackfill = false }
-                            await runtime.saveAIPreferences(
-                                aiPrefs,
-                                newRemoteAPIKey: nextKey.isEmpty ? nil : nextKey
-                            )
-                            remoteAPIKeyInput = ""
-                            store.startOneTimeInitialBackfill()
-                        }
-                    } label: {
-                        if isStartingBackfill {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("正在启动回扫…")
-                            }
-                        } else {
-                            Text(bf.phase == .cancelled ? "继续一次性全量回扫" : "开始一次性全量回扫")
-                        }
-                    }
-                    .buttonStyle(.drCompactPrimary)
-                    .disabled(isStartingBackfill)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-        }
-    }
-
-    private func oneTimeBackfillPhaseTitle(_ phase: OneTimeBackfillPhase) -> String {
-        switch phase {
-        case .idle: return "未开始"
-        case .preparing: return "正在检查模型与数据源连接…"
-        case .capturingSMS: return "第 1/3 步：拉取全部历史短信…"
-        case .capturingWeChat: return "第 2/3 步：拉取近 60 天群聊与近一年公众号…"
-        case .processingAI: return "第 3/3 步：并发 AI 识别历史消息…"
-        case .completed: return "一次性全量回扫已完成"
-        case .cancelled: return "已暂停（保留断点）"
-        case .failed: return "回扫中断"
         }
     }
 
@@ -1902,11 +1664,12 @@ public struct SettingsSplitView: View {
                             .frame(width: 165)
                         }
 
+                        let selectedRoomIDs = Set(wxDBPrefs.selectedRooms.map(\.roomId))
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 6) {
+                            LazyVStack(alignment: .leading, spacing: 6) {
                                 ForEach(filtered.prefix(150)) { room in
                                     if let roomKind = room.roomKind {
-                                        let isSelected = wxDBPrefs.selectedRooms.contains(where: { $0.roomId == room.roomId })
+                                        let isSelected = selectedRoomIDs.contains(room.roomId)
                                         Toggle(isOn: Binding(
                                             get: { isSelected },
                                             set: { checked in
@@ -2517,7 +2280,7 @@ public struct SettingsSplitView: View {
         switch summary.outcome {
         case .ingested:
             if let firstID = summary.linkedOfferIds.first,
-               let title = store.offerDetail(offerId: firstID)?.offer.title {
+               let title = store.offerTitle(id: firstID) {
                 return "已提取并入库 · \(title)"
             }
             if !summary.linkedReceiptFactIds.isEmpty {
@@ -2526,7 +2289,7 @@ public struct SettingsSplitView: View {
             return "已完成识别并入库"
         case .merged:
             if let firstID = summary.linkedOfferIds.first,
-               let title = store.offerDetail(offerId: firstID)?.offer.title {
+               let title = store.offerTitle(id: firstID) {
                 return "已合并至已有活动 · \(title)"
             }
             return "已合并补充至已有活动"

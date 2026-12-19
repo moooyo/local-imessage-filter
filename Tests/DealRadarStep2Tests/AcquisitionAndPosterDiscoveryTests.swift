@@ -88,10 +88,10 @@ struct AcquisitionAndPosterDiscoveryTests {
         DiscoverCard(issuer: issuer, title: title, benefit: benefit, category: .directDiscount, audience: .all)
     }
 
-    // MARK: - Issue 12: Atomic Cursor Initialization & Missing Backfill Cursor Recovery
+    // MARK: - Issue 12: Live Cursor Initialization
 
-    @Test("Interrupted first-launch cursor initialization rolls back atomically and repairs missing backfill cursor")
-    func testAtomicCursorInitializationAndMissingBackfillRecovery() async throws {
+    @Test("First-launch live cursor initialization captures only newer inbound messages")
+    func testLiveCursorInitializationCapturesNewInboundMessages() async throws {
         try await withTempDir { root in
             let chatURL = root.appendingPathComponent("chat.sqlite")
             let appURL = root.appendingPathComponent("app.sqlite")
@@ -103,45 +103,17 @@ struct AcquisitionAndPosterDiscoveryTests {
             """)
             let store = try AttachmentStore(libraryRoot: root)
 
-            // 1. Fault on backfill cursor write must roll back live cursor write too.
-            do {
-                let db = try DatabaseContainer(databaseURL: appURL)
-                let sources = SourceRepository(container: db)
-                let adapter = MessagesAdapter(chatDBURL: chatURL, sourceRepository: sources, attachmentStore: store)
-                try await db.writer.write { db in
-                    try db.execute(sql: """
-                        CREATE TRIGGER halt_backfill BEFORE INSERT ON local_kv
-                        WHEN NEW.key LIKE 'cursor:backfill:%'
-                        BEGIN SELECT RAISE(ABORT, 'fixture: backfill cursor write failed'); END;
-                    """)
-                }
-                #expect(throws: DatabaseError.self) { try adapter.initializeCursorsIfNeeded() }
-                #expect(try sources.readCursor(key: LocalKVKey.streamLiveCursor(adapter.streamKey)) == nil)
-                #expect(try sources.readCursor(key: LocalKVKey.streamBackfillCursor(adapter.streamKey)) == nil)
-                try await db.writer.write { try $0.execute(sql: "DROP TRIGGER halt_backfill") }
-            }
-
-            let reopened = try DatabaseContainer(databaseURL: appURL)
-            let sources = SourceRepository(container: reopened)
+            let db = try DatabaseContainer(databaseURL: appURL)
+            let sources = SourceRepository(container: db)
             let adapter = MessagesAdapter(chatDBURL: chatURL, sourceRepository: sources, attachmentStore: store)
+            try adapter.initializeLiveCursorIfNeeded()
+            #expect(try sources.readCursor(key: LocalKVKey.streamLiveCursor(adapter.streamKey)) == 3)
+
             try await fixture.write { try $0.execute(sql: "INSERT INTO message VALUES (4, 'M4', 1, 'Third', NULL, 700000003, 0)") }
 
-            let hist = try await adapter.stepBackfill(pageSize: 10)
             let live = try await adapter.pollLive(limit: 10)
-            let retry = try await adapter.stepBackfill(pageSize: 10)
-            #expect(Set((hist.capturedSources + live.capturedSources).map(\.rawText)) == Set(["First", "Second", "Third"]))
-            #expect(hist.reachedEnd && retry.capturedSources.isEmpty)
-            #expect(try sources.readCursor(key: LocalKVKey.streamBackfillCursor(adapter.streamKey)) == 0)
-
-            // 2. Partial pre-existing state (live=3, backfill=nil) must repair history instead of returning reachedEnd.
-            let memSources = SourceRepository(container: try DatabaseContainer(inMemory: true))
-            let repairAdapter = MessagesAdapter(chatDBURL: chatURL, sourceRepository: memSources, attachmentStore: store)
-            try memSources.writeCursor(key: LocalKVKey.streamLiveCursor(repairAdapter.streamKey), value: 3)
-            let repairedHist = try await repairAdapter.stepBackfill(pageSize: 10)
-            let repairedLive = try await repairAdapter.pollLive(limit: 10)
-            #expect(repairedHist.capturedSources.map(\.rawText) == ["Second", "First"])
-            #expect(repairedLive.capturedSources.map(\.rawText) == ["Third"])
-            #expect(try memSources.readCursor(key: LocalKVKey.streamBackfillCursor(repairAdapter.streamKey)) == 0)
+            #expect(live.capturedSources.map(\.rawText) == ["Third"])
+            #expect(try sources.readCursor(key: LocalKVKey.streamLiveCursor(adapter.streamKey)) == 4)
         }
     }
 
@@ -326,7 +298,8 @@ struct AcquisitionAndPosterDiscoveryTests {
 
             let h = try Harness(root: root.appendingPathComponent("late"))
             let adapter = MessagesAdapter(chatDBURL: chatURL, sourceRepository: h.sources, attachmentStore: h.store)
-            let initial = try #require((try await adapter.stepBackfill(pageSize: 10)).capturedSources.first)
+            try h.sources.writeCursor(key: LocalKVKey.streamLiveCursor(adapter.streamKey), value: 0)
+            let initial = try #require((try await adapter.pollLive(limit: 10)).capturedSources.first)
             #expect(initial.attachmentRetryAttempts == 1 && initial.assetHashes.isEmpty && initial.visionCodes.isEmpty)
 
             let tr = RecordingTransport { req in

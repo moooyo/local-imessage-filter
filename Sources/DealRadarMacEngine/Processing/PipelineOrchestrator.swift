@@ -100,22 +100,10 @@ public final class PipelineOrchestrator: Sendable {
 
     // MARK: - Full Same-Source Pipeline (JointGate -> Discover -> Match/Enrich -> FactRead)
 
-    /// Screens a chunk of text-only sources in one remote chat completion call under the chat concurrency queue.
-    public func runBatchGate(
-        for sources: [SourceRecord],
-        priority: InferencePriority = .backfill
-    ) async -> [String: JointGateDecision] {
-        guard !sources.isEmpty else { return [:] }
-        return (try? await queue.enqueue(priority: priority) { [transport] in
-            await BatchGateCodec.evaluateBatch(sources: sources, transport: transport)
-        }) ?? [:]
-    }
-
     @discardableResult
     public func processSource(
         _ source: SourceRecord,
         priority: InferencePriority = .live,
-        precomputedGate: JointGateDecision? = nil,
         now: Date = Date()
     ) async throws -> SourceProcessingOutcome {
         var discoveredIDs: [String] = []
@@ -139,11 +127,9 @@ public final class PipelineOrchestrator: Sendable {
 
         let decisionTransport = activeDecisionTransport
 
-        // Pre-gate: reuse a batch-computed gate when supplied (one-time remote backfill),
-        // or run single-forward `JointGate` when local Decision API is active on text sources.
-        var jointGate: JointGateDecision? = precomputedGate
-        if jointGate == nil,
-           let decisionTransport,
+        // Pre-gate: run single-forward `JointGate` when local Decision API is active on text sources.
+        var jointGate: JointGateDecision?
+        if let decisionTransport,
            hasTextMaterial,
            (source.discoverStatus == .pending || source.factStatus == .pending) {
             do {
@@ -203,13 +189,10 @@ public final class PipelineOrchestrator: Sendable {
                     }
 
                     // Extract URL entries from source text and scope Vision-verified poster QR codes per offer.
-                    // Skip live external OpenGraph fetches during historical backfill to avoid slow dead-link timeouts.
                     let textURLs = IssuerRegistry.extractOrderedURLs(from: source.rawText)
                     var textEntries: [OfferEntry] = []
                     for url in textURLs {
-                        let preview = priority == .backfill
-                            ? nil
-                            : await linkAdapter.fetchPreviewIfSafe(
+                        let preview = await linkAdapter.fetchPreviewIfSafe(
                                 url: url,
                                 surroundingText: source.rawText,
                                 sourceKind: source.kind,
@@ -300,7 +283,7 @@ public final class PipelineOrchestrator: Sendable {
                             match = candidates.first { $0.id == matchedID }
                         }
                         var fit: FitPredicate?
-                        if priority != .backfill || !OfferVisibility.hasEnded(match ?? created, now: now) {
+                        if !OfferVisibility.hasEnded(match ?? created, now: now) {
                             let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(source.rawText)"
                             fit = try? await queue.enqueue(priority: priority) { [transport] in
                                 try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
@@ -314,7 +297,7 @@ public final class PipelineOrchestrator: Sendable {
                             plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
                         )
                     } catch WriteConflict.stale("match") {
-                        // Another concurrent backfill worker updated a matched offer between read and commit.
+                        // Another concurrent worker updated a matched offer between read and commit.
                         // Refresh each matched target snapshot and retry commit once without re-running inference.
                         let refreshedPlans: [OfferRepository.DiscoveryPlan] = try plans.map { plan in
                             let freshTarget: OfferRecord? = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }

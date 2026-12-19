@@ -282,7 +282,7 @@ public enum CalendarPlanner {
 
         // 3. Active personal reminders on tracked participations
         if options.contains(.personalReminders) {
-            for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
+            for part in participations where part.trackingEnabled && part.enrollmentState != .skipped && part.personalRemindersJSON != "[]" {
                 guard let offer = activeOffersByID[part.offerId],
                       !isCampaignExplicitlyStopped(offer) else { continue }
                 let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
@@ -498,6 +498,9 @@ public enum CalendarPlanner {
     public static func parseDeadline(_ raw: String) -> ParsedDeadline? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isLongTermDeadline(trimmed) else { return nil }
+        if trimmed.utf8.count == 10, let civil = CivilDate(isoString: trimmed) {
+            return .dateOnly(civil)
+        }
         if let instant = ISO8601Timestamp.date(from: trimmed) {
             return .timed(instant)
         }
@@ -545,14 +548,17 @@ public enum CalendarPlanner {
     /// Earliest applicable exclusive expiry instant from `offer.deadline` and optional `periodKey` bounds,
     /// evaluated in the offer's governing time zone.
     public static func offerValidityCutoff(for offer: OfferRecord, periodKey: String? = nil) -> Date? {
+        let parsedDeadline = offer.deadline.flatMap(parseDeadline)
+        let bounds = periodKey.flatMap(periodBounds(for:))
+        guard parsedDeadline != nil || bounds != nil else { return nil }
+
         let govTZ = governingTimeZone(for: offer)
         var cutoffs: [Date] = []
-        if let deadline = offer.deadline.flatMap(parseDeadline),
+        if let deadline = parsedDeadline,
            let cutoff = validityCutoffInstant(for: deadline, in: govTZ) {
             cutoffs.append(cutoff)
         }
-        if let periodKey,
-           let bounds = periodBounds(for: periodKey),
+        if let bounds,
            let periodEnd = bounds.end.addingDays(1).date(in: govTZ.identifier, hour: 0, minute: 0) {
             cutoffs.append(periodEnd)
         }

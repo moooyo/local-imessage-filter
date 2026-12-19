@@ -144,9 +144,9 @@ struct PosterMaterialAndBackfillCutoffTests {
                     transport: transport
                 )
                 let asOf = try #require(ISO8601Timestamp.date(from: item.now))
-                _ = try await pipe.processSource(src, priority: .backfill, now: asOf)
+                _ = try await pipe.processSource(src, priority: .live, now: asOf)
 
-                // Backfill never deletes historical offers; global search always retains them.
+                // Pipeline never deletes ended offers; global search always retains them.
                 var saved = try #require(try offers.fetchActiveOffers().first)
                 #expect(OfferVisibility.includes(saved, scope: .global, holdings: [], catalogInitialized: true, now: asOf))
 
@@ -229,7 +229,7 @@ struct PosterMaterialAndBackfillCutoffTests {
                     transport: transport
                 )
                 let asOf = try #require(ISO8601Timestamp.date(from: check.now))
-                _ = try await pipe.processSource(src, priority: .backfill, now: asOf)
+                _ = try await pipe.processSource(src, priority: .live, now: asOf)
 
                 #expect(OfferVisibility.includes(seeded, scope: .favorites, holdings: [], catalogInitialized: true, now: asOf) == check.expectedActive)
                 let fitCalls = transport.requests.filter { $0.schemaName == "fit_predicate" }.count
@@ -369,7 +369,8 @@ struct PosterMaterialAndBackfillCutoffTests {
             let store = try AttachmentStore(libraryRoot: root.appendingPathComponent("store"))
             let adapter = MessagesAdapter(chatDBURL: chatURL, sourceRepository: sources, attachmentStore: store)
 
-            let initial = try #require((try await adapter.stepBackfill(pageSize: 10)).capturedSources.first)
+            try sources.writeCursor(key: LocalKVKey.streamLiveCursor(adapter.streamKey), value: 0)
+            let initial = try #require((try await adapter.pollLive(limit: 10)).capturedSources.first)
             #expect(initial.attachmentRetryAttempts == 1)
             #expect(initial.assetHashes.count == 1)
             #expect(initial.visionCodes.map(\.id) == ["QR1"])
@@ -470,8 +471,8 @@ struct PosterMaterialAndBackfillCutoffTests {
         }
     }
 
-    @Test("Live priority still runs fit extraction for expired offers while OfferVisibility.hasEnded reports ended")
-    func testLivePriorityKeepsFitExtractionForExpiredOffers() async throws {
+    @Test("Fit extraction is skipped for already-ended offers while OfferVisibility.hasEnded reports ended")
+    func testEndedOffersSkipFitExtraction() async throws {
         try await withTempDir { root in
             let db = try DatabaseContainer(inMemory: true)
             let sources = SourceRepository(container: db)
@@ -508,7 +509,7 @@ struct PosterMaterialAndBackfillCutoffTests {
 
             let saved = try #require(try offers.fetchActiveOffers().first)
             #expect(OfferVisibility.hasEnded(saved, now: asOf))
-            #expect(transport.requests.filter { $0.schemaName == "fit_predicate" }.count == 1)
+            #expect(transport.requests.filter { $0.schemaName == "fit_predicate" }.count == 0)
         }
     }
 }

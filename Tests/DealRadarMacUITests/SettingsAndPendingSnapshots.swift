@@ -46,12 +46,6 @@ extension OffscreenSnapshotTests {
         let emptyStore = WorkspaceStore(container: try DatabaseContainer(inMemory: true), fixedReferenceDate: day)
         XCTAssertTrue(emptyStore.pendingProjection().isEmpty)
 
-        var preferences = AIRuntimePreferences.defaultLocal
-        preferences.remoteBackfillEnabled = true
-        preferences.remoteBaseURLString = "https://example.invalid/v1"
-        preferences.remoteModel = "example-backfill"
-        let remotePreferences = preferences
-
         return [
             Snapshot("pending-empty", width: 420, height: 480) {
                 PendingPanelView(store: emptyStore, onSelectOffer: { _ in }, onSelectEntitlement: { _ in }, onClose: {})
@@ -77,10 +71,6 @@ extension OffscreenSnapshotTests {
             Snapshot("settings-export-json-preview", width: 1080, height: 760, usesNativeWindowToolbar: true) {
                 SettingsSplitView(store: store, activeTab: .constant(.walletExport), initialState: .exportPreview(.json),
                                   onOpenOffer: { _ in }, onOpenAI: {}, onOpenManualCreate: { _ in })
-            },
-            Snapshot("settings-sources-remote-backfill", width: 1080, height: 760, usesNativeWindowToolbar: true) {
-                SettingsSplitView(store: store, activeTab: .constant(.sources), initialState: .remoteBackfill(remotePreferences),
-                                  onOpenOffer: { _ in })
             },
         ]
     }

@@ -116,25 +116,21 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         }
     }
 
-    /// Atomically initializes both cursors on a brand-new library so live watches `> latestRowID`
-    /// while backfill walks backward from `latestRowID + 1` down to `0`.
-    public func initializeCursorsIfNeeded() throws {
+    /// Atomically initializes the live cursor on a brand-new library so live polling watches `> latestRowID`.
+    public func initializeLiveCursorIfNeeded() throws {
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
-        let backfillKey = LocalKVKey.streamBackfillCursor(streamKey)
-        if try sourceRepo.readCursor(key: liveKey) != nil,
-           try sourceRepo.readCursor(key: backfillKey) != nil {
+        if try sourceRepo.readCursor(key: liveKey) != nil {
             return
         }
         let maxID = try latestRowID()
-        _ = try sourceRepo.initializeStreamCursorsIfNeeded(
+        _ = try sourceRepo.initializeLiveCursorIfNeeded(
             liveKey: liveKey,
-            backfillKey: backfillKey,
             latestRowID: maxID
         )
     }
 
     public func pollLive(limit: Int = 100) async throws -> SourcePageResult {
-        try initializeCursorsIfNeeded()
+        try initializeLiveCursorIfNeeded()
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
         let afterRowID = (try sourceRepo.readCursor(key: liveKey)) ?? 0
 
@@ -161,47 +157,6 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             try sourceRepo.writeCursor(key: liveKey, value: maxRowID)
         }
         return SourcePageResult(capturedSources: captured, rawRowCount: rows.count, reachedEnd: rows.count < limit)
-    }
-
-    public func stepBackfill(pageSize: Int = 100) async throws -> SourcePageResult {
-        try initializeCursorsIfNeeded()
-        let backfillKey = LocalKVKey.streamBackfillCursor(streamKey)
-        guard let floorRowID = try sourceRepo.readCursor(key: backfillKey) else {
-            throw NSError(
-                domain: "DealRadar.Messages",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Backfill cursor missing after initialization"]
-            )
-        }
-        guard floorRowID > 1 else {
-            return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
-        }
-
-        let (rows, minRowID) = try fetchInboundRows(
-            sql: """
-                SELECT m.ROWID, COALESCE(m.guid, ''), COALESCE(h.id, ''), COALESCE(m.text, ''), m.attributedBody, m.date
-                FROM message m
-                LEFT JOIN handle h ON h.ROWID = m.handle_id
-                WHERE m.is_from_me = 0 AND m.ROWID < ?
-                ORDER BY m.ROWID DESC
-                LIMIT ?;
-            """,
-            cursor: floorRowID,
-            limit: pageSize,
-            trackMin: true
-        )
-
-        var captured: [SourceRecord] = []
-        for row in rows {
-            if let source = try buildAndCaptureSource(row: row, cursorKey: nil, cursorValue: nil) {
-                captured.append(source)
-            }
-        }
-
-        let reachedEnd = rows.count < pageSize || minRowID <= 1
-        let nextFloor: Int64 = reachedEnd ? 0 : minRowID
-        try sourceRepo.writeCursor(key: backfillKey, value: nextFloor)
-        return SourcePageResult(capturedSources: captured, rawRowCount: rows.count, reachedEnd: reachedEnd)
     }
 
     /// Re-checks sources with `attachment_retry_attempts` in `1...2` to pick up delayed `.icloud` downloads,

@@ -17,11 +17,19 @@ public struct AIRecognizeSheetView: View {
 
     @State private var draft = AIRecognitionDraft()
     @State private var attachedImageHasQRCode = false
+    #if canImport(AppKit)
+    @State private var attachedThumbnail: NSImage?
+    #endif
     @State private var showFileImporter = false
     @State private var isDropTargeted = false
     @State private var isRunningRealAI = false
     @State private var realOutcome: ManualAIRecognitionOutcome?
     @State private var errorMessage: String?
+    @State private var qrScanTask: Task<Void, Never>?
+
+    private static let linkDetector: NSDataDetector? = try? NSDataDetector(
+        types: NSTextCheckingResult.CheckingType.link.rawValue
+    )
 
     private struct DoneResultRowItem: Identifiable {
         let id: String
@@ -54,6 +62,9 @@ public struct AIRecognizeSheetView: View {
         self.onOpenSettingsTab = onOpenSettingsTab
         _draft = State(initialValue: draft)
         _attachedImageHasQRCode = State(initialValue: Self.detectQRCode(in: draft.imageData))
+        #if canImport(AppKit)
+        _attachedThumbnail = State(initialValue: draft.imageData.flatMap { PosterImageCache.decodeThumbnail(from: $0, maxPixelSize: 120) })
+        #endif
         _isRunningRealAI = State(initialValue: isRunning)
         _realOutcome = State(initialValue: outcome)
         _errorMessage = State(initialValue: errorMessage)
@@ -67,7 +78,7 @@ public struct AIRecognizeSheetView: View {
     }
 
     private var detectedURLs: [String] {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+        guard !draft.text.isEmpty, let detector = Self.linkDetector else {
             return []
         }
         let range = NSRange(draft.text.startIndex..<draft.text.endIndex, in: draft.text)
@@ -114,12 +125,18 @@ public struct AIRecognizeSheetView: View {
         ) { outcome in
             switch outcome {
             case .success(let url):
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    attachImage(try Data(contentsOf: url), name: url.lastPathComponent)
-                } catch {
-                    errorMessage = error.localizedDescription
+                Task {
+                    let result: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        return Result { try Data(contentsOf: url) }
+                    }.value
+                    switch result {
+                    case .success(let data):
+                        attachImage(data, name: url.lastPathComponent)
+                    case .failure(let err):
+                        errorMessage = err.localizedDescription
+                    }
                 }
             case .failure(let err):
                 errorMessage = err.localizedDescription
@@ -474,13 +491,14 @@ public struct AIRecognizeSheetView: View {
                 }
             }
 
-            if draft.imageName != nil || !detectedURLs.isEmpty {
+            let urls = detectedURLs
+            if draft.imageName != nil || !urls.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         if let imageName = draft.imageName {
                             HStack(spacing: 8) {
                                 #if canImport(AppKit)
-                                if let data = draft.imageData, let nsImage = NSImage(data: data) {
+                                if let nsImage = attachedThumbnail {
                                     Image(nsImage: nsImage)
                                         .resizable()
                                         .scaledToFill()
@@ -502,8 +520,12 @@ public struct AIRecognizeSheetView: View {
                                         .foregroundStyle(DRColor.dim)
                                 }
                                 Button {
+                                    qrScanTask?.cancel()
                                     draft.imageData = nil
                                     draft.imageName = nil
+                                    #if canImport(AppKit)
+                                    attachedThumbnail = nil
+                                    #endif
                                     attachedImageHasQRCode = false
                                     clearRecognitionResult()
                                 } label: {
@@ -522,7 +544,7 @@ public struct AIRecognizeSheetView: View {
                             .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
 
-                        ForEach(detectedURLs, id: \.self) { urlLabel in
+                        ForEach(urls, id: \.self) { urlLabel in
                             HStack(spacing: 6) {
                                 Image(systemName: "link")
                                     .font(.system(size: 11, weight: .semibold))
@@ -789,17 +811,28 @@ public struct AIRecognizeSheetView: View {
     private func attachImage(_ data: Data, name: String) {
         // Item providers can finish after recognition has started.
         guard !isRunningRealAI else { return }
-        guard NSImage(data: data) != nil else {
+        #if canImport(AppKit)
+        guard let thumb = PosterImageCache.decodeThumbnail(from: data, maxPixelSize: 120) else {
             errorMessage = "请选择有效图片。"
             return
         }
+        attachedThumbnail = thumb
+        #endif
         draft.imageData = data
         draft.imageName = name
-        attachedImageHasQRCode = Self.detectQRCode(in: data)
+        attachedImageHasQRCode = false
         clearRecognitionResult()
+        qrScanTask?.cancel()
+        qrScanTask = Task {
+            let hasQR = await Task.detached(priority: .userInitiated) {
+                Self.detectQRCode(in: data)
+            }.value
+            guard !Task.isCancelled, draft.imageData == data else { return }
+            attachedImageHasQRCode = hasQR
+        }
     }
 
-    private static func detectQRCode(in data: Data?) -> Bool {
+    private nonisolated static func detectQRCode(in data: Data?) -> Bool {
         #if canImport(CoreImage)
         guard let data,
               let ciImage = CIImage(data: data),

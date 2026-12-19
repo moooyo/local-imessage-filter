@@ -607,7 +607,7 @@ struct DecisionHybridPipelineTests {
             rawText: "【某门店】新品到店欢迎品鉴，详询门店前台。"
         ))
 
-        let outcome = try await orchestrator.processSource(src, priority: .backfill)
+        let outcome = try await orchestrator.processSource(src, priority: .live)
         #expect(outcome.discoveredOfferIds.isEmpty)
         #expect(outcome.factsApplied == 0)
 

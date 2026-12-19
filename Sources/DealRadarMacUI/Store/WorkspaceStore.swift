@@ -177,9 +177,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private var participations: [ParticipationRecord] = []
     private var entitlements: [EntitlementRecord] = []
     private var pendingSources: [SourceRecord] = []
-    private var allConsumedSMS: [ConsumedSourceSummary] = []
-    private var allConsumedWeChat: [ConsumedSourceSummary] = []
     private var revision: Int = 0
+    public var stateVersion: Int { revision }
 
     @ObservationIgnored private var container: DatabaseContainer
     @ObservationIgnored private var offerRepo: OfferRepository
@@ -190,6 +189,30 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var consumedUndoIds: Set<String> = []
     @ObservationIgnored private var mutationSequence: Int = 0
     @ObservationIgnored private var newArrivalSequence: Int = 0
+
+    // Memoized derived projection caches (invalidated when `revision` or relevant inputs change)
+    private struct CalendarEventsCacheKey: Equatable {
+        let revision: Int
+        let year: Int
+        let month: Int
+        let institutionKey: String?
+        let phases: Set<TrackingPhaseFilter>
+    }
+    @ObservationIgnored private var cachedGlobalSearch: (revision: Int, term: String, results: WorkspaceSearchResults)?
+    @ObservationIgnored private var cachedPendingProjection: (revision: Int, refDay: CivilDate, value: PendingProjection)?
+    @ObservationIgnored private var cachedInstitutionGroups: (revision: Int, refDay: CivilDate, value: [InstitutionSidebarGroup])?
+    @ObservationIgnored private var cachedSidebarBadgeCounts: (revision: Int, refDay: CivilDate, counts: [PrimarySpace: Int])?
+    @ObservationIgnored private var cachedOtherPayBadge: (revision: Int, refDay: CivilDate, value: String?)?
+    @ObservationIgnored private var cachedAllTrackedRows: (revision: Int, refDay: CivilDate, rows: [TrackedCampaignRow], byOfferID: [String: TrackedCampaignRow])?
+    @ObservationIgnored private var cachedCalendarEvents: (key: CalendarEventsCacheKey, value: [CalendarEvent])?
+    @ObservationIgnored private var cachedOfferTitlesByID: (revision: Int, map: [String: String])?
+    @ObservationIgnored private var cachedSourceRecordsByID: [String: SourceRecord?] = [:]
+    @ObservationIgnored private var cachedPosterURLByOfferID: [String: URL?] = [:]
+    @ObservationIgnored private var reloadGeneration: UInt64 = 0
+    @ObservationIgnored private var asyncReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var needsAnotherAsyncReload: Bool = false
+    @ObservationIgnored private var asyncStatsTask: Task<Void, Never>?
+    @ObservationIgnored private var hasStartedProductionRuntime: Bool = false
 
     private var previewZone: TimeZone { activeZone }
     private var previewInstant: Date {
@@ -290,10 +313,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         runtime?.attachDataChangeHandler { [weak self] in
-            self?.reload()
+            self?.scheduleAsyncReload()
         }
         runtime?.attachStatsChangeHandler { [weak self] in
-            self?.refreshSourceHealthStats()
+            self?.scheduleAsyncStatsRefresh()
         }
     }
 
@@ -394,10 +417,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public var globalSearchResults: WorkspaceSearchResults {
-        _ = revision
+        let rev = revision
         let term = searchTerm
         guard !term.isEmpty else { return WorkspaceSearchResults() }
-        return searchEngine.searchWorkspace(
+        if let cached = cachedGlobalSearch, cached.revision == rev, cached.term == term {
+            return cached.results
+        }
+        let results = searchEngine.searchWorkspace(
             query: term,
             scope: .global,
             catalogInitialized: userProfile.catalogInitialized,
@@ -405,6 +431,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             ignoredSeriesKeys: Set(userProfile.ignoredSeriesKeys),
             now: previewInstant
         )
+        cachedGlobalSearch = (rev, term, results)
+        return results
+    }
+
+    public func offerTitle(id offerId: String) -> String? {
+        let rev = revision
+        if let cached = cachedOfferTitlesByID, cached.revision == rev {
+            return cached.map[offerId]
+        }
+        var map: [String: String] = Dictionary(minimumCapacity: offers.count)
+        for offer in offers {
+            map[offer.id] = offer.title
+        }
+        cachedOfferTitlesByID = (rev, map)
+        return map[offerId]
     }
 
     // MARK: - Navigation Helpers
@@ -555,6 +596,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     // MARK: - Read Projections
 
     public func institutionGroups() -> [InstitutionSidebarGroup] {
+        let rev = revision
+        let today = referenceDate
+        if let cached = cachedInstitutionGroups, cached.revision == rev, cached.refDay == today {
+            return cached.value
+        }
         let ignored = Set(userProfile.ignoredSeriesKeys)
         let visibleOffers = offers.filter {
             !$0.isCardApplyOrNewMember && OfferVisibility.includes(
@@ -665,6 +711,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if !airlineItems.isEmpty {
             result.append(InstitutionSidebarGroup(id: "airlines", title: "我的航司", items: airlineItems))
         }
+        cachedInstitutionGroups = (rev, today, result)
         return result
     }
 
@@ -717,7 +764,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func groupedDiscoveryOffers() -> [DiscoveryOfferGroup] {
         let items = filteredDiscoveryOffers()
         guard !items.isEmpty else { return [] }
-        var groups: [DiscoveryOfferGroup] = []
+        var buckets: [(id: String, title: String, items: [OfferSummary])] = []
         var indexByKey: [String: Int] = [:]
 
         for item in items {
@@ -738,14 +785,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 title = bucket.title
             }
             if let idx = indexByKey[key] {
-                let existing = groups[idx]
-                groups[idx] = DiscoveryOfferGroup(id: existing.id, title: existing.title, items: existing.items + [item])
+                buckets[idx].items.append(item)
             } else {
-                indexByKey[key] = groups.count
-                groups.append(DiscoveryOfferGroup(id: key, title: title, items: [item]))
+                indexByKey[key] = buckets.count
+                buckets.append((id: key, title: title, items: [item]))
             }
         }
-        return groups
+        return buckets.map { DiscoveryOfferGroup(id: $0.id, title: $0.title, items: $0.items) }
     }
 
     private func publishedDayBucket(_ isoDay: String) -> (key: String, title: String) {
@@ -943,8 +989,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func trackedCampaign(offerId: String) -> TrackedCampaignRow? {
-        allTrackedCampaignRows(institutionKey: nil, includeStopped: true)
-            .first { $0.id == offerId }
+        cachedAllTrackedRowsSnapshot().byOfferID[offerId]
+    }
+
+    private func cachedAllTrackedRowsSnapshot() -> (rows: [TrackedCampaignRow], byOfferID: [String: TrackedCampaignRow]) {
+        let rev = revision
+        let today = referenceDate
+        if let cached = cachedAllTrackedRows, cached.revision == rev, cached.refDay == today {
+            return (cached.rows, cached.byOfferID)
+        }
+        let rows = computeAllTrackedCampaignRows(institutionKey: nil, includeStopped: true)
+        let byOfferID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        cachedAllTrackedRows = (rev, today, rows, byOfferID)
+        return (rows, byOfferID)
     }
 
     func trackingSlots(for row: TrackedCampaignRow, periodKey: String?, focus: OccurrenceIdentity?) -> [TrackingSlotDetail] {
@@ -1037,6 +1094,23 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         institutionKey: String?,
         includeStopped: Bool = false
     ) -> [TrackedCampaignRow] {
+        let all = cachedAllTrackedRowsSnapshot().rows
+        if institutionKey == nil && includeStopped {
+            return all
+        }
+        return all.filter { row in
+            if !includeStopped && row.isStopped { return false }
+            if let key = institutionKey, !key.isEmpty, !matchesInstitution(row.offer.issuer, filterKey: key) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func computeAllTrackedCampaignRows(
+        institutionKey: String?,
+        includeStopped: Bool = false
+    ) -> [TrackedCampaignRow] {
         offers.compactMap { offer -> (OfferRecord, ParticipationRecord)? in
             guard offer.deletedAt == nil, let part = activeParticipation(for: offer.id) else { return nil }
             if !part.trackingEnabled && !includeStopped { return nil }
@@ -1099,6 +1173,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func calendarEvents(year: Int? = nil, month: Int? = nil) -> [CalendarEvent] {
         let y = year ?? calendarYear
         let m = month ?? calendarMonth
+        let instKey = selectedInstitutionKey
+        let cacheKey = CalendarEventsCacheKey(
+            revision: revision,
+            year: y,
+            month: m,
+            institutionKey: instKey,
+            phases: selectedTrackingPhases
+        )
+        if let cached = cachedCalendarEvents, cached.key == cacheKey {
+            return cached.value
+        }
         let raw = CalendarPlanner.planCalendarEvents(
             offers: offers,
             participations: participations,
@@ -1110,12 +1195,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             localTimeZone: previewZone,
             options: .trackingWorkspace
         )
-        let instKey = selectedInstitutionKey
         let phaseMap: [String: Set<TrackingPhaseFilter>] = selectedTrackingPhases.isEmpty
             ? [:]
             : Dictionary(uniqueKeysWithValues: allTrackedCampaignRows(institutionKey: instKey, includeStopped: true).map { ($0.id, $0.phases) })
 
-        return raw.filter { event in
+        let filtered = raw.filter { event in
             if let instKey, !instKey.isEmpty {
                 guard let issuer = event.issuer, matchesInstitution(issuer, filterKey: instKey) else { return false }
             }
@@ -1132,6 +1216,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
             return true
         }
+        cachedCalendarEvents = (cacheKey, filtered)
+        return filtered
     }
 
     /// Grouped Wallet `按到期` buckets grouped by each exact local date (matching design mockup `卡包 · 按到期`).
@@ -1245,19 +1331,32 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let orderedHoldings = visibleHoldings.filter { $0.kind == .card }
             + visibleHoldings.filter { $0.kind != .card }
 
+        // Pre-bucket entitlements by linkedHoldingId once (decoding linkedHoldingIdsJSON once per entitlement
+        // instead of 2 * holdings.count times inside the loop).
+        var entitlementsByHoldingID: [String: [EntitlementRecord]] = [:]
+        var independent: [EntitlementRecord] = []
+        for ent in filteredEntitlements {
+            let linkedIDs = ent.linkedHoldingIds
+            if linkedIDs.isEmpty {
+                independent.append(ent)
+            } else {
+                for hid in linkedIDs {
+                    entitlementsByHoldingID[hid, default: []].append(ent)
+                }
+            }
+        }
+
         var groups = orderedHoldings.map { holding in
-            let holdingRows = filteredEntitlements
-                .filter { $0.linkedHoldingIds.contains(holding.id) }
-                .map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
+            let linked = entitlementsByHoldingID[holding.id] ?? []
+            let holdingRows = linked.map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
             return WalletHoldingGroup(
                 id: holding.id,
                 holding: holding,
                 title: walletHoldingTitle(holding),
-                subtitle: walletHoldingSubtitle(holding, linkedEntitlements: filteredEntitlements.filter { $0.linkedHoldingIds.contains(holding.id) }),
+                subtitle: walletHoldingSubtitle(holding, linkedEntitlements: linked),
                 rows: holdingRows
             )
         }
-        let independent = filteredEntitlements.filter { $0.linkedHoldingIds.isEmpty }
         if !independent.isEmpty {
             if isSyntheticPreview {
                 groups.append(WalletHoldingGroup(
@@ -1519,6 +1618,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func pendingProjection() -> PendingProjection {
+        let rev = revision
+        let today = referenceDate
+        if let cached = cachedPendingProjection, cached.revision == rev, cached.refDay == today {
+            return cached.value
+        }
         let summary = PendingActionPlanner.plan(
             offers: offers, participations: participations, entitlements: entitlements,
             sourcesWithPendingFacts: pendingSources, holdings: holdings, profile: userProfile,
@@ -1590,13 +1694,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 continue
             }
         }
-        return PendingProjection(
+        let projection = PendingProjection(
             badgeCount: summary.badgeCount,
             receipts: pendingReceipts(),
             deadlineItems: deadlines,
             expiryItems: expiries,
             progressItems: summary.items(in: .activeProgress)
         )
+        cachedPendingProjection = (rev, today, projection)
+        return projection
     }
 
     private func stripIssuerPrefix(_ title: String, issuer: String) -> String {
@@ -1667,15 +1773,42 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )) ?? []
     }
 
+    public func consumedSourcesAsync(
+        channel: ConsumedSourceChannel? = nil,
+        outcome: SourceConsumptionOutcome? = nil,
+        flaggedOnly: Bool? = nil,
+        limit: Int = 200
+    ) async -> [ConsumedSourceSummary] {
+        let targetChannel = channel ?? consumedChannel
+        let targetOutcome = outcome ?? consumedOutcomeFilter
+        let targetFlagged = flaggedOnly ?? consumedFlaggedOnly
+        let repo = self.sourceRepo
+        return await Task.detached(priority: .userInitiated) {
+            (try? repo.fetchConsumedSources(
+                channel: targetChannel,
+                outcome: targetOutcome,
+                flaggedOnly: targetFlagged,
+                limit: limit
+            )) ?? []
+        }.value
+    }
+
+    public func exportFlaggedErrorCasesJSONLAsync(channel: ConsumedSourceChannel? = nil) async -> String {
+        let repo = self.sourceRepo
+        return await Task.detached(priority: .userInitiated) {
+            (try? repo.exportFlaggedErrorCasesJSONL(channel: channel)) ?? ""
+        }.value
+    }
+
     public func consumedChannelCounts() -> (sms: Int, wechat: Int) {
         _ = revision
-        return (allConsumedSMS.count, allConsumedWeChat.count)
+        return (sourceHealthStats.smsCount, sourceHealthStats.wechatCount)
     }
 
     public func flaggedErrorCounts() -> (total: Int, sms: Int, wechat: Int) {
         _ = revision
-        let sms = allConsumedSMS.filter(\.source.errorFlag).count
-        let wechat = allConsumedWeChat.filter(\.source.errorFlag).count
+        let sms = sourceHealthStats.smsFlaggedCount
+        let wechat = sourceHealthStats.wechatFlaggedCount
         return (sms + wechat, sms, wechat)
     }
 
@@ -2535,57 +2668,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     // MARK: - Production Engine Actions (AI Recognition, AI Summary, Posters, Native File Export, Notification Routing)
 
     public func startProductionRuntime() async {
+        guard !hasStartedProductionRuntime else { return }
+        hasStartedProductionRuntime = true
         await runtime?.start()
         if let runtime {
-            isRecognitionPaused = runtime.isPaused
+            if isRecognitionPaused != runtime.isPaused {
+                isRecognitionPaused = runtime.isPaused
+            }
         }
-        reload()
+        await reloadAsync()
     }
 
     public func triggerLiveMessageScan() async {
         guard let runtime else { return }
         await runtime.pollMessagesAndProcessPending()
-        reload()
-        activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
-    }
-
-    public func triggerHistoricalBackfillStep() async {
-        guard let runtime else { return }
-        _ = await runtime.stepHistoricalBackfill(pageSize: 50)
-        reload()
         activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
     }
 
     public func triggerWxDBLiveSync() async {
         guard let runtime else { return }
         await runtime.pollWxDBAndProcessPending()
-        reload()
         activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
-    }
-
-    public func triggerWxDBBackfillStep() async {
-        guard let runtime else { return }
-        _ = await runtime.stepWxDBBackfill(pageSize: 100)
-        reload()
-        activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
-    }
-
-    public func startOneTimeInitialBackfill(
-        weChatGroupLookbackDays: Int = 60,
-        weChatOfficialLookbackDays: Int = 365
-    ) {
-        guard let runtime else { return }
-        runtime.startOneTimeInitialBackfill(
-            weChatGroupLookbackDays: weChatGroupLookbackDays,
-            weChatOfficialLookbackDays: weChatOfficialLookbackDays
-        )
-        activeToast = WorkspaceToast(message: "已启动一次性全量历史回扫（全部短信 + 近 \(weChatGroupLookbackDays) 天群聊 / 近一年公众号）")
-    }
-
-    public func cancelOneTimeInitialBackfill() {
-        guard let runtime else { return }
-        runtime.cancelOneTimeInitialBackfill()
-        activeToast = WorkspaceToast(message: "正在停止一次性回扫…")
     }
 
     public func recognizeManualInputWithAI(
@@ -2621,12 +2724,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func posterImageURL(for offer: OfferRecord) -> URL? {
         guard let store = runtime?.attachmentStore else { return nil }
+        if let cached = cachedPosterURLByOfferID[offer.id] {
+            return cached
+        }
+        var resolved: URL?
         for ref in offer.attachments {
             if store.exists(sha256: ref.sha256, ext: ref.ext) {
-                return store.fileURL(for: ref)
+                resolved = store.fileURL(for: ref)
+                break
             }
         }
-        return nil
+        if cachedPosterURLByOfferID.count >= 256 {
+            cachedPosterURLByOfferID.removeAll(keepingCapacity: true)
+        }
+        cachedPosterURLByOfferID[offer.id] = resolved
+        return resolved
     }
 
     public func attachmentImageURL(forFilename filename: String) -> URL? {
@@ -2638,8 +2750,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func hasSourceRecord(id: String) -> Bool {
-        guard !id.isEmpty else { return false }
-        return (try? sourceRepo.fetchSource(id: id)) != nil
+        sourceRecord(id: id) != nil
     }
 
     public func sourceContext(
@@ -2657,34 +2768,88 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func sourceRecord(id sourceId: String) -> SourceRecord? {
         guard !sourceId.isEmpty else { return nil }
-        return try? sourceRepo.fetchSource(id: sourceId)
+        if let cached = cachedSourceRecordsByID[sourceId] {
+            return cached
+        }
+        let fetched = try? sourceRepo.fetchSource(id: sourceId)
+        if cachedSourceRecordsByID.count >= 512 {
+            cachedSourceRecordsByID.removeAll(keepingCapacity: true)
+        }
+        cachedSourceRecordsByID[sourceId] = fetched
+        return fetched
+    }
+
+    /// Batch-loads any uncached `SourceRecord`s in a single SQLite read and returns all matches.
+    public func batchSourceRecords(ids: [String]) -> [String: SourceRecord] {
+        var missing: [String] = []
+        var result: [String: SourceRecord] = [:]
+        for id in ids where !id.isEmpty {
+            if let cached = cachedSourceRecordsByID[id] {
+                if let rec = cached { result[id] = rec }
+            } else {
+                missing.append(id)
+            }
+        }
+        if !missing.isEmpty {
+            let fetched = (try? sourceRepo.fetchSources(ids: missing)) ?? [:]
+            if cachedSourceRecordsByID.count + missing.count >= 512 {
+                cachedSourceRecordsByID.removeAll(keepingCapacity: true)
+            }
+            for id in missing {
+                let rec = fetched[id]
+                cachedSourceRecordsByID[id] = rec
+                if let rec { result[id] = rec }
+            }
+        }
+        return result
     }
 
     public func sidebarBadgeCount(for space: PrimarySpace) -> Int {
+        if space == .wallet { return 0 }
+        let rev = revision
+        let today = referenceDate
+        if let cached = cachedSidebarBadgeCounts, cached.revision == rev, cached.refDay == today,
+           let count = cached.counts[space] {
+            return count
+        }
+        var counts = (cachedSidebarBadgeCounts?.revision == rev && cachedSidebarBadgeCounts?.refDay == today)
+            ? (cachedSidebarBadgeCounts?.counts ?? [:])
+            : [:]
+        let computed: Int
         switch space {
         case .discovery:
-            return discoveryOffers(
+            computed = discoveryOffers(
                 scope: .discovery, institutionKey: nil, includeIneligible: false, searchQuery: "",
                 issuerFilter: nil, categoryFilter: nil, favoriteOnly: false, fitFilter: nil,
                 sortOrder: .byTime, cardApplyOnly: false
             ).count
         case .cardApply:
-            return discoveryOffers(
+            computed = discoveryOffers(
                 scope: .discovery, institutionKey: nil, includeIneligible: true, searchQuery: "",
                 issuerFilter: nil, categoryFilter: nil, favoriteOnly: false, fitFilter: nil,
                 sortOrder: .byTime, cardApplyOnly: true
             ).count
         case .tracking:
-            return trackedCampaigns(filter: .all).filter { !$0.isStopped }.count
+            computed = cachedAllTrackedRowsSnapshot().rows.filter { !$0.isStopped }.count
         case .wallet:
-            return 0
+            computed = 0
         }
+        counts[space] = computed
+        cachedSidebarBadgeCounts = (rev, today, counts)
+        return computed
     }
 
     public func sidebarCardCountBadge(forInstitutionKey key: String) -> String? {
         if key == WorkspacePaymentGrouping.otherPaymentPlatformKey {
+            let rev = revision
+            let today = referenceDate
+            if let cached = cachedOtherPayBadge, cached.revision == rev, cached.refDay == today {
+                return cached.value
+            }
             let count = discoveryOffers(scope: .discovery, institutionKey: key, includeIneligible: false, searchQuery: "").count
-            return count > 0 ? "\(count)" : nil
+            let val = count > 0 ? "\(count)" : nil
+            cachedOtherPayBadge = (rev, today, val)
+            return val
         }
         let cardCount = holdings.filter {
             $0.kind == .card && IssuerRegistry.canonicalKey(for: $0.institution) == key
@@ -2705,7 +2870,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         guard !sourceId.isEmpty,
               let runtime,
               runtime.wxDBPreferences.resolvedConfig(apiToken: nil) != nil,
-              let source = try? sourceRepo.fetchSource(id: sourceId) else {
+              let source = sourceRecord(id: sourceId) else {
+            return false
+        }
+        return WxDBAdapter.roomId(fromStreamKey: source.streamKey) != nil
+    }
+
+    public func isWxDBSource(_ source: SourceRecord) -> Bool {
+        guard let runtime,
+              runtime.wxDBPreferences.resolvedConfig(apiToken: nil) != nil else {
             return false
         }
         return WxDBAdapter.roomId(fromStreamKey: source.streamKey) != nil
@@ -3336,34 +3509,152 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // MARK: - Private Helpers
 
+    private struct ReloadSnapshot: Sendable {
+        let holdings: [HoldingRecord]
+        let userProfile: UserProfileRecord
+        let offers: [OfferRecord]
+        let participations: [ParticipationRecord]
+        let entitlements: [EntitlementRecord]
+        let pendingSources: [SourceRecord]
+        let trashedOffers: [OfferRecord]
+        let trashedEntitlements: [EntitlementRecord]
+        let sourceHealthStats: SourceHealthStats?
+    }
+
+    private nonisolated static func loadReloadSnapshot(
+        walletRepo: WalletRepository,
+        offerRepo: OfferRepository,
+        sourceRepo: SourceRepository,
+        todayRange: (startISO: String, endISO: String)
+    ) -> ReloadSnapshot {
+        ReloadSnapshot(
+            holdings: (try? walletRepo.fetchHoldings(activeOnly: true)) ?? [],
+            userProfile: (try? walletRepo.fetchUserProfile()) ?? UserProfileRecord(catalogInitialized: true),
+            offers: (try? offerRepo.fetchActiveOffers()) ?? [],
+            participations: (try? walletRepo.fetchParticipations()) ?? [],
+            entitlements: (try? walletRepo.fetchActiveEntitlements()) ?? [],
+            pendingSources: (try? sourceRepo.fetchSourcesWithPendingFacts()) ?? [],
+            trashedOffers: (try? offerRepo.fetchTrashOffers()) ?? [],
+            trashedEntitlements: (try? walletRepo.fetchTrashEntitlements()) ?? [],
+            sourceHealthStats: try? sourceRepo.fetchSourceStats(todayRange: todayRange)
+        )
+    }
+
+    private func invalidateDerivedCaches() {
+        cachedGlobalSearch = nil
+        cachedPendingProjection = nil
+        cachedInstitutionGroups = nil
+        cachedSidebarBadgeCounts = nil
+        cachedOtherPayBadge = nil
+        cachedAllTrackedRows = nil
+        cachedCalendarEvents = nil
+        cachedOfferTitlesByID = nil
+        cachedSourceRecordsByID.removeAll(keepingCapacity: true)
+        cachedPosterURLByOfferID.removeAll(keepingCapacity: true)
+    }
+
+    private func applyReloadSnapshot(_ snap: ReloadSnapshot, forceRevisionBump: Bool) {
+        reloadGeneration &+= 1
+        var anyDataChanged = false
+        if holdings != snap.holdings { holdings = snap.holdings; anyDataChanged = true }
+        if userProfile != snap.userProfile { userProfile = snap.userProfile; anyDataChanged = true }
+        if offers != snap.offers { offers = snap.offers; anyDataChanged = true }
+        if participations != snap.participations { participations = snap.participations; anyDataChanged = true }
+        if entitlements != snap.entitlements { entitlements = snap.entitlements; anyDataChanged = true }
+        if pendingSources != snap.pendingSources { pendingSources = snap.pendingSources; anyDataChanged = true }
+        if trashedOffers != snap.trashedOffers { trashedOffers = snap.trashedOffers; anyDataChanged = true }
+        if trashedEntitlements != snap.trashedEntitlements { trashedEntitlements = snap.trashedEntitlements; anyDataChanged = true }
+        if let stats = snap.sourceHealthStats, sourceHealthStats != stats {
+            sourceHealthStats = stats
+            anyDataChanged = true
+        }
+        if anyDataChanged || forceRevisionBump || revision == 0 {
+            invalidateDerivedCaches()
+            revision += 1
+        }
+    }
+
     public func refreshSourceHealthStats() {
-        if let stats = try? sourceRepo.fetchSourceStats() {
+        let range = SourceRepository.localDayUTCRange(for: referenceDate)
+        if let stats = try? sourceRepo.fetchSourceStats(todayRange: range),
+           sourceHealthStats != stats {
             sourceHealthStats = stats
         }
     }
 
-    public func reload() {
-        holdings = (try? walletRepo.fetchHoldings(activeOnly: true)) ?? []
-        userProfile = (try? walletRepo.fetchUserProfile()) ?? UserProfileRecord(catalogInitialized: true)
-        offers = (try? offerRepo.fetchActiveOffers()) ?? []
-        participations = (try? walletRepo.fetchParticipations()) ?? []
-        entitlements = (try? walletRepo.fetchActiveEntitlements()) ?? []
-        pendingSources = (try? sourceRepo.fetchSourcesWithPendingFacts()) ?? []
-        trashedOffers = (try? offerRepo.fetchTrashOffers()) ?? []
-        trashedEntitlements = (try? walletRepo.fetchTrashEntitlements()) ?? []
-        if let stats = try? sourceRepo.fetchSourceStats() {
-            sourceHealthStats = stats
+    public func scheduleAsyncStatsRefresh() {
+        guard asyncStatsTask == nil else { return }
+        let repo = sourceRepo
+        let range = SourceRepository.localDayUTCRange(for: referenceDate)
+        asyncStatsTask = Task { @MainActor [weak self] in
+            defer { self?.asyncStatsTask = nil }
+            let stats = await Task.detached(priority: .utility) {
+                try? repo.fetchSourceStats(todayRange: range)
+            }.value
+            guard let self, let stats, self.sourceHealthStats != stats else { return }
+            self.sourceHealthStats = stats
         }
-        allConsumedSMS = (try? sourceRepo.fetchConsumedSources(channel: .sms)) ?? []
-        allConsumedWeChat = (try? sourceRepo.fetchConsumedSources(channel: .wechat)) ?? []
+    }
 
-        searchEngine.rebuildWorkspace(
-            offers: offers,
-            participations: participations,
-            entitlements: entitlements,
-            holdings: holdings
+    public func scheduleAsyncReload() {
+        if asyncReloadTask != nil {
+            needsAnotherAsyncReload = true
+            return
+        }
+        asyncReloadTask = Task { @MainActor [weak self] in
+            while let self {
+                self.needsAnotherAsyncReload = false
+                await self.reloadAsync()
+                if !self.needsAnotherAsyncReload { break }
+            }
+            self?.asyncReloadTask = nil
+        }
+    }
+
+    public func reloadAsync() async {
+        let startGen = reloadGeneration
+        let walletRepo = self.walletRepo
+        let offerRepo = self.offerRepo
+        let sourceRepo = self.sourceRepo
+        let searchEngine = self.searchEngine
+        let range = SourceRepository.localDayUTCRange(for: referenceDate)
+
+        let snap = await Task.detached(priority: .userInitiated) {
+            let loaded = Self.loadReloadSnapshot(
+                walletRepo: walletRepo,
+                offerRepo: offerRepo,
+                sourceRepo: sourceRepo,
+                todayRange: range
+            )
+            searchEngine.rebuildWorkspace(
+                offers: loaded.offers,
+                participations: loaded.participations,
+                entitlements: loaded.entitlements,
+                holdings: loaded.holdings
+            )
+            return loaded
+        }.value
+
+        // If a synchronous mutation `reload()` already ran while we were loading, discard this stale snapshot.
+        guard reloadGeneration == startGen else { return }
+        applyReloadSnapshot(snap, forceRevisionBump: false)
+    }
+
+    public func reload() {
+        let range = SourceRepository.localDayUTCRange(for: referenceDate)
+        let snap = Self.loadReloadSnapshot(
+            walletRepo: walletRepo,
+            offerRepo: offerRepo,
+            sourceRepo: sourceRepo,
+            todayRange: range
         )
-        revision += 1
+        searchEngine.rebuildWorkspace(
+            offers: snap.offers,
+            participations: snap.participations,
+            entitlements: snap.entitlements,
+            holdings: snap.holdings
+        )
+        applyReloadSnapshot(snap, forceRevisionBump: true)
     }
 
     private func recordManualUse(

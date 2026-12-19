@@ -71,9 +71,7 @@ public enum FitEvaluator {
             if excluded == "信用卡" || excluded == "借记卡" {
                 guard let type = card.cardType else { result = .pending; continue }
                 if type == (excluded == "信用卡" ? .credit : .debit) { return .ineligible }
-            } else if let network = CardNetwork.allCases.first(where: {
-                $0.rawValue == IssuerRegistry.canonicalKey(for: excluded)
-            }) {
+            } else if let network = CardNetwork(rawValue: IssuerRegistry.canonicalKey(for: excluded)) {
                 guard let actual = card.network else { result = .pending; continue }
                 if actual == network { return .ineligible }
             } else if excluded == "附属卡" {

@@ -767,44 +767,43 @@ public struct OfferDetailView: View {
     }
 
     public var body: some View {
-        GeometryReader { outerGeo in
-            let compact = envIsCompact || outerGeo.size.width < 360
-            Group {
-                if let detail = store.offerDetail(offerId: offerId) {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 16) {
-                                recordHeader(detail)
+        let compact = isCompact
+        Group {
+            if let detail = store.offerDetail(offerId: offerId) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            recordHeader(detail)
 
-                                offerHeadlines(detail)
+                            offerHeadlines(detail)
 
-                                statusAndNextStepRow(detail, compact: compact)
+                            statusAndNextStepRow(detail, compact: compact)
 
-                                metadataFactsStrip(detail, compact: compact)
+                            metadataFactsStrip(detail, compact: compact)
 
-                                participationConditionsSection(detail)
+                            participationConditionsSection(detail)
 
-                                officialEvidenceSection(detail)
-                                    .id("official-evidence")
+                            officialEvidenceSection(detail)
+                                .id("official-evidence")
 
-                                if let latestChange = detail.changeHistory.last {
-                                    changeNoticeBanner(latestChange, detail: detail, proxy: proxy)
-                                }
-
-                                if let posterURL = store.posterImageURL(for: detail.offer) {
-                                    realPosterPreviewRow(detail: detail, posterURL: posterURL)
-                                }
-
-                                bottomUtilityRow(detail)
+                            if let latestChange = detail.changeHistory.last {
+                                changeNoticeBanner(latestChange, detail: detail, proxy: proxy)
                             }
-                            .padding(.horizontal, compact ? 16 : 36)
-                            .padding(.top, 18)
-                            .padding(.bottom, 28)
-                            .frame(width: outerGeo.size.width, alignment: .leading)
+
+                            if let posterURL = store.posterImageURL(for: detail.offer) {
+                                realPosterPreviewRow(detail: detail, posterURL: posterURL)
+                            }
+
+                            bottomUtilityRow(detail)
                         }
-                        .scrollEdgeEffectStyle(.soft, for: .top)
-                        .scrollEdgeEffectStyle(.soft, for: .bottom)
-                        .sheet(item: $displayedSummary, onDismiss: {
+                        .padding(.horizontal, compact ? 16 : 36)
+                        .padding(.top, 18)
+                        .padding(.bottom, 28)
+                        .containerRelativeFrame(.horizontal, alignment: .leading)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollEdgeEffectStyle(.soft, for: .bottom)
+                    .sheet(item: $displayedSummary, onDismiss: {
                         if inspectOriginalAfterSummary {
                             inspectOriginalAfterSummary = false
                             inspectOriginal(proxy)
@@ -817,8 +816,10 @@ public struct OfferDetailView: View {
                     }
                 }
                 .background(DRColor.paper)
-                .environment(\.isCompactDetail, isCompact)
-                .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { measuredCompact = $0 }
+                .environment(\.isCompactDetail, compact)
+                .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { next in
+                    if measuredCompact != next { measuredCompact = next }
+                }
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
                     guard let action = ui?.pendingDetailAction else { return }
                     switch action {
@@ -882,9 +883,8 @@ public struct OfferDetailView: View {
                     Text("\(detail.offer.title) · 将保留 30 天，可在回收站恢复。")
                 }
             }
-            }
-            .environment(\.isCompactDetail, compact)
         }
+        .environment(\.isCompactDetail, compact)
         .sheet(isPresented: Binding(
             get: { entryPreviewSheet != nil },
             set: { if !$0 { entryPreviewSheet = nil } }
@@ -1143,8 +1143,14 @@ public struct OfferDetailView: View {
         .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
+    private static let cardSuffixRegex = try! NSRegularExpression(pattern: #" · (\d{4})\b"#)
+
     private func formatCardSuffixes(_ summary: String) -> String {
-        summary.replacingOccurrences(of: #" · (\d{4})\b"#, with: " ··$1", options: .regularExpression)
+        Self.cardSuffixRegex.stringByReplacingMatches(
+            in: summary,
+            range: NSRange(summary.startIndex..<summary.endIndex, in: summary),
+            withTemplate: " ··$1"
+        )
     }
 
     // MARK: - 4. Adaptive Facts Strip (3-Column Default, 4-Column for Airline Offers with Travel/Cabin Facts)
@@ -1243,15 +1249,19 @@ public struct OfferDetailView: View {
         return nil
     }
 
+    private static let cabinClassRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?:两舱|全舱位|头等舱|公务舱|商务舱|超级经济舱|明珠经济舱|高端经济舱|经济舱)(?:[、/与和及](?:头等舱|公务舱|商务舱|超级经济舱|明珠经济舱|高端经济舱|经济舱))*"#),
+        try! NSRegularExpression(pattern: #"[A-Z](?:[、/][A-Z])+\s*舱"#)
+    ]
+
+    private static let travelDateRegex = try! NSRegularExpression(
+        pattern: #"(?:乘机|旅行|出行|航班)日期[：:\s]*((?:20\d{2}[年./\-])?\d{1,2}[月./\-]\d{1,2}日?\s*(?:至|到|-|–|—|~)\s*(?:20\d{2}[年./\-])?(?:\d{1,2}[月./\-])?\d{1,2}日?)"#
+    )
+
     private static func extractCabinClassFact(from text: String) -> String? {
-        let patterns = [
-            #"(?:两舱|全舱位|头等舱|公务舱|商务舱|超级经济舱|明珠经济舱|高端经济舱|经济舱)(?:[、/与和及](?:头等舱|公务舱|商务舱|超级经济舱|明珠经济舱|高端经济舱|经济舱))*"#,
-            #"[A-Z](?:[、/][A-Z])+\s*舱"#
-        ]
         let ns = text as NSString
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
+        for regex in cabinClassRegexes {
+            if let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
                 return ns.substring(with: match.range)
             }
         }
@@ -1259,10 +1269,8 @@ public struct OfferDetailView: View {
     }
 
     private static func extractTravelDateFact(from text: String) -> String? {
-        let pattern = #"(?:乘机|旅行|出行|航班)日期[：:\s]*((?:20\d{2}[年./\-])?\d{1,2}[月./\-]\d{1,2}日?\s*(?:至|到|-|–|—|~)\s*(?:20\d{2}[年./\-])?(?:\d{1,2}[月./\-])?\d{1,2}日?)"#
         let ns = text as NSString
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+        if let match = travelDateRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
            match.numberOfRanges > 1 {
             let rawRange = ns.substring(with: match.range(at: 1))
             return parseDateRangeToChinese(rawRange) ?? rawRange
@@ -1419,15 +1427,22 @@ public struct OfferDetailView: View {
                 }
 
                 if !allEvidence.isEmpty {
+                    let sourcesByID = store.batchSourceRecords(ids: allEvidence.map(\.sourceId))
+                    let chipItems = allEvidence.map { item -> (item: OfferEvidence, label: String, canOpenWxDB: Bool) in
+                        let src = sourcesByID[item.sourceId]
+                        let label = sourceChipLabel(item: item, source: src)
+                        let canOpen = src.map { store.isWxDBSource($0) } ?? false
+                        return (item, label, canOpen)
+                    }
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
-                            ForEach(allEvidence, id: \.dedupKey) { item in
-                                sourceChip(item)
+                            ForEach(chipItems, id: \.item.dedupKey) { entry in
+                                sourceChip(entry.item, label: entry.label, canOpenWxDB: entry.canOpenWxDB)
                             }
                         }
                         VStack(alignment: .leading, spacing: 6) {
-                            ForEach(allEvidence, id: \.dedupKey) { item in
-                                sourceChip(item)
+                            ForEach(chipItems, id: \.item.dedupKey) { entry in
+                                sourceChip(entry.item, label: entry.label, canOpenWxDB: entry.canOpenWxDB)
                             }
                         }
                     }
@@ -1440,22 +1455,24 @@ public struct OfferDetailView: View {
         }
     }
 
+    private static let evidenceHighlightRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?:单笔(?:消费)?|消费)?满\s*¥?\s*\d+(?:\.\d+)?\s*元?(?:立减|再减|直减|减|返现?|赠|送)\s*¥?\s*\d+(?:\.\d+)?\s*(?:元|积分|里程)[^。；，]*"#),
+        try! NSRegularExpression(pattern: #"(?:立减|再减|直减|返现?|加赠|额外赠|获赠|赠送|领取|可领|赠|送|返)\s*¥?\s*\d+(?:\.\d+)?\s*(?:元|%|折|倍|积分|里程)[^。；，]*"#),
+        try! NSRegularExpression(pattern: #"(?:每人每[日周月季年期]|每[日周月季年期])[^。；，]*(?:次|元|积分|里程)"#),
+        try! NSRegularExpression(pattern: #"(?:最高|上限|封顶)\s*¥?\s*\d+(?:\.\d+)?\s*(?:元|积分|里程)"#)
+    ]
+
+    private static let benefitTokenSeparator = CharacterSet(charactersIn: ",，、·；;")
+
     private func highlightedEvidenceText(_ note: String, benefit: String) -> AttributedString {
         var attr = AttributedString(note)
         let noteLen = max(1, note.count)
         let maxRatio = 0.95
 
         // 1. Prioritize core benefit / monetary / quota phrases in the evidence note.
-        let phrasePatterns = [
-            #"(?:单笔(?:消费)?|消费)?满\s*¥?\s*\d+(?:\.\d+)?\s*元?(?:立减|再减|直减|减|返现?|赠|送)\s*¥?\s*\d+(?:\.\d+)?\s*(?:元|积分|里程)[^。；，]*"#,
-            #"(?:立减|再减|直减|返现?|加赠|额外赠|获赠|赠送|领取|可领|赠|送|返)\s*¥?\s*\d+(?:\.\d+)?\s*(?:元|%|折|倍|积分|里程)[^。；，]*"#,
-            #"(?:每人每[日周月季年期]|每[日周月季年期])[^。；，]*(?:次|元|积分|里程)"#,
-            #"(?:最高|上限|封顶)\s*¥?\s*\d+(?:\.\d+)?\s*(?:元|积分|里程)"#
-        ]
         let ns = note as NSString
-        for pattern in phrasePatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: note, range: NSRange(location: 0, length: ns.length)),
+        for regex in Self.evidenceHighlightRegexes {
+            if let match = regex.firstMatch(in: note, range: NSRange(location: 0, length: ns.length)),
                Double(match.range.length) / Double(noteLen) <= maxRatio,
                let swiftRange = Range(match.range, in: note),
                let attrRange = Range(swiftRange, in: attr) {
@@ -1466,7 +1483,7 @@ public struct OfferDetailView: View {
 
         // 2. Fallback to offer.benefit verbatim or clause tokens.
         let splitTokens = benefit
-            .components(separatedBy: CharacterSet(charactersIn: ",，、·；;"))
+            .components(separatedBy: Self.benefitTokenSeparator)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         var candidates: [String] = [
             benefit.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1485,11 +1502,8 @@ public struct OfferDetailView: View {
     }
 
     @ViewBuilder
-    private func sourceChip(_ item: OfferEvidence) -> some View {
-        let source = store.sourceRecord(id: item.sourceId)
+    private func sourceChip(_ item: OfferEvidence, label: String, canOpenWxDB: Bool) -> some View {
         let isOfficial = item.kind == .official
-        let label = sourceChipLabel(item: item, source: source)
-        let canOpenWxDB = store.isWxDBSource(id: item.sourceId)
 
         let chipBody = HStack(spacing: 5) {
             if isOfficial {
@@ -1634,13 +1648,7 @@ public struct OfferDetailView: View {
         } label: {
             HStack(spacing: 12) {
                 #if canImport(AppKit)
-                if let img = NSImage(contentsOf: posterURL) {
-                    Image(nsImage: img)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 52, height: 52)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
+                CachedPosterThumbnailView(url: posterURL, size: 52, cornerRadius: 8)
                 #endif
                 VStack(alignment: .leading, spacing: 2) {
                     Text("活动原图海报")
@@ -1829,11 +1837,26 @@ private func formatFriendlyChineseDeadline(_ raw: String) -> String {
     }
 }
 
+private let dateRangeToChineseRegex = try! NSRegularExpression(
+    pattern: #"(?:20\d{2}[年./\-])?(\d{1,2})[月./\-](\d{1,2})日?\s*(?:至|到|-|–|—|~)\s*(?:20\d{2}[年./\-])?(?:(\d{1,2})[月./\-])?(\d{1,2})日?"#
+)
+
+private let periodMonthRegexes: [NSRegularExpression] = [
+    try! NSRegularExpression(pattern: #"^20\d{2}-(\d{1,2})$"#),
+    try! NSRegularExpression(pattern: #"^(?:20\d{2}\s*年\s*)?(\d{1,2})\s*月$"#)
+]
+
+private let explicitMonetaryCapRegex = try! NSRegularExpression(
+    pattern: #"(?:月上限|每[日周月季年]?(?:最高|上限|封顶)(?:返|减|立减|优惠|可得|享)?|累计(?:最高|上限|封顶)(?:返|减|立减|优惠)?|封顶|上限)\s*¥?\s*(\d+(?:\.\d+)?)\s*元?"#
+)
+
+private let singleUseMonetaryDiscountRegex = try! NSRegularExpression(
+    pattern: #"(?:立减|再减|直减|减|返现?|优惠|抵)\s*¥?\s*(\d+)\s*元?"#
+)
+
 private func parseDateRangeToChinese(_ text: String) -> String? {
-    let pattern = #"(?:20\d{2}[年./\-])?(\d{1,2})[月./\-](\d{1,2})日?\s*(?:至|到|-|–|—|~)\s*(?:20\d{2}[年./\-])?(?:(\d{1,2})[月./\-])?(\d{1,2})日?"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
     let ns = text as NSString
-    guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+    guard let match = dateRangeToChineseRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
           let startM = Int(ns.substring(with: match.range(at: 1))),
           let startD = Int(ns.substring(with: match.range(at: 2))),
           let endD = Int(ns.substring(with: match.range(at: 4))),
@@ -1892,14 +1915,9 @@ private func formatOfferActivityTimeRange(_ detail: OfferDetailProjection) -> St
 private func extractPeriodMonth(from periodDisplay: String) -> Int? {
     let trimmed = periodDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
-    let patterns = [
-        #"^20\d{2}-(\d{1,2})$"#,
-        #"^(?:20\d{2}\s*年\s*)?(\d{1,2})\s*月$"#
-    ]
     let ns = trimmed as NSString
-    for pattern in patterns {
-        if let regex = try? NSRegularExpression(pattern: pattern),
-           let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+    for regex in periodMonthRegexes {
+        if let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
            let m = Int(ns.substring(with: match.range(at: 1))),
            (1...12).contains(m) {
             return m
@@ -1910,11 +1928,9 @@ private func extractPeriodMonth(from periodDisplay: String) -> Int? {
 
 private func extractExplicitMonetaryCap(_ detail: OfferDetailProjection) -> String? {
     let sources = [detail.offer.benefit, detail.offer.cadence ?? ""] + detail.officialEvidence.map(\.note)
-    let pattern = #"(?:月上限|每[日周月季年]?(?:最高|上限|封顶)(?:返|减|立减|优惠|可得|享)?|累计(?:最高|上限|封顶)(?:返|减|立减|优惠)?|封顶|上限)\s*¥?\s*(\d+(?:\.\d+)?)\s*元?"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
     for text in sources where !text.isEmpty {
         let ns = text as NSString
-        if let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+        if let match = explicitMonetaryCapRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
            match.numberOfRanges > 1 {
             return ns.substring(with: match.range(at: 1))
         }
@@ -1927,10 +1943,8 @@ private func extractSingleUseMonetaryDiscount(from benefit: String) -> Int? {
     if benefit.contains("最高") || benefit.contains("随机") || benefit.contains("折") {
         return nil
     }
-    let pattern = #"(?:立减|再减|直减|减|返现?|优惠|抵)\s*¥?\s*(\d+)\s*元?"#
-    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
     let ns = benefit as NSString
-    if let match = regex.firstMatch(in: benefit, range: NSRange(location: 0, length: ns.length)),
+    if let match = singleUseMonetaryDiscountRegex.firstMatch(in: benefit, range: NSRange(location: 0, length: ns.length)),
        match.numberOfRanges > 1,
        let value = Int(ns.substring(with: match.range(at: 1))),
        value > 0 {
@@ -2422,6 +2436,42 @@ struct OfferMergeSplitSheet: View {
 }
 
 /// Two-column Poster Viewer Sheet matching `Poster.dc.html` (1060×732 opaque sheet with floating glass zoom capsule).
+#if canImport(AppKit)
+private struct CachedPosterThumbnailView: View {
+    let url: URL
+    let size: CGFloat
+    let cornerRadius: CGFloat
+    @State private var image: NSImage?
+
+    init(url: URL, size: CGFloat, cornerRadius: CGFloat) {
+        self.url = url
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self._image = State(initialValue: PosterImageCache.cachedOrLoad(for: url, maxPixelSize: size * 2))
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(DRColor.tint)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .task(id: url) {
+            if image == nil {
+                image = await PosterImageCache.loadImage(for: url, maxPixelSize: size * 2)
+            }
+        }
+    }
+}
+#endif
+
 struct OfferPosterZoomSheet: View {
     let store: WorkspaceStore?
     let detail: OfferDetailProjection
@@ -2434,12 +2484,18 @@ struct OfferPosterZoomSheet: View {
     @State private var selectedRegion: Int = 1
     @State private var selectedRowIndex: Int = 0
     @State private var gestureBaseZoom: Int?
+    #if canImport(AppKit)
+    @State private var loadedPosterImage: NSImage?
+    #endif
 
     init(store: WorkspaceStore? = nil, detail: OfferDetailProjection, posterURL: URL?, isZoomed: Bool = false) {
         self.store = store
         self.detail = detail
         self.posterURL = posterURL
         _zoomPercent = State(initialValue: isZoomed ? 150 : 100)
+        #if canImport(AppKit)
+        _loadedPosterImage = State(initialValue: posterURL.flatMap { PosterImageCache.cachedOrLoad(for: $0, maxPixelSize: nil) })
+        #endif
     }
 
     private var posterSourceId: String? {
@@ -2555,6 +2611,12 @@ struct OfferPosterZoomSheet: View {
         }
         .presentationBackground(DRColor.sheetBackground)
         .frame(width: 1060, height: 732)
+        .task(id: posterURL) {
+            #if canImport(AppKit)
+            guard let posterURL, loadedPosterImage == nil else { return }
+            loadedPosterImage = await PosterImageCache.loadImage(for: posterURL, maxPixelSize: nil)
+            #endif
+        }
     }
 
     private func stepZoom(by delta: Int) {
@@ -2590,7 +2652,7 @@ struct OfferPosterZoomSheet: View {
     private var posterCanvasPane: some View {
         Group {
             #if canImport(AppKit)
-            if let posterURL, let nsImage = NSImage(contentsOf: posterURL) {
+            if let nsImage = loadedPosterImage {
                 let baseSize = fittedPosterBaseSize(for: nsImage)
                 let scale = CGFloat(zoomPercent) / 100.0
                 let renderedSize = CGSize(width: baseSize.width * scale, height: baseSize.height * scale)

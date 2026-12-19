@@ -94,7 +94,8 @@ public struct MacRootView: View {
     @State private var warningBannerDismissed = false
     @State private var isCompactWorkspace = false
     @State private var isSearchPresented = false
-    @State private var isHealthFooterHovered = false
+    @State private var liveSearchDraft = ""
+    @State private var searchDebounceTask: Task<Void, Never>?
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
         self.store = store
@@ -122,28 +123,12 @@ public struct MacRootView: View {
                 .background(DRColor.paper)
                 .toolbar { detailColumnToolbar }
                 .overlay(alignment: .bottom) {
-                    ZStack {
-                        if let toast = store.activeToast {
-                            TargetedUndoToastView(
-                                toast: toast,
-                                onUndo: { token in
-                                    if !store.performUndo(token) {
-                                        store.showToast("这项操作已无法撤销")
-                                    }
-                                },
-                                onSecondaryAction: { action in
-                                    switch action {
-                                    case .openReminder(let offerId):
-                                        reminderOfferId = IdentifiableID(id: offerId)
-                                    }
-                                },
-                                onDismiss: { store.dismissToast() }
-                            )
-                            .padding(.bottom, 22)
-                            .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                    DetailToastOverlayView(
+                        store: store,
+                        onOpenReminder: { offerId in
+                            reminderOfferId = IdentifiableID(id: offerId)
                         }
-                    }
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
+                    )
                 }
         }
         .searchable(
@@ -692,55 +677,13 @@ public struct MacRootView: View {
     }
 
     private var pendingToolbarButton: some View {
-        let isPresented = toolbarPanelBinding(.pending)
-        let count = store.pendingBadgeCount
-        return Button {
-            isPresented.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "tray")
-                    .font(.system(size: 14, weight: .medium))
-                if count > 0 {
-                    Text(count > 99 ? "99+" : "\(count)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white)
-                        .monospacedDigit()
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 18, minHeight: 17)
-                        .background(DRColor.badgeRed, in: Capsule())
-                }
+        PendingToolbarButtonView(
+            store: store,
+            isPresented: toolbarPanelBinding(.pending),
+            onOpenAirlineAccount: { entitlementID, focus in
+                openAirlineAccount(entitlementID, focus: focus)
             }
-            .padding(.horizontal, 4)
-        }
-        .help("待办汇总（未来 7 天）")
-        .accessibilityLabel("待办汇总")
-        .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")
-        .accessibilityIdentifier("workspace.pending")
-        .accessibilityAddTraits(isPresented.wrappedValue ? .isSelected : [])
-        .popover(isPresented: isPresented, arrowEdge: .bottom) {
-            PendingPanelView(
-                store: store,
-                onSelectOffer: { offerId in
-                    isPresented.wrappedValue = false
-                    store.openOffer(id: offerId, fromTitle: "待办汇总")
-                },
-                onSelectTrackedOffer: { offerId, periodKey, occurrence in
-                    isPresented.wrappedValue = false
-                    store.openTrackedOffer(id: offerId, fromTitle: "待办汇总", periodKey: periodKey, occurrence: occurrence)
-                },
-                onSelectEntitlement: { entId in
-                    isPresented.wrappedValue = false
-                    store.openEntitlement(id: entId, fromTitle: "待办汇总")
-                },
-                onSelectAirlineValidity: { event in
-                    isPresented.wrappedValue = false
-                    openAirlineAccount(event.entitlementID, focus: event)
-                },
-                onClose: { isPresented.wrappedValue = false }
-            )
-            .frame(width: 420)
-            .frame(minHeight: 300, idealHeight: 540, maxHeight: 640)
-        }
+        )
     }
 
     // MARK: - Airline Account Action
@@ -853,12 +796,25 @@ public struct MacRootView: View {
 
     private var nativeSearchTextBinding: Binding<String> {
         Binding(
-            get: { store.globalSearchQuery ?? "" },
+            get: {
+                if searchDebounceTask != nil {
+                    return liveSearchDraft
+                }
+                return store.globalSearchQuery ?? ""
+            },
             set: { next in
-                if next.isEmpty && !isSearchPresented {
-                    store.globalSearchQuery = nil
+                liveSearchDraft = next
+                searchDebounceTask?.cancel()
+                if next.isEmpty {
+                    searchDebounceTask = nil
+                    store.globalSearchQuery = isSearchPresented ? "" : nil
                 } else {
-                    store.globalSearchQuery = next
+                    searchDebounceTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard !Task.isCancelled else { return }
+                        searchDebounceTask = nil
+                        store.globalSearchQuery = next
+                    }
                 }
             }
         )
@@ -1022,108 +978,10 @@ public struct MacRootView: View {
         .navigationSplitViewColumnWidth(min: 220, ideal: 232, max: 260)
     }
 
-    /// Plain status footer row (top hairline divider, NO card, NO material stacked inside glass sidebar).
+    /// Plain status footer row isolated into its own View so hover & stats ticks never invalidate `MacRootView.body`.
     private var sidebarHealthFooter: some View {
-        let state = sidebarHealthPresentation
-        return Button {
+        SidebarHealthFooterView(store: store) {
             showSettings(.operations)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    Circle()
-                        .fill(state.dotColor)
-                        .frame(width: 8, height: 8)
-                        .background {
-                            Circle()
-                                .fill(state.dotColor.opacity(0.22))
-                                .frame(width: 18, height: 18)
-                        }
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(state.headline)
-                            .font(DRFont.subheadlineStrong)
-                            .foregroundStyle(DRColor.ink)
-                            .lineLimit(1)
-                        Text(state.subline)
-                            .font(DRFont.caption)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-
-                if let progress = state.progress {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(DRColor.line).frame(height: 4)
-                            Capsule()
-                                .fill(DRColor.accent)
-                                .frame(width: max(4, geo.size.width * progress), height: 4)
-                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: progress)
-                        }
-                    }
-                    .frame(height: 4)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .padding(.bottom, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isHealthFooterHovered ? DRColor.hover : .clear)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHealthFooterHovered = $0 }
-        .help("打开设置 › 运行与状态 (⌘,)")
-    }
-
-    private func formattedLatestCapturedTime(_ iso: String?) -> String? {
-        guard let iso, let date = ISO8601Timestamp.date(from: iso) else { return nil }
-        let comps = Calendar(identifier: .gregorian).dateComponents(in: .current, from: date)
-        guard let h = comps.hour, let m = comps.minute else { return nil }
-        return String(format: "%02d:%02d", h, m)
-    }
-
-    private var sidebarHealthPresentation: (dotColor: Color, headline: String, subline: String, progress: Double?) {
-        if let runtime = store.runtime {
-            let bf = runtime.oneTimeBackfill
-            if bf.isRunning {
-                let pct = Int((bf.progressFraction * 100).rounded())
-                let total = max(bf.totalPendingAtStart, bf.processedCount)
-                let processedText = bf.processedCount.formatted(.number.grouping(.automatic))
-                let totalText = total.formatted(.number.grouping(.automatic))
-                return (DRColor.accent, "历史回扫 \(pct)%", "已处理 \(processedText) / \(totalText) 条", bf.progressFraction)
-            }
-            if runtime.isPaused {
-                return (DRColor.gold, "本机识别已暂停", "点击查看运行与状态", nil)
-            }
-            if runtime.messagesPermission == .denied {
-                return (DRColor.gold, "短信来源已暂停", "需要“完全磁盘访问权限”", nil)
-            }
-            if !runtime.isHealthy {
-                return (DRColor.gold, runtime.sidebarHealthHeadline, runtime.lastRuntimeNote, nil)
-            }
-            let groupedCount = store.sourceHealthStats.totalCount.formatted(.number.grouping(.automatic))
-            let recentText = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt)
-                .map { " · 最近 \($0)" } ?? ""
-            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条\(recentText)", nil)
-        }
-        switch store.healthStatus {
-        case .healthy:
-            if let recent = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt) {
-                return (DRColor.good, "本地识别正常", "最近 \(recent)", nil)
-            }
-            return (DRColor.good, "本地识别正常", "本地只读", nil)
-        case .paused:
-            return (DRColor.gold, "本机识别已暂停", "点击恢复", nil)
-        case .warning(let failed):
-            return (DRColor.gold, "需要处理", "\(failed) 条待处理异常", nil)
         }
     }
 
@@ -1246,32 +1104,24 @@ public struct MacRootView: View {
                 }
             }
 
-            switch store.activeSpace {
-            case .discovery, .cardApply:
-                discoveryListColumn
-            case .tracking:
-                trackingListColumn
-            case .wallet:
-                walletListColumn
+            if store.isGlobalSearch {
+                GlobalSearchResultsView(store: store) { holding in
+                    editingHolding = IdentifiableHolding(holding: holding)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DRColor.listBackground)
+            } else {
+                switch store.activeSpace {
+                case .discovery, .cardApply:
+                    discoveryListColumn
+                case .tracking:
+                    trackingListColumn
+                case .wallet:
+                    walletListColumn
+                }
             }
         }
         .background(DRColor.listBackground)
-        .allowsHitTesting(!store.isGlobalSearch)
-        .accessibilityHidden(store.isGlobalSearch)
-        .overlay {
-            ZStack {
-                if store.isGlobalSearch {
-                    GlobalSearchResultsView(store: store) { holding in
-                        editingHolding = IdentifiableHolding(holding: holding)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(DRColor.listBackground)
-                    .transition(.opacity)
-                }
-            }
-            .allowsHitTesting(store.isGlobalSearch)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: store.isGlobalSearch)
-        }
     }
 
     var discoveryListColumn: some View {
@@ -2083,7 +1933,6 @@ public struct OnboardingSetupSheet: View {
         ("本地资料库", "已创建"),
         ("信息来源", "短信 · 微信"),
         ("本机模型", "oMLX 混合推理"),
-        ("历史回扫", "可暂停、可续扫"),
         ("卡片与提醒", "可跳过")
     ]
 
@@ -2096,7 +1945,7 @@ public struct OnboardingSetupSheet: View {
         self.store = store
         self.onOpenSettingsTab = onOpenSettingsTab
         self.onOpenAddCard = onOpenAddCard
-        _step = State(initialValue: max(1, min(5, step)))
+        _step = State(initialValue: max(1, min(4, step)))
         let preselected = Set(store.runtime?.wxDBPreferences.selectedRooms.map(\.roomId) ?? [])
         _selectedRoomIds = State(initialValue: preselected)
         _wxDBURLDraft = State(initialValue: store.runtime?.wxDBPreferences.baseURLString ?? "http://127.0.0.1:8000")
@@ -2115,10 +1964,8 @@ public struct OnboardingSetupSheet: View {
                     onboardingStep2Sources
                 case 3:
                     onboardingStep3LocalModel
-                case 4:
-                    onboardingStep4HistoryBackfill
                 default:
-                    onboardingStep5CardsAndReminders
+                    onboardingStep4CardsAndReminders
                 }
 
                 Spacer(minLength: 0)
@@ -2143,17 +1990,16 @@ public struct OnboardingSetupSheet: View {
                     Button("稍后设置") { dismiss() }
                         .buttonStyle(.drNeutral)
                         .keyboardShortcut(.cancelAction)
-                    Button(step < 5 ? "继续" : "开始使用") {
+                    Button(step < 4 ? "继续" : "开始使用") {
                         if step == 2 {
                             persistSelectedRoomsIfNeeded()
                         }
-                        if step < 5 {
+                        if step < 4 {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                                 step += 1
                             }
                         } else {
                             persistSelectedRoomsIfNeeded()
-                            store.startOneTimeInitialBackfill()
                             dismiss()
                         }
                     }
@@ -2564,49 +2410,7 @@ public struct OnboardingSetupSheet: View {
     }
 
     @ViewBuilder
-    private var onboardingStep4HistoryBackfill: some View {
-        onboardingStepHeader(
-            title: "首次全量历史回扫",
-            subtitle: "完成后会在后台低打扰扫描历史记录，随时可在左下角查看进度或暂停。"
-        )
-
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                Label("短信与 iMessage：自动扫描全部历史银行与航司官方短信", systemImage: "message")
-                Label("微信会话（若已连接）：自动覆盖群聊近 60 天与公众号近一年内容", systemImage: "bubble.left.and.bubble.right")
-                Label("断点续扫：退出应用或暂停后，下次打开会自动从中断处继续", systemImage: "arrow.clockwise.circle")
-            }
-            .font(DRFont.body)
-            .foregroundStyle(DRColor.ink)
-
-            Rectangle().fill(DRColor.line).frame(height: 1)
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("可选：一次性远程高速回扫")
-                        .font(DRFont.subheadlineStrong)
-                        .foregroundStyle(DRColor.ink)
-                    Text("若历史短信较多，可在「设置 › 数据源与模型」中临时配置 OpenAI 兼容接口提速，首次回扫完成后自动切回纯本机模型。")
-                        .font(DRFont.footnote)
-                        .foregroundStyle(DRColor.dim)
-                }
-                Spacer()
-                if let onOpenSettingsTab {
-                    Button("数据源与模型…") {
-                        dismiss()
-                        onOpenSettingsTab(.sources)
-                    }
-                    .buttonStyle(.drCompactNeutral)
-                }
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .drElevatedCard(cornerRadius: 16)
-    }
-
-    @ViewBuilder
-    private var onboardingStep5CardsAndReminders: some View {
+    private var onboardingStep4CardsAndReminders: some View {
         let activeHoldingCount = store.holdings.filter(\.active).count
 
         onboardingStepHeader(
@@ -2998,5 +2802,187 @@ private struct MenuBarActionRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+    }
+}
+
+/// Isolated toast overlay so showing/dismissing `store.activeToast` never invalidates `MacRootView.body`.
+private struct DetailToastOverlayView: View {
+    let store: WorkspaceStore
+    let onOpenReminder: (String) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if let toast = store.activeToast {
+                TargetedUndoToastView(
+                    toast: toast,
+                    onUndo: { token in
+                        if !store.performUndo(token) {
+                            store.showToast("这项操作已无法撤销")
+                        }
+                    },
+                    onSecondaryAction: { action in
+                        switch action {
+                        case .openReminder(let offerId):
+                            onOpenReminder(offerId)
+                        }
+                    },
+                    onDismiss: { store.dismissToast() }
+                )
+                .padding(.bottom, 22)
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
+    }
+}
+
+/// Isolated toolbar pending button so `pendingBadgeCount` observation stays scoped to this leaf view.
+private struct PendingToolbarButtonView: View {
+    let store: WorkspaceStore
+    @Binding var isPresented: Bool
+    let onOpenAirlineAccount: (String, AirlineEventIdentity?) -> Void
+
+    var body: some View {
+        let count = store.pendingBadgeCount
+        Button {
+            isPresented.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "tray")
+                    .font(.system(size: 14, weight: .medium))
+                if count > 0 {
+                    Text(count > 99 ? "99+" : "\(count)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.white)
+                        .monospacedDigit()
+                        .padding(.horizontal, 5)
+                        .frame(minWidth: 18, minHeight: 17)
+                        .background(DRColor.badgeRed, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .help("待办汇总（未来 7 天）")
+        .accessibilityLabel("待办汇总")
+        .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")
+        .accessibilityIdentifier("workspace.pending")
+        .accessibilityAddTraits(isPresented ? .isSelected : [])
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            PendingPanelView(
+                store: store,
+                onSelectOffer: { offerId in
+                    isPresented = false
+                    store.openOffer(id: offerId, fromTitle: "待办汇总")
+                },
+                onSelectTrackedOffer: { offerId, periodKey, occurrence in
+                    isPresented = false
+                    store.openTrackedOffer(id: offerId, fromTitle: "待办汇总", periodKey: periodKey, occurrence: occurrence)
+                },
+                onSelectEntitlement: { entId in
+                    isPresented = false
+                    store.openEntitlement(id: entId, fromTitle: "待办汇总")
+                },
+                onSelectAirlineValidity: { event in
+                    isPresented = false
+                    onOpenAirlineAccount(event.entitlementID, event)
+                },
+                onClose: { isPresented = false }
+            )
+            .frame(width: 420)
+            .frame(minHeight: 300, idealHeight: 540, maxHeight: 640)
+        }
+    }
+}
+
+/// Isolated sidebar health footer so hover and `sourceHealthStats` ticks never invalidate `MacRootView.body`.
+private struct SidebarHealthFooterView: View {
+    let store: WorkspaceStore
+    let onOpenOperations: () -> Void
+    @State private var isHovered = false
+
+    private static let localCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        return cal
+    }()
+
+    private func formattedLatestCapturedTime(_ iso: String?) -> String? {
+        guard let iso, let date = ISO8601Timestamp.date(from: iso) else { return nil }
+        let comps = Self.localCalendar.dateComponents([.hour, .minute], from: date)
+        guard let h = comps.hour, let m = comps.minute else { return nil }
+        return String(format: "%02d:%02d", h, m)
+    }
+
+    private var presentation: (dotColor: Color, headline: String, subline: String) {
+        if let runtime = store.runtime {
+            if runtime.isPaused {
+                return (DRColor.gold, "本机识别已暂停", "点击查看运行与状态")
+            }
+            if runtime.messagesPermission == .denied {
+                return (DRColor.gold, "短信来源已暂停", "需要“完全磁盘访问权限”")
+            }
+            if !runtime.isHealthy {
+                return (DRColor.gold, runtime.sidebarHealthHeadline, runtime.lastRuntimeNote)
+            }
+            let groupedCount = store.sourceHealthStats.totalCount.formatted(.number.grouping(.automatic))
+            let recentText = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt)
+                .map { " · 最近 \($0)" } ?? ""
+            return (DRColor.good, "本地识别正常", "已采集 \(groupedCount) 条\(recentText)")
+        }
+        switch store.healthStatus {
+        case .healthy:
+            if let recent = formattedLatestCapturedTime(store.sourceHealthStats.latestCapturedAt) {
+                return (DRColor.good, "本地识别正常", "最近 \(recent)")
+            }
+            return (DRColor.good, "本地识别正常", "本地只读")
+        case .paused:
+            return (DRColor.gold, "本机识别已暂停", "点击恢复")
+        case .warning(let failed):
+            return (DRColor.gold, "需要处理", "\(failed) 条待处理异常")
+        }
+    }
+
+    var body: some View {
+        let state = presentation
+        Button(action: onOpenOperations) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(state.dotColor)
+                    .frame(width: 8, height: 8)
+                    .background {
+                        Circle()
+                            .fill(state.dotColor.opacity(0.22))
+                            .frame(width: 18, height: 18)
+                    }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(state.headline)
+                        .font(DRFont.subheadlineStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                    Text(state.subline)
+                        .font(DRFont.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isHovered ? DRColor.hover : .clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("打开设置 › 运行与状态 (⌘,)")
     }
 }

@@ -224,8 +224,7 @@ public enum PendingActionPlanner {
                     }
                     .map(\.id)
             )
-            var calendar = Calendar(identifier: .gregorian)
-            calendar.timeZone = localTimeZone
+            let calendar = ISO8601Timestamp.gregorianCalendar(for: localTimeZone)
             var parsedTimestamps: [String: (exact: Date?, civil: CivilDate)] = [:]
 
             for source in sourcesWithPendingFacts {
@@ -311,11 +310,19 @@ public enum PendingActionPlanner {
             entitlements: entitlements,
             localTimeZone: localTimeZone
         )
+        var tzWindowCache: [String: (today: CivilDate, end: CivilDate)] = [:]
+        func windowBounds(for tzIdentifier: String) -> (today: CivilDate, end: CivilDate) {
+            if let cached = tzWindowCache[tzIdentifier] { return cached }
+            let tz = TimeZone(identifier: tzIdentifier) ?? localTimeZone
+            let today = CalendarPlanner.civilDate(of: now, in: tz)
+            let bounds = (today: today, end: today.addingDays(windowDays))
+            tzWindowCache[tzIdentifier] = bounds
+            return bounds
+        }
+
         for air in airlineEvents {
-            let accountTZ = TimeZone(identifier: air.timeZoneIdentifier) ?? localTimeZone
-            let accountToday = CalendarPlanner.civilDate(of: now, in: accountTZ)
-            let accountWindowEnd = accountToday.addingDays(windowDays)
-            guard air.localDate >= accountToday && air.localDate <= accountWindowEnd else { continue }
+            let bounds = windowBounds(for: air.timeZoneIdentifier)
+            guard air.localDate >= bounds.today && air.localDate <= bounds.end else { continue }
 
             let identity = ActionEventIdentity.airlineValidity(air.identity)
             byIdentity[identity] = PendingActionItem(
@@ -351,10 +358,8 @@ public enum PendingActionPlanner {
             if let exact = occ.exactTime {
                 isWithinWindow = exact > now && exact <= windowEndInstant
             } else {
-                let govTZ = TimeZone(identifier: occ.governingTimeZoneID) ?? localTimeZone
-                let govToday = CalendarPlanner.civilDate(of: now, in: govTZ)
-                let govEnd = govToday.addingDays(windowDays)
-                isWithinWindow = occ.localDate >= govToday && occ.localDate <= govEnd
+                let bounds = windowBounds(for: occ.governingTimeZoneID)
+                isWithinWindow = occ.localDate >= bounds.today && occ.localDate <= bounds.end
             }
             guard isWithinWindow else { continue }
 

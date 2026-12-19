@@ -5,11 +5,6 @@ import SwiftUI
 public struct GlobalSearchResultsView: View {
     let store: WorkspaceStore
     let onEditHolding: (HoldingRecord) -> Void
-    @State private var hoveredResult: ResultKey?
-
-    private enum ResultKey: Hashable {
-        case offer(String), tracking(String), entitlement(String), holding(String)
-    }
 
     public init(store: WorkspaceStore, onEditHolding: @escaping (HoldingRecord) -> Void) {
         self.store = store
@@ -51,9 +46,7 @@ public struct GlobalSearchResultsView: View {
                                     subtitle: entitlementSubtitle(for: hit.entitlement),
                                     keyword: activeKeyword,
                                     trailingTag: nil,
-                                    isSelected: isSelected,
-                                    isHovered: hoveredResult == .entitlement(hit.entitlement.id),
-                                    onHover: { setHover($0, key: .entitlement(hit.entitlement.id)) }
+                                    isSelected: isSelected
                                 ) {
                                     store.globalSearchPreviewTarget = .entitlement(
                                         id: hit.entitlement.id,
@@ -83,9 +76,7 @@ public struct GlobalSearchResultsView: View {
                                     subtitle: offerSubtitle(for: hit.offer, fit: fit),
                                     keyword: activeKeyword,
                                     trailingTag: fit == .pending ? "待定" : nil,
-                                    isSelected: isSelected,
-                                    isHovered: hoveredResult == .offer(hit.offer.id),
-                                    onHover: { setHover($0, key: .offer(hit.offer.id)) }
+                                    isSelected: isSelected
                                 ) {
                                     store.globalSearchPreviewTarget = .offer(id: hit.offer.id)
                                 }
@@ -107,9 +98,7 @@ public struct GlobalSearchResultsView: View {
                                     subtitle: trackingSubtitle(for: hit.offer, participation: hit.participation),
                                     keyword: activeKeyword,
                                     trailingTag: nil,
-                                    isSelected: isSelected,
-                                    isHovered: hoveredResult == .tracking(hit.participation.id),
-                                    onHover: { setHover($0, key: .tracking(hit.participation.id)) }
+                                    isSelected: isSelected
                                 ) {
                                     store.globalSearchPreviewTarget = .tracking(
                                         offerId: hit.offer.id,
@@ -129,9 +118,7 @@ public struct GlobalSearchResultsView: View {
                                     subtitle: holdingSubtitle(for: hit.holding),
                                     keyword: activeKeyword,
                                     trailingTag: nil,
-                                    isSelected: false,
-                                    isHovered: hoveredResult == .holding(hit.holding.id),
-                                    onHover: { setHover($0, key: .holding(hit.holding.id)) }
+                                    isSelected: false
                                 ) {
                                     onEditHolding(hit.holding)
                                 }
@@ -227,14 +214,6 @@ public struct GlobalSearchResultsView: View {
         return "\(day.month)月\(day.day)日到期"
     }
 
-    private func setHover(_ isHovered: Bool, key: ResultKey) {
-        if isHovered {
-            hoveredResult = key
-        } else if hoveredResult == key {
-            hoveredResult = nil
-        }
-    }
-
     private func sectionHeader(_ title: String, count: Int) -> some View {
         Text("\(title) · \(count)")
             .font(DRFont.captionStrong)
@@ -253,9 +232,8 @@ private struct GlobalResultRow: View {
     let keyword: String
     let trailingTag: String?
     let isSelected: Bool
-    let isHovered: Bool
-    let onHover: (Bool) -> Void
     let action: () -> Void
+    @State private var isHovered = false
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
@@ -295,7 +273,7 @@ private struct GlobalResultRow: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 8)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .onHover(perform: onHover)
+        .onHover { isHovered = $0 }
     }
 
     private func highlighted(_ text: String, keyword: String) -> AttributedString {

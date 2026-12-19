@@ -10,81 +10,31 @@ import AppKit
 import UniformTypeIdentifiers
 #endif
 
-/// Persisted user configuration for the local oMLX runtime and optional one-time remote backfill API.
+/// Persisted user configuration for the local oMLX runtime.
 public struct AIRuntimePreferences: Equatable, Sendable {
     public var localBaseURLString: String
     public var localChatModel: String
     public var localDecisionModel: String
-    public var remoteBackfillEnabled: Bool
-    public var remoteBaseURLString: String
-    public var remoteModel: String
-    public var remoteConcurrency: Int
 
     public static let defaultLocal = AIRuntimePreferences(
         localBaseURLString: "http://127.0.0.1:8000/v1",
         localChatModel: "Qwen3.5-4B-8bit",
-        localDecisionModel: "d3-flash-oQ4e",
-        remoteBackfillEnabled: false,
-        remoteBaseURLString: "",
-        remoteModel: "",
-        remoteConcurrency: 4
+        localDecisionModel: "d3-flash-oQ4e"
     )
 
     public init(
         localBaseURLString: String,
         localChatModel: String,
-        localDecisionModel: String,
-        remoteBackfillEnabled: Bool,
-        remoteBaseURLString: String,
-        remoteModel: String,
-        remoteConcurrency: Int
+        localDecisionModel: String
     ) {
         self.localBaseURLString = localBaseURLString
         self.localChatModel = localChatModel
         self.localDecisionModel = localDecisionModel
-        self.remoteBackfillEnabled = remoteBackfillEnabled
-        self.remoteBaseURLString = remoteBaseURLString
-        self.remoteModel = remoteModel
-        self.remoteConcurrency = max(1, min(16, remoteConcurrency))
     }
 
-    public var isRemoteBackfillActive: Bool {
-        remoteBackfillEnabled
-            && URL(string: remoteBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
-            && !remoteModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    public var effectiveChatConcurrency: Int { 2 }
 
-    public var effectiveChatConcurrency: Int {
-        isRemoteBackfillActive ? max(1, min(16, remoteConcurrency)) : 2
-    }
-
-    public func resolvedLocalDecisionConfig() -> AIEndpointConfig? {
-        let decisionModel = localDecisionModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !decisionModel.isEmpty else { return nil }
-        let localURL = URL(string: localBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines))
-            ?? AIEndpointConfig.defaultLocalOMLX.baseURL
-        let chatModel = localChatModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        return AIEndpointConfig(
-            baseURL: localURL,
-            model: chatModel.isEmpty ? "Qwen3.5-4B-8bit" : chatModel,
-            decisionModel: decisionModel,
-            apiKey: nil,
-            concurrency: 2
-        )
-    }
-
-    public func resolvedEndpointConfig(remoteAPIKey: String?) -> AIEndpointConfig {
-        if remoteBackfillEnabled,
-           let url = URL(string: remoteBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
-           !remoteModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return AIEndpointConfig(
-                baseURL: url,
-                model: remoteModel.trimmingCharacters(in: .whitespacesAndNewlines),
-                decisionModel: nil,
-                apiKey: remoteAPIKey,
-                concurrency: remoteConcurrency
-            )
-        }
+    public func resolvedEndpointConfig() -> AIEndpointConfig {
         let localURL = URL(string: localBaseURLString.trimmingCharacters(in: .whitespacesAndNewlines))
             ?? AIEndpointConfig.defaultLocalOMLX.baseURL
         let chatModel = localChatModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -94,47 +44,8 @@ public struct AIRuntimePreferences: Equatable, Sendable {
             model: chatModel.isEmpty ? "Qwen3.5-4B-8bit" : chatModel,
             decisionModel: decisionModel.isEmpty ? nil : decisionModel,
             apiKey: nil,
-            concurrency: 2
+            concurrency: effectiveChatConcurrency
         )
-    }
-}
-
-public enum OneTimeBackfillPhase: String, Equatable, Sendable {
-    case idle
-    case preparing
-    case capturingSMS
-    case capturingWeChat
-    case processingAI
-    case completed
-    case cancelled
-    case failed
-}
-
-public struct OneTimeBackfillState: Equatable, Sendable {
-    public var phase: OneTimeBackfillPhase = .idle
-    public var smsCaptured: Int = 0
-    public var weChatCaptured: Int = 0
-    public var processedCount: Int = 0
-    public var totalPendingAtStart: Int = 0
-    public var remainingPending: Int = 0
-    public var failedCount: Int = 0
-    public var offersDiscovered: Int = 0
-    public var factsApplied: Int = 0
-    public var usingLocalDecisionGate: Bool = false
-    public var activeChatEndpointLabel: String = ""
-    public var startedAt: Date?
-    public var finishedAt: Date?
-    public var errorMessage: String?
-
-    public init() {}
-
-    public var isRunning: Bool {
-        phase == .preparing || phase == .capturingSMS || phase == .capturingWeChat || phase == .processingAI
-    }
-
-    public var progressFraction: Double {
-        guard totalPendingAtStart > 0 else { return phase == .completed ? 1.0 : 0.0 }
-        return min(1.0, max(0.0, Double(processedCount) / Double(totalPendingAtStart)))
     }
 }
 
@@ -208,19 +119,13 @@ public final class MacEngineRuntime {
         static let localBaseURL = "rf.ai.localBaseURL"
         static let localChatModel = "rf.ai.localChatModel"
         static let localDecisionModel = "rf.ai.localDecisionModel"
-        static let remoteEnabled = "rf.ai.remoteBackfillEnabled"
-        static let remoteBaseURL = "rf.ai.remoteBaseURL"
-        static let remoteModel = "rf.ai.remoteModel"
-        static let remoteConcurrency = "rf.ai.remoteConcurrency"
         static let wxdbEnabled = "rf.wxdb.enabled"
         static let wxdbBaseURL = "rf.wxdb.baseURL"
         static let wxdbSelectedRooms = "rf.wxdb.selectedRooms"
         static let paused = "rf.runtime.paused"
     }
 
-    public static let remoteAPIKeyAccount = "remote_backfill_api_key"
     public static let wxDBAPITokenAccount = "wxdb_api_token"
-    public static let oneTimeBackfillCompletedKVKey = "backfill:one_time_completed_at"
 
     public private(set) var messagesPermission: MessagesPermissionStatus = .unavailable("尚未检测")
     public private(set) var wxDBStatus: WxDBAvailability = .unconfigured
@@ -230,15 +135,10 @@ public final class MacEngineRuntime {
     public private(set) var lastReconcileSummary: NotificationReconcileSummary?
     public private(set) var isScanningMessages: Bool = false
     public private(set) var isSyncingWxDB: Bool = false
-    public private(set) var isRunningWxDBBackfill: Bool = false
     public private(set) var isLoadingWxDBRooms: Bool = false
     public private(set) var availableWxDBRooms: [WxDBRoomSummary] = []
     public private(set) var isProcessingQueue: Bool = false
-    public private(set) var isRunningBackfill: Bool = false
-    public private(set) var oneTimeBackfill: OneTimeBackfillState = OneTimeBackfillState()
-    public private(set) var oneTimeBackfillCompletedAt: String?
     public private(set) var lastRuntimeNote: String = "本机运行就绪"
-    public private(set) var hasStoredRemoteAPIKey: Bool = false
     public private(set) var hasStoredWxDBToken: Bool = false
     public var aiPreferences: AIRuntimePreferences
     public var wxDBPreferences: WxDBRuntimePreferences
@@ -249,8 +149,6 @@ public final class MacEngineRuntime {
                 messagesAdapter.stopMonitoring()
                 wxDBPollTask?.cancel()
                 wxDBPollTask = nil
-                oneTimeBackfillTask?.cancel()
-                oneTimeBackfillTask = nil
             } else if isStarted {
                 startMessagesMonitoringIfAuthorized()
                 startWxDBPollingIfEnabled()
@@ -265,7 +163,6 @@ public final class MacEngineRuntime {
     @ObservationIgnored private let messagesAdapter: MessagesAdapter
     @ObservationIgnored private let wxDBAdapter: WxDBAdapter
     @ObservationIgnored private let omlxClient: OMLXClient?
-    @ObservationIgnored private let localDecisionClient: OMLXClient?
     @ObservationIgnored private let localDecisionAvailable = OSAllocatedUnfairLock(initialState: false)
     @ObservationIgnored private let orchestrator: PipelineOrchestrator
     @ObservationIgnored private let reconciler: NotificationReconciler
@@ -273,7 +170,6 @@ public final class MacEngineRuntime {
     @ObservationIgnored private let useSystemKeychain: Bool
     @ObservationIgnored private var isStarted: Bool = false
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
-    @ObservationIgnored private var oneTimeBackfillTask: Task<Void, Never>?
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
 
@@ -327,26 +223,16 @@ public final class MacEngineRuntime {
         let loadedPrefs = AIRuntimePreferences(
             localBaseURLString: defaults.string(forKey: DefaultsKey.localBaseURL) ?? AIRuntimePreferences.defaultLocal.localBaseURLString,
             localChatModel: defaults.string(forKey: DefaultsKey.localChatModel) ?? AIRuntimePreferences.defaultLocal.localChatModel,
-            localDecisionModel: defaults.string(forKey: DefaultsKey.localDecisionModel) ?? AIRuntimePreferences.defaultLocal.localDecisionModel,
-            remoteBackfillEnabled: defaults.bool(forKey: DefaultsKey.remoteEnabled),
-            remoteBaseURLString: defaults.string(forKey: DefaultsKey.remoteBaseURL) ?? "",
-            remoteModel: defaults.string(forKey: DefaultsKey.remoteModel) ?? "",
-            remoteConcurrency: defaults.object(forKey: DefaultsKey.remoteConcurrency) as? Int ?? 4
+            localDecisionModel: defaults.string(forKey: DefaultsKey.localDecisionModel) ?? AIRuntimePreferences.defaultLocal.localDecisionModel
         )
         self.aiPreferences = loadedPrefs
         self.isPaused = defaults.bool(forKey: DefaultsKey.paused)
-
-        let storedKey = useSystemKeychain ? KeychainSecretStore.load(account: Self.remoteAPIKeyAccount) : nil
-        self.hasStoredRemoteAPIKey = (storedKey?.isEmpty == false)
-
-        self.oneTimeBackfillCompletedAt = try? sourceRepo.readKV(String.self, key: Self.oneTimeBackfillCompletedKVKey)
 
         let chatQueue = InferenceQueue(maxConcurrency: loadedPrefs.effectiveChatConcurrency)
         let decisionQueue = InferenceQueue(maxConcurrency: 2)
 
         if let transport {
             self.omlxClient = nil
-            self.localDecisionClient = nil
             self.localDecisionAvailable.withLock { $0 = (decisionTransport != nil) }
             self.orchestrator = PipelineOrchestrator(
                 offerRepository: offerRepo,
@@ -358,24 +244,15 @@ public final class MacEngineRuntime {
                 decisionQueue: decisionQueue
             )
         } else {
-            let client = OMLXClient(config: loadedPrefs.resolvedEndpointConfig(remoteAPIKey: storedKey))
-            let decisionClient = OMLXClient(config: loadedPrefs.resolvedLocalDecisionConfig() ?? .defaultLocalOMLX)
-            let decisionFlag = self.localDecisionAvailable
+            let client = OMLXClient(config: loadedPrefs.resolvedEndpointConfig())
             self.omlxClient = client
-            self.localDecisionClient = decisionClient
             self.orchestrator = PipelineOrchestrator(
                 offerRepository: offerRepo,
                 sourceRepository: sourceRepo,
                 attachmentStore: attachmentStore,
                 transport: client,
                 decisionTransportProvider: {
-                    if client.config.decisionModel != nil {
-                        return client
-                    }
-                    if decisionFlag.withLock({ $0 }), decisionClient.config.decisionModel != nil {
-                        return decisionClient
-                    }
-                    return nil
+                    client.config.decisionModel != nil ? client : nil
                 },
                 queue: chatQueue,
                 decisionQueue: decisionQueue
@@ -413,23 +290,24 @@ public final class MacEngineRuntime {
         messagesAdapter.stopMonitoring()
         wxDBPollTask?.cancel()
         wxDBPollTask = nil
-        oneTimeBackfillTask?.cancel()
-        oneTimeBackfillTask = nil
     }
 
     public func refreshDiagnostics() async {
         messagesPermission = messagesAdapter.checkPermission()
         wxDBStatus = await wxDBAdapter.probeStatus()
         if let omlxClient {
-            aiHealth = await omlxClient.probeHealth()
+            let health = await omlxClient.probeHealth()
+            aiHealth = health
+            if omlxClient.config.decisionModel != nil {
+                let decHealth = await omlxClient.probeDecisionHealth()
+                localDecisionHealth = decHealth
+                localDecisionAvailable.withLock { $0 = decHealth.isReady }
+            } else {
+                localDecisionHealth = .offline(reason: "decision_model_unconfigured")
+                localDecisionAvailable.withLock { $0 = false }
+            }
         } else {
             aiHealth = .ready(loadedModels: [aiPreferences.localChatModel])
-        }
-        if let localDecisionClient {
-            let decHealth = await localDecisionClient.probeDecisionHealth()
-            localDecisionHealth = decHealth
-            localDecisionAvailable.withLock { $0 = decHealth.isReady }
-        } else {
             let injectedReady = localDecisionAvailable.withLock { $0 }
             localDecisionHealth = injectedReady
                 ? .ready(loadedModels: [aiPreferences.localDecisionModel])
@@ -461,30 +339,17 @@ public final class MacEngineRuntime {
         }
     }
 
-    public func saveAIPreferences(_ next: AIRuntimePreferences, newRemoteAPIKey: String? = nil) async {
+    public func saveAIPreferences(_ next: AIRuntimePreferences) async {
         aiPreferences = next
         defaults.set(next.localBaseURLString, forKey: DefaultsKey.localBaseURL)
         defaults.set(next.localChatModel, forKey: DefaultsKey.localChatModel)
         defaults.set(next.localDecisionModel, forKey: DefaultsKey.localDecisionModel)
-        defaults.set(next.remoteBackfillEnabled, forKey: DefaultsKey.remoteEnabled)
-        defaults.set(next.remoteBaseURLString, forKey: DefaultsKey.remoteBaseURL)
-        defaults.set(next.remoteModel, forKey: DefaultsKey.remoteModel)
-        defaults.set(next.remoteConcurrency, forKey: DefaultsKey.remoteConcurrency)
-
-        if let newRemoteAPIKey, useSystemKeychain {
-            KeychainSecretStore.save(newRemoteAPIKey, account: Self.remoteAPIKeyAccount)
-        }
-        let key = useSystemKeychain ? KeychainSecretStore.load(account: Self.remoteAPIKeyAccount) : newRemoteAPIKey
-        hasStoredRemoteAPIKey = (key?.isEmpty == false)
 
         if let omlxClient {
-            omlxClient.config = next.resolvedEndpointConfig(remoteAPIKey: key)
+            omlxClient.config = next.resolvedEndpointConfig()
             aiHealth = await omlxClient.probeHealth()
-        }
-        if let localDecisionClient {
-            if let decCfg = next.resolvedLocalDecisionConfig() {
-                localDecisionClient.config = decCfg
-                let decHealth = await localDecisionClient.probeDecisionHealth()
+            if omlxClient.config.decisionModel != nil {
+                let decHealth = await omlxClient.probeDecisionHealth()
                 localDecisionHealth = decHealth
                 localDecisionAvailable.withLock { $0 = decHealth.isReady }
             } else {
@@ -493,21 +358,7 @@ public final class MacEngineRuntime {
             }
         }
         await orchestrator.setChatConcurrency(next.effectiveChatConcurrency)
-
-        if next.isRemoteBackfillActive {
-            let gateSuffix = localDecisionHealth.isReady ? "（联动本机 \(next.localDecisionModel) 初筛）" : "（纯远程模式）"
-            lastRuntimeNote = "已切换至临时远程回扫端点 · 并发 \(next.effectiveChatConcurrency)\(gateSuffix)"
-        } else {
-            lastRuntimeNote = "已应用本机 oMLX 配置"
-        }
-    }
-
-    public func clearRemoteAPIKey() async {
-        if useSystemKeychain {
-            KeychainSecretStore.delete(account: Self.remoteAPIKeyAccount)
-        }
-        hasStoredRemoteAPIKey = false
-        await saveAIPreferences(aiPreferences, newRemoteAPIKey: nil)
+        lastRuntimeNote = "已应用本机 oMLX 配置"
     }
 
     // MARK: - wx-db Configuration, Room Selection & Sync
@@ -608,30 +459,7 @@ public final class MacEngineRuntime {
         await processPendingQueue()
     }
 
-    @discardableResult
-    public func stepWxDBBackfill(pageSize: Int = 100) async -> Int {
-        guard !isRunningWxDBBackfill, wxDBPreferences.enabled else { return 0 }
-        guard !wxDBPreferences.selectedRooms.isEmpty else {
-            lastRuntimeNote = "请先在设置中勾选要回扫的微信群聊或公众号"
-            return 0
-        }
-        isRunningWxDBBackfill = true
-        defer { isRunningWxDBBackfill = false }
-        do {
-            let page = try await wxDBAdapter.stepBackfill(pageSize: pageSize)
-            onDataChanged?()
-            await processPendingQueue(priority: .backfill)
-            lastRuntimeNote = page.reachedEnd
-                ? "已选微信会话历史回扫已完成"
-                : "本批回扫捕获 \(page.capturedSources.count) 条历史微信消息"
-            return page.capturedSources.count
-        } catch {
-            lastRuntimeNote = "微信历史回扫失败：\(error.localizedDescription)"
-            return 0
-        }
-    }
-
-    // MARK: - Live Messages Monitoring & Historical Backfill
+    // MARK: - Live Messages Monitoring
 
     private func startMessagesMonitoringIfAuthorized() {
         guard messagesPermission == .authorized else { return }
@@ -662,416 +490,8 @@ public final class MacEngineRuntime {
         await processPendingQueue()
     }
 
-    public func stepHistoricalBackfill(pageSize: Int = 50) async -> Int {
-        guard !isRunningBackfill else { return 0 }
-        messagesPermission = messagesAdapter.checkPermission()
-        guard messagesPermission == .authorized else {
-            lastRuntimeNote = "尚未授予完全磁盘访问权限，无法回扫历史短信"
-            return 0
-        }
-        isRunningBackfill = true
-        defer { isRunningBackfill = false }
-        do {
-            let page = try await messagesAdapter.stepBackfill(pageSize: pageSize)
-            onDataChanged?()
-            await processPendingQueue(priority: .backfill)
-            lastRuntimeNote = page.reachedEnd
-                ? "历史短信回扫已完成"
-                : "本批回扫捕获 \(page.capturedSources.count) 条历史短信"
-            return page.capturedSources.count
-        } catch {
-            lastRuntimeNote = "历史回扫失败：\(error.localizedDescription)"
-            return 0
-        }
-    }
-
-    // MARK: - One-Time Initial Full Backfill (All SMS + 60-Day Selected Groups + 1-Year Official Accounts)
-
-    public func startOneTimeInitialBackfill(
-        weChatGroupLookbackDays: Int = 60,
-        weChatOfficialLookbackDays: Int = 365
-    ) {
-        guard !oneTimeBackfill.isRunning else { return }
-        oneTimeBackfillTask?.cancel()
-        oneTimeBackfillTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.runOneTimeInitialBackfill(
-                weChatGroupLookbackDays: weChatGroupLookbackDays,
-                weChatOfficialLookbackDays: weChatOfficialLookbackDays
-            )
-            self.oneTimeBackfillTask = nil
-        }
-    }
-
-    public func cancelOneTimeInitialBackfill() {
-        oneTimeBackfillTask?.cancel()
-        oneTimeBackfillTask = nil
-    }
-
-    @discardableResult
-    public func runOneTimeInitialBackfill(
-        weChatGroupLookbackDays: Int = 60,
-        weChatOfficialLookbackDays: Int = 365
-    ) async -> OneTimeBackfillState {
-        guard !oneTimeBackfill.isRunning else { return oneTimeBackfill }
-        guard !isPaused else {
-            lastRuntimeNote = "本机识别已暂停，请先恢复识别再开始一次性回扫"
-            return oneTimeBackfill
-        }
-
-        // Enter running state immediately so the UI reflects start feedback before network probes return.
-        var preparing = OneTimeBackfillState()
-        preparing.phase = .preparing
-        preparing.startedAt = Date()
-        oneTimeBackfill = preparing
-        lastRuntimeNote = "正在检查模型与数据源连接…"
-
-        await refreshDiagnostics()
-        if Task.isCancelled {
-            oneTimeBackfill.phase = .cancelled
-            oneTimeBackfill.finishedAt = Date()
-            return oneTimeBackfill
-        }
-        guard aiHealth.isReady else {
-            var failed = OneTimeBackfillState()
-            failed.phase = .failed
-            failed.errorMessage = "AI 模型端点未就绪，请先检查连接"
-            oneTimeBackfill = failed
-            lastRuntimeNote = failed.errorMessage!
-            return failed
-        }
-
-        let hasSMS = (messagesPermission == .authorized)
-        let hasWeChat = wxDBPreferences.enabled && !wxDBPreferences.selectedRooms.isEmpty && wxDBStatus.isAvailable
-        guard hasSMS || hasWeChat else {
-            var failed = OneTimeBackfillState()
-            failed.phase = .failed
-            failed.errorMessage = "没有可用的回扫数据源（请授权短信或启用 wx-db 并勾选微信群聊/公众号）"
-            oneTimeBackfill = failed
-            lastRuntimeNote = failed.errorMessage!
-            return failed
-        }
-
-        let chatConcurrency = aiPreferences.effectiveChatConcurrency
-        await orchestrator.setChatConcurrency(chatConcurrency)
-        let usingHybridDecisionGate = localDecisionAvailable.withLock { $0 }
-        let endpointLabel = aiPreferences.isRemoteBackfillActive
-            ? "\(aiPreferences.remoteModel)（批量\(BatchGateCodec.defaultBatchSize)条初筛 · 并发 \(chatConcurrency)）"
-            : "\(aiPreferences.localChatModel)（本机并发 \(chatConcurrency)）"
-
-        var state = OneTimeBackfillState()
-        state.phase = hasSMS ? .capturingSMS : .capturingWeChat
-        state.usingLocalDecisionGate = usingHybridDecisionGate
-        state.activeChatEndpointLabel = endpointLabel
-        state.startedAt = Date()
-        oneTimeBackfill = state
-        isRunningBackfill = true
-        isRunningWxDBBackfill = hasWeChat
-        defer {
-            isRunningBackfill = false
-            isRunningWxDBBackfill = false
-        }
-
-        // Phase 1A: Pull ALL historical SMS from chat.db (no date cutoff).
-        if hasSMS {
-            oneTimeBackfill.phase = .capturingSMS
-            lastRuntimeNote = "正在拉取全部历史短信…"
-            do {
-                while !Task.isCancelled && !isPaused {
-                    let page = try await messagesAdapter.stepBackfill(pageSize: 200)
-                    oneTimeBackfill.smsCaptured += page.capturedSources.count
-                    if page.reachedEnd || page.rawRowCount == 0 {
-                        break
-                    }
-                }
-            } catch {
-                oneTimeBackfill.phase = .failed
-                oneTimeBackfill.finishedAt = Date()
-                oneTimeBackfill.errorMessage = "拉取历史短信失败：\(error.localizedDescription)"
-                lastRuntimeNote = oneTimeBackfill.errorMessage!
-                return oneTimeBackfill
-            }
-        }
-
-        if Task.isCancelled || isPaused {
-            oneTimeBackfill.phase = .cancelled
-            oneTimeBackfill.finishedAt = Date()
-            lastRuntimeNote = "一次性回扫已暂停，下次可从断点继续"
-            onDataChanged?()
-            return oneTimeBackfill
-        }
-
-        // Phase 1B: Pull recent 60 days of selected WeChat groups + recent 1 year of official accounts from wx-db.
-        if hasWeChat {
-            oneTimeBackfill.phase = .capturingWeChat
-            lastRuntimeNote = "正在拉取近 \(weChatGroupLookbackDays) 天微信群聊与近一年公众号…"
-            let now = Date()
-            let groupCutoffTs = Int64(now.addingTimeInterval(-Double(max(1, weChatGroupLookbackDays)) * 86_400).timeIntervalSince1970)
-            let bizCutoffTs = Int64(now.addingTimeInterval(-Double(max(1, weChatOfficialLookbackDays)) * 86_400).timeIntervalSince1970)
-            do {
-                while !Task.isCancelled && !isPaused {
-                    let page = try await wxDBAdapter.stepBackfill(
-                        pageSize: 200,
-                        groupMinTimestamp: groupCutoffTs,
-                        bizMinTimestamp: bizCutoffTs
-                    )
-                    oneTimeBackfill.weChatCaptured += page.capturedSources.count
-                    if page.reachedEnd || page.rawRowCount == 0 {
-                        break
-                    }
-                }
-            } catch {
-                // Non-fatal: keep already-captured SMS/WeChat rows moving into Phase 2 AI recognition.
-                oneTimeBackfill.errorMessage = "部分微信历史拉取失败（将继续识别已拉取消息）：\(error.localizedDescription)"
-                lastRuntimeNote = oneTimeBackfill.errorMessage!
-                onDataChanged?()
-            }
-        }
-
-        onDataChanged?()
-
-        if Task.isCancelled || isPaused {
-            oneTimeBackfill.phase = .cancelled
-            oneTimeBackfill.finishedAt = Date()
-            lastRuntimeNote = "一次性回扫已暂停，下次可从断点继续"
-            return oneTimeBackfill
-        }
-
-        // Phase 2: Concurrently drain ALL pending sources with bounded worker pool.
-        oneTimeBackfill.phase = .processingAI
-        while isProcessingQueue && !Task.isCancelled && !isPaused {
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard !Task.isCancelled && !isPaused else {
-            oneTimeBackfill.phase = .cancelled
-            oneTimeBackfill.finishedAt = Date()
-            return oneTimeBackfill
-        }
-        isProcessingQueue = true
-        defer { isProcessingQueue = false }
-
-        let initialStats = (try? sourceRepo.fetchSourceStats())
-        let initialPending = max(initialStats?.discoverPending ?? 0, initialStats?.factPending ?? 0)
-        oneTimeBackfill.totalPendingAtStart = initialPending
-        oneTimeBackfill.remainingPending = initialPending
-        lastRuntimeNote = "正在并发回扫识别（共 \(initialPending) 条待处理）…"
-
-        let useRemoteBatchGate = aiPreferences.isRemoteBackfillActive
-        let workerLimit = useRemoteBatchGate ? max(1, chatConcurrency) : chatConcurrency
-        let batchLimit = useRemoteBatchGate ? max(160, chatConcurrency * BatchGateCodec.defaultBatchSize * 2) : max(40, workerLimit * 4)
-        let orchestrator = self.orchestrator
-        var attemptedIds: Set<String> = []
-        var lastUIRefresh = Date()
-        var hasContentDeltaSinceRefresh = false
-
-        do {
-            while !Task.isCancelled && !isPaused {
-                let batch = try sourceRepo.fetchPendingSources(limit: batchLimit)
-                    .filter { !attemptedIds.contains($0.id) }
-                guard !batch.isEmpty else { break }
-
-                for src in batch {
-                    attemptedIds.insert(src.id)
-                }
-
-                // Step A: Zero-AI instant bypass for trivial WeChat group emoji/short chit-chat in a single SQLite txn.
-                var trivialTargets: [(id: String, expectedRevision: Int)] = []
-                var nonTrivial: [SourceRecord] = []
-                nonTrivial.reserveCapacity(batch.count)
-                for src in batch {
-                    if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
-                        trivialTargets.append((src.id, src.revision))
-                    } else {
-                        nonTrivial.append(src)
-                    }
-                }
-                if !trivialTargets.isEmpty {
-                    let skippedCount = try sourceRepo.markSourcesDoneBatch(trivialTargets)
-                    oneTimeBackfill.processedCount += skippedCount
-                    oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - skippedCount)
-                }
-
-                // Step B: When running one-time remote backfill (e.g. LAN 4090), screen text-only sources in
-                // concurrent 20-message batches (~28+ msg/s vs ~0.76 msg/s single-sequence local decision API).
-                var workItems: [(source: SourceRecord, gate: JointGateDecision?)] = []
-                if useRemoteBatchGate {
-                    let textOnly = nonTrivial.filter { $0.assetHashes.isEmpty && $0.attachmentRetryAttempts == 0 }
-                    let withMedia = nonTrivial.filter { !$0.assetHashes.isEmpty || $0.attachmentRetryAttempts > 0 }
-
-                    let chunks = BatchGateCodec.makeChunks(from: textOnly)
-                    var batchDecisions: [String: JointGateDecision] = [:]
-                    if !chunks.isEmpty {
-                        await withTaskGroup(of: [String: JointGateDecision].self) { group in
-                            var chunkIter = chunks.makeIterator()
-                            var inFlight = 0
-                            while inFlight < workerLimit, !Task.isCancelled, !isPaused, let chunk = chunkIter.next() {
-                                inFlight += 1
-                                group.addTask {
-                                    await orchestrator.runBatchGate(for: chunk, priority: .backfill)
-                                }
-                            }
-                            while let partial = await group.next() {
-                                inFlight -= 1
-                                for (k, v) in partial { batchDecisions[k] = v }
-                                if !Task.isCancelled, !isPaused, let chunk = chunkIter.next() {
-                                    inFlight += 1
-                                    group.addTask {
-                                        await orchestrator.runBatchGate(for: chunk, priority: .backfill)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
-                    for src in textOnly {
-                        if let decision = batchDecisions[src.id] {
-                            let forcedFact = TrivialGroupNoiseFilter.shouldForceFactGatePass(src)
-                            let effectiveHasFact = (src.kind == .wxGroup) ? false : (decision.hasFact || forcedFact)
-                            if !decision.hasOffer && !effectiveHasFact {
-                                gatedNoiseTargets.append((src.id, src.revision))
-                            } else {
-                                let normalized = JointGateDecision(
-                                    hasOffer: decision.hasOffer,
-                                    offerProbability: decision.offerProbability,
-                                    hasFact: effectiveHasFact,
-                                    factProbability: effectiveHasFact ? max(decision.factProbability, forcedFact ? 1.0 : 0.0) : 0.0
-                                )
-                                workItems.append((src, normalized))
-                            }
-                        } else {
-                            // Missing from batch response -> fail-open.
-                            workItems.append((src, nil))
-                        }
-                    }
-                    if !gatedNoiseTargets.isEmpty {
-                        let gatedCount = try sourceRepo.markSourcesDoneBatch(gatedNoiseTargets)
-                        oneTimeBackfill.processedCount += gatedCount
-                        oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - gatedCount)
-                    }
-                    for src in withMedia {
-                        workItems.append((src, nil))
-                    }
-                } else {
-                    workItems = nonTrivial.map { ($0, nil) }
-                }
-
-                guard !Task.isCancelled && !isPaused else { break }
-
-                if !workItems.isEmpty {
-                    await withTaskGroup(of: Result<SourceProcessingOutcome, Error>.self) { group in
-                        var iterator = workItems.makeIterator()
-                        var inFlight = 0
-
-                        while inFlight < workerLimit, !Task.isCancelled, !isPaused, let next = iterator.next() {
-                            inFlight += 1
-                            group.addTask {
-                                do {
-                                    let outcome = try await orchestrator.processSource(
-                                        next.source,
-                                        priority: .backfill,
-                                        precomputedGate: next.gate
-                                    )
-                                    return .success(outcome)
-                                } catch {
-                                    return .failure(error)
-                                }
-                            }
-                        }
-
-                        while let result = await group.next() {
-                            inFlight -= 1
-                            oneTimeBackfill.processedCount += 1
-                            oneTimeBackfill.remainingPending = max(0, oneTimeBackfill.remainingPending - 1)
-                            switch result {
-                            case .success(let outcome):
-                                let offerDelta = outcome.discoveredOfferIds.count + outcome.mergedIntoOfferIds.count
-                                let factDelta = outcome.factsApplied + outcome.pendingFactsQueued
-                                oneTimeBackfill.offersDiscovered += outcome.discoveredOfferIds.count
-                                oneTimeBackfill.factsApplied += factDelta
-                                if offerDelta > 0 || factDelta > 0 {
-                                    hasContentDeltaSinceRefresh = true
-                                }
-                            case .failure:
-                                oneTimeBackfill.failedCount += 1
-                            }
-
-                            let now = Date()
-                            if now.timeIntervalSince(lastUIRefresh) >= 2.5 {
-                                lastUIRefresh = now
-                                if hasContentDeltaSinceRefresh {
-                                    hasContentDeltaSinceRefresh = false
-                                    onDataChanged?()
-                                } else {
-                                    onStatsChanged?()
-                                }
-                            }
-
-                            if !Task.isCancelled && !isPaused, let next = iterator.next() {
-                                inFlight += 1
-                                group.addTask {
-                                    do {
-                                        let outcome = try await orchestrator.processSource(
-                                            next.source,
-                                            priority: .backfill,
-                                            precomputedGate: next.gate
-                                        )
-                                        return .success(outcome)
-                                    } catch {
-                                        return .failure(error)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let now = Date()
-                    if now.timeIntervalSince(lastUIRefresh) >= 2.0 {
-                        lastUIRefresh = now
-                        onStatsChanged?()
-                    }
-                }
-            }
-        } catch {
-            oneTimeBackfill.phase = .failed
-            oneTimeBackfill.finishedAt = Date()
-            oneTimeBackfill.errorMessage = "回扫识别队列读取失败：\(error.localizedDescription)"
-            lastRuntimeNote = oneTimeBackfill.errorMessage!
-            onDataChanged?()
-            return oneTimeBackfill
-        }
-
-        if Task.isCancelled || isPaused {
-            oneTimeBackfill.phase = .cancelled
-            oneTimeBackfill.finishedAt = Date()
-            lastRuntimeNote = "一次性回扫已暂停（已完成 \(oneTimeBackfill.processedCount) 条），下次可继续恢复"
-            onDataChanged?()
-            return oneTimeBackfill
-        }
-
-        // Clean completion: record one-time marker and automatically restore local oMLX steady-state mode.
-        let completedISO = ISO8601Timestamp.string()
-        try? sourceRepo.writeKV(completedISO, key: Self.oneTimeBackfillCompletedKVKey, now: completedISO)
-        oneTimeBackfillCompletedAt = completedISO
-        oneTimeBackfill.phase = .completed
-        oneTimeBackfill.remainingPending = 0
-        oneTimeBackfill.finishedAt = Date()
-
-        let switchedBackToLocal = aiPreferences.remoteBackfillEnabled
-        if switchedBackToLocal {
-            var localPrefs = aiPreferences
-            localPrefs.remoteBackfillEnabled = false
-            await saveAIPreferences(localPrefs, newRemoteAPIKey: nil)
-        }
-
-        lastRuntimeNote = "一次性全量回扫完成：识别 \(oneTimeBackfill.processedCount) 条，发现 \(oneTimeBackfill.offersDiscovered) 条活动、\(oneTimeBackfill.factsApplied) 条权益\(switchedBackToLocal ? "，已自动切回本机 oMLX" : "")"
-        onDataChanged?()
-        await reconcileNotifications()
-        return oneTimeBackfill
-    }
-
     public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20) async {
-        guard !isPaused, !isProcessingQueue, !oneTimeBackfill.isRunning else { return }
+        guard !isPaused, !isProcessingQueue else { return }
         if let omlxClient {
             let health = await omlxClient.probeHealth()
             aiHealth = health
@@ -1080,23 +500,21 @@ public final class MacEngineRuntime {
         isProcessingQueue = true
         defer { isProcessingQueue = false }
         do {
-            let useRemoteBatchGate = aiPreferences.isRemoteBackfillActive
             let chatConcurrency = aiPreferences.effectiveChatConcurrency
             await orchestrator.setChatConcurrency(chatConcurrency)
-            let fetchLimit = useRemoteBatchGate ? max(limit, chatConcurrency * BatchGateCodec.defaultBatchSize) : limit
-            let pending = try sourceRepo.fetchPendingSources(limit: fetchLimit)
+            let pending = try sourceRepo.fetchPendingSources(limit: limit)
             guard !pending.isEmpty else { return }
 
             let workerLimit = max(1, chatConcurrency)
             let orchestrator = self.orchestrator
             var processedCount = 0
 
-            // Step A: Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
+            // Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
             var trivialTargets: [(id: String, expectedRevision: Int)] = []
             var nonTrivial: [SourceRecord] = []
             nonTrivial.reserveCapacity(pending.count)
             for src in pending {
-                if TrivialGroupNoiseFilter.shouldSkip(src) || TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(src) {
+                if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
                     trivialTargets.append((src.id, src.revision))
                 } else {
                     nonTrivial.append(src)
@@ -1107,80 +525,19 @@ public final class MacEngineRuntime {
                 onStatsChanged?()
             }
 
-            // Step B: When temporary remote backfill API is active, batch-20 screen text-only sources on the
-            // remote GPU instead of stalling on single-sequence local oMLX Decision API.
-            var workItems: [(source: SourceRecord, gate: JointGateDecision?)] = []
-            if useRemoteBatchGate {
-                let textOnly = nonTrivial.filter { $0.assetHashes.isEmpty && $0.attachmentRetryAttempts == 0 }
-                let withMedia = nonTrivial.filter { !$0.assetHashes.isEmpty || $0.attachmentRetryAttempts > 0 }
-                let chunks = BatchGateCodec.makeChunks(from: textOnly)
-                var batchDecisions: [String: JointGateDecision] = [:]
-                if !chunks.isEmpty {
-                    await withTaskGroup(of: [String: JointGateDecision].self) { group in
-                        var chunkIter = chunks.makeIterator()
-                        var inFlight = 0
-                        while inFlight < workerLimit, !isPaused, !Task.isCancelled, let chunk = chunkIter.next() {
-                            inFlight += 1
-                            group.addTask {
-                                await orchestrator.runBatchGate(for: chunk, priority: priority)
-                            }
-                        }
-                        while let partial = await group.next() {
-                            inFlight -= 1
-                            for (k, v) in partial { batchDecisions[k] = v }
-                            if !isPaused, !Task.isCancelled, let chunk = chunkIter.next() {
-                                inFlight += 1
-                                group.addTask {
-                                    await orchestrator.runBatchGate(for: chunk, priority: priority)
-                                }
-                            }
-                        }
-                    }
-                }
-                var gatedNoiseTargets: [(id: String, expectedRevision: Int)] = []
-                for src in textOnly {
-                    if let decision = batchDecisions[src.id] {
-                        let effectiveHasFact = (src.kind == .wxGroup) ? false : decision.hasFact
-                        if !decision.hasOffer && !effectiveHasFact {
-                            gatedNoiseTargets.append((src.id, src.revision))
-                        } else {
-                            let normalized = JointGateDecision(
-                                hasOffer: decision.hasOffer,
-                                offerProbability: decision.offerProbability,
-                                hasFact: effectiveHasFact,
-                                factProbability: effectiveHasFact ? decision.factProbability : 0.0
-                            )
-                            workItems.append((src, normalized))
-                        }
-                    } else {
-                        workItems.append((src, nil))
-                    }
-                }
-                if !gatedNoiseTargets.isEmpty {
-                    processedCount += try sourceRepo.markSourcesDoneBatch(gatedNoiseTargets)
-                    onStatsChanged?()
-                }
-                for src in withMedia {
-                    workItems.append((src, nil))
-                }
-            } else {
-                workItems = nonTrivial.map { ($0, nil) }
-            }
-
             var hasAnyContentDelta = false
-            if !workItems.isEmpty {
+            if !nonTrivial.isEmpty {
                 var lastUIRefresh = Date()
                 var hasDeltaSinceRefresh = false
                 await withTaskGroup(of: Bool.self) { group in
-                    var iterator = workItems.makeIterator()
+                    var iterator = nonTrivial.makeIterator()
                     var inFlight = 0
                     while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
                         inFlight += 1
                         group.addTask {
                             guard let outcome = try? await orchestrator.processSource(
-                                next.source,
-                                priority: priority,
-                                precomputedGate: next.gate
+                                next,
+                                priority: priority
                             ) else { return false }
                             return !outcome.discoveredOfferIds.isEmpty
                                 || !outcome.mergedIntoOfferIds.isEmpty
@@ -1209,9 +566,8 @@ public final class MacEngineRuntime {
                             inFlight += 1
                             group.addTask {
                                 guard let outcome = try? await orchestrator.processSource(
-                                    next.source,
-                                    priority: priority,
-                                    precomputedGate: next.gate
+                                    next,
+                                    priority: priority
                                 ) else { return false }
                                 return !outcome.discoveredOfferIds.isEmpty
                                     || !outcome.mergedIntoOfferIds.isEmpty

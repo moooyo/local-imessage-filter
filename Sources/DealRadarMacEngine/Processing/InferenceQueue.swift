@@ -1,18 +1,16 @@
 import Foundation
 
 public enum InferencePriority: Int, Comparable, Sendable {
-    case backfill = 0
-    case live = 1
-    case interactive = 2 // User-triggered "AI Summarize" or "Track -> Pre-fill Schedule"
+    case live = 0
+    case interactive = 1 // User-triggered "AI Summarize" or "Track -> Pre-fill Schedule"
 
     public static func < (lhs: InferencePriority, rhs: InferencePriority) -> Bool {
         lhs.rawValue < rhs.rawValue
     }
 }
 
-/// Actor priority queue limiting concurrent AI calls (`maxConcurrency = 2` for steady-state local oMLX,
-/// or configurable `4...16` during the optional one-time fast remote API initial backfill).
-/// Live incoming messages and interactive user actions always jump ahead of historical backfill.
+/// Actor priority queue limiting concurrent AI calls (`maxConcurrency = 2` for steady-state local oMLX).
+/// Interactive user actions jump ahead of background live processing.
 public actor InferenceQueue {
     private struct Waiter {
         let id: UInt64
