@@ -475,6 +475,7 @@ public struct DiscoveryFilterHeaderView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .focusEffectDisabled()
                 .fixedSize()
                 .padding(.leading, 10)
                 .padding(.trailing, 22)

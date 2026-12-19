@@ -395,7 +395,7 @@ public struct TrackingHeaderControlsView: View {
                     phaseFilterPill(phase: phase, count: count, isOn: isOn)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 16)
         }
         .padding(.top, 6)
         .padding(.bottom, 8)

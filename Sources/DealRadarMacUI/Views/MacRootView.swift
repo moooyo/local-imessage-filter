@@ -141,7 +141,11 @@ public struct MacRootView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background {
             #if canImport(AppKit)
-            WindowTitlebarChromeConfigurator(hideLeadingSplitDivider: true)
+            WindowTitlebarChromeConfigurator(
+                hideLeadingSplitDivider: true,
+                tuneWorkspaceToolbar: true,
+                clearInitialFirstResponder: true
+            )
             #endif
         }
         .searchable(
@@ -188,6 +192,7 @@ public struct MacRootView: View {
             isCompactWorkspace = $0
         }
         .navigationTitle("")
+        .toolbar(removing: .title)
         .onKeyPress(.escape) {
             if ui.toolbarPanel != nil {
                 ui.toolbarPanel = nil
@@ -297,6 +302,8 @@ public struct MacRootView: View {
                 .accessibilityIdentifier("workspace.search.exit")
             }
 
+            ToolbarSpacer(.fixed, placement: .navigation)
+
             ToolbarItem(placement: .navigation) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("搜索结果")
@@ -307,6 +314,7 @@ public struct MacRootView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
+                .padding(.leading, 8)
             }
             .sharedBackgroundVisibility(.hidden)
         } else {
@@ -334,6 +342,7 @@ public struct MacRootView: View {
                         .lineLimit(1)
                 }
                 .padding(.leading, isCompactWorkspace ? 0 : 4)
+                .padding(.trailing, isCompactWorkspace ? 4 : ((store.isSelectedInstitutionAirline || store.activeSpace == .wallet) ? 10 : 18))
             }
             .sharedBackgroundVisibility(.hidden)
 
@@ -360,7 +369,7 @@ public struct MacRootView: View {
                         } label: {
                             Image(systemName: "chevron.left")
                                 .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 26, height: 26)
+                                .frame(width: 28, height: 26)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
@@ -375,7 +384,7 @@ public struct MacRootView: View {
                         } label: {
                             Text("今天")
                                 .font(DRFont.calloutStrong)
-                                .padding(.horizontal, 8)
+                                .padding(.horizontal, 12)
                                 .frame(height: 26)
                                 .contentShape(Rectangle())
                         }
@@ -389,7 +398,7 @@ public struct MacRootView: View {
                         } label: {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 26, height: 26)
+                                .frame(width: 28, height: 26)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
@@ -418,7 +427,7 @@ public struct MacRootView: View {
 
         ToolbarSpacer(.flexible, placement: .primaryAction)
 
-        // 2. Global trailing actions (native minimized `.searchable` sits cleanly to the right of `.primaryAction`)
+        // 2. Global trailing actions anchored directly beside the native toolbar search field
         ToolbarItemGroup(placement: .primaryAction) {
             pendingToolbarButton
             addToolbarMenu
@@ -615,6 +624,7 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
+                                .padding(.horizontal, 4)
                         }
                         .menuIndicator(.hidden)
                         .help("更多操作")
@@ -636,16 +646,14 @@ public struct MacRootView: View {
                     let ent = detail.entitlement
                     switch ent.family {
                     case .allowancePool:
-                        ToolbarItem(placement: .primaryAction) {
-                            HStack(spacing: 4) {
-                                Button("校准余额") {
-                                    ui.triggerDetailAction(.walletCalibrate(ent.id))
-                                }
-                                .buttonStyle(.borderless)
-                                .fixedSize()
-                                .padding(.leading, 4)
-                                walletToolbarMoreMenu(ent)
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            Button {
+                                ui.triggerDetailAction(.walletCalibrate(ent.id))
+                            } label: {
+                                Text("校准余额")
+                                    .fixedSize()
                             }
+                            walletToolbarMoreMenu(ent)
                         }
                         if let balance = detail.remainingBalance, balance.minorUnits > 0 {
                             ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -659,16 +667,14 @@ public struct MacRootView: View {
                         }
 
                     case .voucherInstance where canMarkWalletVoucherUsed(ent):
-                        ToolbarItem(placement: .primaryAction) {
-                            HStack(spacing: 4) {
-                                Button("标记已用…") {
-                                    ui.triggerDetailAction(.walletMarkUsed(ent.id))
-                                }
-                                .buttonStyle(.borderless)
-                                .fixedSize()
-                                .padding(.leading, 4)
-                                walletToolbarMoreMenu(ent)
+                        ToolbarItemGroup(placement: .primaryAction) {
+                            Button {
+                                ui.triggerDetailAction(.walletMarkUsed(ent.id))
+                            } label: {
+                                Text("标记已用…")
+                                    .fixedSize()
                             }
+                            walletToolbarMoreMenu(ent)
                         }
                         if ent.credentialCode != nil {
                             ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -746,12 +752,9 @@ public struct MacRootView: View {
             }
         } label: {
             Image(systemName: "ellipsis")
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
+                .padding(.horizontal, 4)
         }
-        .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .fixedSize()
         .help("更多操作")
         .accessibilityLabel("更多操作")
     }
@@ -774,6 +777,7 @@ public struct MacRootView: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
             }
+            .padding(.horizontal, 2)
         }
         .accessibilityLabel("新建")
         .accessibilityIdentifier("workspace.add")
@@ -1123,7 +1127,7 @@ public struct MacRootView: View {
         .padding(.leading, 8)
         .padding(.top, 8)
         .padding(.bottom, 8)
-        .padding(.trailing, 12)
+        .padding(.trailing, 8)
         .frame(minWidth: 236, idealWidth: 248)
         .ignoresSafeArea(.container, edges: .top)
         .background(DRColor.paper, ignoresSafeAreaEdges: .all)

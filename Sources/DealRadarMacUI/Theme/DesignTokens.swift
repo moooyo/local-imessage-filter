@@ -92,9 +92,9 @@ public enum DRColor {
         dark: (0.102, 0.435, 0.878, 1.0)
     )
 
-    /// Soft accent tint fill (`--accs`: rgba(0,100,225,.10) / rgba(77,163,255,.16))
+    /// Soft accent tint fill (`--accs`: rgba(0,100,225,.11) / rgba(77,163,255,.16))
     public static let tint = dynamic(
-        light: (0.0, 0.392, 0.882, 0.10),
+        light: (0.0, 0.392, 0.882, 0.11),
         dark: (0.302, 0.639, 1.0, 0.16)
     )
 
@@ -134,10 +134,10 @@ public enum DRColor {
         dark: (0.788, 0.608, 1.0, 0.16)
     )
 
-    /// Destructive / error ink (`--er`: #C4261D / #FF6B60)
+    /// Destructive / error ink (`--er`: #C4261D / #FF968B — ≥4.5:1 on tinted dark cards)
     public static let danger = dynamic(
         light: (0.769, 0.149, 0.114, 1.0),
-        dark: (1.0, 0.420, 0.376, 1.0)
+        dark: (1.0, 0.588, 0.545, 1.0)
     )
 
     /// Solid destructive pill fill achieving ≥4.5:1 contrast with pure white text in both Light & Dark modes
@@ -164,10 +164,10 @@ public enum DRColor {
         dark: (0.165, 0.165, 0.180, 1.0)
     )
 
-    /// Elevated chip fill inside grouped cards (pure white in light mode, subtle translucent light in dark mode)
+    /// Elevated chip / active segmented pill fill inside grouped cards (pure white in light mode, clear lifted fill in dark mode)
     public static let chipSurface = dynamic(
         light: (1.0, 1.0, 1.0, 1.0),
-        dark: (1.0, 1.0, 1.0, 0.08)
+        dark: (1.0, 1.0, 1.0, 0.18)
     )
 
     /// Toolbar numeric badge red (`#D93025`)
@@ -291,7 +291,7 @@ public struct DRPillButtonStyle: ButtonStyle {
 
     private func background(isHighlighted: Bool) -> Color {
         if !isEnabled {
-            return DRColor.hover
+            return DRColor.hover.opacity(0.55)
         }
         switch variant {
         case .primary:
@@ -434,14 +434,14 @@ public struct DRGreenSwitchToggleStyle: ToggleStyle {
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule(style: .continuous)
                     .fill(isOn ? DRColor.good : DRColor.hover)
-                    .frame(width: 34, height: 20)
+                    .frame(width: 38, height: 22)
                     .overlay {
                         Capsule(style: .continuous)
                             .strokeBorder(isOn ? Color.clear : DRColor.line, lineWidth: 0.5)
                     }
                 Circle()
                     .fill(Color.white)
-                    .frame(width: 16, height: 16)
+                    .frame(width: 18, height: 18)
                     .shadow(color: Color.black.opacity(0.18), radius: 1.5, y: 0.5)
                     .padding(2)
             }
@@ -465,6 +465,56 @@ public struct DRGreenSwitchToggleStyle: ToggleStyle {
 
 public extension ToggleStyle where Self == DRGreenSwitchToggleStyle {
     static var drGreenSwitch: DRGreenSwitchToggleStyle { DRGreenSwitchToggleStyle() }
+}
+
+/// Accessible high-contrast checkbox toggle style (≥3:1 unchecked border in Light, Dark, and non-key windows).
+public struct DRCheckboxToggleStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.labelsVisibility) private var labelsVisibility
+
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        let box = Button {
+            configuration.isOn.toggle()
+        } label: {
+            let shape = RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+            ZStack {
+                shape
+                    .fill(isOn ? DRColor.solid : DRColor.paper)
+                    .frame(width: 16, height: 16)
+                    .overlay {
+                        if !isOn {
+                            shape.strokeBorder(DRColor.dim.opacity(0.70), lineWidth: 1.2)
+                        }
+                    }
+                if isOn {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : 0.45)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isOn ? "已选择" : "未选择")
+
+        if labelsVisibility == .hidden {
+            box
+        } else {
+            HStack(spacing: 8) {
+                box
+                configuration.label
+            }
+        }
+    }
+}
+
+public extension ToggleStyle where Self == DRCheckboxToggleStyle {
+    static var drCheckbox: DRCheckboxToggleStyle { DRCheckboxToggleStyle() }
 }
 
 /// Lightweight wrapping flow layout for chips and tags across arbitrary container widths.
@@ -556,24 +606,39 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
                     } else {
                         Color.clear
                             .glassEffect(.regular, in: shape)
-                            .opacity(0.22)
-                        shape.fill(Color(red: 0.972, green: 0.978, blue: 0.992, opacity: 0.88))
+                            .opacity(0.24)
+                        shape.fill(Color(red: 0.952, green: 0.960, blue: 0.978, opacity: 0.88))
                     }
                 }
             }
         }
         .clipShape(shape)
         .overlay {
-            shape
-                .strokeBorder(
-                    colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06),
-                    lineWidth: 0.5
-                )
-                .allowsHitTesting(false)
+            ZStack {
+                shape
+                    .strokeBorder(
+                        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09),
+                        lineWidth: 0.5
+                    )
+                shape
+                    .inset(by: 0.5)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? 0.16 : 0.90),
+                                Color.clear
+                            ],
+                            startPoint: .top,
+                            endPoint: UnitPoint(x: 0.5, y: 0.10)
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .allowsHitTesting(false)
         }
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.055),
-            radius: 6,
+            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.075),
+            radius: 7,
             y: 2
         )
     }
@@ -690,25 +755,174 @@ struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
 struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
     var ensureUnifiedToolbar: Bool = false
     var hideLeadingSplitDivider: Bool = false
+    var tuneWorkspaceToolbar: Bool = false
+    var clearInitialFirstResponder: Bool = false
+    var firstResponderResetToken: Int = 0
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async {
-            apply(to: view.window)
+    final class HostView: NSView {
+        var onWindowChanged: ((NSWindow?) -> Void)?
+        var onLayout: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChanged?(window)
         }
-        return view
+
+        override func layout() {
+            super.layout()
+            onLayout?(window)
+        }
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        apply(to: nsView.window)
-        if hideLeadingSplitDivider {
-            DispatchQueue.main.async {
-                apply(to: nsView.window)
+    @MainActor
+    final class Coordinator {
+        var lastResetToken: Int?
+        private weak var observedWindow: NSWindow?
+        private weak var observedToolbar: NSToolbar?
+        private var toolbarKVO: NSKeyValueObservation?
+        private nonisolated(unsafe) var toolbarAddObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var windowUpdateObserver: NSObjectProtocol?
+        private var pendingTune = false
+
+        deinit {
+            if let toolbarAddObserver {
+                NotificationCenter.default.removeObserver(toolbarAddObserver)
+            }
+            if let windowUpdateObserver {
+                NotificationCenter.default.removeObserver(windowUpdateObserver)
+            }
+        }
+
+        func attachWindowObserver(to window: NSWindow) {
+            if observedWindow !== window {
+                if let windowUpdateObserver {
+                    NotificationCenter.default.removeObserver(windowUpdateObserver)
+                }
+                observedWindow = window
+                toolbarKVO = window.observe(\.toolbar, options: [.initial, .new]) { [weak self, weak window] _, _ in
+                    Task { @MainActor in
+                        guard let self, let toolbar = window?.toolbar else { return }
+                        self.attachToolbarObserver(to: toolbar)
+                    }
+                }
+                windowUpdateObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didUpdateNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self, weak window] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let toolbar = window?.toolbar else { return }
+                        self.attachToolbarObserver(to: toolbar)
+                    }
+                }
+            }
+            if let toolbar = window.toolbar {
+                attachToolbarObserver(to: toolbar)
+            }
+        }
+
+        private func attachToolbarObserver(to toolbar: NSToolbar) {
+            if observedToolbar !== toolbar {
+                if let toolbarAddObserver {
+                    NotificationCenter.default.removeObserver(toolbarAddObserver)
+                }
+                observedToolbar = toolbar
+                toolbarAddObserver = NotificationCenter.default.addObserver(
+                    forName: NSToolbar.willAddItemNotification,
+                    object: toolbar,
+                    queue: .main
+                ) { [weak self, weak toolbar] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let toolbar else { return }
+                        self.scheduleTune(toolbar)
+                    }
+                }
+            }
+            scheduleTune(toolbar)
+        }
+
+        private func scheduleTune(_ toolbar: NSToolbar) {
+            guard !pendingTune else { return }
+            pendingTune = true
+            DispatchQueue.main.async { [weak self, weak toolbar] in
+                guard let self else { return }
+                self.pendingTune = false
+                if let toolbar {
+                    Self.tuneToolbar(toolbar)
+                }
+            }
+        }
+
+        static func tuneToolbar(_ toolbar: NSToolbar) {
+            let items = toolbar.items
+            for item in items {
+                if let searchItem = item as? NSSearchToolbarItem {
+                    if searchItem.preferredWidthForSearchField != 240 {
+                        searchItem.preferredWidthForSearchField = 240
+                    }
+                    let sf = searchItem.searchField
+                    let constraintID = "DealRadarSearchMaxWidth"
+                    if !sf.constraints.contains(where: { $0.identifier == constraintID }) {
+                        let maxWidth = sf.widthAnchor.constraint(lessThanOrEqualToConstant: 240)
+                        maxWidth.priority = .init(999)
+                        maxWidth.identifier = constraintID
+                        maxWidth.isActive = true
+                    }
+                }
+            }
+            if let searchIndex = items.firstIndex(where: { $0 is NSSearchToolbarItem }),
+               searchIndex > 0,
+               items[searchIndex - 1].itemIdentifier == .flexibleSpace {
+                let lastSeparator = items[..<searchIndex].lastIndex(where: {
+                    $0.itemIdentifier == .sidebarTrackingSeparator
+                        || $0.itemIdentifier.rawValue.contains("TrackingSeparator")
+                        || $0.itemIdentifier.rawValue.contains("splitViewSeparator")
+                }) ?? -1
+                let hasEarlierDetailSpacer = items[(lastSeparator + 1)..<(searchIndex - 1)].contains {
+                    $0.itemIdentifier == .flexibleSpace
+                }
+                if hasEarlierDetailSpacer {
+                    toolbar.removeItem(at: searchIndex - 1)
+                }
             }
         }
     }
 
-    private func apply(to window: NSWindow?) {
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        context.coordinator.lastResetToken = firstResponderResetToken
+        let view = HostView(frame: .zero)
+        let coordinator = context.coordinator
+        let config = self
+        view.onWindowChanged = { window in
+            config.apply(to: window, coordinator: coordinator, clearResponder: config.clearInitialFirstResponder)
+            DispatchQueue.main.async {
+                config.apply(to: window, coordinator: coordinator, clearResponder: config.clearInitialFirstResponder)
+            }
+        }
+        view.onLayout = { window in
+            config.apply(to: window, coordinator: coordinator, clearResponder: false)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: HostView, context: Context) {
+        let shouldResetResponder = clearInitialFirstResponder
+            && context.coordinator.lastResetToken != firstResponderResetToken
+        context.coordinator.lastResetToken = firstResponderResetToken
+        let coordinator = context.coordinator
+        apply(to: nsView.window, coordinator: coordinator, clearResponder: false)
+        if hideLeadingSplitDivider || tuneWorkspaceToolbar || shouldResetResponder {
+            DispatchQueue.main.async {
+                apply(to: nsView.window, coordinator: coordinator, clearResponder: shouldResetResponder)
+            }
+        }
+    }
+
+    private func apply(to window: NSWindow?, coordinator: Coordinator, clearResponder: Bool) {
         guard let window else { return }
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
@@ -724,6 +938,12 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
             window.toolbar = emptyToolbar
         }
         window.backgroundColor = DRColor.paperNSColor
+        if clearResponder {
+            window.makeFirstResponder(nil)
+        }
+        if tuneWorkspaceToolbar {
+            coordinator.attachWindowObserver(to: window)
+        }
         if hideLeadingSplitDivider, let root = window.contentView {
             hideSidebarDivider(in: root)
         }

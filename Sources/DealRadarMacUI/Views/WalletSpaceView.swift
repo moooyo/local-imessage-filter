@@ -26,7 +26,7 @@ public struct WalletHeaderControlsView: View {
                         walletFilterPill(filter: filter, isSelected: on)
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 16)
             }
             .padding(.top, 6)
             .padding(.bottom, 6)

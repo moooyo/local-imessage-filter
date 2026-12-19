@@ -164,10 +164,10 @@ public struct SettingsSplitView: View {
                 selection: $activeTab,
                 iconColor: tabIconColor
             )
-            .frame(width: 250)
+            .frame(width: 248)
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     switch activeTab {
                     case .operations:
                         operationsDashboardPane
@@ -184,7 +184,8 @@ public struct SettingsSplitView: View {
                     }
                 }
                 .frame(maxWidth: 780, alignment: .leading)
-                .padding(.horizontal, 30)
+                .padding(.leading, 22)
+                .padding(.trailing, 30)
                 .padding(.top, 18)
                 .padding(.bottom, 24)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -201,7 +202,11 @@ public struct SettingsSplitView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background {
             #if canImport(AppKit)
-            WindowTitlebarChromeConfigurator(ensureUnifiedToolbar: true)
+            WindowTitlebarChromeConfigurator(
+                ensureUnifiedToolbar: true,
+                clearInitialFirstResponder: true,
+                firstResponderResetToken: activeTab.hashValue
+            )
             #endif
         }
         .frame(minWidth: 760, idealWidth: 1080, minHeight: 630, idealHeight: 760)
@@ -357,7 +362,7 @@ public struct SettingsSplitView: View {
 
     private func tabIconColor(_ tab: SettingsTab) -> Color {
         switch tab {
-        case .operations: return Color(red: 0.45, green: 0.47, blue: 0.51)
+        case .operations: return Color(red: 0.557, green: 0.557, blue: 0.576)
         case .consumed: return Color(red: 0.188, green: 0.643, blue: 0.424)
         case .sources: return Color(red: 0.478, green: 0.353, blue: 0.973)
         case .notifications: return Color(red: 0.898, green: 0.282, blue: 0.302)
@@ -458,8 +463,17 @@ public struct SettingsSplitView: View {
                 .frame(width: 184, alignment: .leading)
             field()
                 .labelsHidden()
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .font(DRFont.body)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 28)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -630,7 +644,7 @@ public struct SettingsSplitView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.vertical, 11)
                 settingsCardDivider
 
                 statusRow(
@@ -658,7 +672,7 @@ public struct SettingsSplitView: View {
                             .buttonStyle(.drCompactNeutral)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
+                    .padding(.vertical, 11)
 
                     settingsCardDivider
                 }
@@ -707,7 +721,7 @@ public struct SettingsSplitView: View {
                     .accessibilityIdentifier("settings.operations.libraryCleanup")
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 9)
+                .padding(.vertical, 11)
             }
 
             // 3. 需要处理
@@ -825,7 +839,7 @@ public struct SettingsSplitView: View {
                     }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.vertical, 11)
             .drElevatedCard(cornerRadius: 14)
         }
     }
@@ -852,7 +866,7 @@ public struct SettingsSplitView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
+        .padding(.vertical, 11)
     }
 
     private func attentionRow<Action: View>(
@@ -876,7 +890,7 @@ public struct SettingsSplitView: View {
             action()
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
+        .padding(.vertical, 11)
     }
 
     // MARK: - Tab 2: Consumed Messages (SettingsConsumed.dc.html)
@@ -960,10 +974,11 @@ public struct SettingsSplitView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .focusEffectDisabled()
                 .fixedSize()
                 .padding(.leading, 12)
                 .padding(.trailing, 24)
-                .frame(minHeight: 28)
+                .frame(minHeight: 32)
                 .overlay(alignment: .trailing) {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
@@ -1049,8 +1064,8 @@ public struct SettingsSplitView: View {
                             }
                             .font(DRFont.body)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(isSelected ? DRColor.tint : DRColor.paper)
+                            .padding(.vertical, 10.5)
+                            .background(isSelected ? DRColor.tint : .clear)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -1067,16 +1082,10 @@ public struct SettingsSplitView: View {
                             Spacer()
                         }
                         .padding(.vertical, 10)
-                        .background(DRColor.paper)
                     }
                 }
-                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(DRColor.line, lineWidth: 0.5)
-                        .allowsHitTesting(false)
-                }
+                .drElevatedCard(cornerRadius: 14)
 
                 // Bottom Selected Message Inspector & Quick Error Tagging Card
                 if let selected = activeSelection {
@@ -1098,7 +1107,7 @@ public struct SettingsSplitView: View {
                 .foregroundStyle(isSelected ? DRColor.ink : DRColor.dim)
                 .monospacedDigit()
                 .padding(.horizontal, 12)
-                .frame(height: 24)
+                .frame(height: 28)
                 .background {
                     if isSelected {
                         Capsule()
@@ -1390,6 +1399,7 @@ public struct SettingsSplitView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .focusEffectDisabled()
                 .fixedSize()
                 .padding(.leading, 12)
                 .padding(.trailing, 24)
@@ -1725,14 +1735,18 @@ public struct SettingsSplitView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            Picker("类型", selection: $wxDBRoomKindFilter) {
-                                Text("全部").tag(WxDBRoomKind?.none)
-                                Text("群聊").tag(WxDBRoomKind?.some(.group))
-                                Text("公众号").tag(WxDBRoomKind?.some(.biz))
+                            CompactCapsuleSegmentedControl(
+                                accessibilityLabel: "类型",
+                                options: [WxDBRoomKind?.none, .some(.group), .some(.biz)],
+                                selection: $wxDBRoomKindFilter
+                            ) { kind in
+                                switch kind {
+                                case .none: "全部"
+                                case .some(.group): "群聊"
+                                case .some(.biz): "公众号"
+                                }
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                            .frame(width: 165)
+                            .frame(width: 176)
                         }
 
                         let selectedRoomIDs = Set(wxDBPrefs.selectedRooms.map(\.roomId))
@@ -2052,10 +2066,17 @@ public struct SettingsSplitView: View {
                             .foregroundStyle(DRColor.ink)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
+                            .padding(10)
                     }
-                    .frame(height: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .frame(height: 170)
+                    .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(DRColor.line, lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(12)
                 }
             }
         }
@@ -2161,7 +2182,9 @@ public struct SettingsSplitView: View {
                         if idx > 0 { settingsCardDivider }
                         HStack(spacing: 10) {
                             Image(systemName: "nosign")
+                                .font(.system(size: 15, weight: .medium))
                                 .foregroundStyle(DRColor.dim)
+                                .frame(width: 22, height: 22)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(friendlySeriesDisplayName(key))
                                     .font(DRFont.bodyStrong)
@@ -2204,7 +2227,7 @@ public struct SettingsSplitView: View {
                                     }
                                 ))
                                 .labelsHidden()
-                                .toggleStyle(.checkbox)
+                                .toggleStyle(.drCheckbox)
                                 IssuerMarkView(issuer: offer.issuer, size: 22)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(offer.title)
@@ -2244,7 +2267,7 @@ public struct SettingsSplitView: View {
                                     }
                                 ))
                                 .labelsHidden()
-                                .toggleStyle(.checkbox)
+                                .toggleStyle(.drCheckbox)
                                 IssuerMarkView(issuer: ent.issuer, size: 22)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(ent.title)
@@ -2325,14 +2348,20 @@ public struct SettingsSplitView: View {
     }
 
     private func friendlySeriesDisplayName(_ key: String) -> String {
+        let allKnownOffers = store.activeOffers + store.dismissedOffers + store.trashedOffers
+        if let matched = allKnownOffers.first(where: { $0.effectiveSeriesKey == key }) {
+            let issuer = IssuerRegistry.canonicalName(for: matched.issuer)
+            return "\(issuer) · \(matched.title)"
+        }
         let parts = key.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
-        guard let first = parts.first else { return key }
+        guard let first = parts.first else { return "已忽略系列" }
         let issuerName = IssuerRegistry.matchKnownIssuer(rawIssuer: first)?.canonicalName
         let rest = parts.dropFirst().joined(separator: " ")
-        if let issuerName, !rest.isEmpty {
-            return "\(issuerName) · \(rest)"
+        let hasCJK = rest.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        if let issuerName {
+            return hasCJK ? "\(issuerName) · \(rest)" : "\(issuerName) · 已忽略系列"
         }
-        return issuerName ?? key
+        return hasCJK ? key : "已忽略系列"
     }
 
     private func trashRetentionText(deletedAt: String?) -> String {
@@ -2438,7 +2467,7 @@ private struct SettingsSidebarListView: View {
         .padding(.leading, 8)
         .padding(.top, 8)
         .padding(.bottom, 8)
-        .padding(.trailing, 10)
+        .padding(.trailing, 8)
         .ignoresSafeArea(.container, edges: .top)
     }
 }
