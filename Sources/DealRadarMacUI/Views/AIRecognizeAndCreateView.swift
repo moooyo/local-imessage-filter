@@ -809,6 +809,31 @@ public struct AIRecognizeSheetView: View {
         }
         .padding(14)
         .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onChange(of: snapshot.issuerKey) { _, _ in refreshOfferDedupStatus(result) }
+        .onChange(of: snapshot.title) { _, _ in refreshOfferDedupStatus(result) }
+        .onChange(of: snapshot.benefit) { _, _ in refreshOfferDedupStatus(result) }
+        .onChange(of: snapshot.category) { _, _ in refreshOfferDedupStatus(result) }
+        .onChange(of: snapshot.deadline) { _, _ in refreshOfferDedupStatus(result) }
+        .onChange(of: snapshot.conditionSummary) { _, _ in refreshOfferDedupStatus(result) }
+    }
+
+    private func refreshOfferDedupStatus(_ result: Binding<AIRecognitionResult>) {
+        let current = result.wrappedValue
+        guard current.kind == .offer else { return }
+        let issuerName = IssuerRegistry.allIssuers
+            .first(where: { $0.key == current.issuerKey })?.canonicalName ?? current.issuerKey
+        let next = store.detectOfferDedupStatus(
+            issuer: issuerName,
+            title: current.title,
+            benefit: current.benefit,
+            category: current.category,
+            deadline: current.deadline,
+            path: current.conditionSummary,
+            rawText: current.rawText
+        )
+        if next != current.dedupStatus {
+            result.wrappedValue.dedupStatus = next
+        }
     }
 
     @ViewBuilder
@@ -1063,6 +1088,24 @@ public struct ManualCreateSheetView: View {
         return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var manualDedupStatus: AIRecognitionDedupStatus {
+        guard kind == .offer || (kind == .tracking && trackingMode == .manual) else {
+            return .new
+        }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return .new }
+        let trimmedDeadline = deadline.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return store.detectOfferDedupStatus(
+            issuer: issuer,
+            title: trimmedTitle,
+            benefit: benefit.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: category,
+            deadline: trimmedDeadline.isEmpty ? nil : trimmedDeadline,
+            path: trimmedPath.isEmpty ? nil : trimmedPath
+        )
+    }
+
     public init(store: WorkspaceStore, kind: ManualCreateKind) {
         self.init(store: store, kind: kind, tracksExistingOffer: false, entitlementFamily: .voucherInstance)
     }
@@ -1283,6 +1326,11 @@ public struct ManualCreateSheetView: View {
                     .allowsHitTesting(false)
             )
 
+            let dedupStatus = manualDedupStatus
+            if dedupStatus != .new {
+                manualDedupBanner(for: dedupStatus)
+            }
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(DRFont.caption)
@@ -1293,7 +1341,7 @@ public struct ManualCreateSheetView: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(.drNeutral)
                     .keyboardShortcut(.cancelAction)
-                Button("保存") { submit() }
+                Button(dedupStatus == .new ? "保存" : "仍新建") { submit() }
                     .buttonStyle(.drPrimary)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSubmit)
@@ -1340,6 +1388,137 @@ public struct ManualCreateSheetView: View {
             }
         }
         .labelsHidden()
+    }
+
+    @ViewBuilder
+    private func manualDedupBanner(for status: AIRecognitionDedupStatus) -> some View {
+        let isTrackingCreate = (kind == .tracking)
+        VStack(alignment: .leading, spacing: 8) {
+            switch status {
+            case .merge(let existingId, let existingTitle):
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.merge")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.accent)
+                    Text("命中已有活动「\(existingTitle)」")
+                        .font(DRFont.callout.weight(.medium))
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 8) {
+                    Button(isTrackingCreate ? "合并并跟踪" : "合并到已有活动") {
+                        resolveManualDuplicateMerge(into: existingId, startTracking: isTrackingCreate)
+                    }
+                    .buttonStyle(.drNeutral)
+                    .controlSize(.small)
+
+                    Button("直接查看") {
+                        openExistingDuplicate(id: existingId, asTracking: isTrackingCreate)
+                    }
+                    .buttonStyle(.drNeutral)
+                    .controlSize(.small)
+                }
+
+            case .dismissed(let existingId):
+                HStack(spacing: 6) {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.gold)
+                    Text("已有相同活动位于「不感兴趣」列表")
+                        .font(DRFont.callout.weight(.medium))
+                        .foregroundStyle(DRColor.ink)
+                }
+                Button(isTrackingCreate ? "恢复并跟踪" : "恢复并打开") {
+                    resolveManualDuplicateRestore(id: existingId, fromTrash: false, startTracking: isTrackingCreate)
+                }
+                .buttonStyle(.drNeutral)
+                .controlSize(.small)
+
+            case .inTrash(let existingId):
+                HStack(spacing: 6) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.gold)
+                    Text("已有相同活动位于回收站")
+                        .font(DRFont.callout.weight(.medium))
+                        .foregroundStyle(DRColor.ink)
+                }
+                Button(isTrackingCreate ? "恢复并跟踪" : "从回收站恢复") {
+                    resolveManualDuplicateRestore(id: existingId, fromTrash: true, startTracking: isTrackingCreate)
+                }
+                .buttonStyle(.drNeutral)
+                .controlSize(.small)
+
+            case .new, .existingCard:
+                EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(DRColor.line, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
+    }
+
+    private func resolveManualDuplicateMerge(into offerId: String, startTracking: Bool) {
+        do {
+            let updated = try store.mergeManualOfferInput(
+                into: offerId,
+                title: title,
+                benefit: benefit,
+                deadline: deadline.isEmpty ? nil : deadline,
+                cadence: cadence.isEmpty ? nil : cadence,
+                path: path.isEmpty ? nil : path,
+                notes: notes.isEmpty ? nil : notes
+            )
+            if startTracking {
+                if !updated.trackingState.isTracked {
+                    _ = store.toggleTracking(offerId: updated.id)
+                }
+                store.openTrackedOffer(id: updated.id, fromTitle: "新建跟踪")
+            } else {
+                store.openOffer(id: updated.id, fromTitle: "新建优惠")
+            }
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func resolveManualDuplicateRestore(id offerId: String, fromTrash: Bool, startTracking: Bool) {
+        do {
+            if fromTrash {
+                try store.restoreOffers(ids: [offerId])
+            } else {
+                _ = try store.setOfferDismissed(offerId: offerId, dismissed: false)
+            }
+            if startTracking {
+                if store.activeOffers.first(where: { $0.id == offerId })?.trackingState.isTracked != true {
+                    _ = store.toggleTracking(offerId: offerId)
+                }
+                store.openTrackedOffer(id: offerId, fromTitle: "新建跟踪")
+            } else {
+                store.openOffer(id: offerId, fromTitle: "新建优惠")
+            }
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func openExistingDuplicate(id offerId: String, asTracking: Bool) {
+        if asTracking {
+            if store.activeOffers.first(where: { $0.id == offerId })?.trackingState.isTracked != true {
+                _ = store.toggleTracking(offerId: offerId)
+            }
+            store.openTrackedOffer(id: offerId, fromTitle: "新建跟踪")
+        } else {
+            store.openOffer(id: offerId, fromTitle: "新建优惠")
+        }
+        dismiss()
     }
 
     private func formRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {

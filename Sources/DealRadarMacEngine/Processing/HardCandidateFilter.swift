@@ -95,9 +95,12 @@ public enum HardCandidateFilter {
         }
     }
 
-    public static func prepareCandidates(_ allOffers: [OfferRecord]) -> [PreparedCandidate] {
+    public static func prepareCandidates(
+        _ allOffers: [OfferRecord],
+        includeDeleted: Bool = false
+    ) -> [PreparedCandidate] {
         allOffers.compactMap { offer in
-            offer.deletedAt == nil ? PreparedCandidate(offer) : nil
+            (includeDeleted || offer.deletedAt == nil) ? PreparedCandidate(offer) : nil
         }
     }
 
@@ -280,6 +283,9 @@ public enum HardCandidateFilter {
                 if !targetNums.isEmpty && !candNums.isEmpty {
                     if targetNums == candNums { return true }
                     if targetNums.isDisjoint(with: candNums) { return false }
+                }
+                if benefit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
                 }
                 let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
                 let candGrams = extractCJK2GramsAndTokens(candCanonicalText)

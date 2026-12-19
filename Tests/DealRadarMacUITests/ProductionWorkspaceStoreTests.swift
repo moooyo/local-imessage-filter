@@ -588,4 +588,183 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let hits = engine.search(query: "超级立减", scope: .global, holdings: [], catalogInitialized: false, now: Date())
         XCTAssertEqual(hits.map(\.offer.id), [offer.id])
     }
+
+    @MainActor
+    func testManualOfferDedupReusesHardCandidateFilterAcrossActiveDismissedAndTrash() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+
+        let activeOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "dedup-active-1",
+            issuer: "招商银行",
+            title: "信用卡满10000返百",
+            benefit: "单月信用卡消费满 10000 元返 100 元刷卡金",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            publishedAt: "2026-12-10T00:00:00Z",
+            isManual: true
+        ))
+        let dismissedOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "dedup-dismissed-1",
+            issuer: "交通银行",
+            title: "最红星期五 · 超市返现",
+            benefit: "满 ¥200 返 10%，最高 ¥30",
+            category: .timedDrop,
+            deadline: "2026-12-31",
+            isDismissed: true,
+            publishedAt: "2026-12-12T00:00:00Z",
+            isManual: true
+        ))
+        let trashedOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "dedup-trashed-1",
+            issuer: "中信银行",
+            title: "9 分享兑 · 星巴克权益",
+            benefit: "消费达标享 9 积分兑换星巴克大杯",
+            category: .pointsBonus,
+            deadline: "2026-12-31",
+            publishedAt: "2026-12-12T00:00:00Z",
+            deletedAt: "2026-12-15T00:00:00Z",
+            isManual: true
+        ))
+
+        let store = WorkspaceStore(container: container, fixedReferenceDate: CivilDate(year: 2026, month: 12, day: 19))
+
+        // Normalized Chinese numeral + invitation annotation matches active offer.
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "招商银行",
+                title: "信用卡满万返百（特邀）",
+                benefit: "满 10000 返 100",
+                category: .taskCampaign,
+                deadline: "2026-12-31"
+            ),
+            .merge(existingOfferId: activeOffer.id, title: activeOffer.title)
+        )
+
+        // Title-only manual entry (e.g. manual tracking form with empty benefit) still matches exact normalized title.
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "招商银行",
+                title: "信用卡满万返百",
+                benefit: "",
+                category: .taskCampaign,
+                deadline: nil
+            ),
+            .merge(existingOfferId: activeOffer.id, title: activeOffer.title)
+        )
+
+        let tieredOffer = try offerRepo.insertOffer(OfferRecord(
+            id: "dedup-active-tiered",
+            issuer: "招商银行",
+            title: "信用卡消费达标礼",
+            benefit: "单月消费满 10000 元返 100 元",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            publishedAt: "2026-12-10T00:00:00Z",
+            isManual: true
+        ))
+        XCTAssertEqual(tieredOffer.id, "dedup-active-tiered")
+        store.reload()
+
+        // HardCandidateFilter hard exclusions prevent false positives on distinct period, card type, region, or disjoint numbers.
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "招商银行",
+                title: "信用卡满10000返百",
+                benefit: "消费满 10000 返 100",
+                category: .taskCampaign,
+                deadline: "2027-01-31"
+            ),
+            .new
+        )
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "招商银行",
+                title: "借记卡满10000返百",
+                benefit: "借记卡消费满 10000 返 100",
+                category: .taskCampaign,
+                deadline: "2026-12-31"
+            ),
+            .new
+        )
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "招商银行",
+                title: "信用卡消费达标礼",
+                benefit: "消费满 500 返 20",
+                category: .taskCampaign,
+                deadline: "2026-12-31"
+            ),
+            .new
+        )
+
+        // Dismissed and trashed offers are detected via HardCandidateFilter with includeDeleted support.
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "交通银行",
+                title: "最红星期五超市返现（受邀）",
+                benefit: "满 200 返 10% 最高 30 元",
+                category: .timedDrop,
+                deadline: "2026-12-31"
+            ),
+            .dismissed(offerId: dismissedOffer.id)
+        )
+        XCTAssertEqual(
+            store.detectOfferDedupStatus(
+                issuer: "中信银行",
+                title: "9分享兑星巴克权益",
+                benefit: "9积分兑换星巴克大杯",
+                category: .pointsBonus,
+                deadline: "2026-12-31"
+            ),
+            .inTrash(offerId: trashedOffer.id)
+        )
+    }
+
+    @MainActor
+    func testRunAIRecognitionUsesHardCandidateFilterAndMergeManualOfferInputPreservesExistingFields() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+
+        let existing = try offerRepo.insertOffer(OfferRecord(
+            id: "existing-dining-1",
+            issuer: "招商银行",
+            title: "岁末餐饮特惠（特邀）",
+            benefit: "餐饮满 150 减 30",
+            category: .directDiscount,
+            deadline: "2026-12-28",
+            publishedAt: "2026-12-12T00:00:00Z",
+            isManual: true
+        ))
+
+        let store = WorkspaceStore(container: container, fixedReferenceDate: CivilDate(year: 2026, month: 12, day: 19))
+
+        // runAIRecognition delegates to HardCandidateFilter and matches despite invitation annotation / punctuation differences.
+        let sample = store.sampleDraft(for: .text)
+        let recognized = store.runAIRecognition(
+            text: sample.text,
+            imageData: nil,
+            imageName: nil,
+            sampleKind: .text
+        )
+        XCTAssertEqual(recognized.dedupStatus, .merge(existingOfferId: existing.id, title: existing.title))
+
+        // Merging manual form input appends a manual source evidence and fills only missing fields.
+        let merged = try store.mergeManualOfferInput(
+            into: existing.id,
+            title: "岁末餐饮特惠",
+            benefit: "满 150 减 30",
+            deadline: "2026-12-31",
+            cadence: "每周六限 2 次",
+            path: "掌上生活 App 报名",
+            notes: "需先领券"
+        )
+        XCTAssertEqual(merged.id, existing.id)
+        XCTAssertEqual(merged.deadline, "2026-12-28", "Existing deadline must not be overwritten")
+        XCTAssertEqual(merged.cadence, "每周六限 2 次", "Missing cadence should be filled")
+        XCTAssertEqual(merged.path, "掌上生活 App 报名", "Missing path should be filled")
+        XCTAssertEqual(merged.userNotes, "需先领券", "Missing notes should be filled")
+        XCTAssertEqual(merged.evidence.count, 1)
+        XCTAssertTrue(merged.evidence[0].note.contains("掌上生活 App 报名"))
+    }
 }

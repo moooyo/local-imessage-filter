@@ -242,6 +242,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedWalletCardGroups: (key: WalletGroupsCacheKey, value: [WalletHoldingGroup])?
     @ObservationIgnored private var cachedWalletExpiryBuckets: (key: WalletExpiryCacheKey, value: [WalletExpiryBucket])?
     @ObservationIgnored private var cachedAirlineAccounts: (revision: Int, refDay: CivilDate, key: String?, value: [AirlineAccountProjection])?
+    @ObservationIgnored private var cachedDedupCandidates: (
+        revision: Int,
+        active: [HardCandidateFilter.PreparedCandidate],
+        dismissed: [HardCandidateFilter.PreparedCandidate],
+        trashed: [HardCandidateFilter.PreparedCandidate]
+    )?
     @ObservationIgnored private var cachedLocalCalendar: (tzID: String, cal: Calendar)?
     @ObservationIgnored private var cachedSourceRecordsByID: [String: SourceRecord?] = [:]
     @ObservationIgnored private var cachedPosterURLByOfferID: [String: URL?] = [:]
@@ -2613,6 +2619,146 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return inserted
     }
 
+    private func preparedDedupCandidates() -> (
+        active: [HardCandidateFilter.PreparedCandidate],
+        dismissed: [HardCandidateFilter.PreparedCandidate],
+        trashed: [HardCandidateFilter.PreparedCandidate]
+    ) {
+        if let cached = cachedDedupCandidates, cached.revision == revision {
+            return (cached.active, cached.dismissed, cached.trashed)
+        }
+        let prepared = (
+            active: HardCandidateFilter.prepareCandidates(activeOffers),
+            dismissed: HardCandidateFilter.prepareCandidates(dismissedOffers),
+            trashed: HardCandidateFilter.prepareCandidates(trashedOffers, includeDeleted: true)
+        )
+        cachedDedupCandidates = (revision, prepared.active, prepared.dismissed, prepared.trashed)
+        return prepared
+    }
+
+    /// Runs `HardCandidateFilter` (Stage-1/Stage-2 candidate recall + deterministic fast path)
+    /// against active, dismissed, and trashed offers for manual offer creation and AI preview intake.
+    public func detectOfferDedupStatus(
+        issuer: String,
+        title: String,
+        benefit: String,
+        category: OfferCategory? = nil,
+        deadline: String? = nil,
+        path: String? = nil,
+        rawText: String = ""
+    ) -> AIRecognitionDedupStatus {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return .new }
+        let trimmedIssuer = issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBenefit = benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedDeadline = deadline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let urls = IssuerRegistry.extractOrderedURLs(from: [trimmedPath ?? "", rawText].joined(separator: " "))
+
+        let target = CandidateTarget(
+            issuer: trimmedIssuer,
+            title: trimmedTitle,
+            text: "\(trimmedBenefit) \(trimmedPath ?? "")",
+            category: category,
+            deadline: trimmedDeadline,
+            urls: urls,
+            receivedAt: ISO8601Timestamp.string(from: previewInstant)
+        )
+
+        let prepared = preparedDedupCandidates()
+        func match(in pool: [HardCandidateFilter.PreparedCandidate]) -> OfferRecord? {
+            guard !pool.isEmpty else { return nil }
+            let candidates = HardCandidateFilter.selectCandidates(
+                for: target,
+                fromPrepared: pool,
+                mode: .offerDedup
+            )
+            return HardCandidateFilter.deterministicOfferMatch(
+                for: target,
+                benefit: trimmedBenefit,
+                from: candidates
+            )
+        }
+
+        if let existing = match(in: prepared.active) {
+            return .merge(existingOfferId: existing.id, title: existing.title)
+        }
+        if let dismissed = match(in: prepared.dismissed) {
+            return .dismissed(offerId: dismissed.id)
+        }
+        if let trashed = match(in: prepared.trashed) {
+            return .inTrash(offerId: trashed.id)
+        }
+        return .new
+    }
+
+    @discardableResult
+    public func mergeManualOfferInput(
+        into offerId: String,
+        title: String,
+        benefit: String,
+        deadline: String?,
+        cadence: String?,
+        path: String?,
+        notes: String?
+    ) throws -> OfferRecord {
+        guard let existing = try offerRepo.fetchOffer(id: offerId), existing.deletedAt == nil else {
+            throw WorkspaceWriteError.recordNotFound("未找到要合并的已有活动。")
+        }
+        let now = nextTimestamp()
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBenefit = benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDeadline = deadline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedCadence = cadence?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+        let noteLines = [
+            trimmedTitle.isEmpty ? nil : trimmedTitle,
+            trimmedBenefit.isEmpty ? nil : trimmedBenefit,
+            trimmedPath.map { "路径：\($0)" },
+            trimmedNotes.map { "备注：\($0)" },
+        ].compactMap { $0 }
+        let rawText = noteLines.isEmpty ? existing.title : noteLines.joined(separator: " · ")
+
+        let srcId = "src-manual-\(UUID().uuidString.prefix(8))"
+        _ = try? sourceRepo.captureSource(
+            SourceRecord(
+                id: srcId,
+                kind: .manual,
+                streamKey: "manual:form",
+                senderId: "手动新建合并",
+                receivedAt: now,
+                discoverStatus: .done,
+                factStatus: .done,
+                rawText: rawText
+            ),
+            now: now
+        )
+        let evidence = OfferEvidence(
+            sourceId: srcId,
+            blockId: "B1",
+            kind: .official,
+            note: rawText,
+            observedAt: now
+        )
+        var updated = try offerRepo.applyAIEnrichment(
+            offerId: offerId,
+            updatedCadence: existing.cadence == nil ? trimmedCadence : nil,
+            updatedDeadline: existing.deadline == nil ? trimmedDeadline : nil,
+            updatedPath: existing.path == nil ? trimmedPath : nil,
+            newEvidence: [evidence],
+            now: now
+        )
+        if let trimmedNotes, existing.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            updated = try offerRepo.updateUserNotes(offerId: offerId, notes: trimmedNotes, basedOn: updated, now: now)
+        }
+        reload()
+        selectedOfferId = updated.id
+        activeToast = WorkspaceToast(message: "已将新来源合并到「\(updated.title)」")
+        return updated
+    }
+
     @discardableResult
     public func createManualEntitlement(
         issuer: String,
@@ -3606,18 +3752,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         let issuerName = IssuerRegistry.allIssuers.first(where: { $0.key == detectedIssuerKey })?.canonicalName ?? "招商银行"
-        let dedup: AIRecognitionDedupStatus
-        if let trashed = trashedOffers.first(where: { $0.title == title && $0.canonicalIssuer == issuerName }) {
-            dedup = .inTrash(offerId: trashed.id)
-        } else if let dismissed = dismissedOffers.first(where: { $0.title == title && $0.canonicalIssuer == issuerName }) {
-            dedup = .dismissed(offerId: dismissed.id)
-        } else if let existing = activeOffers.first(where: {
-            $0.canonicalIssuer == issuerName && ($0.title == title || title.contains($0.title) || $0.title.contains(title))
-        }) {
-            dedup = .merge(existingOfferId: existing.id, title: existing.title)
-        } else {
-            dedup = .new
-        }
+        let dedup = detectOfferDedupStatus(
+            issuer: issuerName,
+            title: title,
+            benefit: benefit,
+            category: category,
+            deadline: deadline,
+            path: cond,
+            rawText: trimmed
+        )
 
         return AIRecognitionResult(
             steps: steps,
@@ -4055,6 +4198,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         cachedWalletCardGroups = nil
         cachedWalletExpiryBuckets = nil
         cachedAirlineAccounts = nil
+        cachedDedupCandidates = nil
         if clearOfferAttachmentCache {
             cachedPosterURLByOfferID.removeAll(keepingCapacity: true)
         }
