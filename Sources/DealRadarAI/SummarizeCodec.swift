@@ -12,13 +12,25 @@ public enum SummarizeCodec {
     3. 仅使用纯 Markdown 列表与加粗，禁止输出任何 HTML 标签或脚本链接。
     """
 
+    private static let maxEvidencePromptChars = 8_000
+
     public static func summarize(
         offer: OfferRecord,
         transport: any AIInferenceTransport
     ) async throws -> String {
-        let evidenceLines = offer.evidence.map { ev -> String in
+        var evidenceLines: [String] = []
+        var seenNotes: Set<String> = []
+        var usedChars = 0
+        for ev in offer.evidence {
+            let trimmed = ev.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenNotes.insert(trimmed).inserted else { continue }
             let tag = ev.kind == .official ? "官方" : (ev.kind == .community ? "社区(\(ev.speaker ?? "群友"))" : "个人")
-            return "- [\(tag) · \(ev.observedAt.prefix(10))] \(ev.note)"
+            let remaining = maxEvidencePromptChars - usedChars
+            guard remaining > 40 else { break }
+            let note = trimmed.count > remaining ? String(trimmed.prefix(remaining)) + "…" : trimmed
+            let line = "- [\(tag) · \(ev.observedAt.prefix(10))] \(note)"
+            evidenceLines.append(line)
+            usedChars += line.count
         }
         let userPrompt = """
         活动：\(offer.issuer) · \(offer.title)

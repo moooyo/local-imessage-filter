@@ -132,8 +132,16 @@ public protocol WxDBHTTPTransport: Sendable {
 public struct URLSessionWxDBTransport: WxDBHTTPTransport, Sendable {
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    private static let defaultSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 8
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.defaultSession
     }
 
     public func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -296,13 +304,22 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 reachedEnd = false
             }
 
+            // Pre-check existing source IDs for this room page in one batched SQLite query
+            // (eliminates N individual `fetchSource` queries across the 5-minute rewind window).
+            let stream = Self.roomStreamKey(room.roomId)
+            let pageSourceIDs = rows.map { DeterministicUUID.make(name: "wxdb:\(stream):\($0.msgKey)") }
+            let existingByID = (try? sourceRepo.fetchSources(ids: pageSourceIDs)) ?? [:]
+
             var maxCursor = existingLive
-            for row in rows {
+            for (row, srcID) in zip(rows, pageSourceIDs) {
                 let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
                 if maxCursor == nil || rowCursor > maxCursor! {
                     maxCursor = rowCursor
                 }
-                if let saved = try await ingestMessage(row, room: room, config: cfg, sourceRepo: sourceRepo) {
+                if existingByID[srcID] != nil {
+                    continue
+                }
+                if let saved = try await ingestMessage(row, room: room, config: cfg, sourceRepo: sourceRepo, alreadyCheckedAbsence: true) {
                     captured.append(saved)
                 }
             }
@@ -325,7 +342,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         _ row: WebMessageRow,
         room: WxDBRoomSelection,
         config: WxDBConfig,
-        sourceRepo: SourceRepository
+        sourceRepo: SourceRepository,
+        alreadyCheckedAbsence: Bool = false
     ) async throws -> SourceRecord? {
         guard !row.recalled else { return nil }
 
@@ -337,8 +355,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         let sourceID = DeterministicUUID.make(name: "wxdb:\(stream):\(row.msgKey)")
 
         // Skip re-downloading blobs/articles if we already captured this exact upstream message.
-        if let existing = try sourceRepo.fetchSource(id: sourceID) {
-            _ = existing
+        if !alreadyCheckedAbsence, try sourceRepo.fetchSource(id: sourceID) != nil {
             return nil
         }
 
@@ -571,6 +588,17 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         config: WxDBConfig,
         store: AttachmentStore
     ) async -> String? {
+        // Deduplicate reposted posters: if this exact sha256 is already stored locally, skip HTTP download & hashing.
+        let guessedExt = Self.fileExtension(mime: mime, filename: filename)
+        let normalizedSha = sha256.lowercased()
+        if store.exists(sha256: normalizedSha, ext: guessedExt) {
+            return "\(normalizedSha).\(guessedExt)"
+        }
+        for candidateExt in ["jpg", "png", "webp", "jpeg"] where candidateExt != guessedExt {
+            if store.exists(sha256: normalizedSha, ext: candidateExt) {
+                return "\(normalizedSha).\(candidateExt)"
+            }
+        }
         guard let url = buildURL(path: "/blob/\(sha256)", queryItems: [URLQueryItem(name: "raw", value: "0")], config: config) else {
             return nil
         }
@@ -712,44 +740,74 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
     }
 
+    private static let scriptStyleHTMLRegex = try! NSRegularExpression(
+        pattern: #"(?is)<(script|style)[^>]*>.*?</\1>"#
+    )
+    private static let blockBoundaryHTMLRegex = try! NSRegularExpression(
+        pattern: #"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article|blockquote)>"#
+    )
+    private static let stripTagsHTMLRegex = try! NSRegularExpression(
+        pattern: #"<[^>]+>"#
+    )
+    private static let horizontalWhitespaceRegex = try! NSRegularExpression(
+        pattern: #"[ \t\r]+"#
+    )
+    private static let htmlEntities: [(String, String)] = [
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&yen;", "¥"),
+    ]
+
     /// Converts wx-db's sanitized offline `safe_html` into clean paragraph-separated plain text for AI analysis.
     public static func extractPlainText(fromSafeHTML html: String) -> String {
         guard !html.isEmpty else { return "" }
         var text = html
-        // Drop script/style content defensively.
-        text = text.replacingOccurrences(
-            of: #"(?is)<(script|style)[^>]*>.*?</\1>"#,
-            with: "",
-            options: .regularExpression
+        // Drop script/style content defensively (precompiled regex).
+        text = scriptStyleHTMLRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..<text.endIndex, in: text),
+            withTemplate: ""
         )
         // Preserve semantic block boundaries as newlines.
-        text = text.replacingOccurrences(
-            of: #"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article|blockquote)>"#,
-            with: "\n",
-            options: .regularExpression
+        text = blockBoundaryHTMLRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..<text.endIndex, in: text),
+            withTemplate: "\n"
         )
         // Strip remaining HTML tags.
-        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        // Decode common HTML entities.
-        let entities: [(String, String)] = [
-            ("&nbsp;", " "),
-            ("&amp;", "&"),
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&quot;", "\""),
-            ("&#39;", "'"),
-            ("&apos;", "'"),
-            ("&yen;", "¥"),
-        ]
-        for (entity, replacement) in entities {
-            text = text.replacingOccurrences(of: entity, with: replacement)
+        text = stripTagsHTMLRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..<text.endIndex, in: text),
+            withTemplate: ""
+        )
+        // Decode common HTML entities only when `&` is present.
+        if text.contains("&") {
+            for (entity, replacement) in htmlEntities where text.contains(entity) {
+                text = text.replacingOccurrences(of: entity, with: replacement)
+            }
         }
-        // Normalize horizontal whitespace and collapse excessive blank lines.
-        let lines = text
-            .components(separatedBy: .newlines)
-            .map { $0.replacingOccurrences(of: #"[ \t\r]+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let joined = lines.joined(separator: "\n")
+        // Normalize horizontal whitespace and collapse excessive blank lines, stopping early at budget.
+        var outLines: [String] = []
+        var totalChars = 0
+        for rawLine in text.components(separatedBy: .newlines) {
+            let collapsed = horizontalWhitespaceRegex.stringByReplacingMatches(
+                in: rawLine,
+                range: NSRange(rawLine.startIndex..<rawLine.endIndex, in: rawLine),
+                withTemplate: " "
+            ).trimmingCharacters(in: .whitespaces)
+            guard !collapsed.isEmpty else { continue }
+            outLines.append(collapsed)
+            totalChars += collapsed.count + 1
+            if totalChars >= maxArticlePlainTextChars + 256 {
+                break
+            }
+        }
+        let joined = outLines.joined(separator: "\n")
         if joined.count > maxArticlePlainTextChars {
             return String(joined.prefix(maxArticlePlainTextChars))
         }

@@ -220,13 +220,22 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
         set { lock.withLock { _config = newValue } }
     }
 
+    private static func makeDedicatedSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }
+
     public init(
         config: AIEndpointConfig = .defaultLocalOMLX,
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         maxRetries: Int = 2
     ) {
         self._config = config
-        self.session = session
+        self.session = session ?? Self.makeDedicatedSession()
         self.maxRetries = max(0, maxRetries)
     }
 
@@ -375,6 +384,7 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
 
         var lastError: Error?
         for attempt in 0...maxRetries {
+            try Task.checkCancellation()
             do {
                 let (data, resp) = try await session.data(for: urlReq)
                 guard let http = resp as? HTTPURLResponse else {
@@ -383,26 +393,47 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
                 if !(200..<300).contains(http.statusCode) {
                     let snippet = String(data: data.prefix(512), encoding: .utf8) ?? ""
                     let err = OMLXClientError.httpError(statusCode: http.statusCode, body: snippet)
-                    if (http.statusCode == 429 || http.statusCode >= 500), attempt < maxRetries {
+                    // Never retry deterministic structured_output_failed (handled once by caller without response_format).
+                    let isDeterministicSchemaRejection = (http.statusCode == 502 && snippet.contains("structured_output_failed"))
+                    if !isDeterministicSchemaRejection,
+                       (http.statusCode == 429 || http.statusCode >= 500),
+                       attempt < maxRetries {
                         lastError = err
-                        try await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
+                        let delayMs = retryDelayMilliseconds(attempt: attempt, response: http)
+                        try await Task.sleep(for: .milliseconds(delayMs))
                         continue
                     }
                     throw err
                 }
                 return data
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
             } catch let err as OMLXClientError {
                 throw err
             } catch {
                 lastError = OMLXClientError.networkError(error.localizedDescription)
                 if attempt < maxRetries {
-                    try? await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
+                    let delayMs = retryDelayMilliseconds(attempt: attempt, response: nil)
+                    try await Task.sleep(for: .milliseconds(delayMs))
                     continue
                 }
                 throw lastError!
             }
         }
         throw lastError ?? OMLXClientError.networkError("unknown_failure")
+    }
+
+    private func retryDelayMilliseconds(attempt: Int, response: HTTPURLResponse?) -> Int {
+        if let retryAfterHeader = response?.value(forHTTPHeaderField: "Retry-After"),
+           let seconds = Double(retryAfterHeader.trimmingCharacters(in: .whitespacesAndNewlines)),
+           seconds > 0 {
+            return min(10_000, Int((seconds * 1000).rounded()))
+        }
+        let base = 350 * (1 << min(attempt, 4))
+        let jitter = Int.random(in: 0...(base / 3))
+        return min(5_000, base + jitter)
     }
 
     // MARK: - Response Parsing & <think> / Code-Fence Stripping
@@ -549,12 +580,13 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             thinkingBudget: thinkingBudget,
             maxTokens: thinkingBudget + maxThinkingOutputTokens
         )
-        if let resp = try? await transport.send(thinkingReq),
-           let decoded = try? decodeJSONResponse(T.self, from: resp) {
-            return decoded
+        do {
+            let resp = try await transport.send(thinkingReq)
+            return try decodeJSONResponse(T.self, from: resp)
+        } catch OMLXClientError.truncatedResponse, OMLXClientError.decodeFailed {
+            // Automatic fallback to `thinking: off` + `strict json_schema` only on truncation/decode failure.
         }
 
-        // Automatic fallback to `thinking: off` + `strict json_schema`
         let fallbackReq = AIChatRequest(
             systemPrompt: systemPrompt,
             userContent: userContent,
@@ -567,7 +599,11 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
         return try decodeJSONResponse(T.self, from: fbResp)
     }
 
-    /// Formats a `SourceRecord` into the canonical host-anchored prompt representation (`[B1]`, `[QUOTED]`).
+    private static let maxSourceInputBlockChars = 8_000
+    private static let maxSourceInputTotalChars = 16_000
+
+    /// Formats a `SourceRecord` into the canonical host-anchored prompt representation (`[B1]`, `[QUOTED]`)
+    /// with a bounded character budget so multi-article pushes never overflow local 4B context windows.
     public static func formatSourceInput(_ source: SourceRecord) -> String {
         let kindStr = source.kind == .wxGroup ? "wechat_group" : source.kind.rawValue
         var lines = [
@@ -576,9 +612,19 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             "sender: \(source.senderId ?? source.streamKey)",
             "parts:",
         ]
+        var remaining = maxSourceInputTotalChars
         for b in source.evidenceBlocks {
+            guard remaining > 0 else { break }
             let q = b.quoted ? " [QUOTED]" : ""
-            lines.append("[\(b.id)] (author=\(b.author)\(q)): \(b.text)")
+            let cap = min(maxSourceInputBlockChars, remaining)
+            let text: String
+            if b.text.count > cap {
+                text = String(b.text.prefix(cap)) + "…"
+            } else {
+                text = b.text
+            }
+            lines.append("[\(b.id)] (author=\(b.author)\(q)): \(text)")
+            remaining -= text.count
         }
         return lines.joined(separator: "\n")
     }

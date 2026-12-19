@@ -110,7 +110,7 @@ public struct PendingPanelView: View {
                 .frame(minHeight: 180)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         if !projection.receipts.isEmpty {
                             let staleCount = store.stalePendingReceiptCount(olderThanDays: 30)
                             HStack(alignment: .firstTextBaseline, spacing: 8) {

@@ -269,8 +269,8 @@ struct PipelineFactLanePoolDisambiguationTests {
             case "fact_gate":
                 return AIChatResponse(content: "{\"hasFact\":true}")
             case "fact_read":
-                // Fail both b512 and its off fallback on the first processSource attempt so the lane fails transiently
-                if box.next() <= 2 {
+                // Fail fast on network error on the first processSource attempt (without triggering a blind thinking fallback).
+                if box.next() == 1 {
                     throw OMLXClientError.networkError("simulated transient failure")
                 }
                 return AIChatResponse(content: """

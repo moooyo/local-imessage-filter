@@ -214,17 +214,54 @@ public enum FactAndExtractCodec {
         if blockText.contains(raw) {
             return raw
         }
-        let nonWhitespaceChars = raw.filter { !$0.isWhitespace }
-        guard !nonWhitespaceChars.isEmpty else { return raw }
-        let pattern = nonWhitespaceChars
-            .map { NSRegularExpression.escapedPattern(for: String($0)) }
-            .joined(separator: #"\s*"#)
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return raw }
-        let matches = regex.matches(in: blockText, range: NSRange(blockText.startIndex..<blockText.endIndex, in: blockText))
-        guard matches.count == 1, let r = Range(matches[0].range, in: blockText) else {
-            return raw
+        let target = Array(raw.filter { !$0.isWhitespace })
+        guard !target.isEmpty else { return raw }
+
+        // Single-pass O(N + M) whitespace-skipping matcher (zero dynamic NSRegularExpression compilation).
+        // Records non-whitespace character indices in `blockText` and searches for `target`.
+        var nonWSChars: [Character] = []
+        var nonWSIndices: [String.Index] = []
+        nonWSChars.reserveCapacity(blockText.count)
+        nonWSIndices.reserveCapacity(blockText.count)
+        var idx = blockText.startIndex
+        while idx < blockText.endIndex {
+            let ch = blockText[idx]
+            if !ch.isWhitespace {
+                nonWSChars.append(ch)
+                nonWSIndices.append(idx)
+            }
+            idx = blockText.index(after: idx)
         }
-        return String(blockText[r])
+
+        let m = target.count
+        guard nonWSChars.count >= m else { return raw }
+
+        var matchedRange: Range<String.Index>?
+        let lastStart = nonWSChars.count - m
+        var pos = 0
+        while pos <= lastStart {
+            if nonWSChars[pos] == target[0] {
+                var k = 1
+                while k < m && nonWSChars[pos + k] == target[k] {
+                    k += 1
+                }
+                if k == m {
+                    if matchedRange != nil {
+                        // Ambiguous (multiple matches): preserve original trimmed quote unchanged.
+                        return raw
+                    }
+                    let startIdx = nonWSIndices[pos]
+                    let endIdx = blockText.index(after: nonWSIndices[pos + m - 1])
+                    matchedRange = startIdx..<endIdx
+                    pos += m
+                    continue
+                }
+            }
+            pos += 1
+        }
+
+        guard let matchedRange else { return raw }
+        return String(blockText[matchedRange])
     }
 
     // MARK: - 3. Extract(Fit) Flat DNF (20/20 verified)
@@ -354,11 +391,25 @@ public enum FactAndExtractCodec {
         let dropSchedule: RawDropSchedule?
     }
 
+    private static let maxPlanningEvidenceChars = 8_000
+
     public static func extractPlanningSuggestion(
         offer: OfferRecord,
         transport: any AIInferenceTransport
     ) async throws -> OfferPlanningRules {
-        let evidenceText = offer.evidence.map(\.note).joined(separator: "\n")
+        var lines: [String] = []
+        var seen: Set<String> = []
+        var used = 0
+        for ev in offer.evidence {
+            let trimmed = ev.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            let remaining = maxPlanningEvidenceChars - used
+            guard remaining > 40 else { break }
+            let slice = trimmed.count > remaining ? String(trimmed.prefix(remaining)) + "…" : trimmed
+            lines.append(slice)
+            used += slice.count
+        }
+        let evidenceText = lines.joined(separator: "\n")
         let userPrompt = """
         机构：\(offer.issuer)
         标题：\(offer.title)

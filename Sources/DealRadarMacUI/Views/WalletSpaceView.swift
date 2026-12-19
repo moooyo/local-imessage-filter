@@ -468,15 +468,17 @@ public struct WalletExpiryRowView: View {
         }
     }
 
+    private static let conciseExpiryRegex = try! NSRegularExpression(
+        pattern: #"^((?:¥|\$|HK\$)\s*\d[\d,]*(?:\.\d+)?(?![\d.])|\d[\d,]*(?:\.\d+)?\s*(?:次|点|元|里程|航段|段|折|%))(?:\s+\S+|[^\d.,\s]\S*)+$"#
+    )
+
     private func conciseExpiryDetail(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         // Require a non-digit boundary after the amount so standalone amounts like "¥25" never backtrack.
-        if let regex = try? NSRegularExpression(pattern: #"^((?:¥|\$|HK\$)\s*\d[\d,]*(?:\.\d+)?(?![\d.])|\d[\d,]*(?:\.\d+)?\s*(?:次|点|元|里程|航段|段|折|%))(?:\s+\S+|[^\d.,\s]\S*)+$"#) {
-            let ns = trimmed as NSString
-            if let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
-                return ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
-            }
+        let ns = trimmed as NSString
+        if let match = Self.conciseExpiryRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
+            return ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
         }
         return trimmed
     }
@@ -1675,7 +1677,7 @@ struct PoolLedgerSheet: View {
                 .font(DRFont.sheetTitle)
 
             ScrollView {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(detail.activeLogs, id: \.id) { entry in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {

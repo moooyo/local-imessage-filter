@@ -99,16 +99,12 @@ extension OfferRepository {
             let trashedOffers = try OfferRecord
                 .filter(Column("deleted_at") != nil)
                 .fetchAll(db)
-            for offer in trashedOffers {
-                try Self.hardDeleteOffer(offer, in: db)
-            }
+            try Self.hardDeleteOffersBatch(trashedOffers, in: db)
 
             let trashedEntitlements = try EntitlementRecord
                 .filter(Column("deleted_at") != nil)
                 .fetchAll(db)
-            for ent in trashedEntitlements {
-                try WalletRepository.purgeEntitlement(id: ent.id, in: db, now: now)
-            }
+            try Self.purgeEntitlementsBatch(trashedEntitlements, in: db, now: now)
 
             return (offersPurged: trashedOffers.count, entitlementsPurged: trashedEntitlements.count)
         }
@@ -123,19 +119,36 @@ extension OfferRepository {
             let expiredOffers = try OfferRecord
                 .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
                 .fetchAll(db)
-            for offer in expiredOffers {
-                try Self.hardDeleteOffer(offer, in: db)
-            }
+            try Self.hardDeleteOffersBatch(expiredOffers, in: db)
 
             let expiredEntitlements = try EntitlementRecord
                 .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
                 .fetchAll(db)
-            for ent in expiredEntitlements {
-                try WalletRepository.purgeEntitlement(id: ent.id, in: db, now: now)
-            }
+            try Self.purgeEntitlementsBatch(expiredEntitlements, in: db, now: now)
 
             return expiredOffers.count + expiredEntitlements.count
         }
+    }
+
+    private static func hardDeleteOffersBatch(_ offers: [OfferRecord], in db: Database) throws {
+        guard !offers.isEmpty else { return }
+        let ids = offers.map(\.id)
+        try ParticipationRecord
+            .filter(ids.contains(Column("offer_id")))
+            .deleteAll(db)
+        try ReceiptFact.retire(offerIDs: Set(ids), in: db)
+        try OfferRecord
+            .filter(keys: ids)
+            .deleteAll(db)
+    }
+
+    private static func purgeEntitlementsBatch(_ entitlements: [EntitlementRecord], in db: Database, now: String) throws {
+        guard !entitlements.isEmpty else { return }
+        let ids = entitlements.map(\.id)
+        try ReceiptFact.retire(entitlementIDs: Set(ids), in: db)
+        try EntitlementRecord
+            .filter(keys: ids)
+            .deleteAll(db)
     }
 
     private static func hardDeleteOffer(_ offer: OfferRecord, in db: Database) throws {

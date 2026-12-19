@@ -213,6 +213,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var needsAnotherAsyncReload: Bool = false
     @ObservationIgnored private var asyncStatsTask: Task<Void, Never>?
     @ObservationIgnored private var hasStartedProductionRuntime: Bool = false
+    @ObservationIgnored private var notificationReconcileTask: Task<Void, Never>?
+    @ObservationIgnored private var needsAnotherNotificationReconcile: Bool = false
 
     private var previewZone: TimeZone { activeZone }
     private var previewInstant: Date {
@@ -2898,31 +2900,57 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func exportFlaggedErrorsToFile(channel: ConsumedSourceChannel? = nil) {
-        let jsonl = exportFlaggedErrorCasesJSONL(channel: channel)
-        guard !jsonl.isEmpty else {
+        let counts = flaggedErrorCounts()
+        let hasFlagged: Bool = switch channel {
+        case .sms: counts.sms > 0
+        case .wechat: counts.wechat > 0
+        case .manualImport, nil: counts.total > 0
+        }
+        guard hasFlagged else {
             activeToast = WorkspaceToast(message: "暂无已标记错例可导出")
             return
         }
         let suffix = channel?.rawValue ?? "all"
         let filename = "rewards-filter-errors-\(suffix)-\(referenceDate.isoString).jsonl"
-        saveExport(jsonl, filename: filename, fileExtension: "jsonl")
+        guard let destURL = MacEngineRuntime.pickSaveURLWithPanel(suggestedFilename: filename, fileExtension: "jsonl") else {
+            return
+        }
+        let repo = self.sourceRepo
+        Task { @MainActor [weak self] in
+            do {
+                let wrote = try await Task.detached(priority: .userInitiated) {
+                    let jsonl = try repo.exportFlaggedErrorCasesJSONL(channel: channel)
+                    guard !jsonl.isEmpty else { return false }
+                    try jsonl.write(to: destURL, atomically: true, encoding: .utf8)
+                    return true
+                }.value
+                self?.showToast(wrote ? "已导出至 \(destURL.lastPathComponent)" : "暂无已标记错例可导出")
+            } catch {
+                self?.showToast("导出失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     public func exportLibraryToFile(asJSON: Bool) {
-        let payload = asJSON ? exportLibraryJSON() : exportLibraryMarkdown()
         let ext = asJSON ? "json" : "md"
         let filename = "rewards-filter-export-\(referenceDate.isoString).\(ext)"
-        saveExport(payload, filename: filename, fileExtension: ext)
-    }
-
-    private func saveExport(_ content: String, filename: String, fileExtension: String) {
-        do {
-            if let url = try MacEngineRuntime.saveTextFileWithPanel(content: content, suggestedFilename: filename,
-                                                                   fileExtension: fileExtension) {
-                showToast("已导出至 \(url.lastPathComponent)")
+        guard let destURL = MacEngineRuntime.pickSaveURLWithPanel(suggestedFilename: filename, fileExtension: ext) else {
+            return
+        }
+        let db = self.container
+        let now = nextTimestamp()
+        Task { @MainActor [weak self] in
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let payload = asJSON
+                        ? try LibraryExporter.exportJSON(container: db, now: now)
+                        : try LibraryExporter.exportMarkdown(container: db, now: now)
+                    try payload.write(to: destURL, atomically: true, encoding: .utf8)
+                }.value
+                self?.showToast("已导出至 \(destURL.lastPathComponent)")
+            } catch {
+                self?.showToast("导出失败：\(error.localizedDescription)")
             }
-        } catch {
-            showToast("导出失败：\(error.localizedDescription)")
         }
     }
 
@@ -2939,9 +2967,23 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
+    /// Coalesces rapid local edits into a single debounced notification reconcile (avoids concurrent UNUserNotificationCenter races).
     public func scheduleNotificationReconcile() {
-        guard let runtime else { return }
-        Task { await runtime.reconcileNotifications() }
+        guard runtime != nil else { return }
+        if notificationReconcileTask != nil {
+            needsAnotherNotificationReconcile = true
+            return
+        }
+        notificationReconcileTask = Task { @MainActor [weak self] in
+            defer { self?.notificationReconcileTask = nil }
+            while let self, let runtime = self.runtime {
+                self.needsAnotherNotificationReconcile = false
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { break }
+                await runtime.reconcileNotifications()
+                if !self.needsAnotherNotificationReconcile { break }
+            }
+        }
     }
 
     public func requeueOfferSources(offerId: String) {

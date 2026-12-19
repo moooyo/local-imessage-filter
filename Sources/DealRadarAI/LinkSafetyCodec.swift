@@ -56,11 +56,21 @@ public enum LinkSafetyCodec {
         decisionTransport: (any AIDecisionTransport)? = nil,
         blockThreshold: Double = defaultDecisionBlockThreshold
     ) async -> Bool {
+        let boundedContext: String = {
+            let maxContext = 1_000
+            guard surroundingText.count > maxContext else { return surroundingText }
+            if let range = surroundingText.range(of: url) {
+                let start = surroundingText.index(range.lowerBound, offsetBy: -400, limitedBy: surroundingText.startIndex) ?? surroundingText.startIndex
+                let end = surroundingText.index(range.upperBound, offsetBy: 400, limitedBy: surroundingText.endIndex) ?? surroundingText.endIndex
+                return String(surroundingText[start..<end])
+            }
+            return String(surroundingText.prefix(maxContext)) + "…"
+        }()
         let userPrompt = """
         sourceKind: \(sourceKind == .wxGroup ? "wechat_group" : sourceKind.rawValue)
         sender: \(sender)
         待评估链接: \(url)
-        完整消息正文: \(surroundingText)
+        完整消息正文: \(boundedContext)
         """
 
         if let decisionTransport {

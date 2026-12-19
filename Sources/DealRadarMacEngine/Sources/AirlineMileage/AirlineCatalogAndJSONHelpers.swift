@@ -197,6 +197,7 @@ public enum AirlineJSONParser {
             )
         }
 
+        let mergedBatches = AirlineAdapterParsingHelpers.mergeBatches(batches)
         let preset = defaultIssuer.flatMap { AirlineMileageCatalog.preset(for: $0) }
         return ParsedMileageSnapshot(
             issuerName: defaultIssuer,
@@ -206,7 +207,7 @@ public enum AirlineJSONParser {
             availableBalance: balance,
             qualifyingSegments: qSeg,
             qualifyingMiles: qMiles,
-            expiringBatches: batches,
+            expiringBatches: mergedBatches,
             summaryNote: "Official Airline API"
         )
     }
@@ -380,7 +381,7 @@ public enum AirlineJSONParser {
                 }
             }
             if let d = rowDate, let m = rowMiles, m > 0, !isSummaryBalanceObject {
-                batches = AirlineAdapterParsingHelpers.mergeBatches(batches + [ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取")])
+                batches.append(ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取"))
             }
             for (_, v) in dict {
                 extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)

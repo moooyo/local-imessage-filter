@@ -126,7 +126,7 @@ public enum DiscoverCodec {
             let req = AIChatRequest(
                 systemPrompt: systemPrompt,
                 userContent: .multimodalImageAndText(
-                    imageBase64PNG: poster.pngData.base64EncodedString(),
+                    imageBase64PNG: poster.base64PNG,
                     text: imageText
                 ),
                 jsonSchema: schemaJSON,

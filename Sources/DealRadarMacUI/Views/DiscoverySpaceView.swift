@@ -373,20 +373,22 @@ public struct DiscoveryOfferRowView: View {
         return (effectiveRaw.replacingOccurrences(of: "报名截止", with: "截止"), isSoon)
     }
 
+    private static let shortDeadlineDateRegex = try! NSRegularExpression(
+        pattern: #"^(?:20\d{2}[./\-年])?(\d{1,2})[./\-月](\d{1,2})日?$"#
+    )
+
     private static func normalizeShortDeadlineDate(_ raw: String) -> String? {
         let trimmed = raw
             .replacingOccurrences(of: "报名截止", with: "")
             .replacingOccurrences(of: "截止", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // Match YYYY.M.D, YYYY/M/D, YYYY-M-D, M.D, M/D, or M月D日
-        if let regex = try? NSRegularExpression(pattern: #"^(?:20\d{2}[./\-年])?(\d{1,2})[./\-月](\d{1,2})日?$"#) {
-            let ns = trimmed as NSString
-            if let match = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
-               let m = Int(ns.substring(with: match.range(at: 1))),
-               let d = Int(ns.substring(with: match.range(at: 2))),
-               (1...12).contains(m), (1...31).contains(d) {
-                return "\(m)/\(d)"
-            }
+        let ns = trimmed as NSString
+        if let match = shortDeadlineDateRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+           let m = Int(ns.substring(with: match.range(at: 1))),
+           let d = Int(ns.substring(with: match.range(at: 2))),
+           (1...12).contains(m), (1...31).contains(d) {
+            return "\(m)/\(d)"
         }
         return nil
     }

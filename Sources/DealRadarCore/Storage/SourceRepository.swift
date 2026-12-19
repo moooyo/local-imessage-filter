@@ -306,6 +306,21 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    /// Fast O(1) partial-index existence check (`idx_sources_pending`) before waking AI health probes.
+    public func hasPendingSources() throws -> Bool {
+        try db.read { db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM sources
+                    WHERE (discover_status = 'pending' OR fact_status = 'pending')
+                      AND (discover_status = 'pending' OR discover_status IN ('done', 'skipped'))
+                    LIMIT 1
+                """
+            ) != nil
+        }
+    }
+
     public func fetchPendingSources(limit: Int = 50) throws -> [SourceRecord] {
         try db.read { db in
             try SourceRecord.fetchAll(
@@ -353,7 +368,8 @@ public final class SourceRepository: Sendable {
         }
     }
 
-    /// Atomically marks a batch of pending noise sources as `done` on both lanes in a single SQLite write transaction.
+    /// Atomically marks a batch of pending noise sources as `done` on both lanes in a single SQLite write transaction
+    /// using narrow column-only `UPDATE` statements (avoiding fetching/rewriting multi-KB `raw_text` and `blocks_json`).
     @discardableResult
     public func markSourcesDoneBatch(
         _ targets: [(id: String, expectedRevision: Int)],
@@ -362,24 +378,19 @@ public final class SourceRepository: Sendable {
         guard !targets.isEmpty else { return 0 }
         return try db.write { db in
             var updated = 0
+            let sql = """
+                UPDATE sources
+                SET discover_status = CASE WHEN discover_status = 'pending' THEN 'done' ELSE discover_status END,
+                    fact_status = CASE WHEN fact_status = 'pending' THEN 'done' ELSE fact_status END,
+                    failure_reason = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                  AND revision = ?
+                  AND (discover_status = 'pending' OR fact_status = 'pending')
+            """
             for (id, expectedRev) in targets {
-                guard var src = try SourceRecord.fetchOne(db, key: id),
-                      src.revision == expectedRev else { continue }
-                var touched = false
-                if src.discoverStatus == .pending {
-                    src.discoverStatus = .done
-                    touched = true
-                }
-                if src.factStatus == .pending {
-                    src.factStatus = .done
-                    touched = true
-                }
-                if touched {
-                    src.failureReason = nil
-                    src.updatedAt = now
-                    try src.update(db)
-                    updated += 1
-                }
+                try db.execute(sql: sql, arguments: [now, id, expectedRev])
+                updated += db.changesCount
             }
             return updated
         }

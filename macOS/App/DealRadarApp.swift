@@ -7,12 +7,17 @@ import UserNotifications
 @MainActor
 final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var onRouteNotification: ((String) -> Void)?
+    var onTerminate: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         if let icon = AppIconMarkView.nsImage, NSApp.applicationIconImage == nil {
             NSApp.applicationIconImage = icon
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onTerminate?()
     }
 
     nonisolated func userNotificationCenter(
@@ -56,6 +61,9 @@ struct DealRadarApp: App {
                 .task {
                     appDelegate.onRouteNotification = { targetID in
                         store.handleNotificationRoute(targetRecordID: targetID)
+                    }
+                    appDelegate.onTerminate = {
+                        store.runtime?.stop()
                     }
                     await store.startProductionRuntime()
                 }

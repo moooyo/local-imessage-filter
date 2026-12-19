@@ -27,6 +27,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     private var directoryFD: Int32 = -1
     private var fileSource: DispatchSourceFileSystemObject?
     private var pollTimer: DispatchSourceTimer?
+    private var debounceWorkItem: DispatchWorkItem?
 
     public init(
         chatDBURL: URL = MessagesAdapter.defaultChatDBURL,
@@ -83,19 +84,30 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 eventMask: [.write, .extend, .attrib, .rename],
                 queue: monitorQueue
             )
-            src.setEventHandler { onChange() }
+            // Coalesce rapid WAL/SHM/attachment FS bursts into a single poll callback.
+            src.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.debounceWorkItem?.cancel()
+                let work = DispatchWorkItem { onChange() }
+                self.debounceWorkItem = work
+                self.monitorQueue.asyncAfter(deadline: .now() + .seconds(1), execute: work)
+            }
             src.setCancelHandler { [fd] in Darwin.close(fd) }
             src.resume()
             fileSource = src
         }
+        // Fallback safety poll (30s when FS watcher is active, 15s otherwise) instead of 8s idle churn.
+        let intervalSeconds = (fd >= 0) ? 30 : 15
         let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
-        timer.schedule(deadline: .now() + 8, repeating: 8)
+        timer.schedule(deadline: .now() + .seconds(intervalSeconds), repeating: .seconds(intervalSeconds))
         timer.setEventHandler { onChange() }
         timer.resume()
         pollTimer = timer
     }
 
     public func stopMonitoring() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
         fileSource?.cancel()
         fileSource = nil
         directoryFD = -1
@@ -207,41 +219,49 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
 
     // MARK: - AttributedBody Parsing (NSKeyedUnarchiver + Apple Legacy typedstream)
 
+    private static let bplistHeader = Data("bplist00".utf8)
+    private static let nsStringMarker = Data("NSString".utf8)
+
     public static func extractText(fromAttributedBody data: Data) -> String? {
-        if let decoded = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSAttributedString.self, from: data) {
+        // Only invoke NSKeyedUnarchiver on binary plist archives (`bplist00`); modern macOS Messages
+        // stores `typedstream` blobs, avoiding an NSError exception path on ~100% of rows.
+        if data.starts(with: bplistHeader),
+           let decoded = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSAttributedString.self, from: data) {
             let trimmed = decoded.string.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
 
-        let bytes = [UInt8](data)
-        let marker: [UInt8] = Array("NSString".utf8)
-        guard let markerRange = findSubsequence(marker, in: bytes) else { return nil }
+        guard let markerRange = data.range(of: nsStringMarker) else { return nil }
 
         var cursor = markerRange.upperBound
-        while cursor < bytes.count && bytes[cursor] != 0x2B { cursor += 1 }
-        guard cursor + 1 < bytes.count else { return nil }
-        cursor += 1
+        while cursor < data.endIndex && data[cursor] != 0x2B { cursor = data.index(after: cursor) }
+        guard cursor < data.endIndex else { return nil }
+        cursor = data.index(after: cursor)
+        guard cursor < data.endIndex else { return nil }
 
-        let lenByte = bytes[cursor]
-        cursor += 1
+        let lenByte = data[cursor]
+        cursor = data.index(after: cursor)
         let byteLength: Int
         if lenByte < 0x80 {
             byteLength = Int(lenByte)
-        } else if lenByte == 0x81, cursor + 2 <= bytes.count {
-            byteLength = Int(bytes[cursor]) | (Int(bytes[cursor + 1]) << 8)
-            cursor += 2
-        } else if lenByte == 0x82, cursor + 4 <= bytes.count {
-            byteLength = Int(bytes[cursor])
-                | (Int(bytes[cursor + 1]) << 8)
-                | (Int(bytes[cursor + 2]) << 16)
-                | (Int(bytes[cursor + 3]) << 24)
-            cursor += 4
+        } else if lenByte == 0x81, data.distance(from: cursor, to: data.endIndex) >= 2 {
+            let b0 = Int(data[cursor])
+            let b1 = Int(data[data.index(cursor, offsetBy: 1)])
+            byteLength = b0 | (b1 << 8)
+            cursor = data.index(cursor, offsetBy: 2)
+        } else if lenByte == 0x82, data.distance(from: cursor, to: data.endIndex) >= 4 {
+            let b0 = Int(data[cursor])
+            let b1 = Int(data[data.index(cursor, offsetBy: 1)])
+            let b2 = Int(data[data.index(cursor, offsetBy: 2)])
+            let b3 = Int(data[data.index(cursor, offsetBy: 3)])
+            byteLength = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            cursor = data.index(cursor, offsetBy: 4)
         } else {
             return nil
         }
 
-        guard byteLength > 0, cursor + byteLength <= bytes.count else { return nil }
-        let slice = Data(bytes[cursor..<(cursor + byteLength)])
+        guard byteLength > 0, data.distance(from: cursor, to: data.endIndex) >= byteLength else { return nil }
+        let slice = data[cursor..<data.index(cursor, offsetBy: byteLength)]
         let extracted = String(data: slice, encoding: .utf8)?
             .replacingOccurrences(of: "\u{FFFC}", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -317,13 +337,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         let url = URL(fileURLWithPath: path)
         let rawData = try Data(contentsOf: url)
         let ext = url.pathExtension.lowercased()
-        if ext == "heic" || ext == "heif" {
-            let png = VisionPosterAnalyzer.pngEncodedImageData(from: rawData)
-            if VisionPosterAnalyzer.isPNGData(png) {
-                let ref = try attachmentStore.store(data: png, ext: "png", role: .poster, sourceId: sourceId)
-                return (ref, png)
-            }
-        }
+        // Preserve compact originals (including HEIC/JPEG) on disk; VLM downscaling/PNG conversion happens lazily in PosterImageMaterial.
         let finalExt = ext.isEmpty ? "png" : ext
         let ref = try attachmentStore.store(data: rawData, ext: finalExt, role: .poster, sourceId: sourceId)
         return (ref, rawData)
@@ -424,28 +438,52 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
 
     private func fetchAttachmentPaths(forMessageGUID guid: String) throws -> [String] {
         try withReadOnlyDB { db in
-            let sql = """
+            // Indexed lookup on message(guid) first (avoids OR disjunct that disables guid index).
+            let guidSQL = """
                 SELECT a.filename, COALESCE(a.mime_type, '')
                 FROM message m
                 INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
                 INNER JOIN attachment a ON a.ROWID = maj.attachment_id
-                WHERE m.guid = ? OR (COALESCE(m.guid, '') = '' AND CAST(m.ROWID AS TEXT) = ?);
+                WHERE m.guid = ?;
             """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw sqliteError(db) }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
-            sqlite3_bind_text(stmt, 2, (guid as NSString).utf8String, -1, nil)
-            var paths: [String] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                guard let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { continue }
-                let mime = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-                if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
-                    paths.append(expanded)
-                }
+            let byGuid = try queryAttachmentPaths(db: db, sql: guidSQL) { stmt in
+                sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
             }
-            return paths
+            if !byGuid.isEmpty { return byGuid }
+
+            // Fallback to indexed ROWID PK when guid was empty and ROWID was stored as upstreamId.
+            guard let rowID = Int64(guid) else { return [] }
+            let rowIDSQL = """
+                SELECT a.filename, COALESCE(a.mime_type, '')
+                FROM message m
+                INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
+                INNER JOIN attachment a ON a.ROWID = maj.attachment_id
+                WHERE m.ROWID = ? AND COALESCE(m.guid, '') = '';
+            """
+            return try queryAttachmentPaths(db: db, sql: rowIDSQL) { stmt in
+                sqlite3_bind_int64(stmt, 1, rowID)
+            }
         }
+    }
+
+    private func queryAttachmentPaths(
+        db: OpaquePointer,
+        sql: String,
+        bind: (OpaquePointer) -> Void
+    ) throws -> [String] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw sqliteError(db) }
+        defer { sqlite3_finalize(stmt) }
+        bind(stmt)
+        var paths: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { continue }
+            let mime = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+            if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
+                paths.append(expanded)
+            }
+        }
+        return paths
     }
 
     private func withReadOnlyDB<T>(_ body: (OpaquePointer) throws -> T) throws -> T {

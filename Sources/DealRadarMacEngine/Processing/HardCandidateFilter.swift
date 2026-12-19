@@ -234,9 +234,6 @@ public enum HardCandidateFilter {
 
             let normCandTitle = normalizeTitleForDedup(cand.title)
             let candNums = extractNumericFingerprints(normalizeChineseNumerals("\(cand.title) \(cand.benefit)"))
-            let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
-            let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
-            let overallJacc = jaccardSimilarity(targetGrams, candGrams)
 
             // Exact normalized title match path
             if normCandTitle == normTargetTitle {
@@ -244,10 +241,13 @@ public enum HardCandidateFilter {
                     if targetNums == candNums { return true }
                     if targetNums.isDisjoint(with: candNums) { return false }
                 }
-                return overallJacc >= 0.45
+                let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
+                let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
+                return jaccardSimilarity(targetGrams, candGrams) >= 0.45
             }
 
-            // High-confidence fuzzy match path: protect distinct card products (e.g. 兴青年白 vs 车主白) and distinct tiers.
+            // High-confidence fuzzy match path: short-circuit on distinct card products and numeric fingerprints
+            // BEFORE allocating n-grams / running NLTokenizer.
             let candProducts = extractDistinctCardProductTokens(cand.title)
             if (!targetProducts.isEmpty || !candProducts.isEmpty) && targetProducts != candProducts {
                 return false
@@ -256,9 +256,15 @@ public enum HardCandidateFilter {
                 guard targetNums == candNums else { return false }
             }
 
+            let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
+            let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
+            let overallJacc = jaccardSimilarity(targetGrams, candGrams)
+            if overallJacc >= 0.80 { return true }
+            guard overallJacc >= 0.72 else { return false }
+
             let candTitleGrams = extractCJK2GramsAndTokens(normCandTitle)
             let titleJacc = jaccardSimilarity(targetTitleGrams, candTitleGrams)
-            return overallJacc >= 0.80 || (overallJacc >= 0.72 && titleJacc >= 0.55)
+            return titleJacc >= 0.55
         }
 
         guard !matching.isEmpty else { return nil }
@@ -314,9 +320,14 @@ public enum HardCandidateFilter {
 
     private static func jaccardSimilarity(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
         guard !lhs.isEmpty, !rhs.isEmpty else { return 0.0 }
-        let union = lhs.union(rhs).count
-        guard union > 0 else { return 0.0 }
-        return Double(lhs.intersection(rhs).count) / Double(union)
+        let (smaller, larger) = lhs.count <= rhs.count ? (lhs, rhs) : (rhs, lhs)
+        var overlap = 0
+        for item in smaller where larger.contains(item) {
+            overlap += 1
+        }
+        let unionCount = lhs.count + rhs.count - overlap
+        guard unionCount > 0 else { return 0.0 }
+        return Double(overlap) / Double(unionCount)
     }
 
     private static func deadlinesCompatibleForDedup(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -347,15 +358,19 @@ public enum HardCandidateFilter {
         return out
     }
 
+    private static let tokenizerLock = NSLock()
+    private nonisolated(unsafe) static let sharedWordTokenizer = NLTokenizer(unit: .word)
+
     public static func extractCJK2GramsAndTokens(_ text: String) -> Set<String> {
         var set = Set<String>()
         let lower = text.lowercased()
-        let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.string = lower
-        tokenizer.enumerateTokens(in: lower.startIndex..<lower.endIndex) { r, _ in
-            let w = String(lower[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if w.count >= 2 { set.insert(w) }
-            return true
+        tokenizerLock.withLock {
+            sharedWordTokenizer.string = lower
+            sharedWordTokenizer.enumerateTokens(in: lower.startIndex..<lower.endIndex) { r, _ in
+                let w = String(lower[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if w.count >= 2 { set.insert(w) }
+                return true
+            }
         }
         let cjkChars = lower.filter { ch in
             ch.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }

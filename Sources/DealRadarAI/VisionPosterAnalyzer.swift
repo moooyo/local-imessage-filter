@@ -9,11 +9,14 @@ public struct PosterImageMaterial: Equatable, Sendable {
     public let assetHash: String
     public let filename: String
     public let pngData: Data
+    public let base64PNG: String
 
     public init(assetHash: String, filename: String, imageData: Data) {
         self.assetHash = assetHash
         self.filename = filename
-        self.pngData = VisionPosterAnalyzer.pngEncodedImageData(from: imageData)
+        let encoded = VisionPosterAnalyzer.pngEncodedImageData(from: imageData)
+        self.pngData = encoded
+        self.base64PNG = encoded.base64EncodedString()
     }
 }
 
@@ -136,14 +139,61 @@ public enum VisionPosterAnalyzer {
         return data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)
     }
 
+    /// Dedicated queue so synchronous Vision `VNImageRequestHandler.perform` work never blocks
+    /// Swift's fixed-size cooperative thread pool.
+    private static let visionWorkQueue = DispatchQueue(
+        label: "com.dealradar.vision.qr",
+        qos: .userInitiated
+    )
+
+    /// Async wrapper running `detectSquareQRCodes` off Swift's cooperative thread pool.
+    public static func detectSquareQRCodesAsync(
+        in imageData: Data,
+        assetHash: String? = nil
+    ) async throws -> [VisionCodeRegion] {
+        try await withCheckedThrowingContinuation { continuation in
+            visionWorkQueue.async {
+                do {
+                    continuation.resume(returning: try detectSquareQRCodes(in: imageData, assetHash: assetHash))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Maximum pixel edge used when transcoding oversized posters for VLM inference.
+    /// Keeps long WeChat promo posters and 4K HEIC photos compact while preserving QR/text legibility.
+    public static let maxVLMPosterLongEdge = 2048
+
     /// Encodes decodable non-PNG raster images (JPEG/HEIC/WebP) into PNG bytes for multimodal `data:image/png`
-    /// requests while preserving already-PNG data and non-raster test fixtures untouched.
+    /// requests while downscaling oversized (> 2048px) images to prevent multi-GB RAM spikes and VLM prefill bloat.
+    /// Already-PNG images within `maxVLMPosterLongEdge` and non-raster test fixtures are preserved untouched.
     public static func pngEncodedImageData(from rawData: Data) -> Data {
-        if isPNGData(rawData) {
+        let dims = pixelDimensions(of: rawData)
+        let needsDownscale = dims.map { max($0.width, $0.height) > maxVLMPosterLongEdge } ?? false
+        if isPNGData(rawData) && !needsDownscale {
             return rawData
         }
-        guard let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, nil) else {
+        guard let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return rawData
+        }
+        let cgImage: CGImage?
+        if needsDownscale {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceThumbnailMaxPixelSize: maxVLMPosterLongEdge,
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, options as CFDictionary)
+        } else {
+            let options: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+            ]
+            cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, options as CFDictionary)
+        }
+        guard let cgImage else {
             return rawData
         }
         let out = NSMutableData()
@@ -178,7 +228,7 @@ public enum VisionPosterAnalyzer {
         let req = AIChatRequest(
             systemPrompt: systemPrompt,
             userContent: .multimodalImageAndText(
-                imageBase64PNG: poster.pngData.base64EncodedString(),
+                imageBase64PNG: poster.base64PNG,
                 text: text
             ),
             jsonSchema: schemaJSON,

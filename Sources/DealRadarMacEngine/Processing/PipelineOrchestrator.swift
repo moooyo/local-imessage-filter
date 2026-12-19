@@ -283,8 +283,12 @@ public final class PipelineOrchestrator: Sendable {
                             match = candidates.first { $0.id == matchedID }
                         }
                         var fit: FitPredicate?
-                        if !OfferVisibility.hasEnded(match ?? created, now: now) {
-                            let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(source.rawText)"
+                        let skipRedundantGroupFit = (match != nil && match?.fitJSON != nil && source.kind == .wxGroup)
+                        if !skipRedundantGroupFit && !OfferVisibility.hasEnded(match ?? created, now: now) {
+                            let boundedRawText = source.rawText.count > 2_500
+                                ? String(source.rawText.prefix(2_500)) + "…"
+                                : source.rawText
+                            let terms = "\(created.issuer) \(created.title) \(created.benefit) \(created.path ?? "") \(boundedRawText)"
                             fit = try? await queue.enqueue(priority: priority) { [transport] in
                                 try await FactAndExtractCodec.extractFit(termsText: terms, transport: transport)
                             }
@@ -292,26 +296,32 @@ public final class PipelineOrchestrator: Sendable {
                         plans.append(.init(card: card, target: match, fit: fit, scopedEntries: cardEntries))
                     }
                     try Task.checkCancellation()
-                    do {
-                        (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
-                            plans, source: source, entries: sharedTextEntries, attachments: posterAttachments
-                        )
-                    } catch WriteConflict.stale("match") {
-                        // Another concurrent worker updated a matched offer between read and commit.
-                        // Refresh each matched target snapshot and retry commit once without re-running inference.
-                        let refreshedPlans: [OfferRepository.DiscoveryPlan] = try plans.map { plan in
-                            let freshTarget: OfferRecord? = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }
-                            return .init(
-                                card: plan.card,
-                                target: freshTarget,
-                                fit: plan.fit,
-                                scopedEntries: plan.scopedEntries
+                    var currentPlans = plans
+                    var commitSucceeded = false
+                    for attempt in 0..<4 {
+                        do {
+                            (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
+                                currentPlans, source: source, entries: sharedTextEntries, attachments: posterAttachments
                             )
+                            commitSucceeded = true
+                            break
+                        } catch WriteConflict.stale("match") where attempt < 3 {
+                            // Another concurrent worker updated a matched offer between read and commit.
+                            // Refresh each matched target snapshot and retry commit without re-running inference.
+                            currentPlans = try currentPlans.map { plan in
+                                let freshTarget: OfferRecord? = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }
+                                return .init(
+                                    card: plan.card,
+                                    target: freshTarget,
+                                    fit: plan.fit,
+                                    scopedEntries: plan.scopedEntries
+                                )
+                            }
+                            try Task.checkCancellation()
                         }
-                        try Task.checkCancellation()
-                        (discoveredIDs, mergedIDs) = try offerRepo.commitDiscovery(
-                            refreshedPlans, source: source, entries: sharedTextEntries, attachments: posterAttachments
-                        )
+                    }
+                    if !commitSucceeded {
+                        throw WriteConflict.stale("match")
                     }
                 }
             } catch {
@@ -472,8 +482,9 @@ public final class PipelineOrchestrator: Sendable {
             }
 
             // Fallback Vision scan for images materialized via direct retry or manual import without pre-scanned codes.
+            // Run Vision off Swift's cooperative thread pool via VisionPosterAnalyzer.detectSquareQRCodesAsync.
             if codesForPoster.isEmpty,
-               let detected = try? VisionPosterAnalyzer.detectSquareQRCodes(in: poster.pngData, assetHash: poster.assetHash),
+               let detected = try? await VisionPosterAnalyzer.detectSquareQRCodesAsync(in: poster.pngData, assetHash: poster.assetHash),
                !detected.isEmpty {
                 let beforeCount = allVisionCodes.count
                 allVisionCodes = VisionCodeRegion.merging(allVisionCodes, with: detected)

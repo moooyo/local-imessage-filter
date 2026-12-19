@@ -232,17 +232,19 @@ public struct TrackedCampaignRowView: View {
             }
         }
         // Parse explicit `X / Y` progress ratios (e.g. "已完成 2 / 5 笔", "2 次 / 5 次", "¥2,000 / ¥5,000")
-        if let regex = try? NSRegularExpression(pattern: #"(\d[\d,]*(?:\.\d+)?)\s*(?:次|笔|单|天|元|点|里程)?\s*/\s*(?:¥|\$|HK\$)?\s*(\d[\d,]*(?:\.\d+)?)"#) {
-            let ns = progress.label as NSString
-            if let match = regex.firstMatch(in: progress.label, range: NSRange(location: 0, length: ns.length)),
-               let num = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: "")),
-               let den = Double(ns.substring(with: match.range(at: 2)).replacingOccurrences(of: ",", with: "")),
-               den > 0 {
-                return min(1.0, max(0.0, num / den))
-            }
+        let ns = progress.label as NSString
+        if let match = Self.progressRatioRegex.firstMatch(in: progress.label, range: NSRange(location: 0, length: ns.length)),
+           let num = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: "")),
+           let den = Double(ns.substring(with: match.range(at: 2)).replacingOccurrences(of: ",", with: "")),
+           den > 0 {
+            return min(1.0, max(0.0, num / den))
         }
         return nil
     }
+
+    private static let progressRatioRegex = try! NSRegularExpression(
+        pattern: #"(\d[\d,]*(?:\.\d+)?)\s*(?:次|笔|单|天|元|点|里程)?\s*/\s*(?:¥|\$|HK\$)?\s*(\d[\d,]*(?:\.\d+)?)"#
+    )
 
     private func rowMilestoneLine(awards: [EntitlementRecord]) -> (text: String, isUrgent: Bool) {
         if row.isStopped { return ("已停止后续跟踪", false) }
@@ -1928,13 +1930,10 @@ private func formatCalendarHHmm(_ date: Date, timeZoneID: String) -> String {
 }
 
 private func formatCalendarHHmm(_ date: Date, timeZone: TimeZone) -> String {
-    let format = Date.VerbatimFormatStyle(
-        format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)",
-        locale: Locale(identifier: "zh_CN"),
-        timeZone: timeZone,
-        calendar: Calendar(identifier: .gregorian)
-    )
-    return date.formatted(format)
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = timeZone
+    let comps = cal.dateComponents([.hour, .minute], from: date)
+    return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
 }
 
 private func formatTrackingDateWithOptionalTime(_ raw: String, slotKey: String? = nil, offer: OfferRecord? = nil) -> String {

@@ -277,10 +277,30 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     }
 
     static func retire(offerID: String, in db: Database) throws {
-        let rows = try referencing(offerID, in: db)
-        for var row in rows where row.offerID == offerID || row.review.candidateOfferIds.contains(offerID) {
-            row.review.candidateOfferIds.removeAll { $0 == offerID }
-            if row.offerID == offerID {
+        try retire(offerIDs: [offerID], in: db)
+    }
+
+    /// Batch-retires a set of offer IDs in one pass over referencing `receipt_facts` (avoids O(T * F) scans in trash purge).
+    static func retire(offerIDs: Set<String>, in db: Database) throws {
+        guard !offerIDs.isEmpty else { return }
+        let rows: [ReceiptFact]
+        if offerIDs.count == 1, let single = offerIDs.first {
+            rows = try referencing(single, in: db)
+        } else {
+            let idList = Array(offerIDs)
+            let placeholders = Array(repeating: "?", count: idList.count).joined(separator: ",")
+            rows = try ReceiptFact.fetchAll(db, sql: """
+                SELECT * FROM receipt_facts
+                WHERE offer_id IN (\(placeholders))
+                   OR decision = 'pending'
+                """, arguments: StatementArguments(idList))
+        }
+        for var row in rows {
+            let matchesOwner = row.offerID.map { offerIDs.contains($0) } ?? false
+            let matchesCandidate = row.review.candidateOfferIds.contains { offerIDs.contains($0) }
+            guard matchesOwner || matchesCandidate else { continue }
+            row.review.candidateOfferIds.removeAll { offerIDs.contains($0) }
+            if matchesOwner {
                 row.offerID = nil
                 row.participationID = nil
             }
@@ -294,14 +314,23 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     }
 
     static func retire(entitlementID: String, in db: Database) throws {
+        try retire(entitlementIDs: [entitlementID], in: db)
+    }
+
+    /// Batch-retires a set of entitlement IDs in one pass over candidate `receipt_facts` (avoids O(T * F) `json_each` scans).
+    static func retire(entitlementIDs: Set<String>, in db: Database) throws {
+        guard !entitlementIDs.isEmpty else { return }
         let rows = try ReceiptFact.fetchAll(db, sql: """
             SELECT * FROM receipt_facts
-            WHERE EXISTS (SELECT 1 FROM json_each(entitlement_ids) WHERE value = ?)
-               OR EXISTS (SELECT 1 FROM json_each(review_json, '$.candidateEntitlementIds') WHERE value = ?)
-            """, arguments: [entitlementID, entitlementID])
+            WHERE entitlement_ids != '[]'
+               OR decision = 'pending'
+            """)
         for var row in rows {
-            row.entitlementIDs.removeAll { $0 == entitlementID }
-            row.review.candidateEntitlementIds.removeAll { $0 == entitlementID }
+            let hitsApplied = row.entitlementIDs.contains { entitlementIDs.contains($0) }
+            let hitsCandidate = row.review.candidateEntitlementIds.contains { entitlementIDs.contains($0) }
+            guard hitsApplied || hitsCandidate else { continue }
+            row.entitlementIDs.removeAll { entitlementIDs.contains($0) }
+            row.review.candidateEntitlementIds.removeAll { entitlementIDs.contains($0) }
             if row.entitlementIDs.isEmpty && row.review.candidateOfferIds.isEmpty && row.review.candidateEntitlementIds.isEmpty {
                 row.decision = .retired
             }

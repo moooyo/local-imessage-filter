@@ -170,6 +170,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private let useSystemKeychain: Bool
     @ObservationIgnored private var isStarted: Bool = false
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
+    @ObservationIgnored private var needsAnotherQueuePass: Bool = false
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
 
@@ -273,10 +274,21 @@ public final class MacEngineRuntime {
     public func start() async {
         guard !isStarted else { return }
         isStarted = true
-        await refreshDiagnostics()
+
+        // Check local Messages permission first (off @MainActor) so live SMS monitoring starts immediately
+        // without waiting on remote HTTP health probe timeouts.
+        let adapter = self.messagesAdapter
+        let initialPerm = await Task.detached(priority: .userInitiated) { adapter.checkPermission() }.value
+        if messagesPermission != initialPerm {
+            messagesPermission = initialPerm
+        }
         if !isPaused {
             startMessagesMonitoringIfAuthorized()
             startWxDBPollingIfEnabled()
+        }
+
+        await refreshDiagnostics(skipMessagesPermissionCheck: true)
+        if !isPaused {
             await pollMessagesAndProcessPending()
             if wxDBStatus.isAvailable && !wxDBPreferences.selectedRooms.isEmpty {
                 await pollWxDBAndProcessPending()
@@ -292,37 +304,75 @@ public final class MacEngineRuntime {
         wxDBPollTask = nil
     }
 
-    public func refreshDiagnostics() async {
-        messagesPermission = messagesAdapter.checkPermission()
-        wxDBStatus = await wxDBAdapter.probeStatus()
-        if let omlxClient {
-            let health = await omlxClient.probeHealth()
-            aiHealth = health
-            if omlxClient.config.decisionModel != nil {
-                let decHealth = await omlxClient.probeDecisionHealth()
-                localDecisionHealth = decHealth
-                localDecisionAvailable.withLock { $0 = decHealth.isReady }
+    public func refreshDiagnostics(skipMessagesPermissionCheck: Bool = false) async {
+        let adapter = self.messagesAdapter
+        let wxAdapter = self.wxDBAdapter
+        let client = self.omlxClient
+        let prefs = self.aiPreferences
+        let decisionLock = self.localDecisionAvailable
+
+        async let permTask: MessagesPermissionStatus? = skipMessagesPermissionCheck
+            ? nil
+            : Task.detached(priority: .userInitiated) { adapter.checkPermission() }.value
+        async let wxTask: WxDBAvailability = wxAdapter.probeStatus()
+        async let aiTask: (chat: OMLXHealthStatus, decision: OMLXHealthStatus, decisionReady: Bool) = {
+            if let client {
+                let chatHealth = await client.probeHealth()
+                let decHealth: OMLXHealthStatus
+                if let decModel = client.config.decisionModel, !decModel.isEmpty {
+                    // Derive decision model readiness from the same `/v1/models` response when chat probe succeeded,
+                    // avoiding a duplicate sequential HTTP request to the same local oMLX endpoint.
+                    switch chatHealth {
+                    case .ready(let loaded):
+                        if loaded.isEmpty || loaded.contains(decModel) {
+                            decHealth = .ready(loadedModels: loaded)
+                        } else {
+                            decHealth = .modelMissing(expected: decModel, loadedModels: loaded)
+                        }
+                    case .modelMissing(let missing, let loaded) where missing != decModel:
+                        if loaded.contains(decModel) {
+                            decHealth = .ready(loadedModels: loaded)
+                        } else {
+                            decHealth = .modelMissing(expected: decModel, loadedModels: loaded)
+                        }
+                    case .modelMissing:
+                        decHealth = chatHealth
+                    case .offline:
+                        decHealth = chatHealth
+                    }
+                } else {
+                    decHealth = .offline(reason: "decision_model_unconfigured")
+                }
+                return (chatHealth, decHealth, decHealth.isReady)
             } else {
-                localDecisionHealth = .offline(reason: "decision_model_unconfigured")
-                localDecisionAvailable.withLock { $0 = false }
+                let injectedReady = decisionLock.withLock { $0 }
+                let decHealth: OMLXHealthStatus = injectedReady
+                    ? .ready(loadedModels: [prefs.localDecisionModel])
+                    : .offline(reason: "decision_transport_not_injected")
+                return (.ready(loadedModels: [prefs.localChatModel]), decHealth, injectedReady)
             }
-        } else {
-            aiHealth = .ready(loadedModels: [aiPreferences.localChatModel])
-            let injectedReady = localDecisionAvailable.withLock { $0 }
-            localDecisionHealth = injectedReady
-                ? .ready(loadedModels: [aiPreferences.localDecisionModel])
-                : .offline(reason: "decision_transport_not_injected")
-        }
+        }()
+
+        let (perm, wx, ai) = await (permTask, wxTask, aiTask)
+        if let perm, messagesPermission != perm { messagesPermission = perm }
+        if wxDBStatus != wx { wxDBStatus = wx }
+        if aiHealth != ai.chat { aiHealth = ai.chat }
+        if localDecisionHealth != ai.decision { localDecisionHealth = ai.decision }
+        localDecisionAvailable.withLock { $0 = ai.decisionReady }
         await refreshNotificationAuthorizationStatus()
     }
 
     public func refreshNotificationAuthorizationStatus() async {
         guard Bundle.main.bundleURL.pathExtension == "app" else {
-            notificationAuthStatus = .notDetermined
+            if notificationAuthStatus != .notDetermined {
+                notificationAuthStatus = .notDetermined
+            }
             return
         }
         let settings = await UNUserNotificationCenter.current().notificationSettings()
-        notificationAuthStatus = settings.authorizationStatus
+        if notificationAuthStatus != settings.authorizationStatus {
+            notificationAuthStatus = settings.authorizationStatus
+        }
     }
 
     public func requestNotificationAuthorization() async -> Bool {
@@ -473,17 +523,30 @@ public final class MacEngineRuntime {
 
     public func pollMessagesAndProcessPending() async {
         guard !isScanningMessages else { return }
-        messagesPermission = messagesAdapter.checkPermission()
+        let adapter = self.messagesAdapter
+        // Avoid opening chat.db twice on every idle poll once authorized; only re-probe when unauthorized or on error.
+        if messagesPermission != .authorized {
+            let perm = await Task.detached(priority: .utility) { adapter.checkPermission() }.value
+            if messagesPermission != perm {
+                messagesPermission = perm
+            }
+        }
         if messagesPermission == .authorized {
             isScanningMessages = true
             defer { isScanningMessages = false }
             do {
-                let page = try await messagesAdapter.pollLive(limit: 100)
+                let page = try await Task.detached(priority: .utility) {
+                    try await adapter.pollLive(limit: 100)
+                }.value
                 if !page.capturedSources.isEmpty {
                     lastRuntimeNote = "已捕获 \(page.capturedSources.count) 条新短信"
                     onDataChanged?()
                 }
             } catch {
+                let perm = await Task.detached(priority: .utility) { adapter.checkPermission() }.value
+                if messagesPermission != perm {
+                    messagesPermission = perm
+                }
                 lastRuntimeNote = "读取短信失败：\(error.localizedDescription)"
             }
         }
@@ -491,78 +554,70 @@ public final class MacEngineRuntime {
     }
 
     public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20) async {
-        guard !isPaused, !isProcessingQueue else { return }
+        guard !isPaused else { return }
+        if isProcessingQueue {
+            needsAnotherQueuePass = true
+            return
+        }
+
+        // Fast partial-index SQLite check off @MainActor: skip HTTP `/v1/models` health probe and
+        // `@Observable` state flips completely when the queue is empty.
+        let repo = self.sourceRepo
+        let hasPending = await Task.detached(priority: .utility) {
+            (try? repo.hasPendingSources()) ?? false
+        }.value
+        guard hasPending else { return }
+
         if let omlxClient {
             let health = await omlxClient.probeHealth()
-            aiHealth = health
+            if aiHealth != health { aiHealth = health }
             guard health.isReady else { return }
         }
+
         isProcessingQueue = true
         defer { isProcessingQueue = false }
-        do {
-            let chatConcurrency = aiPreferences.effectiveChatConcurrency
-            await orchestrator.setChatConcurrency(chatConcurrency)
-            let pending = try sourceRepo.fetchPendingSources(limit: limit)
-            guard !pending.isEmpty else { return }
 
-            let workerLimit = max(1, chatConcurrency)
-            let orchestrator = self.orchestrator
-            var processedCount = 0
+        repeat {
+            needsAnotherQueuePass = false
+            do {
+                let chatConcurrency = aiPreferences.effectiveChatConcurrency
+                await orchestrator.setChatConcurrency(chatConcurrency)
+                let pending = try await Task.detached(priority: .utility) {
+                    try repo.fetchPendingSources(limit: limit)
+                }.value
+                guard !pending.isEmpty else { break }
 
-            // Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
-            var trivialTargets: [(id: String, expectedRevision: Int)] = []
-            var nonTrivial: [SourceRecord] = []
-            nonTrivial.reserveCapacity(pending.count)
-            for src in pending {
-                if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
-                    trivialTargets.append((src.id, src.revision))
-                } else {
-                    nonTrivial.append(src)
-                }
-            }
-            if !trivialTargets.isEmpty {
-                processedCount += try sourceRepo.markSourcesDoneBatch(trivialTargets)
-                onStatsChanged?()
-            }
+                let workerLimit = max(1, chatConcurrency)
+                let orchestrator = self.orchestrator
+                var processedCount = 0
 
-            var hasAnyContentDelta = false
-            if !nonTrivial.isEmpty {
-                var lastUIRefresh = Date()
-                var hasDeltaSinceRefresh = false
-                await withTaskGroup(of: Bool.self) { group in
-                    var iterator = nonTrivial.makeIterator()
-                    var inFlight = 0
-                    while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
-                        inFlight += 1
-                        group.addTask {
-                            guard let outcome = try? await orchestrator.processSource(
-                                next,
-                                priority: priority
-                            ) else { return false }
-                            return !outcome.discoveredOfferIds.isEmpty
-                                || !outcome.mergedIntoOfferIds.isEmpty
-                                || outcome.factsApplied > 0
-                                || outcome.pendingFactsQueued > 0
-                        }
+                // Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
+                var trivialTargets: [(id: String, expectedRevision: Int)] = []
+                var nonTrivial: [SourceRecord] = []
+                nonTrivial.reserveCapacity(pending.count)
+                for src in pending {
+                    if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
+                        trivialTargets.append((src.id, src.revision))
+                    } else {
+                        nonTrivial.append(src)
                     }
-                    while let changed = await group.next() {
-                        inFlight -= 1
-                        processedCount += 1
-                        if changed {
-                            hasDeltaSinceRefresh = true
-                            hasAnyContentDelta = true
-                        }
-                        let now = Date()
-                        if now.timeIntervalSince(lastUIRefresh) >= 2.5 {
-                            lastUIRefresh = now
-                            if hasDeltaSinceRefresh {
-                                hasDeltaSinceRefresh = false
-                                onDataChanged?()
-                            } else {
-                                onStatsChanged?()
-                            }
-                        }
-                        if !isPaused, !Task.isCancelled, let next = iterator.next() {
+                }
+                if !trivialTargets.isEmpty {
+                    let targets = trivialTargets
+                    processedCount += try await Task.detached(priority: .utility) {
+                        try repo.markSourcesDoneBatch(targets)
+                    }.value
+                    onStatsChanged?()
+                }
+
+                var hasAnyContentDelta = false
+                if !nonTrivial.isEmpty {
+                    var lastUIRefresh = Date()
+                    var hasDeltaSinceRefresh = false
+                    await withTaskGroup(of: Bool.self) { group in
+                        var iterator = nonTrivial.makeIterator()
+                        var inFlight = 0
+                        while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
                             inFlight += 1
                             group.addTask {
                                 guard let outcome = try? await orchestrator.processSource(
@@ -575,22 +630,54 @@ public final class MacEngineRuntime {
                                     || outcome.pendingFactsQueued > 0
                             }
                         }
+                        while let changed = await group.next() {
+                            inFlight -= 1
+                            processedCount += 1
+                            if changed {
+                                hasDeltaSinceRefresh = true
+                                hasAnyContentDelta = true
+                            }
+                            let now = Date()
+                            if now.timeIntervalSince(lastUIRefresh) >= 2.5 {
+                                lastUIRefresh = now
+                                if hasDeltaSinceRefresh {
+                                    hasDeltaSinceRefresh = false
+                                    onDataChanged?()
+                                } else {
+                                    onStatsChanged?()
+                                }
+                            }
+                            if !isPaused, !Task.isCancelled, let next = iterator.next() {
+                                inFlight += 1
+                                group.addTask {
+                                    guard let outcome = try? await orchestrator.processSource(
+                                        next,
+                                        priority: priority
+                                    ) else { return false }
+                                    return !outcome.discoveredOfferIds.isEmpty
+                                        || !outcome.mergedIntoOfferIds.isEmpty
+                                        || outcome.factsApplied > 0
+                                        || outcome.pendingFactsQueued > 0
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            if processedCount > 0 {
-                lastRuntimeNote = "已完成 \(processedCount) 条来源识别"
-                if hasAnyContentDelta {
-                    onDataChanged?()
-                    await reconcileNotifications()
-                } else {
-                    onStatsChanged?()
+                if processedCount > 0 {
+                    lastRuntimeNote = "已完成 \(processedCount) 条来源识别"
+                    if hasAnyContentDelta {
+                        onDataChanged?()
+                        await reconcileNotifications()
+                    } else {
+                        onStatsChanged?()
+                    }
                 }
+            } catch {
+                lastRuntimeNote = "待识别队列读取失败：\(error.localizedDescription)"
+                break
             }
-        } catch {
-            lastRuntimeNote = "待识别队列读取失败：\(error.localizedDescription)"
-        }
+        } while needsAnotherQueuePass && !isPaused && !Task.isCancelled
     }
 
     // MARK: - Real Manual AI Recognition (+ -> AI 识别 / ⌘I)
@@ -602,41 +689,49 @@ public final class MacEngineRuntime {
     ) async throws -> ManualAIRecognitionOutcome {
         let startedAt = Date()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var assetHashes: [String] = []
-        var storedHash: String?
-        if let imageData, !imageData.isEmpty {
-            let ref = try attachmentStore.store(
-                data: imageData,
-                ext: imageExtension,
-                role: .poster,
-                caption: "手动 AI 识别图片"
-            )
-            assetHashes.append("\(ref.sha256).\(ref.ext)")
-            storedHash = ref.sha256
-        }
+        let attachStore = self.attachmentStore
+        let repo = self.sourceRepo
+        let tzID = TimeZone.current.identifier
 
-        let nowISO = ISO8601Timestamp.string()
-        let sourceID = "manual-\(UUID().uuidString.lowercased())"
-        let blocks: [SourceBlock] = trimmed.isEmpty
-            ? []
-            : [SourceBlock(id: "B1", author: "手动导入", quoted: false, text: trimmed)]
-        let source = SourceRecord(
-            id: sourceID,
-            kind: imageData != nil ? .poster : .manual,
-            streamKey: "manual:import",
-            upstreamId: sourceID,
-            senderId: "手动 AI 识别",
-            receivedAt: nowISO,
-            sourceTimezone: TimeZone.current.identifier,
-            discoverStatus: .pending,
-            factStatus: .pending,
-            rawText: trimmed,
-            blocks: blocks,
-            assetHashes: assetHashes,
-            createdAt: nowISO,
-            updatedAt: nowISO
-        )
-        let saved = try sourceRepo.captureSource(source, now: nowISO)
+        // Offload SHA-256 + fsync attachment storage and SQLite capture off @MainActor.
+        let (saved, storedHash): (SourceRecord, String?) = try await Task.detached(priority: .userInitiated) {
+            var assetHashes: [String] = []
+            var storedHash: String?
+            if let imageData, !imageData.isEmpty {
+                let ref = try attachStore.store(
+                    data: imageData,
+                    ext: imageExtension,
+                    role: .poster,
+                    caption: "手动 AI 识别图片"
+                )
+                assetHashes.append("\(ref.sha256).\(ref.ext)")
+                storedHash = ref.sha256
+            }
+
+            let nowISO = ISO8601Timestamp.string()
+            let sourceID = "manual-\(UUID().uuidString.lowercased())"
+            let blocks: [SourceBlock] = trimmed.isEmpty
+                ? []
+                : [SourceBlock(id: "B1", author: "手动导入", quoted: false, text: trimmed)]
+            let source = SourceRecord(
+                id: sourceID,
+                kind: imageData != nil ? .poster : .manual,
+                streamKey: "manual:import",
+                upstreamId: sourceID,
+                senderId: "手动 AI 识别",
+                receivedAt: nowISO,
+                sourceTimezone: tzID,
+                discoverStatus: .pending,
+                factStatus: .pending,
+                rawText: trimmed,
+                blocks: blocks,
+                assetHashes: assetHashes,
+                createdAt: nowISO,
+                updatedAt: nowISO
+            )
+            let captured = try repo.captureSource(source, now: nowISO)
+            return (captured, storedHash)
+        }.value
 
         if let omlxClient {
             let health = await omlxClient.probeHealth()
@@ -736,12 +831,10 @@ public final class MacEngineRuntime {
         #endif
     }
 
-    @discardableResult
-    static func saveTextFileWithPanel(
-        content: String,
+    static func pickSaveURLWithPanel(
         suggestedFilename: String,
         fileExtension: String
-    ) throws -> URL? {
+    ) -> URL? {
         #if canImport(AppKit)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = suggestedFilename
@@ -749,12 +842,24 @@ public final class MacEngineRuntime {
             panel.allowedContentTypes = [utType]
         }
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        try content.write(to: url, atomically: true, encoding: .utf8)
-        return url
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
         #else
         return nil
         #endif
+    }
+
+    @discardableResult
+    static func saveTextFileWithPanel(
+        content: String,
+        suggestedFilename: String,
+        fileExtension: String
+    ) throws -> URL? {
+        guard let url = pickSaveURLWithPanel(suggestedFilename: suggestedFilename, fileExtension: fileExtension) else {
+            return nil
+        }
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        return url
     }
 
     public var sidebarHealthHeadline: String {

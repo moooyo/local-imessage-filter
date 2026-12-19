@@ -2,6 +2,7 @@ import Darwin
 import DealRadarAI
 import DealRadarCore
 import Foundation
+import os
 
 public struct OpenGraphPreview: Equatable, Hashable, Sendable {
     public let title: String?
@@ -44,9 +45,18 @@ public final class LinkMetadataAdapter: Sendable {
     ]
 
     private let session: URLSession
+    private let previewCache = OSAllocatedUnfairLock<[String: OpenGraphPreview?]>(initialState: [:])
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    private static let defaultSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: cfg)
+    }()
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.defaultSession
     }
 
     // MARK: - Stage 1: Deterministic Personal-Token, SSRF & wx-db Guard
@@ -107,8 +117,14 @@ public final class LinkMetadataAdapter: Sendable {
         transport: any AIInferenceTransport,
         decisionTransport: (any AIDecisionTransport)? = nil
     ) async -> OpenGraphPreview? {
+        let cacheKey = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cached = previewCache.withLock({ $0[cacheKey] }) {
+            return cached
+        }
+
         // Stage 1: zero-network deterministic check
         guard Self.evaluateDeterministicURLGuard(rawURL) == .allowed else {
+            storePreviewCache(key: cacheKey, value: nil)
             return nil
         }
 
@@ -122,10 +138,11 @@ public final class LinkMetadataAdapter: Sendable {
             decisionTransport: decisionTransport
         )
         guard aiSafe, let url = URL(string: rawURL) else {
+            storePreviewCache(key: cacheKey, value: nil)
             return nil
         }
 
-        // Stage 3: minimal read-only HTTPS GET capped at 64 KB
+        // Stage 3: minimal read-only HTTPS GET streamed and cancelled strictly at 64 KB
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 8
@@ -133,25 +150,43 @@ public final class LinkMetadataAdapter: Sendable {
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X) RewardsFilter/1.0", forHTTPHeaderField: "User-Agent")
 
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (byteStream, resp) = try await session.bytes(for: req)
             if let finalURL = resp.url?.absoluteString,
                Self.evaluateDeterministicURLGuard(finalURL) != .allowed {
+                storePreviewCache(key: cacheKey, value: nil)
                 return nil
             }
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                storePreviewCache(key: cacheKey, value: nil)
                 return nil
             }
-            let bounded = data.prefix(Self.maxHTMLBytes)
+            var bounded = Data()
+            bounded.reserveCapacity(min(Self.maxHTMLBytes, 16_384))
+            for try await byte in byteStream {
+                bounded.append(byte)
+                if bounded.count >= Self.maxHTMLBytes {
+                    break
+                }
+            }
             let html = String(data: bounded, encoding: .utf8)
                 ?? String(data: bounded, encoding: .isoLatin1)
                 ?? ""
             let preview = Self.parseOpenGraph(fromHTML: html)
-            if preview.title == nil && preview.description == nil && preview.imageURL == nil {
-                return nil
-            }
-            return preview
+            let resolved: OpenGraphPreview? = (preview.title == nil && preview.description == nil && preview.imageURL == nil) ? nil : preview
+            storePreviewCache(key: cacheKey, value: resolved)
+            return resolved
         } catch {
+            storePreviewCache(key: cacheKey, value: nil)
             return nil
+        }
+    }
+
+    private func storePreviewCache(key: String, value: OpenGraphPreview?) {
+        previewCache.withLock { cache in
+            if cache.count >= 256 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = value
         }
     }
 
@@ -234,6 +269,7 @@ public final class LinkMetadataAdapter: Sendable {
         return [
             "property:og:title": makePair(property: "og:title", attrName: "property"),
             "property:og:description": makePair(property: "og:description", attrName: "property"),
+            "property:og:image": makePair(property: "og:image", attrName: "property"),
             "name:description": makePair(property: "description", attrName: "name"),
         ]
     }()

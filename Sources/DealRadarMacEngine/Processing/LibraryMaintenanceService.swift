@@ -57,7 +57,9 @@ public enum LibraryMaintenanceService {
         var normalizedDeadlines = 0
         var normalizedIssuers = 0
 
-        // Phase 1: Post-filter noise and normalize unlocked category / deadline / issuer keys.
+        // Phase 1: Post-filter noise and normalize unlocked category / deadline / issuer keys in one write transaction.
+        var toSoftDelete: [String] = []
+        var toUpdate: [OfferRecord] = []
         for offer in initialOffers {
             guard !offer.isManual else { continue }
             let draft = DiscoverCard(
@@ -76,7 +78,7 @@ public enum LibraryMaintenanceService {
 
             guard let normalized = DiscoverCodec.normalizeAndFilterCard(draft, receivedAt: offer.publishedAt) else {
                 if !isUserTouched {
-                    _ = try offerRepo.softDeleteOffer(offerId: offer.id, now: now)
+                    toSoftDelete.append(offer.id)
                     softDeletedNoise += 1
                 }
                 continue
@@ -125,14 +127,30 @@ public enum LibraryMaintenanceService {
             }
 
             if changed {
-                let recordToSave = updated
-                try container.writer.write { db in
-                    try recordToSave.update(db)
+                toUpdate.append(updated)
+            }
+        }
+
+        if !toSoftDelete.isEmpty || !toUpdate.isEmpty {
+            let deleteIDs = toSoftDelete
+            let updates = toUpdate
+            try container.writer.write { db in
+                if !deleteIDs.isEmpty {
+                    let placeholders = Array(repeating: "?", count: deleteIDs.count).joined(separator: ",")
+                    var args: [any DatabaseValueConvertible] = [now]
+                    args.append(contentsOf: deleteIDs)
+                    try db.execute(
+                        sql: "UPDATE offers SET deleted_at = ? WHERE id IN (\(placeholders)) AND deleted_at IS NULL",
+                        arguments: StatementArguments(args)
+                    )
+                }
+                for rec in updates {
+                    try rec.update(db)
                 }
             }
         }
 
-        // Phase 2: Deterministic duplicate consolidation (newest-first canonical survivors).
+        // Phase 2: Deterministic duplicate consolidation (bucketed by canonical issuer key to avoid O(N^2) full scans).
         let remainingOffers = try offerRepo.fetchActiveOffers()
             .sorted { lhs, rhs in
                 if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
@@ -140,47 +158,56 @@ public enum LibraryMaintenanceService {
                 return lhs.id < rhs.id
             }
 
-        var canonicalSurvivors: [OfferRecord] = []
+        var survivorsByIssuerKey: [String: [OfferRecord]] = [:]
+        var survivorIndexByID: [String: (issuerKey: String, idx: Int)] = [:]
+        var survivorCount = 0
         var mergedCount = 0
 
         for candidate in remainingOffers {
-            let target = CandidateTarget(
-                issuer: candidate.issuer,
-                title: candidate.title,
-                text: "\(candidate.benefit) \(candidate.path ?? "")",
-                category: candidate.category,
-                deadline: candidate.deadline,
-                urls: candidate.entries.filter { $0.kind == .url }.map(\.value),
-                receivedAt: candidate.publishedAt,
-                sourceId: candidate.sourceIds.first,
-                excludeOfferIds: [candidate.id]
-            )
-            let pool = HardCandidateFilter.selectCandidates(
-                for: target,
-                from: canonicalSurvivors,
-                mode: .offerDedup
-            )
-            if let master = HardCandidateFilter.deterministicOfferMatch(
-                for: target,
-                benefit: candidate.benefit,
-                from: pool
-            ) {
-                do {
-                    let mergedMaster = try offerRepo.mergeOffers(
-                        sourceOfferId: candidate.id,
-                        into: master.id,
-                        now: now
-                    )
-                    if let idx = canonicalSurvivors.firstIndex(where: { $0.id == mergedMaster.id }) {
-                        canonicalSurvivors[idx] = mergedMaster
+            let issuerKey = IssuerRegistry.canonicalKey(for: candidate.issuer)
+            let bucket = survivorsByIssuerKey[issuerKey] ?? []
+            if !bucket.isEmpty {
+                let target = CandidateTarget(
+                    issuer: candidate.issuer,
+                    title: candidate.title,
+                    text: "\(candidate.benefit) \(candidate.path ?? "")",
+                    category: candidate.category,
+                    deadline: candidate.deadline,
+                    urls: candidate.entries.filter { $0.kind == .url }.map(\.value),
+                    receivedAt: candidate.publishedAt,
+                    sourceId: candidate.sourceIds.first,
+                    excludeOfferIds: [candidate.id]
+                )
+                let pool = HardCandidateFilter.selectCandidates(
+                    for: target,
+                    from: bucket,
+                    mode: .offerDedup
+                )
+                if let master = HardCandidateFilter.deterministicOfferMatch(
+                    for: target,
+                    benefit: candidate.benefit,
+                    from: pool
+                ) {
+                    do {
+                        let mergedMaster = try offerRepo.mergeOffers(
+                            sourceOfferId: candidate.id,
+                            into: master.id,
+                            now: now
+                        )
+                        if let loc = survivorIndexByID[mergedMaster.id] {
+                            survivorsByIssuerKey[loc.issuerKey]?[loc.idx] = mergedMaster
+                        }
+                        mergedCount += 1
+                        continue
+                    } catch {
+                        // Preserve offer untouched on personal-field conflict or explicit split boundary.
                     }
-                    mergedCount += 1
-                    continue
-                } catch {
-                    // Preserve offer untouched on personal-field conflict or explicit split boundary.
                 }
             }
-            canonicalSurvivors.append(candidate)
+            let nextIdx = survivorsByIssuerKey[issuerKey, default: []].count
+            survivorsByIssuerKey[issuerKey, default: []].append(candidate)
+            survivorIndexByID[candidate.id] = (issuerKey, nextIdx)
+            survivorCount += 1
         }
 
         // Phase 3: Soft-delete obvious non-reward claimable entitlements (card upgrade marketing / gift card binds).
@@ -203,7 +230,7 @@ public enum LibraryMaintenanceService {
             }
         }
 
-        let finalCount = try offerRepo.fetchActiveOffers().count
+        let finalCount = survivorCount
         return LibraryCleanupReport(
             initialActiveOffers: initialCount,
             softDeletedNoiseOffers: softDeletedNoise,
