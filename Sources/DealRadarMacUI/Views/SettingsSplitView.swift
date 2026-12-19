@@ -776,7 +776,7 @@ public struct SettingsSplitView: View {
                             title: "\(stats.pendingAttachmentRetryCount) 张附件待重试",
                             subtitle: "等待 iCloud 图片附件就绪后自动重扫"
                         ) {
-                            Button("立即重试") { store.retryFailedSources() }
+                            Button("立即重试") { store.retryPendingAttachments() }
                                 .buttonStyle(.drCompactNeutral)
                         }
                     }

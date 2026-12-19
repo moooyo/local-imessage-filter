@@ -3348,6 +3348,26 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         activeToast = WorkspaceToast(message: count > 0 ? "已重新排队 \(count) 条失败来源" : "当前没有失败项目")
     }
 
+    public func retryPendingAttachments() {
+        guard let runtime else {
+            activeToast = WorkspaceToast(message: sourceHealthStats.pendingAttachmentRetryCount > 0 ? "当前为预览模式，暂无可读取的本机附件" : "当前没有待重试附件")
+            return
+        }
+        Task { @MainActor [weak self] in
+            let materialized = await runtime.retryPendingAttachments()
+            guard let self else { return }
+            self.sourcesStateVersion += 1
+            self.scheduleAsyncStatsRefresh()
+            if runtime.messagesPermission != .authorized {
+                self.activeToast = WorkspaceToast(message: "需要“完全磁盘访问权限”才能重检短信附件")
+            } else if materialized > 0 {
+                self.activeToast = WorkspaceToast(message: "已找回 \(materialized) 条图片附件并加入识别队列")
+            } else {
+                self.activeToast = WorkspaceToast(message: "已检查待重试附件，暂未发现新就绪图片")
+            }
+        }
+    }
+
     @discardableResult
     public func runLibraryCleanup() async throws -> LibraryCleanupReport {
         let db = container

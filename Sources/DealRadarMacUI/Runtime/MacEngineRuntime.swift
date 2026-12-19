@@ -697,6 +697,35 @@ public final class MacEngineRuntime {
         nextOfflineAIProbeAt = nil
     }
 
+    /// Re-checks delayed `.icloud` Messages image attachments and enqueues newly materialized sources for AI recognition.
+    @discardableResult
+    public func retryPendingAttachments() async -> Int {
+        let adapter = self.messagesAdapter
+        if messagesPermission != .authorized {
+            let perm = await Task.detached(priority: .userInitiated) { adapter.checkPermission() }.value
+            if messagesPermission != perm {
+                messagesPermission = perm
+            }
+        }
+        guard messagesPermission == .authorized else {
+            lastRuntimeNote = "需要“完全磁盘访问权限”才能重试短信图片附件"
+            return 0
+        }
+        let materialized = await Task.detached(priority: .userInitiated) {
+            (try? adapter.retryPendingAttachments()) ?? 0
+        }.value
+        onStatsChanged?()
+        if materialized > 0 {
+            markPendingQueueDirty()
+            lastRuntimeNote = "已找回 \(materialized) 条待重试附件并加入识别队列"
+            onDataChanged?()
+            await processPendingQueue(priority: .interactive, forceProbe: true)
+        } else {
+            lastRuntimeNote = "已检查待重试附件，暂无新就绪图片"
+        }
+        return materialized
+    }
+
     public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20, forceProbe: Bool = false) async {
         guard !isPaused else { return }
         if isProcessingQueue {
