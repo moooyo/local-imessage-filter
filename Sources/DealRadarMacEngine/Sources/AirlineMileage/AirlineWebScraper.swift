@@ -36,8 +36,11 @@ public enum AirlineWebScraper {
         UserDefaults.standard.removeObject(forKey: lastURLDefaultsPrefix + accountID.uuidString)
     }
 
-    public static func preferredTargetURL(for issuerName: String, entitlementId: String) -> URL? {
-        if let credURL = AirlineKeychainStore.load(entitlementId: entitlementId)?.lastPageURLString,
+    public static func preferredTargetURL(for issuerName: String, entitlementId: String) async -> URL? {
+        let credURL = await Task.detached(priority: .userInitiated) {
+            AirlineKeychainStore.load(entitlementId: entitlementId)?.lastPageURLString
+        }.value
+        if let credURL,
            let parsed = URL(string: credURL), parsed.scheme == "https" {
             return parsed
         }

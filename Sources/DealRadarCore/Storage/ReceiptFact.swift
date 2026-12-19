@@ -58,14 +58,24 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         try update(db)
     }
 
-    static func pendingSources(in db: Database) throws -> [SourceRecord] {
+    static func pendingSources(
+        activeEntitlements: [EntitlementRecord]? = nil,
+        activeHoldings: [HoldingRecord]? = nil,
+        in db: Database
+    ) throws -> [SourceRecord] {
         var pending = try Self.filter(sql: "decision = 'pending'").order(sql: "rowid").fetchAll(db)
         guard !pending.isEmpty else { return [] }
         var sources = try SourceRecord.fetchAll(db, sql: """
             SELECT * FROM sources WHERE id IN (SELECT source_id FROM receipt_facts WHERE decision = 'pending')
             ORDER BY julianday(received_at) DESC, id
             """)
-        try ReceiptConfirmationService.refreshPendingPoolReviews(&pending, sources: sources, in: db)
+        try ReceiptConfirmationService.refreshPendingPoolReviews(
+            &pending,
+            sources: sources,
+            activeEntitlements: activeEntitlements,
+            activeHoldings: activeHoldings,
+            in: db
+        )
         let bySource = Dictionary(grouping: pending, by: \.sourceID)
         for i in sources.indices { sources[i].pendingFacts = bySource[sources[i].id]?.map(\.review) ?? [] }
         return sources

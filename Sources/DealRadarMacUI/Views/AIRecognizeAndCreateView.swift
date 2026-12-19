@@ -143,6 +143,10 @@ public struct AIRecognizeSheetView: View {
                 errorMessage = err.localizedDescription
             }
         }
+        .onDisappear {
+            qrScanTask?.cancel()
+            qrScanTask = nil
+        }
     }
 
     private var inputStateView: some View {
@@ -809,20 +813,19 @@ public struct AIRecognizeSheetView: View {
         }
         .padding(14)
         .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onChange(of: snapshot.issuerKey) { _, _ in refreshOfferDedupStatus(result) }
-        .onChange(of: snapshot.title) { _, _ in refreshOfferDedupStatus(result) }
-        .onChange(of: snapshot.benefit) { _, _ in refreshOfferDedupStatus(result) }
-        .onChange(of: snapshot.category) { _, _ in refreshOfferDedupStatus(result) }
-        .onChange(of: snapshot.deadline) { _, _ in refreshOfferDedupStatus(result) }
-        .onChange(of: snapshot.conditionSummary) { _, _ in refreshOfferDedupStatus(result) }
+        .task(id: "\(snapshot.issuerKey)|\(snapshot.title)|\(snapshot.benefit)|\(snapshot.category.rawValue)|\(snapshot.deadline)|\(snapshot.conditionSummary)") {
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            await refreshOfferDedupStatusAsync(result)
+        }
     }
 
-    private func refreshOfferDedupStatus(_ result: Binding<AIRecognitionResult>) {
+    private func refreshOfferDedupStatusAsync(_ result: Binding<AIRecognitionResult>) async {
         let current = result.wrappedValue
         guard current.kind == .offer else { return }
         let issuerName = IssuerRegistry.allIssuers
             .first(where: { $0.key == current.issuerKey })?.canonicalName ?? current.issuerKey
-        let next = store.detectOfferDedupStatus(
+        let next = await store.detectOfferDedupStatusAsync(
             issuer: issuerName,
             title: current.title,
             benefit: current.benefit,
@@ -831,7 +834,8 @@ public struct AIRecognizeSheetView: View {
             path: current.conditionSummary,
             rawText: current.rawText
         )
-        if next != current.dedupStatus {
+        guard !Task.isCancelled else { return }
+        if next != result.wrappedValue.dedupStatus {
             result.wrappedValue.dedupStatus = next
         }
     }
@@ -902,9 +906,14 @@ public struct AIRecognizeSheetView: View {
             if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) {
                 provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
                     guard let data else { return }
-                    Task { @MainActor in
-                        guard let image = AIRecognitionTextView.pngImage(data, type: type) else { return }
-                        attachImage(image, name: imageName)
+                    Task {
+                        let image = await Task.detached(priority: .userInitiated) {
+                            AIRecognitionTextView.pngImage(data, type: type)
+                        }.value
+                        guard let image else { return }
+                        await MainActor.run {
+                            attachImage(image, name: imageName)
+                        }
                     }
                 }
                 return true
@@ -915,10 +924,19 @@ public struct AIRecognizeSheetView: View {
 
     private func pasteImageFromPasteboard() {
         #if canImport(AppKit)
-        if let payload = AIRecognitionTextView.clipboardImagePayload(from: .general) {
-            attachImage(payload.data, name: payload.name ?? "已粘贴图片.png")
-        } else {
+        guard let rawSource = AIRecognitionTextView.rawClipboardImageSource(from: .general) else {
             errorMessage = "剪贴板中没有可用图片，请先截图或复制图片。"
+            return
+        }
+        Task {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                AIRecognitionTextView.decodeClipboardImageSource(rawSource)
+            }.value
+            if let payload = decoded {
+                attachImage(payload.data, name: payload.name ?? "已粘贴图片.png")
+            } else {
+                errorMessage = "剪贴板中没有可用图片，请先截图或复制图片。"
+            }
         }
         #endif
     }
@@ -930,23 +948,33 @@ public struct AIRecognizeSheetView: View {
     private func attachImage(_ data: Data, name: String) {
         // Item providers can finish after recognition has started.
         guard !isRunningRealAI else { return }
-        #if canImport(AppKit)
-        guard let thumb = PosterImageCache.decodeThumbnail(from: data, maxPixelSize: 120) else {
-            errorMessage = "请选择有效图片。"
-            return
-        }
-        attachedThumbnail = thumb
-        #endif
         draft.imageData = data
         draft.imageName = name
         attachedImageHasQRCode = false
         clearRecognitionResult()
         qrScanTask?.cancel()
         qrScanTask = Task {
-            let hasQR = await Task.detached(priority: .userInitiated) {
-                Self.detectQRCode(in: data)
+            let (thumb, hasQR): (NSImage?, Bool) = await Task.detached(priority: .userInitiated) {
+                #if canImport(AppKit)
+                let decodedThumb = PosterImageCache.decodeThumbnail(from: data, maxPixelSize: 120)
+                guard decodedThumb != nil else { return (nil, false) }
+                let qr = Self.detectQRCode(in: data)
+                return (decodedThumb, qr)
+                #else
+                return (nil, Self.detectQRCode(in: data))
+                #endif
             }.value
             guard !Task.isCancelled, draft.imageData == data else { return }
+            #if canImport(AppKit)
+            guard let thumb else {
+                draft.imageData = nil
+                draft.imageName = nil
+                attachedThumbnail = nil
+                errorMessage = "请选择有效图片。"
+                return
+            }
+            attachedThumbnail = thumb
+            #endif
             attachedImageHasQRCode = hasQR
         }
     }
@@ -1063,8 +1091,33 @@ public struct ManualCreateSheetView: View {
     @State private var cardTier: CardTier = .platinum
     @State private var cardType: CardType = .credit
     @State private var errorMessage: String?
+    @State private var manualDedupStatus: AIRecognitionDedupStatus = .new
 
     private enum TrackingMode: Hashable { case manual, existing }
+
+    private struct ManualDedupTrigger: Equatable {
+        let active: Bool
+        let issuer: String
+        let title: String
+        let benefit: String
+        let category: OfferCategory
+        let deadline: String
+        let path: String
+        let stateVersion: Int
+    }
+
+    private var manualDedupTrigger: ManualDedupTrigger {
+        ManualDedupTrigger(
+            active: kind == .offer || (kind == .tracking && trackingMode == .manual),
+            issuer: issuer,
+            title: title,
+            benefit: benefit,
+            category: category,
+            deadline: deadline,
+            path: path,
+            stateVersion: store.stateVersion
+        )
+    }
 
     private var selectableIssuers: [CanonicalIssuer] {
         IssuerRegistry.allIssuers.filter { issuer in
@@ -1086,24 +1139,6 @@ public struct ManualCreateSheetView: View {
             return !selectedOfferIdForTracking.isEmpty
         }
         return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var manualDedupStatus: AIRecognitionDedupStatus {
-        guard kind == .offer || (kind == .tracking && trackingMode == .manual) else {
-            return .new
-        }
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTitle.isEmpty else { return .new }
-        let trimmedDeadline = deadline.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.detectOfferDedupStatus(
-            issuer: issuer,
-            title: trimmedTitle,
-            benefit: benefit.trimmingCharacters(in: .whitespacesAndNewlines),
-            category: category,
-            deadline: trimmedDeadline.isEmpty ? nil : trimmedDeadline,
-            path: trimmedPath.isEmpty ? nil : trimmedPath
-        )
     }
 
     public init(store: WorkspaceStore, kind: ManualCreateKind) {
@@ -1355,6 +1390,34 @@ public struct ManualCreateSheetView: View {
             if let key = store.selectedInstitutionKey,
                let known = selectableIssuers.first(where: { $0.key == key }) {
                 issuer = known.canonicalName
+            }
+        }
+        .task(id: manualDedupTrigger) {
+            let trigger = manualDedupTrigger
+            guard trigger.active else {
+                if manualDedupStatus != .new { manualDedupStatus = .new }
+                return
+            }
+            let trimmedTitle = trigger.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTitle.isEmpty else {
+                if manualDedupStatus != .new { manualDedupStatus = .new }
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let trimmedDeadline = trigger.deadline.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPath = trigger.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            let next = await store.detectOfferDedupStatusAsync(
+                issuer: trigger.issuer,
+                title: trimmedTitle,
+                benefit: trigger.benefit.trimmingCharacters(in: .whitespacesAndNewlines),
+                category: trigger.category,
+                deadline: trimmedDeadline.isEmpty ? nil : trimmedDeadline,
+                path: trimmedPath.isEmpty ? nil : trimmedPath
+            )
+            guard !Task.isCancelled else { return }
+            if manualDedupStatus != next {
+                manualDedupStatus = next
             }
         }
     }

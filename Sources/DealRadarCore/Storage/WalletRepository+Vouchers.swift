@@ -52,6 +52,7 @@ extension WalletRepository {
         let rows = try EntitlementRecord.fetchAll(db, sql: """
             SELECT * FROM entitlements
             WHERE deleted_at IS NULL AND family = ? AND canonical_issuer = ?
+              AND instr(metadata_json, '"voucherGroup"') > 0
               AND instr(metadata_json, '"retiredCodes"') > 0
               AND EXISTS (
                   SELECT 1 FROM json_each(metadata_json, '$.voucherGroup.retiredCodes') WHERE value = ?
@@ -179,17 +180,31 @@ extension WalletRepository {
         let orderedIDs = ids.filter { seen.insert($0).inserted }
         guard !orderedIDs.isEmpty else { return [] }
         return try db.write { db in
+            let fetched = try EntitlementRecord.filter(keys: orderedIDs).fetchAll(db)
+            let byID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0) })
             var restoredIDs: [String] = []
+            restoredIDs.reserveCapacity(orderedIDs.count)
             for id in orderedIDs {
-                guard let existing = try EntitlementRecord.fetchOne(db, key: id),
-                      existing.deletedAt != nil else { continue }
+                guard let existing = byID[id], existing.deletedAt != nil else { continue }
                 _ = try Self.restoreTrashedEntitlement(existing, in: db, now: now)
                 restoredIDs.append(id)
             }
-            return try restoredIDs.compactMap { id in
-                guard let fresh = try EntitlementRecord.fetchOne(db, key: id) else { return nil }
-                return try Self.resolved(fresh, in: db)
+            guard !restoredIDs.isEmpty else { return [] }
+            let freshRows = try EntitlementRecord.filter(keys: restoredIDs).fetchAll(db)
+            let batchIDs = Array(Set(freshRows.compactMap { row -> String? in
+                guard row.deletedAt == nil, row.storedCode == nil, row.rewardMetadata.voucherGroup != nil else { return nil }
+                return Self.nonEmpty(row.issuanceBatchId)
+            }))
+            var projectedByID = Dictionary(uniqueKeysWithValues: freshRows.map { ($0.id, $0) })
+            if !batchIDs.isEmpty {
+                let siblings = try EntitlementRecord
+                    .filter(batchIDs.contains(Column("issuance_batch_id")) && Column("deleted_at") == nil)
+                    .fetchAll(db)
+                for resolvedRow in Self.projectVoucherGroups(siblings) {
+                    projectedByID[resolvedRow.id] = resolvedRow
+                }
             }
+            return restoredIDs.compactMap { projectedByID[$0] }
         }
     }
 

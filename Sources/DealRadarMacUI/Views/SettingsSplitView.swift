@@ -80,12 +80,14 @@ public struct SettingsSplitView: View {
         let outcome: SourceConsumptionOutcome?
         let flaggedOnly: Bool
         let stateVersion: Int
+        let sourcesStateVersion: Int
     }
 
     private struct JSONLLoadTrigger: Equatable {
         let visible: Bool
         let scope: ConsumedSourceChannel?
         let stateVersion: Int
+        let sourcesStateVersion: Int
     }
 
     private struct PurgeCandidate: Identifiable {
@@ -269,7 +271,8 @@ public struct SettingsSplitView: View {
             channel: store.consumedChannel,
             outcome: store.consumedOutcomeFilter,
             flaggedOnly: store.consumedFlaggedOnly,
-            stateVersion: store.stateVersion
+            stateVersion: store.stateVersion,
+            sourcesStateVersion: store.sourcesStateVersion
         )) {
             if activeTab == .consumed {
                 cachedConsumedItems = await store.consumedSourcesAsync()
@@ -290,7 +293,8 @@ public struct SettingsSplitView: View {
         .task(id: JSONLLoadTrigger(
             visible: activeTab == .consumed && showJSONLPreview,
             scope: jsonlExportScope,
-            stateVersion: store.stateVersion
+            stateVersion: store.stateVersion,
+            sourcesStateVersion: store.sourcesStateVersion
         )) {
             guard activeTab == .consumed && showJSONLPreview else { return }
             cachedJSONLPayload = await store.exportFlaggedErrorCasesJSONLAsync(channel: jsonlExportScope)
@@ -2348,20 +2352,7 @@ public struct SettingsSplitView: View {
     }
 
     private func friendlySeriesDisplayName(_ key: String) -> String {
-        let allKnownOffers = store.activeOffers + store.dismissedOffers + store.trashedOffers
-        if let matched = allKnownOffers.first(where: { $0.effectiveSeriesKey == key }) {
-            let issuer = IssuerRegistry.canonicalName(for: matched.issuer)
-            return "\(issuer) · \(matched.title)"
-        }
-        let parts = key.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
-        guard let first = parts.first else { return "已忽略系列" }
-        let issuerName = IssuerRegistry.matchKnownIssuer(rawIssuer: first)?.canonicalName
-        let rest = parts.dropFirst().joined(separator: " ")
-        let hasCJK = rest.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-        if let issuerName {
-            return hasCJK ? "\(issuerName) · \(rest)" : "\(issuerName) · 已忽略系列"
-        }
-        return hasCJK ? key : "已忽略系列"
+        store.seriesDisplayName(for: key)
     }
 
     private func trashRetentionText(deletedAt: String?) -> String {

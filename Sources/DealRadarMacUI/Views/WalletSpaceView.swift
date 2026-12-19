@@ -60,8 +60,6 @@ public struct WalletEntitlementRowView: View {
     let onOpenAirlineMember: ((String) -> Void)?
     let primaryCardLast4: String?
 
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var isHovered = false
     @State private var confirmMarkUsed = false
     @State private var confirmDelete = false
     @State private var showCredentialSheet = false
@@ -136,20 +134,16 @@ public struct WalletEntitlementRowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(
-            isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .modifier(
+            DRRowHoverBackground(
+                isSelected: isSelected,
+                selectedFill: DRColor.tint,
+                hoverFill: DRColor.hover,
+                cornerRadius: 12,
+                highContrastBorderColor: DRColor.accent.opacity(0.6)
+            )
         )
-        .overlay {
-            if contrast == .increased && isSelected {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
-        .contentShape(Rectangle())
         .onTapGesture { onSelect?() }
-        .onHover { isHovered = $0 }
         .contextMenu {
             if let store {
                 let entitlement = row.entitlement
@@ -327,9 +321,6 @@ public struct WalletExpiryRowView: View {
     let onSelect: (() -> Void)?
     let onOpenAirlineMember: ((AirlineEventIdentity) -> Void)?
 
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var isHovered = false
-
     public init(
         row: WalletExpiryRow,
         store: WorkspaceStore? = nil,
@@ -374,20 +365,16 @@ public struct WalletExpiryRowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(
-            isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .modifier(
+            DRRowHoverBackground(
+                isSelected: isSelected,
+                selectedFill: DRColor.tint,
+                hoverFill: DRColor.hover,
+                cornerRadius: 12,
+                highContrastBorderColor: DRColor.accent.opacity(0.6)
+            )
         )
-        .overlay {
-            if contrast == .increased && isSelected {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
-        .contentShape(Rectangle())
         .onTapGesture { onSelect?() }
-        .onHover { isHovered = $0 }
         .contextMenu {
             if let store {
                 if case .airlineValidity(let event) = row.source, let onOpenAirlineMember {

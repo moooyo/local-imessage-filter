@@ -1,6 +1,7 @@
 import DealRadarAI
 import DealRadarCore
 import Foundation
+import os
 
 public enum PipelineDiscoveryError: Error, Equatable, Sendable {
     case missingPosterMaterial(String)
@@ -51,6 +52,37 @@ public final class PipelineOrchestrator: Sendable {
     private let decisionTransportProvider: (@Sendable () -> (any AIDecisionTransport)?)?
     private let queue: InferenceQueue
     private let decisionQueue: InferenceQueue
+
+    private struct PreparedOffersCache {
+        var version: UInt64 = UInt64.max
+        var prepared: [HardCandidateFilter.PreparedCandidate] = []
+        var knownIDs: Set<String> = []
+    }
+    private let preparedOffersCache = OSAllocatedUnfairLock(initialState: PreparedOffersCache())
+
+    /// Returns active offers pre-indexed as `PreparedCandidate`s, cached strictly against `offerRepo.offersVersion`
+    /// (which increments on every committed SQLite transaction touching `offers`), avoiding repeated full-table reads
+    /// and O(N) `JSONDecoder` rebuilds across incoming sources and multi-fact receipts.
+    private func loadPreparedActiveOffers() throws -> (prepared: [HardCandidateFilter.PreparedCandidate], knownIDs: Set<String>) {
+        let currentVersion = offerRepo.offersVersion
+        if let hit = preparedOffersCache.withLock({ state -> ([HardCandidateFilter.PreparedCandidate], Set<String>)? in
+            guard state.version == currentVersion else { return nil }
+            return (state.prepared, state.knownIDs)
+        }) {
+            return hit
+        }
+        let fetched = try offerRepo.fetchActiveOffers()
+        let prepared = HardCandidateFilter.prepareCandidates(fetched)
+        let knownIDs = Set(fetched.map(\.id))
+        if offerRepo.offersVersion == currentVersion {
+            preparedOffersCache.withLock { state in
+                state.version = currentVersion
+                state.prepared = prepared
+                state.knownIDs = knownIDs
+            }
+        }
+        return (prepared, knownIDs)
+    }
 
     /// Resolves the active Decision API transport dynamically per call so:
     /// - Hybrid backfill can pair a local `d3-flash-oQ4e` decision transport with a remote high-throughput chat/vision endpoint.
@@ -196,7 +228,6 @@ public final class PipelineOrchestrator: Sendable {
         }
 
         // Lane 1: Discover (commits BEFORE same-source FactRead runs so mixed "receipt + new offer" resolves cleanly!)
-        var cachedActiveOffersAfterDiscover: [OfferRecord]?
         if source.discoverStatus == .pending && !discoverAlreadyShortCircuited {
             do {
                 let (posterAttachments, initialPosters, missingAttachmentNames) = preloadedPosters ?? ([], [], [])
@@ -392,9 +423,10 @@ public final class PipelineOrchestrator: Sendable {
                         dedupedPosterEntries = posterEntriesByCard
                     }
 
-                    let existingOffers = dedupedCards.isEmpty ? [] : try offerRepo.fetchActiveOffers()
-                    var knownOfferIDs = Set(existingOffers.map(\.id))
-                    let preparedCandidates = HardCandidateFilter.prepareCandidates(existingOffers)
+                    let preparedSnapshot: (prepared: [HardCandidateFilter.PreparedCandidate], knownIDs: Set<String>) =
+                        dedupedCards.isEmpty ? ([], []) : try loadPreparedActiveOffers()
+                    var knownOfferIDs = preparedSnapshot.knownIDs
+                    let preparedCandidates = preparedSnapshot.prepared
                     let offerRepo = self.offerRepo
                     let plans: [OfferRepository.DiscoveryPlan]
                     if dedupedCards.count > 1 {
@@ -480,11 +512,10 @@ public final class PipelineOrchestrator: Sendable {
                         } catch WriteConflict.stale("concurrent_insert") where attempt < 3 {
                             // Another concurrent worker inserted a new active offer with overlapping entity keys
                             // while this worker's inference was in flight. Run fast dedup against ONLY the delta.
-                            let latestOffers = try offerRepo.fetchActiveOffers()
-                            let delta = latestOffers.filter { !knownOfferIDs.contains($0.id) }
-                            knownOfferIDs.formUnion(latestOffers.map(\.id))
-                            if !delta.isEmpty {
-                                let deltaPrepared = HardCandidateFilter.prepareCandidates(delta)
+                            let latestSnap = try loadPreparedActiveOffers()
+                            let deltaPrepared = latestSnap.prepared.filter { !knownOfferIDs.contains($0.offer.id) }
+                            knownOfferIDs.formUnion(latestSnap.knownIDs)
+                            if !deltaPrepared.isEmpty {
                                 var updatedPlans: [OfferRepository.DiscoveryPlan] = []
                                 updatedPlans.reserveCapacity(currentPlans.count)
                                 for plan in currentPlans {
@@ -527,10 +558,6 @@ public final class PipelineOrchestrator: Sendable {
                     if !commitSucceeded {
                         throw WriteConflict.stale("match")
                     }
-                    // If Discover changed nothing, Fact lane can reuse `existingOffers` without a second full-table read.
-                    if discoveredIDs.isEmpty && mergedIDs.isEmpty && !existingOffers.isEmpty {
-                        cachedActiveOffersAfterDiscover = existingOffers
-                    }
                 }
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,
@@ -563,14 +590,14 @@ public final class PipelineOrchestrator: Sendable {
                     let facts = try await queue.enqueue(priority: priority) { [transport] in
                         try await FactAndExtractCodec.runFactRead(source: source, transport: transport)
                     }
-                    let activeOffers: [OfferRecord]
+                    let preparedOffersForFacts: [HardCandidateFilter.PreparedCandidate]
                     if facts.contains(where: { !$0.category.isPoolReceipt }) {
-                        activeOffers = try cachedActiveOffersAfterDiscover ?? offerRepo.fetchActiveOffers()
+                        preparedOffersForFacts = try loadPreparedActiveOffers().prepared
                     } else {
-                        activeOffers = []
+                        preparedOffersForFacts = []
                     }
                     for fact in facts {
-                        plans.append(try await planFact(fact, source: source, activeOffers: activeOffers, priority: priority))
+                        plans.append(try await planFact(fact, source: source, preparedOffers: preparedOffersForFacts, priority: priority))
                     }
                 }
                 try Task.checkCancellation()
@@ -979,7 +1006,10 @@ public final class PipelineOrchestrator: Sendable {
     }
 
     private func planFact(
-        _ fact: FactReadItem, source: SourceRecord, activeOffers: [OfferRecord], priority: InferencePriority
+        _ fact: FactReadItem,
+        source: SourceRecord,
+        preparedOffers: [HardCandidateFilter.PreparedCandidate],
+        priority: InferencePriority
     ) async throws -> SourceRepository.FactPlan {
         guard !fact.category.isPoolReceipt else { return .init(fact: fact) }
         let candTarget = CandidateTarget(
@@ -989,7 +1019,7 @@ public final class PipelineOrchestrator: Sendable {
             receivedAt: source.receivedAt,
             sourceId: source.id
         )
-        let pool = HardCandidateFilter.selectCandidates(for: candTarget, from: activeOffers, mode: .factAttribution)
+        let pool = HardCandidateFilter.selectCandidates(for: candTarget, fromPrepared: preparedOffers, mode: .factAttribution)
         if !pool.isEmpty {
             let matchCands = pool.map {
                 MatchCandidate(id: $0.id, summary: HardCandidateFilter.formatMatchSummary(for: $0))

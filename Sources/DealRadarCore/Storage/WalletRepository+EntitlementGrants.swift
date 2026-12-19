@@ -315,23 +315,66 @@ extension WalletRepository {
         let incomingPeriod = nonEmpty(incoming.periodKey)
         let incomingPart = nonEmpty(incoming.linkedParticipationId)
 
-        // A manually paired credential belongs to its assigned unit, not necessarily the owner.
-        let matches = try EntitlementRecord.fetchAll(db, sql: """
-            SELECT * FROM entitlements WHERE canonical_issuer = ? AND family = ? AND
-            (credential_code = ? OR id IN (
-                SELECT a.key FROM entitlements AS owner, json_each(owner.metadata_json, '$.voucherGroup.assignments') AS a
-                WHERE owner.deleted_at IS NULL AND owner.family = ? AND owner.canonical_issuer = ?
-                  AND instr(owner.metadata_json, '"voucherGroup"') > 0 AND a.value = ?
-            ))
-            """, arguments: [
-                incoming.canonicalIssuer,
-                WalletFamily.voucherInstance.rawValue,
-                code,
-                WalletFamily.voucherInstance.rawValue,
-                incoming.canonicalIssuer,
-                code,
-            ])
-        let candidates: [(record: EntitlementRecord, evidence: CredentialEvidence)] = try matches
+        // Split credential lookup into two indexed paths:
+        // 1) Point lookup via `idx_entitlements_credential(family, canonical_issuer, credential_code)`
+        // 2) Voucher-group assignment lookup via `idx_entitlements_voucher_group` partial index
+        let directMatches = try EntitlementRecord.fetchAll(db, sql: """
+            SELECT * FROM entitlements
+            WHERE family = ? AND canonical_issuer = ? AND credential_code = ?
+            """, arguments: [WalletFamily.voucherInstance.rawValue, incoming.canonicalIssuer, code])
+
+        let assignedIDs = try String.fetchAll(db, sql: """
+            SELECT DISTINCT a.key
+            FROM entitlements AS owner, json_each(owner.metadata_json, '$.voucherGroup.assignments') AS a
+            WHERE owner.deleted_at IS NULL
+              AND owner.family = ?
+              AND owner.canonical_issuer = ?
+              AND instr(owner.metadata_json, '"voucherGroup"') > 0
+              AND a.value = ?
+            """, arguments: [WalletFamily.voucherInstance.rawValue, incoming.canonicalIssuer, code])
+
+        var matchesByID = Dictionary(uniqueKeysWithValues: directMatches.map { ($0.id, $0) })
+        let missingAssignedIDs = assignedIDs.filter { matchesByID[$0] == nil }
+        if !missingAssignedIDs.isEmpty {
+            let assignedRows = try EntitlementRecord.filter(keys: missingAssignedIDs).fetchAll(db)
+            for row in assignedRows where row.family == .voucherInstance && row.canonicalIssuer == incoming.canonicalIssuer {
+                matchesByID[row.id] = row
+            }
+        }
+        let matches = Array(matchesByID.values)
+
+        // Batch-fetch participations and voucher-group sibling batches to avoid N+1 queries inside `.compactMap`.
+        let neededParticipationIDs = Array(Set(matches.compactMap { nonEmpty($0.linkedParticipationId) }))
+        let subjectHoldingByParticipationID: [String: String] = {
+            guard !neededParticipationIDs.isEmpty,
+                  let rows = try? ParticipationRecord.filter(keys: neededParticipationIDs).fetchAll(db) else {
+                return [:]
+            }
+            var map: [String: String] = [:]
+            for row in rows {
+                if let subject = nonEmpty(row.subjectHoldingId) {
+                    map[row.id] = subject
+                }
+            }
+            return map
+        }()
+
+        let neededBatchIDs = Array(Set(matches.compactMap { cand -> String? in
+            guard cand.deletedAt == nil, cand.storedCode == nil, cand.rewardMetadata.voucherGroup != nil else { return nil }
+            return nonEmpty(cand.issuanceBatchId)
+        }))
+        let resolvedByID: [String: EntitlementRecord] = {
+            guard !neededBatchIDs.isEmpty,
+                  let siblings = try? EntitlementRecord
+                    .filter(neededBatchIDs.contains(Column("issuance_batch_id")) && Column("deleted_at") == nil)
+                    .fetchAll(db) else {
+                return [:]
+            }
+            let projected = projectVoucherGroups(siblings)
+            return Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
+        }()
+
+        let candidates: [(record: EntitlementRecord, evidence: CredentialEvidence)] = matches
             .compactMap { cand in
                 if let excludingId, cand.id == excludingId { return nil }
                 guard !cand.isCashCredit,
@@ -340,7 +383,7 @@ extension WalletRepository {
                       scopeCompatible(cand.linkedParticipationId, incomingPart) else {
                     return nil
                 }
-                let candHoldings = try effectiveHoldings(for: cand, in: db)
+                let candHoldings = Self.effectiveHoldings(for: cand, subjectHoldingByParticipationID: subjectHoldingByParticipationID)
                 guard holdingsCompatible(candHoldings, incomingHoldings) else { return nil }
                 // Never swallow a card-scoped available voucher into an unscoped non-available (e.g. used) voucher.
                 if (cand.state != .available && candHoldings.isEmpty && !incomingHoldings.isEmpty)
@@ -361,7 +404,7 @@ extension WalletRepository {
                 if incomingOffer != nil && nonEmpty(cand.linkedOfferId) != nil { evidence.insert(.offer) }
                 if incomingPeriod != nil && nonEmpty(cand.periodKey) != nil { evidence.insert(.period) }
                 if incomingAmount != nil && candAmount != nil { evidence.insert(.amount) }
-                let candidate = try resolved(cand, in: db)
+                let candidate = resolvedByID[cand.id] ?? cand
                 guard candidate.credentialCode == code else { return nil }
                 return (candidate, evidence)
             }
@@ -384,6 +427,19 @@ extension WalletRepository {
     private static func scopeCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
         guard let lhs = nonEmpty(lhs), let rhs = nonEmpty(rhs) else { return true }
         return lhs == rhs
+    }
+
+    private static func effectiveHoldings(
+        for record: EntitlementRecord,
+        subjectHoldingByParticipationID: [String: String]
+    ) -> Set<String> {
+        let direct = Set(record.linkedHoldingIds.compactMap(nonEmpty))
+        if !direct.isEmpty { return direct }
+        if let pid = nonEmpty(record.linkedParticipationId),
+           let subject = subjectHoldingByParticipationID[pid] {
+            return [subject]
+        }
+        return Set(record.unlinkedHoldingIds.compactMap(nonEmpty))
     }
 
     private static func effectiveHoldings(for record: EntitlementRecord, in db: Database) throws -> Set<String> {

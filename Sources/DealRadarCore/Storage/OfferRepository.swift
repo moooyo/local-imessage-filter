@@ -94,8 +94,14 @@ public enum OfferRepositoryError: Error, Equatable, Sendable {
 public final class OfferRepository: Sendable {
     let db: any DatabaseWriter
     let undoScope: UUID
+    private let container: DatabaseContainer
+
+    public var offersVersion: UInt64 {
+        container.offersVersion
+    }
 
     public init(container: DatabaseContainer) {
+        self.container = container
         db = container.writer
         undoScope = container.undoScope
     }
@@ -354,17 +360,30 @@ public final class OfferRepository: Sendable {
                 if !newItems.isEmpty {
                     let newKeys = Set(newItems.flatMap { $0.proposed.entityKeys })
                     if !newKeys.isEmpty {
-                        let activeRows = try Row.fetchAll(
+                        // Covering index scan on `idx_offers_active_published_jd` (zero main-table reads);
+                        // only fetch `entity_keys_json` for the 0..few delta IDs inserted mid-flight.
+                        let activeIDs = try String.fetchAll(
                             db,
-                            sql: "SELECT id, entity_keys_json FROM offers WHERE deleted_at IS NULL"
+                            sql: "SELECT id FROM offers WHERE deleted_at IS NULL"
                         )
-                        for row in activeRows {
-                            let id: String = row["id"]
-                            guard !knownOfferIDs.contains(id) else { continue }
-                            let rawJSON: String = row["entity_keys_json"] ?? "[]"
-                            let keys = CoreJSON.decode([String].self, from: rawJSON, default: [])
-                            if !newKeys.isDisjoint(with: keys) {
-                                throw WriteConflict.stale("concurrent_insert")
+                        let deltaIDs = activeIDs.filter { !knownOfferIDs.contains($0) }
+                        if !deltaIDs.isEmpty {
+                            let chunkSize = 400
+                            for start in stride(from: 0, to: deltaIDs.count, by: chunkSize) {
+                                let chunk = Array(deltaIDs[start..<min(start + chunkSize, deltaIDs.count)])
+                                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                                let deltaRows = try Row.fetchAll(
+                                    db,
+                                    sql: "SELECT entity_keys_json FROM offers WHERE id IN (\(placeholders))",
+                                    arguments: StatementArguments(chunk)
+                                )
+                                for row in deltaRows {
+                                    let rawJSON: String = row["entity_keys_json"] ?? "[]"
+                                    let keys = CoreJSON.decode([String].self, from: rawJSON, default: [])
+                                    if !newKeys.isDisjoint(with: keys) {
+                                        throw WriteConflict.stale("concurrent_insert")
+                                    }
+                                }
                             }
                         }
                     }

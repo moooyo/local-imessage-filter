@@ -2,6 +2,7 @@ import DealRadarAI
 import DealRadarCore
 import Foundation
 import NaturalLanguage
+import os
 
 public enum CandidateFilterMode: String, Sendable {
     case offerDedup
@@ -59,14 +60,94 @@ public enum HardCandidateFilter {
 
     /// Pre-decoded Stage-1 candidate metadata avoiding repeated `JSONDecoder`, `extractEntityKeys`,
     /// `ISO8601DateFormatter`, and region scans across multi-card articles and `LibraryMaintenanceService`.
+    /// Stage-2 / plausibility lexical features (`normTitle`, 2-grams, numeric fingerprints) are lazily computed
+    /// once per candidate under a lightweight lock so unused candidates pay zero extra cost while repeated
+    /// comparisons in large bank buckets (`O(M^2)`) become O(1) cache hits.
     public struct PreparedCandidate: Sendable {
+        final class LexicalCache: @unchecked Sendable {
+            private struct State {
+                var normTitle: String?
+                var titleGrams: Set<String>?
+                var stage2Nums: Set<String>?
+                var stage2Grams: Set<String>?
+                var titleBenefitNums: Set<String>?
+                var prefix100Grams: Set<String>?
+            }
+            private let lock = OSAllocatedUnfairLock(initialState: State())
+
+            func normTitle(for offer: OfferRecord) -> String {
+                if let cached = lock.withLock({ $0.normTitle }) { return cached }
+                let computed = HardCandidateFilter.normalizeTitleForComparison(offer.title, issuer: offer.issuer)
+                return lock.withLock { state in
+                    if let existing = state.normTitle { return existing }
+                    state.normTitle = computed
+                    return computed
+                }
+            }
+
+            func titleGrams(for offer: OfferRecord) -> Set<String> {
+                if let cached = lock.withLock({ $0.titleGrams }) { return cached }
+                let norm = normTitle(for: offer)
+                let computed = norm.isEmpty ? Set<String>() : HardCandidateFilter.extractCJK2GramsAndTokens(norm)
+                return lock.withLock { state in
+                    if let existing = state.titleGrams { return existing }
+                    state.titleGrams = computed
+                    return computed
+                }
+            }
+
+            func stage2Nums(for offer: OfferRecord) -> Set<String> {
+                if let cached = lock.withLock({ $0.stage2Nums }) { return cached }
+                let normalized = HardCandidateFilter.normalizeChineseNumerals("\(offer.title) \(offer.benefit) \(offer.cadence ?? "")")
+                let computed = HardCandidateFilter.extractNumericFingerprintsNormalized(normalized)
+                return lock.withLock { state in
+                    if let existing = state.stage2Nums { return existing }
+                    state.stage2Nums = computed
+                    return computed
+                }
+            }
+
+            func stage2Grams(for offer: OfferRecord) -> Set<String> {
+                if let cached = lock.withLock({ $0.stage2Grams }) { return cached }
+                let normalized = HardCandidateFilter.normalizeChineseNumerals("\(offer.title) \(offer.benefit)")
+                let computed = HardCandidateFilter.extractCJK2GramsAndTokens(normalized)
+                return lock.withLock { state in
+                    if let existing = state.stage2Grams { return existing }
+                    state.stage2Grams = computed
+                    return computed
+                }
+            }
+
+            func titleBenefitNums(for offer: OfferRecord) -> Set<String> {
+                if let cached = lock.withLock({ $0.titleBenefitNums }) { return cached }
+                let normalized = HardCandidateFilter.normalizeChineseNumerals("\(offer.title) \(offer.benefit)")
+                let computed = HardCandidateFilter.extractNumericFingerprintsNormalized(normalized)
+                return lock.withLock { state in
+                    if let existing = state.titleBenefitNums { return existing }
+                    state.titleBenefitNums = computed
+                    return computed
+                }
+            }
+
+            func prefix100Grams(for offer: OfferRecord) -> Set<String> {
+                if let cached = lock.withLock({ $0.prefix100Grams }) { return cached }
+                let normalized = HardCandidateFilter.normalizeChineseNumerals("\(offer.title) \(String(offer.benefit.prefix(100)))")
+                let computed = HardCandidateFilter.extractCJK2GramsAndTokens(normalized)
+                return lock.withLock { state in
+                    if let existing = state.prefix100Grams { return existing }
+                    state.prefix100Grams = computed
+                    return computed
+                }
+            }
+        }
+
         public let offer: OfferRecord
         let canonicalIssuerKey: String
         let primaryIssuerDomain: IssuerDomain?
         let splitFromSourceIds: Set<String>
         let splitFromIds: Set<String>
         let providers: Set<String>
-        let allEntityKeys: Set<String>
+        public let allEntityKeys: Set<String>
         let issuerProtected: Bool
         let cardType: CardType?
         let explicitRegion: String?
@@ -75,6 +156,14 @@ public enum HardCandidateFilter {
         let deadlineEndDate: Date?
         let specificCampaignURLs: Set<String>
         let genericURLs: Set<String>
+        let lexicalCache: LexicalCache
+
+        func normTitle() -> String { lexicalCache.normTitle(for: offer) }
+        func titleGrams() -> Set<String> { lexicalCache.titleGrams(for: offer) }
+        func stage2Nums() -> Set<String> { lexicalCache.stage2Nums(for: offer) }
+        func stage2Grams() -> Set<String> { lexicalCache.stage2Grams(for: offer) }
+        func titleBenefitNums() -> Set<String> { lexicalCache.titleBenefitNums(for: offer) }
+        func prefix100Grams() -> Set<String> { lexicalCache.prefix100Grams(for: offer) }
 
         public init(_ offer: OfferRecord) {
             self.offer = offer
@@ -114,6 +203,7 @@ public enum HardCandidateFilter {
             }
             self.specificCampaignURLs = specific
             self.genericURLs = generic
+            self.lexicalCache = LexicalCache()
         }
     }
 
@@ -139,6 +229,14 @@ public enum HardCandidateFilter {
         fromPrepared prepared: [PreparedCandidate],
         mode: CandidateFilterMode
     ) -> [OfferRecord] {
+        selectPreparedCandidates(for: target, fromPrepared: prepared, mode: mode).map(\.offer)
+    }
+
+    public static func selectPreparedCandidates(
+        for target: CandidateTarget,
+        fromPrepared prepared: [PreparedCandidate],
+        mode: CandidateFilterMode
+    ) -> [PreparedCandidate] {
         let targetKeys = Set(
             IssuerRegistry.extractEntityKeys(issuer: target.issuer, title: target.title, text: target.text)
         )
@@ -215,12 +313,12 @@ public enum HardCandidateFilter {
                 if mode == .offerDedup && !targetNormTitleForWindow.isEmpty {
                     let candIsUndated = cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
                     if targetIsUndated && candIsUndated && Self.isStandingUndatedOffer(cand) {
-                        let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                        let candNormTitle = entry.normTitle()
                         if candNormTitle == targetNormTitleForWindow {
                             return true
                         }
                         if deltaDays <= 180.0 && !candNormTitle.isEmpty {
-                            let candGrams = extractCJK2GramsAndTokens(candNormTitle)
+                            let candGrams = entry.titleGrams()
                             if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.55 {
                                 return true
                             }
@@ -229,12 +327,12 @@ public enum HardCandidateFilter {
                         && entry.canonicalIssuerKey == targetPrimaryKey {
                         // Recall prior dated periods of the same recurring campaign (e.g. monthly/quarterly renewals
                         // like "天天返现活动" or "京东农行日双倍积分") so they consolidate into one card with history.
-                        let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                        let candNormTitle = entry.normTitle()
                         if candNormTitle == targetNormTitleForWindow {
                             return true
                         }
                         if deltaDays <= 400.0 && !candNormTitle.isEmpty {
-                            let candGrams = extractCJK2GramsAndTokens(candNormTitle)
+                            let candGrams = entry.titleGrams()
                             if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.70 {
                                 return true
                             }
@@ -250,7 +348,7 @@ public enum HardCandidateFilter {
 
         // Stage 2: Small-pool full pass-through (<= 8 => 100% recall)
         if stage1.count <= maxMatchCandidates {
-            return stage1.map(\.offer).sorted { $0.publishedAt > $1.publishedAt }
+            return stage1.sorted { $0.offer.publishedAt > $1.offer.publishedAt }
         }
 
         // Large-pool multi-signal ranking -> Top 8
@@ -264,13 +362,17 @@ public enum HardCandidateFilter {
                 targetGenericURLs.insert(norm)
             }
         }
-        let targetNormTitle = normalizeTitleForComparison(target.title, issuer: target.issuer)
-        let targetTitleGrams = extractCJK2GramsAndTokens(targetNormTitle)
+        let targetNormTitle = !targetNormTitleForWindow.isEmpty
+            ? targetNormTitleForWindow
+            : normalizeTitleForComparison(target.title, issuer: target.issuer)
+        let targetTitleGrams = !targetNormTitleForWindow.isEmpty
+            ? targetTitleGramsForWindow
+            : (targetNormTitle.isEmpty ? Set<String>() : extractCJK2GramsAndTokens(targetNormTitle))
         let targetCanonText = normalizeChineseNumerals("\(target.title) \(target.text)")
-        let targetNums = extractNumericFingerprints(targetCanonText)
+        let targetNums = extractNumericFingerprintsNormalized(targetCanonText)
         let targetGrams = extractCJK2GramsAndTokens(targetCanonText)
 
-        let scored: [(offer: OfferRecord, score: Double)] = stage1.map { entry in
+        let scored: [(entry: PreparedCandidate, score: Double)] = stage1.map { entry in
             let cand = entry.offer
             var score = 0.0
 
@@ -288,20 +390,18 @@ public enum HardCandidateFilter {
 
             // Signal 3: Dedicated normalized title similarity (+45 exact, +0...35 fuzzy)
             if !targetNormTitle.isEmpty {
-                let candNormTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
+                let candNormTitle = entry.normTitle()
                 if candNormTitle == targetNormTitle {
                     score += 45.0
                 } else if !targetTitleGrams.isEmpty && !candNormTitle.isEmpty {
-                    let candTitleGrams = extractCJK2GramsAndTokens(candNormTitle)
+                    let candTitleGrams = entry.titleGrams()
                     score += 35.0 * blendedSimilarity(targetTitleGrams, candTitleGrams)
                 }
             }
 
             // Signal 4: Proportional numeric fingerprint overlap (+0...25, excluding date month/day digits)
             if !targetNums.isEmpty {
-                let candNums = extractNumericFingerprints(
-                    normalizeChineseNumerals("\(cand.title) \(cand.benefit) \(cand.cadence ?? "")")
-                )
+                let candNums = entry.stage2Nums()
                 if !candNums.isEmpty {
                     score += 25.0 * blendedSimilarity(targetNums, candNums)
                 }
@@ -309,9 +409,7 @@ public enum HardCandidateFilter {
 
             // Signal 5: Combined title+benefit n-gram similarity (+0...30, Jaccard + containment blend)
             if !targetGrams.isEmpty {
-                let candGrams = extractCJK2GramsAndTokens(
-                    normalizeChineseNumerals("\(cand.title) \(cand.benefit)")
-                )
+                let candGrams = entry.stage2Grams()
                 if !candGrams.isEmpty {
                     score += 30.0 * blendedSimilarity(targetGrams, candGrams)
                 }
@@ -328,16 +426,16 @@ public enum HardCandidateFilter {
                 score += max(0.0, 10.0 * (1.0 - min(days, windowDays) / windowDays))
             }
 
-            return (cand, score)
+            return (entry, score)
         }
 
         return scored
             .sorted { lhs, rhs in
                 if lhs.score != rhs.score { return lhs.score > rhs.score }
-                return lhs.offer.publishedAt > rhs.offer.publishedAt
+                return lhs.entry.offer.publishedAt > rhs.entry.offer.publishedAt
             }
             .prefix(maxMatchCandidates)
-            .map(\.offer)
+            .map(\.entry)
     }
 
     public static func formatMatchSummary(
@@ -399,7 +497,7 @@ public enum HardCandidateFilter {
 
         let targetCanonicalText = normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(80)))")
         let targetBenefitCanonical = normalizeChineseNumerals(String(benefit.prefix(80)))
-        let targetNums = extractNumericFingerprints(normalizeChineseNumerals("\(target.title) \(benefit)"))
+        let targetNums = extractNumericFingerprints("\(target.title) \(benefit)")
         let targetBenefitNums = extractNumericFingerprints(benefit)
         let targetGrams = extractCJK2GramsAndTokens(targetCanonicalText)
         let targetBenefitGrams = extractCJK2GramsAndTokens(targetBenefitCanonical)
@@ -420,7 +518,7 @@ public enum HardCandidateFilter {
             let productsConflict = (!targetProducts.isEmpty || !candProducts.isEmpty) && targetProducts != candProducts
 
             let normCandTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
-            let candNums = extractNumericFingerprints(normalizeChineseNumerals("\(cand.title) \(cand.benefit)"))
+            let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit)")
 
             // Path 1: Exact normalized title match
             if normCandTitle == normTargetTitle {
@@ -514,25 +612,46 @@ public enum HardCandidateFilter {
         benefit: String,
         candidate: OfferRecord
     ) -> Bool {
-        if sharesSpecificCampaignURL(urls: target.urls, with: candidate) { return true }
+        isPlausibleAIDedupCandidate(target: target, benefit: benefit, prepared: PreparedCandidate(candidate))
+    }
 
-        let targetNormTitle = normalizeTitleForComparison(target.title, issuer: target.issuer)
-        let candNormTitle = normalizeTitleForComparison(candidate.title, issuer: candidate.issuer)
+    public static func isPlausibleAIDedupCandidate(
+        target: CandidateTarget,
+        benefit: String,
+        prepared: PreparedCandidate,
+        targetPrepared: PreparedCandidate? = nil
+    ) -> Bool {
+        if !prepared.specificCampaignURLs.isEmpty {
+            let targetURLs: Set<String>
+            if let tp = targetPrepared {
+                targetURLs = tp.specificCampaignURLs
+            } else {
+                targetURLs = Set(target.urls.map { EntryNormalizer.normalizeURL($0) }.filter(isSpecificCampaignURL))
+            }
+            if !targetURLs.isEmpty && !targetURLs.isDisjoint(with: prepared.specificCampaignURLs) {
+                return true
+            }
+        }
+
+        let targetNormTitle = targetPrepared?.normTitle() ?? normalizeTitleForComparison(target.title, issuer: target.issuer)
+        let candNormTitle = prepared.normTitle()
         if !targetNormTitle.isEmpty && targetNormTitle == candNormTitle { return true }
 
-        let targetNums = extractNumericFingerprints(normalizeChineseNumerals("\(target.title) \(benefit)"))
-        let candNums = extractNumericFingerprints(normalizeChineseNumerals("\(candidate.title) \(candidate.benefit)"))
+        let targetNums = targetPrepared?.titleBenefitNums()
+            ?? extractNumericFingerprintsNormalized(normalizeChineseNumerals("\(target.title) \(benefit)"))
+        let candNums = prepared.titleBenefitNums()
         let disjointNumbers = !targetNums.isEmpty && !candNums.isEmpty && targetNums.isDisjoint(with: candNums)
 
-        let targetTitleGrams = extractCJK2GramsAndTokens(targetNormTitle)
-        let candTitleGrams = extractCJK2GramsAndTokens(candNormTitle)
+        let targetTitleGrams = targetPrepared?.titleGrams() ?? extractCJK2GramsAndTokens(targetNormTitle)
+        let candTitleGrams = prepared.titleGrams()
         let titleSim = blendedSimilarity(targetTitleGrams, candTitleGrams)
         if titleSim >= (disjointNumbers ? 0.55 : 0.38) { return true }
 
         guard !disjointNumbers else { return false }
 
-        let targetGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(100)))"))
-        let candGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals("\(candidate.title) \(String(candidate.benefit.prefix(100)))"))
+        let targetGrams = targetPrepared?.prefix100Grams()
+            ?? extractCJK2GramsAndTokens(normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(100)))"))
+        let candGrams = prepared.prefix100Grams()
         return jaccardSimilarity(targetGrams, candGrams) >= 0.28 || containmentSimilarity(targetGrams, candGrams) >= 0.48
     }
 
@@ -590,17 +709,27 @@ public enum HardCandidateFilter {
         return String(String.UnicodeScalarView(stripped))
     }
 
+    private static let normalizedPrefixesByIssuerKey: [String: [String]] = {
+        var map: [String: [String]] = [:]
+        map.reserveCapacity(IssuerRegistry.allIssuers.count)
+        for issuer in IssuerRegistry.allIssuers {
+            let prefixes = ([issuer.canonicalName] + issuer.aliases)
+                .map { normalizeTitleForDedup($0) }
+                .filter { $0.count >= 2 }
+                .sorted { $0.count > $1.count }
+            map[issuer.key] = prefixes
+        }
+        return map
+    }()
+
     /// Strips redundant leading bank name/alias prefixes (e.g. "农行云闪付满2000减50" -> "云闪付满2000减50")
     /// and generic trailing nouns ("活动", "优惠") when comparing two titles from the same issuer.
     static func normalizeTitleForComparison(_ title: String, issuer: String) -> String {
         var norm = normalizeTitleForDedup(title)
         guard norm.count >= 6 else { return norm }
 
-        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer) {
-            let prefixes = ([known.canonicalName] + known.aliases)
-                .map { normalizeTitleForDedup($0) }
-                .filter { $0.count >= 2 }
-                .sorted { $0.count > $1.count }
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer),
+           let prefixes = normalizedPrefixesByIssuerKey[known.key] {
             for prefix in prefixes where norm.hasPrefix(prefix) && norm.count - prefix.count >= 4 {
                 norm = String(norm.dropFirst(prefix.count))
                 break
@@ -669,7 +798,10 @@ public enum HardCandidateFilter {
     private static let numberRegex = try! NSRegularExpression(pattern: #"\d+(?:\.\d+)?%?"#)
 
     public static func extractNumericFingerprints(_ text: String) -> Set<String> {
-        let normalized = normalizeChineseNumerals(text)
+        extractNumericFingerprintsNormalized(normalizeChineseNumerals(text))
+    }
+
+    static func extractNumericFingerprintsNormalized(_ normalized: String) -> Set<String> {
         let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
         var out = Set<String>()
         for match in numberRegex.matches(in: normalized, range: range) {
@@ -693,19 +825,27 @@ public enum HardCandidateFilter {
         return out
     }
 
-    private static let tokenizerLock = NSLock()
-    private nonisolated(unsafe) static let sharedWordTokenizer = NLTokenizer(unit: .word)
+    private static let threadTokenizerKey = "DealRadar.HardCandidateFilter.wordTokenizer"
+
+    private static func threadLocalWordTokenizer() -> NLTokenizer {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[threadTokenizerKey] as? NLTokenizer {
+            return existing
+        }
+        let created = NLTokenizer(unit: .word)
+        dict[threadTokenizerKey] = created
+        return created
+    }
 
     public static func extractCJK2GramsAndTokens(_ text: String) -> Set<String> {
         var set = Set<String>()
         let lower = text.lowercased()
-        tokenizerLock.withLock {
-            sharedWordTokenizer.string = lower
-            sharedWordTokenizer.enumerateTokens(in: lower.startIndex..<lower.endIndex) { r, _ in
-                let w = String(lower[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if w.count >= 2 { set.insert(w) }
-                return true
-            }
+        let tokenizer = threadLocalWordTokenizer()
+        tokenizer.string = lower
+        tokenizer.enumerateTokens(in: lower.startIndex..<lower.endIndex) { r, _ in
+            let w = String(lower[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if w.count >= 2 { set.insert(w) }
+            return true
         }
         let cjkChars = lower.filter { ch in
             ch.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) }

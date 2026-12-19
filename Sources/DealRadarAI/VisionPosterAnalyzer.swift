@@ -2,6 +2,7 @@ import CoreGraphics
 import DealRadarCore
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 import Vision
 
@@ -79,14 +80,63 @@ public enum VisionPosterAnalyzer {
     /// before Vision QR detection, while preserving full width on tall narrow WeChat promo screenshots.
     private static let maxVisionQRShortEdge = 1600
 
+    /// Bounded in-memory cache of Vision QR detections keyed by `assetHash` (including empty `[]` results)
+    /// so posters scanned during ingestion with 0 QR codes are never decoded and scanned a second time
+    /// inside `PipelineOrchestrator.resolveVisionCodesByPoster`.
+    private struct QRCacheState {
+        var entries: [String: [VisionCodeRegion]] = [:]
+        var order: [String] = []
+    }
+    private static let qrCache = OSAllocatedUnfairLock(initialState: QRCacheState())
+    private static let maxQRCacheEntries = 512
+
+    public static func cachedQRCodes(forAssetHash assetHash: String) -> [VisionCodeRegion]? {
+        let key = assetHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        return qrCache.withLock { $0.entries[key] }
+    }
+
+    private static func storeQRCache(assetHash: String?, regions: [VisionCodeRegion]) {
+        guard let key = assetHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !key.isEmpty else { return }
+        qrCache.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+                if state.entries.count >= maxQRCacheEntries {
+                    let evictCount = max(1, maxQRCacheEntries / 2)
+                    let toDrop = state.order.prefix(evictCount)
+                    for oldKey in toDrop {
+                        state.entries.removeValue(forKey: oldKey)
+                    }
+                    state.order.removeFirst(min(evictCount, state.order.count))
+                }
+            }
+            state.entries[key] = regions
+        }
+    }
+
+    /// Reads pixel dimensions from an already-created `CGImageSource` without re-parsing image headers.
+    private static func pixelDimensions(of cgSource: CGImageSource) -> (width: Int, height: Int)? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(cgSource, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
+            return nil
+        }
+        return (width, height)
+    }
+
     /// Detects and decodes all square QR codes in `imageData` via `VNDetectBarcodesRequest`,
     /// returning deterministic top-to-bottom, left-to-right `QR1`..`QRn` anchors with top-left `[x, y, w, h]` bboxes.
     public static func detectSquareQRCodes(in imageData: Data, assetHash: String? = nil) throws -> [VisionCodeRegion] {
+        if let assetHash, let cached = cachedQRCodes(forAssetHash: assetHash) {
+            return cached
+        }
         guard let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
             return []
         }
         let cgImage: CGImage?
-        if let dims = pixelDimensions(of: imageData), min(dims.width, dims.height) > maxVisionQRShortEdge {
+        if let dims = pixelDimensions(of: cgSource), min(dims.width, dims.height) > maxVisionQRShortEdge {
             let shortEdge = min(dims.width, dims.height)
             let longEdge = max(dims.width, dims.height)
             let targetLongEdge = max(maxVisionQRShortEdge, Int((Double(longEdge) * (Double(maxVisionQRShortEdge) / Double(shortEdge))).rounded()))
@@ -138,7 +188,9 @@ public enum VisionPosterAnalyzer {
                 assetHash: assetHash
             )
         }
-        return VisionCodeRegion.merging([], with: rawRegions)
+        let merged = VisionCodeRegion.merging([], with: rawRegions)
+        storeQRCache(assetHash: assetHash, regions: merged)
+        return merged
     }
 
     /// Minimum readable pixel edge (`max(width, height)`) for a poster image to be fed to VLM extraction.
@@ -148,14 +200,10 @@ public enum VisionPosterAnalyzer {
     /// Reads decoded pixel dimensions from image headers without decompressing pixels.
     public static func pixelDimensions(of rawData: Data) -> (width: Int, height: Int)? {
         guard !rawData.isEmpty,
-              let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = props[kCGImagePropertyPixelWidth] as? Int,
-              let height = props[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0 else {
+              let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
             return nil
         }
-        return (width, height)
+        return pixelDimensions(of: source)
     }
 
     /// Returns `true` when `rawData` decodes as a real image whose longest edge is below `minimumReadablePosterLongEdge`.
@@ -174,19 +222,25 @@ public enum VisionPosterAnalyzer {
         return data.count >= jpegSignature.count && data.prefix(jpegSignature.count).elementsEqual(jpegSignature)
     }
 
-    /// Dedicated queue so synchronous Vision `VNImageRequestHandler.perform` and ImageIO transcoding work
-    /// never block Swift's fixed-size cooperative thread pool.
+    /// Bounded concurrent queue so Vision `VNImageRequestHandler.perform` and ImageIO transcoding
+    /// run in parallel across multi-poster sources without blocking Swift's fixed-size cooperative pool.
     private static let visionWorkQueue = DispatchQueue(
         label: "com.dealradar.vision.qr",
-        qos: .userInitiated
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let visionWorkLimit = DispatchSemaphore(
+        value: max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
     )
 
-    /// Runs a synchronous Vision/ImageIO closure off Swift's cooperative thread pool.
+    /// Runs a synchronous Vision/ImageIO closure off Swift's cooperative thread pool with bounded concurrency.
     public static func runOffCooperativePool<T: Sendable>(
         _ work: @escaping @Sendable () -> T
     ) async -> T {
         await withCheckedContinuation { continuation in
             visionWorkQueue.async {
+                visionWorkLimit.wait()
+                defer { visionWorkLimit.signal() }
                 continuation.resume(returning: work())
             }
         }
@@ -197,8 +251,13 @@ public enum VisionPosterAnalyzer {
         in imageData: Data,
         assetHash: String? = nil
     ) async throws -> [VisionCodeRegion] {
-        try await withCheckedThrowingContinuation { continuation in
+        if let assetHash, let cached = cachedQRCodes(forAssetHash: assetHash) {
+            return cached
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             visionWorkQueue.async {
+                visionWorkLimit.wait()
+                defer { visionWorkLimit.signal() }
                 do {
                     continuation.resume(returning: try detectSquareQRCodes(in: imageData, assetHash: assetHash))
                 } catch {
@@ -220,16 +279,17 @@ public enum VisionPosterAnalyzer {
     /// `maxVLMPosterLongEdge`) for multimodal VLM requests, eliminating 6-15x lossless PNG bloat
     /// and downscaling oversized (> 2048px) images. Non-raster test fixtures are preserved untouched.
     public static func vlmEncodedImage(from rawData: Data) -> (data: Data, mimeType: String) {
-        let dims = pixelDimensions(of: rawData)
+        guard !rawData.isEmpty,
+              let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
+        }
+        let dims = pixelDimensions(of: cgSource)
         let needsDownscale = dims.map { max($0.width, $0.height) > maxVLMPosterLongEdge } ?? false
         if isJPEGData(rawData) && !needsDownscale {
             return (rawData, "image/jpeg")
         }
         if isPNGData(rawData) && !needsDownscale && rawData.count <= passthroughPNGByteLimit {
             return (rawData, "image/png")
-        }
-        guard let cgSource = CGImageSourceCreateWithData(rawData as CFData, nil) else {
-            return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
         }
         let cgImage: CGImage?
         if needsDownscale {

@@ -114,7 +114,7 @@ public struct PendingPanelView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         if !projection.receipts.isEmpty {
-                            let staleCount = store.stalePendingReceiptCount(olderThanDays: 30)
+                            let staleCount = store.stalePendingReceiptCount(olderThanDays: 30, in: projection.receipts)
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 sectionHeader("待确认 · \(projection.receipts.count)")
                                 Spacer()

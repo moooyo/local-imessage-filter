@@ -48,6 +48,13 @@ public enum LibraryMaintenanceService {
         container: DatabaseContainer,
         now: String = ISO8601Timestamp.string()
     ) throws -> LibraryCleanupReport {
+        try cleanupExistingLibraryWithSurvivors(container: container, now: now).report
+    }
+
+    private static func cleanupExistingLibraryWithSurvivors(
+        container: DatabaseContainer,
+        now: String
+    ) throws -> (report: LibraryCleanupReport, survivors: [OfferRecord]) {
         let offerRepo = OfferRepository(container: container)
         let initialOffers = try offerRepo.fetchActiveOffers()
         let initialCount = initialOffers.count
@@ -154,12 +161,12 @@ public enum LibraryMaintenanceService {
         // (avoids second full-table SQLite reload and O(N^2) repeated JSONDecoder/extractEntityKeys).
         let deletedIDSet = Set(toSoftDelete)
         let updatedByID = Dictionary(uniqueKeysWithValues: toUpdate.map { ($0.id, $0) })
-        let remainingOffers = initialOffers
-            .compactMap { offer -> OfferRecord? in
+        let remainingOffers = sortedByPreferredMasterOrder(
+            initialOffers.compactMap { offer -> OfferRecord? in
                 guard !deletedIDSet.contains(offer.id) else { return nil }
                 return updatedByID[offer.id] ?? offer
             }
-            .sorted(by: preferredMasterOrder)
+        )
 
         var survivors: [HardCandidateFilter.PreparedCandidate] = []
         survivors.reserveCapacity(remainingOffers.count)
@@ -169,15 +176,8 @@ public enum LibraryMaintenanceService {
 
         for candidate in remainingOffers {
             let preparedCandidate = HardCandidateFilter.PreparedCandidate(candidate)
-            let candidateKeys = Set(
-                IssuerRegistry.extractEntityKeys(
-                    issuer: candidate.issuer,
-                    title: candidate.title,
-                    text: "\(candidate.benefit) \(candidate.path ?? "")"
-                )
-            ).union(candidate.entityKeys)
             let relevantSurvivors = collectSurvivors(
-                forKeys: candidateKeys,
+                forKeys: preparedCandidate.allEntityKeys,
                 survivors: survivors,
                 indexByKey: survivorIndicesByEntityKey
             )
@@ -202,7 +202,7 @@ public enum LibraryMaintenanceService {
                         if let loc = survivorIndexByID[mergedMaster.id] {
                             let updatedPrepared = HardCandidateFilter.PreparedCandidate(mergedMaster)
                             survivors[loc] = updatedPrepared
-                            indexSurvivor(at: loc, offer: mergedMaster, into: &survivorIndicesByEntityKey)
+                            indexSurvivor(at: loc, entityKeys: updatedPrepared.allEntityKeys, into: &survivorIndicesByEntityKey)
                         }
                         mergedCount += 1
                         continue
@@ -214,7 +214,7 @@ public enum LibraryMaintenanceService {
             let nextIdx = survivors.count
             survivors.append(preparedCandidate)
             survivorIndexByID[candidate.id] = nextIdx
-            indexSurvivor(at: nextIdx, offer: candidate, into: &survivorIndicesByEntityKey)
+            indexSurvivor(at: nextIdx, entityKeys: preparedCandidate.allEntityKeys, into: &survivorIndicesByEntityKey)
         }
 
         // Phase 3: Soft-delete obvious non-reward claimable entitlements (card upgrade marketing / gift card binds).
@@ -238,7 +238,7 @@ public enum LibraryMaintenanceService {
         }
 
         let finalCount = survivors.count
-        return LibraryCleanupReport(
+        let report = LibraryCleanupReport(
             initialActiveOffers: initialCount,
             softDeletedNoiseOffers: softDeletedNoise,
             normalizedCategories: normalizedCategories,
@@ -248,6 +248,7 @@ public enum LibraryMaintenanceService {
             softDeletedFalseClaimEntitlements: softDeletedEntitlements,
             finalActiveOffers: finalCount
         )
+        return (report, survivors.map(\.offer))
     }
 
     /// Extended library cleanup that runs the deterministic pass first and then invokes the local Decision API
@@ -258,11 +259,11 @@ public enum LibraryMaintenanceService {
         decisionTransport: (any AIDecisionTransport)?,
         now: String = ISO8601Timestamp.string()
     ) async throws -> LibraryCleanupReport {
-        let baseReport = try cleanupExistingLibrary(container: container, now: now)
+        let (baseReport, baseSurvivors) = try cleanupExistingLibraryWithSurvivors(container: container, now: now)
         guard let decisionTransport else { return baseReport }
 
         let offerRepo = OfferRepository(container: container)
-        let activeOffers = try offerRepo.fetchActiveOffers().sorted(by: preferredMasterOrder)
+        let activeOffers = sortedByPreferredMasterOrder(baseSurvivors)
 
         // Stage-1 guarantees distinct known banks/airlines never match each other, so we can consolidate
         // each bank/airline bucket concurrently (up to 4 in-flight Decision API calls) and then run a final
@@ -336,7 +337,7 @@ public enum LibraryMaintenanceService {
         }
 
         if !crossChannelOffers.isEmpty {
-            let postBankActive = try offerRepo.fetchActiveOffers().sorted(by: preferredMasterOrder)
+            let postBankActive = sortedByPreferredMasterOrder(try offerRepo.fetchActiveOffers())
             let crossIDs = Set(crossChannelOffers.map(\.id))
             let bankSurvivors = postBankActive.filter { !crossIDs.contains($0.id) }
             let liveCrossOffers = postBankActive.filter { crossIDs.contains($0.id) }
@@ -374,9 +375,10 @@ public enum LibraryMaintenanceService {
         var survivorIndexByID: [String: Int] = [:]
         for existing in existingSurvivors {
             let idx = survivors.count
-            survivors.append(HardCandidateFilter.PreparedCandidate(existing))
+            let preparedExisting = HardCandidateFilter.PreparedCandidate(existing)
+            survivors.append(preparedExisting)
             survivorIndexByID[existing.id] = idx
-            indexSurvivor(at: idx, offer: existing, into: &survivorIndicesByEntityKey)
+            indexSurvivor(at: idx, entityKeys: preparedExisting.allEntityKeys, into: &survivorIndicesByEntityKey)
         }
 
         var mergedCount = 0
@@ -389,19 +391,12 @@ public enum LibraryMaintenanceService {
                 let nextIdx = survivors.count
                 survivors.append(preparedCandidate)
                 survivorIndexByID[candidate.id] = nextIdx
-                indexSurvivor(at: nextIdx, offer: candidate, into: &survivorIndicesByEntityKey)
+                indexSurvivor(at: nextIdx, entityKeys: preparedCandidate.allEntityKeys, into: &survivorIndicesByEntityKey)
                 continue
             }
 
-            let candidateKeys = Set(
-                IssuerRegistry.extractEntityKeys(
-                    issuer: candidate.issuer,
-                    title: candidate.title,
-                    text: "\(candidate.benefit) \(candidate.path ?? "")"
-                )
-            ).union(candidate.entityKeys)
             let relevantSurvivors = collectSurvivors(
-                forKeys: candidateKeys,
+                forKeys: preparedCandidate.allEntityKeys,
                 survivors: survivors,
                 indexByKey: survivorIndicesByEntityKey
             )
@@ -409,7 +404,7 @@ public enum LibraryMaintenanceService {
             var merged = false
             if !relevantSurvivors.isEmpty {
                 let target = makeDedupTarget(for: candidate)
-                let pool = HardCandidateFilter.selectCandidates(
+                let pool = HardCandidateFilter.selectPreparedCandidates(
                     for: target,
                     fromPrepared: relevantSurvivors,
                     mode: .offerDedup
@@ -418,9 +413,10 @@ public enum LibraryMaintenanceService {
                     HardCandidateFilter.isPlausibleAIDedupCandidate(
                         target: target,
                         benefit: candidate.benefit,
-                        candidate: $0
+                        prepared: $0,
+                        targetPrepared: preparedCandidate
                     )
-                }
+                }.map(\.offer)
                 if !plausible.isEmpty {
                     let matchCandidates = plausible.map { cand in
                         MatchCandidate(
@@ -450,8 +446,9 @@ public enum LibraryMaintenanceService {
                                     now: now
                                 )
                                 if let loc = survivorIndexByID[mergedMaster.id] {
-                                    survivors[loc] = HardCandidateFilter.PreparedCandidate(mergedMaster)
-                                    indexSurvivor(at: loc, offer: mergedMaster, into: &survivorIndicesByEntityKey)
+                                    let updatedPrepared = HardCandidateFilter.PreparedCandidate(mergedMaster)
+                                    survivors[loc] = updatedPrepared
+                                    indexSurvivor(at: loc, entityKeys: updatedPrepared.allEntityKeys, into: &survivorIndicesByEntityKey)
                                 }
                                 mergedCount += 1
                                 merged = true
@@ -472,7 +469,7 @@ public enum LibraryMaintenanceService {
                 let nextIdx = survivors.count
                 survivors.append(preparedCandidate)
                 survivorIndexByID[candidate.id] = nextIdx
-                indexSurvivor(at: nextIdx, offer: candidate, into: &survivorIndicesByEntityKey)
+                indexSurvivor(at: nextIdx, entityKeys: preparedCandidate.allEntityKeys, into: &survivorIndicesByEntityKey)
             }
         }
         return mergedCount
@@ -494,14 +491,19 @@ public enum LibraryMaintenanceService {
         return trimmed
     }
 
-    private static func preferredMasterOrder(_ lhs: OfferRecord, _ rhs: OfferRecord) -> Bool {
-        let ldl = deadlineSortKey(lhs.deadline)
-        let rdl = deadlineSortKey(rhs.deadline)
-        if ldl != rdl { return ldl > rdl }
-        if lhs.sourceIds.count != rhs.sourceIds.count { return lhs.sourceIds.count > rhs.sourceIds.count }
-        if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt > rhs.publishedAt }
-        if lhs.benefit.count != rhs.benefit.count { return lhs.benefit.count > rhs.benefit.count }
-        return lhs.id < rhs.id
+    /// Decorate-sort-undecorate to compute `deadlineSortKey` and `sourceIds.count` once per offer
+    /// instead of decoding `source_ids_json` O(N log N) times inside the sort comparator.
+    private static func sortedByPreferredMasterOrder(_ offers: [OfferRecord]) -> [OfferRecord] {
+        offers
+            .map { (offer: $0, deadlineKey: deadlineSortKey($0.deadline), sourceCount: $0.sourceIds.count) }
+            .sorted { lhs, rhs in
+                if lhs.deadlineKey != rhs.deadlineKey { return lhs.deadlineKey > rhs.deadlineKey }
+                if lhs.sourceCount != rhs.sourceCount { return lhs.sourceCount > rhs.sourceCount }
+                if lhs.offer.publishedAt != rhs.offer.publishedAt { return lhs.offer.publishedAt > rhs.offer.publishedAt }
+                if lhs.offer.benefit.count != rhs.offer.benefit.count { return lhs.offer.benefit.count > rhs.offer.benefit.count }
+                return lhs.offer.id < rhs.offer.id
+            }
+            .map(\.offer)
     }
 
     private static func makeDedupTarget(for candidate: OfferRecord) -> CandidateTarget {
@@ -520,17 +522,10 @@ public enum LibraryMaintenanceService {
 
     private static func indexSurvivor(
         at index: Int,
-        offer: OfferRecord,
+        entityKeys: Set<String>,
         into indexByKey: inout [String: [Int]]
     ) {
-        let keys = Set(
-            IssuerRegistry.extractEntityKeys(
-                issuer: offer.issuer,
-                title: offer.title,
-                text: "\(offer.benefit) \(offer.path ?? "")"
-            )
-        ).union(offer.entityKeys).union(offer.providerKeys)
-        for key in keys {
+        for key in entityKeys {
             if indexByKey[key]?.last != index {
                 indexByKey[key, default: []].append(index)
             }
@@ -582,17 +577,19 @@ public enum LibraryMaintenanceService {
         for (idx, offer) in bucket.enumerated() {
             guard !offer.isManual else { continue }
             let target = makeDedupTarget(for: offer)
-            let pool = HardCandidateFilter.selectCandidates(
+            let pool = HardCandidateFilter.selectPreparedCandidates(
                 for: target,
                 fromPrepared: prepared,
                 mode: .offerDedup
             )
+            let targetPrepared = prepared[idx]
             for cand in pool where HardCandidateFilter.isPlausibleAIDedupCandidate(
                 target: target,
                 benefit: offer.benefit,
-                candidate: cand
+                prepared: cand,
+                targetPrepared: targetPrepared
             ) {
-                if let otherIdx = indexByID[cand.id] {
+                if let otherIdx = indexByID[cand.offer.id] {
                     unite(idx, otherIdx)
                 }
             }

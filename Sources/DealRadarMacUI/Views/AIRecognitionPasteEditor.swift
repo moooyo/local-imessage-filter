@@ -116,7 +116,42 @@ final class AIRecognitionTextView: NSTextView {
         return nil
     }
 
-    static func pngImage(_ data: Data, type: String) -> Data? {
+    enum RawClipboardImageSource: Sendable {
+        case data(Data, type: String)
+        case fileURL(URL, type: String)
+    }
+
+    static func rawClipboardImageSource(from pasteboard: NSPasteboard) -> RawClipboardImageSource? {
+        let types = pasteboard.types ?? []
+        for type in [.png] + types where UTType(type.rawValue)?.conforms(to: .image) == true {
+            if let data = pasteboard.data(forType: type) {
+                return .data(data, type: type.rawValue)
+            }
+        }
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            for url in urls {
+                if let fileType = UTType(filenameExtension: url.pathExtension),
+                   fileType.conforms(to: .image) {
+                    return .fileURL(url, type: fileType.identifier)
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func decodeClipboardImageSource(_ source: RawClipboardImageSource) -> (data: Data, name: String?)? {
+        switch source {
+        case .data(let data, let type):
+            guard let png = pngImage(data, type: type) else { return nil }
+            return (png, nil)
+        case .fileURL(let url, let type):
+            guard let raw = try? Data(contentsOf: url),
+                  let png = pngImage(raw, type: type) else { return nil }
+            return (png, url.lastPathComponent)
+        }
+    }
+
+    nonisolated static func pngImage(_ data: Data, type: String) -> Data? {
         guard let bitmap = NSBitmapImageRep(data: data) else { return nil }
         return type == UTType.png.identifier ? data : bitmap.representation(using: .png, properties: [:])
     }

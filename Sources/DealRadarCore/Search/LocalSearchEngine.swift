@@ -331,9 +331,28 @@ public final class LocalSearchEngine: @unchecked Sendable {
     }
 
     /// Incrementally updates a single offer (and any tracking entries referencing it) without rebuilding
-    /// the entire workspace index.
+    /// the entire workspace index. Heavy text/pinyin indexing runs outside `lock` so UI searches never stall.
     public func upsertOffer(_ offer: OfferRecord, generation: UInt64? = nil) {
         let newEntry: IndexedOffer? = (offer.deletedAt == nil) ? buildEntry(for: offer) : nil
+        let existingTrackingTargets: [(participation: ParticipationRecord, holding: HoldingRecord?)] = lock.withLock {
+            guard offer.deletedAt == nil, !offer.trackingState.isExplicitlyStopped else { return [] }
+            return self.trackingIndex
+                .filter { $0.offer.id == offer.id }
+                .map { ($0.participation, $0.holding) }
+        }
+        let rebuiltTrackingByPartID: [String: IndexedTracking] = Dictionary(
+            uniqueKeysWithValues: existingTrackingTargets.map { target in
+                (
+                    target.participation.id,
+                    buildTrackingEntry(
+                        participation: target.participation,
+                        offer: offer,
+                        indexedOffer: newEntry,
+                        holding: target.holding
+                    )
+                )
+            }
+        )
         lock.withLock {
             if let generation {
                 guard generation >= self.committedGeneration else { return }
@@ -354,31 +373,43 @@ public final class LocalSearchEngine: @unchecked Sendable {
             } else {
                 for i in self.trackingIndex.indices where self.trackingIndex[i].offer.id == offer.id {
                     let existing = self.trackingIndex[i]
-                    self.trackingIndex[i] = buildTrackingEntry(
-                        participation: existing.participation,
-                        offer: offer,
-                        indexedOffer: newEntry,
-                        holding: existing.holding
-                    )
+                    if let prebuilt = rebuiltTrackingByPartID[existing.participation.id] {
+                        self.trackingIndex[i] = prebuilt
+                    } else {
+                        self.trackingIndex[i] = buildTrackingEntry(
+                            participation: existing.participation,
+                            offer: offer,
+                            indexedOffer: newEntry,
+                            holding: existing.holding
+                        )
+                    }
                 }
             }
         }
     }
 
     /// Incrementally updates a single entitlement without rebuilding the entire workspace index.
+    /// Text/pinyin indexing runs outside `lock` so concurrent UI searches never block.
     public func upsertEntitlement(_ entitlement: EntitlementRecord, generation: UInt64? = nil) {
+        if entitlement.deletedAt != nil {
+            lock.withLock {
+                if let generation {
+                    guard generation >= self.committedGeneration else { return }
+                    self.committedGeneration = generation
+                }
+                self.entitlementIndex.removeAll { $0.entitlement.id == entitlement.id }
+            }
+            return
+        }
+        let holdingsSnap = lock.withLock { self.holdingsSnapshot }
+        let holdingsByID = Dictionary(uniqueKeysWithValues: holdingsSnap.map { ($0.id, $0) })
+        let sig = Self.linkedHoldingSignature(for: entitlement, holdingsByID: holdingsByID)
+        let built = buildEntitlementEntry(for: entitlement, holdingsByID: holdingsByID, holdingSignature: sig)
         lock.withLock {
             if let generation {
                 guard generation >= self.committedGeneration else { return }
                 self.committedGeneration = generation
             }
-            if entitlement.deletedAt != nil {
-                self.entitlementIndex.removeAll { $0.entitlement.id == entitlement.id }
-                return
-            }
-            let holdingsByID = Dictionary(uniqueKeysWithValues: self.holdingsSnapshot.map { ($0.id, $0) })
-            let sig = Self.linkedHoldingSignature(for: entitlement, holdingsByID: holdingsByID)
-            let built = buildEntitlementEntry(for: entitlement, holdingsByID: holdingsByID, holdingSignature: sig)
             if let idx = self.entitlementIndex.firstIndex(where: { $0.entitlement.id == entitlement.id }) {
                 self.entitlementIndex[idx] = built
             } else {
@@ -815,7 +846,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         holdingSignature: String
     ) -> IndexedEntitlement {
         let currentCanonicalIssuer = IssuerRegistry.canonicalName(for: entitlement.issuer)
-        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalIssuer).joined(separator: " ")
+        let cachedAliases = Self.cachedIssuerAliases(for: currentCanonicalIssuer)
         var providerKeys = Set(
             [
                 IssuerRegistry.canonicalKey(for: entitlement.issuer),
@@ -842,35 +873,32 @@ public final class LocalSearchEngine: @unchecked Sendable {
         } else {
             airlineBlob = ""
         }
-        let rawBlob = [
-            entitlement.issuer,
-            entitlement.canonicalIssuer,
-            currentCanonicalIssuer,
-            aliasStrings,
-            entitlement.title,
-            entitlement.valueDisplay,
-            entitlement.credentialCode ?? "",
-            entitlement.periodKey ?? "",
-            entitlement.family.rawValue,
-            entitlement.state.rawValue,
-            airlineBlob,
-            linkedHoldingsBlob,
-        ].joined(separator: " ")
 
-        let simplified = Self.toSimplifiedLower(rawBlob)
-        let titleSimple = Self.toSimplifiedLower("\(entitlement.issuer) \(currentCanonicalIssuer) \(entitlement.title) \(entitlement.valueDisplay)")
-        let issuerSimple = Self.toSimplifiedLower("\(entitlement.issuer) \(entitlement.canonicalIssuer) \(currentCanonicalIssuer) \(aliasStrings)")
-        let py = Self.toPinyin(
-            "\(entitlement.issuer) \(currentCanonicalIssuer) \(aliasStrings) \(entitlement.title) \(entitlement.valueDisplay) \(airlineBlob) \(linkedHoldingsBlob)"
+        let issuerHeaderSimple = Self.toSimplifiedLower("\(entitlement.issuer) \(entitlement.canonicalIssuer) \(currentCanonicalIssuer)")
+        let issuerSimple = cachedAliases.simplified.isEmpty ? issuerHeaderSimple : "\(issuerHeaderSimple) \(cachedAliases.simplified)"
+        let titleBodySimple = Self.toSimplifiedLower("\(entitlement.title) \(entitlement.valueDisplay)")
+        let titleSimple = "\(Self.toSimplifiedLower("\(entitlement.issuer) \(currentCanonicalIssuer)")) \(titleBodySimple)"
+        let restSimple = Self.toSimplifiedLower(
+            [
+                entitlement.credentialCode ?? "",
+                entitlement.periodKey ?? "",
+                entitlement.family.rawValue,
+                entitlement.state.rawValue,
+                airlineBlob,
+                linkedHoldingsBlob,
+            ].joined(separator: " ")
+        )
+        let dynamicPy = Self.toPinyin(
+            "\(entitlement.issuer) \(currentCanonicalIssuer) \(entitlement.title) \(entitlement.valueDisplay) \(airlineBlob) \(linkedHoldingsBlob)"
         )
         return IndexedEntitlement(
             entitlement: entitlement,
             linkedHoldingSignature: holdingSignature,
             createdSortKey: FieldClock.key(entitlement.createdAt),
             text: IndexedText(
-                simplifiedLower: simplified,
-                pinyinFull: py.full,
-                pinyinInitials: py.initials,
+                simplifiedLower: "\(issuerSimple) \(titleBodySimple) \(restSimple)",
+                pinyinFull: cachedAliases.pinyinFull.isEmpty ? dynamicPy.full : "\(dynamicPy.full)\(cachedAliases.pinyinFull)",
+                pinyinInitials: cachedAliases.pinyinInitials.isEmpty ? dynamicPy.initials : "\(dynamicPy.initials)\(cachedAliases.pinyinInitials)",
                 titleLower: titleSimple,
                 issuerLower: issuerSimple,
                 providerKeys: providerKeys
@@ -880,7 +908,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
     private func buildHoldingEntry(for holding: HoldingRecord) -> IndexedHolding {
         let currentCanonicalInstitution = IssuerRegistry.canonicalName(for: holding.institution)
-        let aliasStrings = IssuerRegistry.aliases(for: currentCanonicalInstitution).joined(separator: " ")
+        let cachedAliases = Self.cachedIssuerAliases(for: currentCanonicalInstitution)
         var providerKeys = Set(
             [
                 IssuerRegistry.canonicalKey(for: holding.institution),
@@ -911,32 +939,30 @@ public final class LocalSearchEngine: @unchecked Sendable {
         case .debit: "借记卡 储蓄卡 debit"
         case nil: ""
         }
-        let rawBlob = [
-            holding.institution,
-            holding.canonicalInstitution,
-            currentCanonicalInstitution,
-            aliasStrings,
-            holding.name,
-            holding.kind.rawValue,
-            networkLabel,
-            tierLabel,
-            cardTypeLabel,
-            holding.last4 ?? "",
-            holding.region ?? "",
-        ].joined(separator: " ")
 
-        let simplified = Self.toSimplifiedLower(rawBlob)
-        let titleSimple = Self.toSimplifiedLower("\(holding.institution) \(currentCanonicalInstitution) \(holding.name)")
-        let issuerSimple = Self.toSimplifiedLower("\(holding.institution) \(holding.canonicalInstitution) \(currentCanonicalInstitution) \(aliasStrings)")
-        let py = Self.toPinyin(
-            "\(holding.institution) \(currentCanonicalInstitution) \(aliasStrings) \(holding.name) \(networkLabel) \(tierLabel) \(cardTypeLabel)"
+        let issuerHeaderSimple = Self.toSimplifiedLower("\(holding.institution) \(holding.canonicalInstitution) \(currentCanonicalInstitution)")
+        let issuerSimple = cachedAliases.simplified.isEmpty ? issuerHeaderSimple : "\(issuerHeaderSimple) \(cachedAliases.simplified)"
+        let nameSimple = Self.toSimplifiedLower(holding.name)
+        let titleSimple = "\(Self.toSimplifiedLower("\(holding.institution) \(currentCanonicalInstitution)")) \(nameSimple)"
+        let restSimple = Self.toSimplifiedLower(
+            [
+                holding.kind.rawValue,
+                networkLabel,
+                tierLabel,
+                cardTypeLabel,
+                holding.last4 ?? "",
+                holding.region ?? "",
+            ].joined(separator: " ")
+        )
+        let dynamicPy = Self.toPinyin(
+            "\(holding.institution) \(currentCanonicalInstitution) \(holding.name) \(networkLabel) \(tierLabel) \(cardTypeLabel)"
         )
         return IndexedHolding(
             holding: holding,
             text: IndexedText(
-                simplifiedLower: simplified,
-                pinyinFull: py.full,
-                pinyinInitials: py.initials,
+                simplifiedLower: "\(issuerSimple) \(nameSimple) \(restSimple)",
+                pinyinFull: cachedAliases.pinyinFull.isEmpty ? dynamicPy.full : "\(dynamicPy.full)\(cachedAliases.pinyinFull)",
+                pinyinInitials: cachedAliases.pinyinInitials.isEmpty ? dynamicPy.initials : "\(dynamicPy.initials)\(cachedAliases.pinyinInitials)",
                 titleLower: titleSimple,
                 issuerLower: issuerSimple,
                 providerKeys: providerKeys

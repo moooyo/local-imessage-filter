@@ -1875,10 +1875,8 @@ public struct MacRootView: View {
                     onOpenAirlineMember: { openAirlineAccount($0) },
                     ui: ui
                 )
-                .id("search-ent:\(id)")
             case .offer(let id):
                 OfferDetailView(store: store, offerId: id, ui: ui)
-                    .id("search-offer:\(id)")
             case .tracking(let offerId, let periodKey):
                 TrackingDetailView(
                     store: store,
@@ -1890,7 +1888,6 @@ public struct MacRootView: View {
                     },
                     ui: ui
                 )
-                .id("search-track:\(offerId)")
             case .holding(let holdingId):
                 if let group = store.walletCardGroups(statusFilter: nil, institutionKey: nil).first(where: { $0.holding?.id == holdingId }),
                    let firstRow = group.rows.first {
@@ -1904,7 +1901,6 @@ public struct MacRootView: View {
                         onOpenAirlineMember: { openAirlineAccount($0) },
                         ui: ui
                     )
-                    .id("search-holding-ent:\(holdingId):\(firstRow.entitlement.id)")
                 } else if let holding = store.holdings.first(where: { $0.id == holdingId }) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {

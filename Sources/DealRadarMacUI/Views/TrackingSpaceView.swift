@@ -2124,9 +2124,7 @@ private func formatCalendarHHmm(_ date: Date, timeZoneID: String) -> String {
 }
 
 private func formatCalendarHHmm(_ date: Date, timeZone: TimeZone) -> String {
-    var cal = Calendar(identifier: .gregorian)
-    cal.timeZone = timeZone
-    let comps = cal.dateComponents([.hour, .minute], from: date)
+    let comps = DRCalendar.gregorian.dateComponents(in: timeZone, from: date)
     return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
 }
 

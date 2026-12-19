@@ -18,6 +18,7 @@ public struct GlobalSearchResultsView: View {
     public var body: some View {
         let results = store.globalSearchResults
         let activeTarget = store.effectiveGlobalSearchPreviewTarget
+        let precomputedTerms = Self.highlightTerms(for: activeKeyword)
 
         VStack(spacing: 0) {
             if results.isEmpty {
@@ -44,7 +45,7 @@ public struct GlobalSearchResultsView: View {
                                     issuer: hit.entitlement.issuer,
                                     title: hit.entitlement.title,
                                     subtitle: entitlementSubtitle(for: hit.entitlement),
-                                    keyword: activeKeyword,
+                                    highlightTokens: precomputedTerms,
                                     trailingTag: nil,
                                     isSelected: isSelected
                                 ) {
@@ -82,7 +83,7 @@ public struct GlobalSearchResultsView: View {
                                     issuer: hit.offer.issuer,
                                     title: offerTitle.isEmpty ? hit.offer.benefit : offerTitle,
                                     subtitle: offerSubtitle(for: hit.offer, fit: fit, hasTrailingTag: trailingTag != nil),
-                                    keyword: activeKeyword,
+                                    highlightTokens: precomputedTerms,
                                     trailingTag: trailingTag,
                                     isSelected: isSelected
                                 ) {
@@ -104,7 +105,7 @@ public struct GlobalSearchResultsView: View {
                                     issuer: hit.offer.issuer,
                                     title: hit.offer.title,
                                     subtitle: trackingSubtitle(for: hit.offer, participation: hit.participation),
-                                    keyword: activeKeyword,
+                                    highlightTokens: precomputedTerms,
                                     trailingTag: nil,
                                     isSelected: isSelected
                                 ) {
@@ -130,7 +131,7 @@ public struct GlobalSearchResultsView: View {
                                     issuer: hit.holding.institution,
                                     title: "\(hit.holding.name)\(tail)",
                                     subtitle: holdingSubtitle(for: hit.holding),
-                                    keyword: activeKeyword,
+                                    highlightTokens: precomputedTerms,
                                     trailingTag: nil,
                                     isSelected: isSelected
                                 ) {
@@ -262,75 +263,7 @@ public struct GlobalSearchResultsView: View {
             .padding(.top, 14)
             .padding(.bottom, 6)
     }
-}
-
-private struct GlobalResultRow: View {
-    let issuer: String
-    let title: String
-    let subtitle: String
-    let keyword: String
-    let trailingTag: String?
-    let isSelected: Bool
-    let action: () -> Void
-    @State private var isHovered = false
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 11) {
-                IssuerMarkView(issuer: issuer, size: 30, cornerRadius: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(highlighted(title, keyword: keyword))
-                        .font(DRFont.bodyStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .lineLimit(1)
-                    Text(highlighted(subtitle, keyword: keyword))
-                        .font(DRFont.footnote)
-                        .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if let trailingTag {
-                    SemanticTag(trailingTag, tone: trailingTag == "待定" ? .warning : .neutral)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(
-                isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay {
-                if contrast == .increased && isSelected {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 8)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .onHover { isHovered = $0 }
-    }
-
-    private func highlighted(_ text: String, keyword: String) -> AttributedString {
-        var attr = AttributedString(text)
-        let tokens = highlightTerms(for: keyword)
-        guard !tokens.isEmpty else { return attr }
-        for term in tokens {
-            var searchStart = attr.startIndex
-            while searchStart < attr.endIndex,
-                  let range = attr[searchStart..<attr.endIndex].range(of: term, options: .caseInsensitive) {
-                attr[range].backgroundColor = DRColor.evidenceHighlight
-                searchStart = range.upperBound
-            }
-        }
-        return attr
-    }
-
-    private func highlightTerms(for keyword: String) -> [String] {
+    private static func highlightTerms(for keyword: String) -> [String] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let rawTokens = trimmed
@@ -360,5 +293,65 @@ private struct GlobalResultRow: View {
             }
         }
         return expanded.sorted { $0.count > $1.count }
+    }
+}
+
+private struct GlobalResultRow: View {
+    let issuer: String
+    let title: String
+    let subtitle: String
+    let highlightTokens: [String]
+    let trailingTag: String?
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                IssuerMarkView(issuer: issuer, size: 30, cornerRadius: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(highlighted(title, tokens: highlightTokens))
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                    Text(highlighted(subtitle, tokens: highlightTokens))
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                if let trailingTag {
+                    SemanticTag(trailingTag, tone: trailingTag == "待定" ? .warning : .neutral)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .modifier(
+                DRRowHoverBackground(
+                    isSelected: isSelected,
+                    selectedFill: DRColor.tint,
+                    hoverFill: DRColor.hover,
+                    cornerRadius: 12,
+                    highContrastBorderColor: DRColor.accent.opacity(0.6)
+                )
+            )
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func highlighted(_ text: String, tokens: [String]) -> AttributedString {
+        var attr = AttributedString(text)
+        guard !tokens.isEmpty else { return attr }
+        for term in tokens {
+            var searchStart = attr.startIndex
+            while searchStart < attr.endIndex,
+                  let range = attr[searchStart..<attr.endIndex].range(of: term, options: .caseInsensitive) {
+                attr[range].backgroundColor = DRColor.evidenceHighlight
+                searchStart = range.upperBound
+            }
+        }
+        return attr
     }
 }

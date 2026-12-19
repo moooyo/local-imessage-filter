@@ -44,8 +44,12 @@ public final class LinkMetadataAdapter: Sendable {
         "token", "openid", "unionid", "secret", "signature", "session", "auth", "invite", "share_u",
     ]
 
+    private struct PreviewCacheState {
+        var entries: [String: OpenGraphPreview?] = [:]
+        var order: [String] = []
+    }
     private let session: URLSession
-    private let previewCache = OSAllocatedUnfairLock<[String: OpenGraphPreview?]>(initialState: [:])
+    private let previewCache = OSAllocatedUnfairLock(initialState: PreviewCacheState())
 
     private static let defaultSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -122,7 +126,7 @@ public final class LinkMetadataAdapter: Sendable {
     ) async -> OpenGraphPreview? {
         let normalizedKey = EntryNormalizer.normalizeURL(rawURL.trimmingCharacters(in: .whitespacesAndNewlines))
         let cacheKey = normalizedKey.isEmpty ? rawURL.trimmingCharacters(in: .whitespacesAndNewlines) : normalizedKey
-        if let cached = previewCache.withLock({ $0[cacheKey] }) {
+        if let cached = previewCache.withLock({ $0.entries[cacheKey] }) {
             return cached
         }
 
@@ -254,20 +258,37 @@ public final class LinkMetadataAdapter: Sendable {
             }
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let delegate = BoundedDataDelegate(maxBytes: maxBytes, continuation: continuation)
-            let task = session.dataTask(with: request)
-            task.delegate = delegate
-            task.resume()
+        let taskHolder = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let delegate = BoundedDataDelegate(maxBytes: maxBytes, continuation: continuation)
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                taskHolder.withLock { $0 = task }
+                if Task.isCancelled {
+                    task.cancel()
+                    return
+                }
+                task.resume()
+            }
+        } onCancel: {
+            taskHolder.withLock { $0 }?.cancel()
         }
     }
 
     private func storePreviewCache(key: String, value: OpenGraphPreview?) {
-        previewCache.withLock { cache in
-            if cache.count >= 256 {
-                cache.removeAll(keepingCapacity: true)
+        previewCache.withLock { state in
+            if state.entries[key] == nil {
+                state.order.append(key)
+                if state.entries.count >= 256 {
+                    let evictCount = 128
+                    for oldKey in state.order.prefix(evictCount) {
+                        state.entries.removeValue(forKey: oldKey)
+                    }
+                    state.order.removeFirst(min(evictCount, state.order.count))
+                }
             }
-            cache[key] = value
+            state.entries[key] = value
         }
     }
 

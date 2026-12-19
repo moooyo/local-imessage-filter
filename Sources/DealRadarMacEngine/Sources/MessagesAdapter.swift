@@ -51,6 +51,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     private var lastEmptyPoll: EmptyPollFingerprint?
 
     private let monitorQueue = DispatchQueue(label: "dev.moooyo.rewardsfilter.messages.monitor")
+    private let ioQueue = DispatchQueue(label: "dev.moooyo.rewardsfilter.messages.io", qos: .utility)
     private var directoryFD: Int32 = -1
     private var fileSource: DispatchSourceFileSystemObject?
     private var pollTimer: DispatchSourceTimer?
@@ -123,13 +124,13 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             src.resume()
             fileSource = src
         }
-        // Fallback safety poll (30s when FS watcher is active, 15s otherwise) with timer leeway for power efficiency.
-        let intervalSeconds = (fd >= 0) ? 30 : 15
+        // Fallback safety poll (120s when FS watcher is active, 30s otherwise) with generous timer leeway for energy efficiency.
+        let intervalSeconds = (fd >= 0) ? 120 : 30
         let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
         timer.schedule(
             deadline: .now() + .seconds(intervalSeconds),
             repeating: .seconds(intervalSeconds),
-            leeway: .seconds(5)
+            leeway: .seconds(fd >= 0 ? 15 : 5)
         )
         timer.setEventHandler { onChange() }
         timer.resume()
@@ -175,14 +176,35 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     }
 
     public func pollLive(limit: Int = 100) async throws -> SourcePageResult {
+        try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                do {
+                    continuation.resume(returning: try self.pollLiveSync(limit: limit))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func pollLiveSync(limit: Int) throws -> SourcePageResult {
+        // Fast stat()-only check before opening library.sqlite or chat.db: if neither chat.db nor chat.db-wal
+        // changed since the previous empty poll, skip SQLite cursor read and chat.db open completely.
+        let dbFile = FileFingerprint.read(path: chatDBURL.path)
+        let walFile = FileFingerprint.read(path: chatDBURL.path + "-wal")
+        if let dbFile,
+           let cached = statLock.withLock({ lastEmptyPoll }),
+           cached.dbFile == dbFile && cached.walFile == walFile {
+            return SourcePageResult(capturedSources: [], rawRowCount: 0, reachedEnd: true)
+        }
+
         let liveKey = LocalKVKey.streamLiveCursor(streamKey)
         let afterRowID = try initializeLiveCursorIfNeeded()
 
-        // Skip sqlite3_open_v2 / WAL-index load when neither chat.db nor chat.db-wal changed since the last empty poll.
         let currentStat = EmptyPollFingerprint(
             cursor: afterRowID,
-            dbFile: FileFingerprint.read(path: chatDBURL.path),
-            walFile: FileFingerprint.read(path: chatDBURL.path + "-wal")
+            dbFile: dbFile,
+            walFile: walFile
         )
         if currentStat.dbFile != nil,
            statLock.withLock({ lastEmptyPoll == currentStat }) {
@@ -227,11 +249,32 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     }
 
     /// Re-checks sources with `attachment_retry_attempts` in `1...2` to pick up delayed `.icloud` downloads,
-    /// running the same image ingestion and Vision QR detection as initial capture.
+    /// reusing a single read-only `chat.db` handle across the entire pending batch.
     @discardableResult
     public func retryPendingAttachments() throws -> Int {
         let pending = try sourceRepo.listAttachmentRetrySources()
         guard !pending.isEmpty else { return 0 }
+
+        var guidList: [String] = []
+        guidList.reserveCapacity(pending.count)
+        for src in pending {
+            if let guid = src.upstreamId, !guid.isEmpty {
+                guidList.append(guid)
+            }
+        }
+
+        // Open `chat.db` once for the entire retry batch instead of opening/closing per source.
+        var pathsByGUID: [String: [String]] = [:]
+        if !guidList.isEmpty {
+            pathsByGUID = try withReadOnlyDB { db in
+                var map: [String: [String]] = [:]
+                map.reserveCapacity(guidList.count)
+                for guid in Set(guidList) {
+                    map[guid] = try fetchAttachmentPaths(forMessageGUID: guid, in: db)
+                }
+                return map
+            }
+        }
 
         var materializedCount = 0
         for src in pending {
@@ -239,7 +282,7 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 _ = try sourceRepo.updateAttachmentRetry(sourceId: src.id, stillMissing: false)
                 continue
             }
-            let paths = try fetchAttachmentPaths(forMessageGUID: guid)
+            let paths = pathsByGUID[guid] ?? []
             let existingHashes = Set(src.assetHashes)
             var newHashes: [String] = []
             var newVisionCodes: [VisionCodeRegion] = []
@@ -491,33 +534,31 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         return result
     }
 
-    private func fetchAttachmentPaths(forMessageGUID guid: String) throws -> [String] {
-        try withReadOnlyDB { db in
-            // Indexed lookup on message(guid) first (avoids OR disjunct that disables guid index).
-            let guidSQL = """
-                SELECT a.filename, COALESCE(a.mime_type, '')
-                FROM message m
-                INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
-                INNER JOIN attachment a ON a.ROWID = maj.attachment_id
-                WHERE m.guid = ?;
-            """
-            let byGuid = try queryAttachmentPaths(db: db, sql: guidSQL) { stmt in
-                sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
-            }
-            if !byGuid.isEmpty { return byGuid }
+    private func fetchAttachmentPaths(forMessageGUID guid: String, in db: OpaquePointer) throws -> [String] {
+        // Indexed lookup on message(guid) first (avoids OR disjunct that disables guid index).
+        let guidSQL = """
+            SELECT a.filename, COALESCE(a.mime_type, '')
+            FROM message m
+            INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
+            INNER JOIN attachment a ON a.ROWID = maj.attachment_id
+            WHERE m.guid = ?;
+        """
+        let byGuid = try queryAttachmentPaths(db: db, sql: guidSQL) { stmt in
+            sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
+        }
+        if !byGuid.isEmpty { return byGuid }
 
-            // Fallback to indexed ROWID PK when guid was empty and ROWID was stored as upstreamId.
-            guard let rowID = Int64(guid) else { return [] }
-            let rowIDSQL = """
-                SELECT a.filename, COALESCE(a.mime_type, '')
-                FROM message m
-                INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
-                INNER JOIN attachment a ON a.ROWID = maj.attachment_id
-                WHERE m.ROWID = ? AND COALESCE(m.guid, '') = '';
-            """
-            return try queryAttachmentPaths(db: db, sql: rowIDSQL) { stmt in
-                sqlite3_bind_int64(stmt, 1, rowID)
-            }
+        // Fallback to indexed ROWID PK when guid was empty and ROWID was stored as upstreamId.
+        guard let rowID = Int64(guid) else { return [] }
+        let rowIDSQL = """
+            SELECT a.filename, COALESCE(a.mime_type, '')
+            FROM message m
+            INNER JOIN message_attachment_join maj ON maj.message_id = m.ROWID
+            INNER JOIN attachment a ON a.ROWID = maj.attachment_id
+            WHERE m.ROWID = ? AND COALESCE(m.guid, '') = '';
+        """
+        return try queryAttachmentPaths(db: db, sql: rowIDSQL) { stmt in
+            sqlite3_bind_int64(stmt, 1, rowID)
         }
     }
 

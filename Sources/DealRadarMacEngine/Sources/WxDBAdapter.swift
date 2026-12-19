@@ -273,84 +273,95 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         var reachedEnd = true
 
         let nowTs = Int64(nowProvider().timeIntervalSince1970)
-        for room in cfg.selectedRooms {
-            let liveKey = Self.liveCursorKey(roomId: room.roomId)
-            let existingLive = try sourceRepo.readKV(MessageCursor.self, key: liveKey)
+        let rooms = cfg.selectedRooms
 
-            let rows: [WebMessageRow]
-            var usedRewindWindow = false
-            if let cursor = existingLive {
-                let pastRewindWindow = (nowTs - cursor.sentTs) > Self.liveRewindSeconds
-                let isSettled = pastRewindWindow && lock.withLock { settledCursorByRoom[room.roomId] == cursor }
-                if isSettled {
-                    rows = try await fetchRoomMessages(
-                        roomId: room.roomId,
-                        queryItems: [
-                            URLQueryItem(name: "after_ts", value: String(cursor.sentTs)),
-                            URLQueryItem(name: "after_seq", value: String(cursor.sortSeq)),
-                            URLQueryItem(name: "after_id", value: String(cursor.id)),
-                            URLQueryItem(name: "limit", value: String(perRoomLimit)),
-                        ],
-                        config: cfg
-                    )
-                } else {
-                    // 5-minute rewind window defends against delayed/out-of-order Mac sync uploads;
-                    // (stream_key, upstream_id = msg_key) keeps capture strictly idempotent.
-                    usedRewindWindow = true
-                    let rewindTs = max(0, cursor.sentTs - Self.liveRewindSeconds)
-                    rows = try await fetchRoomMessages(
-                        roomId: room.roomId,
-                        queryItems: [
-                            URLQueryItem(name: "after_ts", value: String(rewindTs)),
-                            URLQueryItem(name: "after_seq", value: "0"),
-                            URLQueryItem(name: "after_id", value: "0"),
-                            URLQueryItem(name: "limit", value: String(perRoomLimit)),
-                        ],
-                        config: cfg
-                    )
-                }
-            } else {
-                // First contact for this room: grab the newest page and seed the live cursor.
-                rows = try await fetchRoomMessages(
-                    roomId: room.roomId,
-                    queryItems: [
-                        URLQueryItem(name: "limit", value: String(perRoomLimit)),
-                    ],
-                    config: cfg
+        let maxRoomConcurrency = min(4, max(1, rooms.count))
+        var roomOutcomes: [RoomPollOutcome] = []
+        roomOutcomes.reserveCapacity(rooms.count)
+
+        if rooms.count <= 1 {
+            for (idx, room) in rooms.enumerated() {
+                let outcome = try await pollSingleRoom(
+                    index: idx,
+                    room: room,
+                    perRoomLimit: perRoomLimit,
+                    nowTs: nowTs,
+                    config: cfg,
+                    sourceRepo: sourceRepo
                 )
+                roomOutcomes.append(outcome)
             }
-
-            totalRaw += rows.count
-            if rows.count >= perRoomLimit {
-                reachedEnd = false
+        } else {
+            roomOutcomes = try await withThrowingTaskGroup(of: RoomPollOutcome.self) { group in
+                var iterator = rooms.enumerated().makeIterator()
+                var inFlight = 0
+                var collected: [RoomPollOutcome] = []
+                collected.reserveCapacity(rooms.count)
+                while inFlight < maxRoomConcurrency, let (idx, room) = iterator.next() {
+                    inFlight += 1
+                    group.addTask {
+                        try await self.pollSingleRoom(
+                            index: idx,
+                            room: room,
+                            perRoomLimit: perRoomLimit,
+                            nowTs: nowTs,
+                            config: cfg,
+                            sourceRepo: sourceRepo
+                        )
+                    }
+                }
+                while let outcome = try await group.next() {
+                    inFlight -= 1
+                    collected.append(outcome)
+                    if let (idx, room) = iterator.next() {
+                        inFlight += 1
+                        group.addTask {
+                            try await self.pollSingleRoom(
+                                index: idx,
+                                room: room,
+                                perRoomLimit: perRoomLimit,
+                                nowTs: nowTs,
+                                config: cfg,
+                                sourceRepo: sourceRepo
+                            )
+                        }
+                    }
+                }
+                return collected.sorted { $0.index < $1.index }
             }
+        }
 
-            // Pre-check existing source IDs for this room page in one batched SQLite query
-            // (eliminates N individual `fetchSource` queries across the 5-minute rewind window).
-            let stream = Self.roomStreamKey(room.roomId)
-            let pageSourceIDs = rows.map { DeterministicUUID.make(name: "wxdb:\(stream):\($0.msgKey)") }
-            let existingByID = rows.isEmpty ? [:] : ((try? sourceRepo.fetchSources(ids: pageSourceIDs)) ?? [:])
+        var allPendingArticles: [(sourceId: String, articleId: Int64, priority: Int)] = []
+        for outcome in roomOutcomes {
+            totalRaw += outcome.rawCount
+            if !outcome.reachedEnd { reachedEnd = false }
+            captured.append(contentsOf: outcome.captured)
+            allPendingArticles.append(contentsOf: outcome.pendingArticles)
+        }
 
-            var maxCursor = existingLive
-            for (row, srcID) in zip(rows, pageSourceIDs) {
-                let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
-                if maxCursor == nil || rowCursor > maxCursor! {
-                    maxCursor = rowCursor
-                }
-                if existingByID[srcID] != nil {
-                    continue
-                }
-                if let saved = try await ingestMessage(row, room: room, config: cfg, sourceRepo: sourceRepo, alreadyCheckedAbsence: true) {
-                    captured.append(saved)
+        if !allPendingArticles.isEmpty {
+            let nowDate = nowProvider()
+            let nowISO = ISO8601Timestamp.string(from: nowDate)
+            let nowEpoch = Int64(nowDate.timeIntervalSince1970)
+            var trackers = (try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey)) ?? []
+            var existingPairs = Set(trackers.map { "\($0.sourceId):\($0.articleId)" })
+            var appendedAny = false
+            for entry in allPendingArticles {
+                let pairKey = "\(entry.sourceId):\(entry.articleId)"
+                if existingPairs.insert(pairKey).inserted {
+                    trackers.append(PendingArticleTracker(
+                        sourceId: entry.sourceId,
+                        articleId: entry.articleId,
+                        firstSeenTs: nowEpoch,
+                        lastCheckedTs: nowEpoch,
+                        attempts: 0,
+                        priority: entry.priority
+                    ))
+                    appendedAny = true
                 }
             }
-
-            if let maxCursor, maxCursor != existingLive {
-                let nowISO = ISO8601Timestamp.string(from: nowProvider())
-                try sourceRepo.writeKV(maxCursor, key: liveKey, now: nowISO)
-                lock.withLock { _ = settledCursorByRoom.removeValue(forKey: room.roomId) }
-            } else if usedRewindWindow, let cursor = existingLive, (nowTs - cursor.sentTs) > Self.liveRewindSeconds {
-                lock.withLock { settledCursorByRoom[room.roomId] = cursor }
+            if appendedAny {
+                try sourceRepo.writeKV(trackers, key: Self.pendingArticlesKey, now: nowISO)
             }
         }
 
@@ -360,15 +371,125 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         return SourcePageResult(capturedSources: captured, rawRowCount: totalRaw, reachedEnd: reachedEnd)
     }
 
+    private struct RoomPollOutcome: Sendable {
+        let index: Int
+        let captured: [SourceRecord]
+        let rawCount: Int
+        let reachedEnd: Bool
+        let pendingArticles: [(sourceId: String, articleId: Int64, priority: Int)]
+    }
+
+    private func pollSingleRoom(
+        index: Int,
+        room: WxDBRoomSelection,
+        perRoomLimit: Int,
+        nowTs: Int64,
+        config cfg: WxDBConfig,
+        sourceRepo: SourceRepository
+    ) async throws -> RoomPollOutcome {
+        let liveKey = Self.liveCursorKey(roomId: room.roomId)
+        let existingLive = try sourceRepo.readKV(MessageCursor.self, key: liveKey)
+
+        let rows: [WebMessageRow]
+        var usedRewindWindow = false
+        if let cursor = existingLive {
+            let pastRewindWindow = (nowTs - cursor.sentTs) > Self.liveRewindSeconds
+            let isSettled = pastRewindWindow && lock.withLock { settledCursorByRoom[room.roomId] == cursor }
+            if isSettled {
+                rows = try await fetchRoomMessages(
+                    roomId: room.roomId,
+                    queryItems: [
+                        URLQueryItem(name: "after_ts", value: String(cursor.sentTs)),
+                        URLQueryItem(name: "after_seq", value: String(cursor.sortSeq)),
+                        URLQueryItem(name: "after_id", value: String(cursor.id)),
+                        URLQueryItem(name: "limit", value: String(perRoomLimit)),
+                    ],
+                    config: cfg
+                )
+            } else {
+                // 5-minute rewind window defends against delayed/out-of-order Mac sync uploads;
+                // (stream_key, upstream_id = msg_key) keeps capture strictly idempotent.
+                usedRewindWindow = true
+                let rewindTs = max(0, cursor.sentTs - Self.liveRewindSeconds)
+                rows = try await fetchRoomMessages(
+                    roomId: room.roomId,
+                    queryItems: [
+                        URLQueryItem(name: "after_ts", value: String(rewindTs)),
+                        URLQueryItem(name: "after_seq", value: "0"),
+                        URLQueryItem(name: "after_id", value: "0"),
+                        URLQueryItem(name: "limit", value: String(perRoomLimit)),
+                    ],
+                    config: cfg
+                )
+            }
+        } else {
+            // First contact for this room: grab the newest page and seed the live cursor.
+            rows = try await fetchRoomMessages(
+                roomId: room.roomId,
+                queryItems: [
+                    URLQueryItem(name: "limit", value: String(perRoomLimit)),
+                ],
+                config: cfg
+            )
+        }
+
+        let roomReachedEnd = rows.count < perRoomLimit
+        let stream = Self.roomStreamKey(room.roomId)
+        let pageSourceIDs = rows.map { DeterministicUUID.make(name: "wxdb:\(stream):\($0.msgKey)") }
+        // ID-only existence query avoids loading multi-KB raw_text/blocks_json across the 5-minute rewind window.
+        let existingIDs = rows.isEmpty ? Set<String>() : ((try? sourceRepo.fetchExistingSourceIDs(ids: pageSourceIDs)) ?? [])
+
+        var maxCursor = existingLive
+        var preparedRecords: [SourceRecord] = []
+        var pendingArticles: [(sourceId: String, articleId: Int64, priority: Int)] = []
+        for (row, srcID) in zip(rows, pageSourceIDs) {
+            let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
+            if maxCursor == nil || rowCursor > maxCursor! {
+                maxCursor = rowCursor
+            }
+            if existingIDs.contains(srcID) {
+                continue
+            }
+            if let prepared = try await prepareMessageRecord(row, room: room, config: cfg) {
+                preparedRecords.append(prepared.record)
+                for art in prepared.pendingArticles {
+                    pendingArticles.append((prepared.record.id, art.id, art.priority))
+                }
+            }
+        }
+
+        let captured: [SourceRecord]
+        if !preparedRecords.isEmpty {
+            let nowISO = ISO8601Timestamp.string(from: nowProvider())
+            captured = try sourceRepo.captureSourcesBatch(preparedRecords, now: nowISO)
+        } else {
+            captured = []
+        }
+
+        if let maxCursor, maxCursor != existingLive {
+            let nowISO = ISO8601Timestamp.string(from: nowProvider())
+            try sourceRepo.writeKV(maxCursor, key: liveKey, now: nowISO)
+            lock.withLock { _ = settledCursorByRoom.removeValue(forKey: room.roomId) }
+        } else if usedRewindWindow, let cursor = existingLive, (nowTs - cursor.sentTs) > Self.liveRewindSeconds {
+            lock.withLock { settledCursorByRoom[room.roomId] = cursor }
+        }
+
+        return RoomPollOutcome(
+            index: index,
+            captured: captured,
+            rawCount: rows.count,
+            reachedEnd: roomReachedEnd,
+            pendingArticles: pendingArticles
+        )
+    }
+
     // MARK: - Message & Article Ingestion
 
-    private func ingestMessage(
+    private func prepareMessageRecord(
         _ row: WebMessageRow,
         room: WxDBRoomSelection,
-        config: WxDBConfig,
-        sourceRepo: SourceRepository,
-        alreadyCheckedAbsence: Bool = false
-    ) async throws -> SourceRecord? {
+        config: WxDBConfig
+    ) async throws -> (record: SourceRecord, pendingArticles: [(id: Int64, priority: Int)])? {
         guard !row.recalled else { return nil }
 
         let stream = Self.roomStreamKey(room.roomId)
@@ -377,11 +498,6 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         let receivedDate = Date(timeIntervalSince1970: TimeInterval(row.sentTs))
         let receivedISO = ISO8601Timestamp.string(from: receivedDate)
         let sourceID = DeterministicUUID.make(name: "wxdb:\(stream):\(row.msgKey)")
-
-        // Skip re-downloading blobs/articles if we already captured this exact upstream message.
-        if !alreadyCheckedAbsence, try sourceRepo.fetchSource(id: sourceID) != nil {
-            return nil
-        }
 
         var blocks: [SourceBlock] = []
         var blockIndex = 1
@@ -514,27 +630,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             updatedAt: nowISO
         )
 
-        let saved = try sourceRepo.captureSource(record, now: nowISO)
-
-        if !pendingArticles.isEmpty {
-            let nowTs = Int64(nowDate.timeIntervalSince1970)
-            var trackers = (try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey)) ?? []
-            for entry in pendingArticles {
-                if !trackers.contains(where: { $0.sourceId == saved.id && $0.articleId == entry.id }) {
-                    trackers.append(PendingArticleTracker(
-                        sourceId: saved.id,
-                        articleId: entry.id,
-                        firstSeenTs: nowTs,
-                        lastCheckedTs: nowTs,
-                        attempts: 0,
-                        priority: entry.priority
-                    ))
-                }
-            }
-            try sourceRepo.writeKV(trackers, key: Self.pendingArticlesKey, now: nowISO)
-        }
-
-        return saved
+        return (record, pendingArticles)
     }
 
     /// Checks tracked `pending` articles subject to exponential backoff and 7-day TTL,
@@ -851,7 +947,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     public static func extractPlainText(fromSafeHTML html: String) -> String {
         guard !html.isEmpty else { return "" }
         var out = ""
-        out.reserveCapacity(min(html.count, maxArticlePlainTextChars))
+        out.reserveCapacity(min(html.utf8.count, maxArticlePlainTextChars * 3))
+        var emittedCount = 0
         var pendingSpace = false
         var pendingNewline = false
         var skippingTag: String? = nil
@@ -867,23 +964,28 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 return
             }
             if ch == " " || ch == "\t" || ch == "\u{00A0}" || ch == "\u{000C}" {
-                if !out.isEmpty && !pendingNewline {
+                if emittedCount > 0 && !pendingNewline {
                     pendingSpace = true
                 }
                 return
             }
             if pendingNewline {
-                if !out.isEmpty { out.append("\n") }
+                if emittedCount > 0 {
+                    out.append("\n")
+                    emittedCount += 1
+                }
                 pendingNewline = false
                 pendingSpace = false
             } else if pendingSpace {
                 out.append(" ")
+                emittedCount += 1
                 pendingSpace = false
             }
             out.unicodeScalars.append(ch)
+            emittedCount += 1
         }
 
-        while i < end && out.count < maxArticlePlainTextChars {
+        while i < end && emittedCount < maxArticlePlainTextChars {
             let c = scalars[i]
             if c == "<" {
                 let tagStart = scalars.index(after: i)
@@ -928,7 +1030,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                     if let (_, replacement) = htmlEntities.first(where: { $0.0 == entity }) {
                         for repScalar in replacement.unicodeScalars {
                             emit(repScalar)
-                            if out.count >= maxArticlePlainTextChars { break }
+                            if emittedCount >= maxArticlePlainTextChars { break }
                         }
                         i = scalars.index(after: semi)
                         continue

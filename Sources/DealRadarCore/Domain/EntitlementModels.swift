@@ -473,13 +473,13 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var allowancePoolEligibility: AllowancePoolEligibility {
         get {
             guard family == .allowancePool else { return .unrestricted }
-            if !linkedHoldingIds.isEmpty {
+            if linkedHoldingIdsJSON != "[]" && !linkedHoldingIds.isEmpty {
                 return .limitedToLinkedHoldings
             }
-            if let explicit = rewardMetadata.allowanceEligibility {
+            if metadataJSON != "{}", let explicit = rewardMetadata.allowanceEligibility {
                 return explicit
             }
-            if !unlinkedHoldingIds.isEmpty {
+            if unlinkedHoldingIdsJSON != "[]" && !unlinkedHoldingIds.isEmpty {
                 return .limitedToLinkedHoldings
             }
             return .unrestricted
@@ -497,16 +497,22 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
 
     /// True when an `.allowancePool` is an unrestricted client-wide pool eligible for any holding of its issuer.
     public var isUnrestrictedAllowancePool: Bool {
-        family == .allowancePool
-            && linkedHoldingIds.isEmpty
-            && allowancePoolEligibility == .unrestricted
+        guard family == .allowancePool else { return false }
+        if linkedHoldingIdsJSON != "[]" && !linkedHoldingIds.isEmpty { return false }
+        if metadataJSON != "{}", let explicit = rewardMetadata.allowanceEligibility {
+            return explicit == .unrestricted
+        }
+        return unlinkedHoldingIdsJSON == "[]" || unlinkedHoldingIds.isEmpty
     }
 
     /// True when an `.allowancePool` was restricted to specific holdings that have all been unlinked or deleted.
     public var isFormerlyLimitedAllowancePool: Bool {
-        family == .allowancePool
-            && linkedHoldingIds.isEmpty
-            && allowancePoolEligibility == .limitedToLinkedHoldings
+        guard family == .allowancePool else { return false }
+        if linkedHoldingIdsJSON != "[]" && !linkedHoldingIds.isEmpty { return false }
+        if metadataJSON != "{}", let explicit = rewardMetadata.allowanceEligibility {
+            return explicit == .limitedToLinkedHoldings
+        }
+        return unlinkedHoldingIdsJSON != "[]" && !unlinkedHoldingIds.isEmpty
     }
 
     /// Total positive redeemable-expiry mileage across `.redeemableExpiry` buckets (`scale = 2`).
@@ -590,14 +596,19 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     }
 
     public var airlineMetadata: AirlineMetadata {
-        get { CoreJSON.decode(AirlineMetadata.self, from: metadataJSON, default: AirlineMetadata()) }
+        get {
+            if metadataJSON == "{}" || metadataJSON.isEmpty { return AirlineMetadata() }
+            return CoreJSON.decode(AirlineMetadata.self, from: metadataJSON, default: AirlineMetadata())
+        }
         set { metadataJSON = CoreJSON.encode(newValue) }
     }
 
     public var rewardMetadata: RewardMetadata {
         get {
             guard family != .pointsMilesAccount else { return RewardMetadata() }
-            var value = CoreJSON.decode(RewardMetadata.self, from: metadataJSON, default: RewardMetadata())
+            var value = (metadataJSON == "{}" || metadataJSON.isEmpty)
+                ? RewardMetadata()
+                : CoreJSON.decode(RewardMetadata.self, from: metadataJSON, default: RewardMetadata())
             value.pairing = voucherView?.pairing
             return value
         }

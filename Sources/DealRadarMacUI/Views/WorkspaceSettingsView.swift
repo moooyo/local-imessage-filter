@@ -45,22 +45,7 @@ public struct WorkspaceSettingsView: View {
             }
         )
         .overlay(alignment: .bottom) {
-            ZStack {
-                if let toast = store.activeToast {
-                    TargetedUndoToastView(
-                        toast: toast,
-                        onUndo: { token in
-                            if !store.performUndo(token) {
-                                store.showToast("这项操作已无法撤销")
-                            }
-                        },
-                        onDismiss: { store.dismissToast() }
-                    )
-                    .padding(.bottom, 12)
-                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
+            SettingsToastOverlayView(store: store)
         }
     }
 
@@ -69,6 +54,30 @@ public struct WorkspaceSettingsView: View {
         navigate()
         openWindow(id: WorkspaceWindow.id, value: WorkspaceWindow.main)
         dismissWindow()
+    }
+}
+
+private struct SettingsToastOverlayView: View {
+    let store: WorkspaceStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if let toast = store.activeToast {
+                TargetedUndoToastView(
+                    toast: toast,
+                    onUndo: { token in
+                        if !store.performUndo(token) {
+                            store.showToast("这项操作已无法撤销")
+                        }
+                    },
+                    onDismiss: { store.dismissToast() }
+                )
+                .padding(.bottom, 12)
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: store.activeToast?.id)
     }
 }
 

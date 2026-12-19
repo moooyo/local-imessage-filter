@@ -48,7 +48,7 @@ public final class WalletRepository: Sendable {
         try db.read { db in
             let offers = try OfferRecord
                 .filter(Column("deleted_at") == nil)
-                .order(Column("published_at").desc)
+                .order(sql: "julianday(published_at) DESC, id ASC")
                 .fetchAll(db)
             let participations = try ParticipationRecord
                 .order(Column("period_key").desc, Column("created_at").desc)
@@ -63,7 +63,9 @@ public final class WalletRepository: Sendable {
                 .order(Column("canonical_institution"), Column("name"))
                 .fetchAll(db)
             let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
-            let pendingSources = includePendingSources ? try ReceiptFact.pendingSources(in: db) : []
+            let pendingSources = includePendingSources
+                ? try ReceiptFact.pendingSources(activeEntitlements: rawEntitlements, activeHoldings: holdings, in: db)
+                : []
             return WorkspaceSnapshot(
                 offers: offers,
                 participations: participations,
@@ -134,7 +136,7 @@ public final class WalletRepository: Sendable {
                 .order(Column("expires_at").ascNullsLast, Column("created_at").desc)
                 .fetchAll(db)
             let entitlements = Self.sortProjectedEntitlements(Self.projectVoucherGroups(rawEntitlements))
-            let pendingSources = try ReceiptFact.pendingSources(in: db)
+            let pendingSources = try ReceiptFact.pendingSources(activeEntitlements: rawEntitlements, activeHoldings: holdings, in: db)
             let trashedOffers = try OfferRecord
                 .filter(Column("deleted_at") != nil)
                 .order(sql: "julianday(deleted_at) DESC, id ASC")
@@ -196,27 +198,36 @@ public final class WalletRepository: Sendable {
             }
             let participations = Array(participationsByID.values)
 
-            let rawEntitlements = try EntitlementRecord.fetchAll(
+            // Query active/pending entitlements via `idx_entitlements_active(deleted_at, state, expires_at)`,
+            // then fetch sibling voucher-group units only for the active batches via `idx_entitlements_batch`
+            // (avoids scanning historical used/expired/credited rows).
+            let activeEntitlements = try EntitlementRecord.fetchAll(
                 db,
                 sql: """
                     SELECT * FROM entitlements
                     WHERE deleted_at IS NULL
-                      AND (
-                          state IN ('available', 'claimable', 'promised')
-                          OR (
-                              issuance_batch_id IS NOT NULL
-                              AND issuance_batch_id IN (
-                                  SELECT DISTINCT issuance_batch_id
-                                  FROM entitlements
-                                  WHERE deleted_at IS NULL
-                                    AND issuance_batch_id IS NOT NULL
-                                    AND state IN ('available', 'claimable', 'promised')
-                              )
-                          )
-                      )
+                      AND state IN ('available', 'claimable', 'promised')
                     ORDER BY expires_at IS NULL ASC, expires_at ASC, created_at DESC
                 """
             )
+            var rawEntitlementsByID = Dictionary(uniqueKeysWithValues: activeEntitlements.map { ($0.id, $0) })
+            let activeBatches = Array(Set(activeEntitlements.compactMap { $0.issuanceBatchId }.filter { !$0.isEmpty }))
+            if !activeBatches.isEmpty {
+                let chunkSize = 400
+                for start in stride(from: 0, to: activeBatches.count, by: chunkSize) {
+                    let chunk = Array(activeBatches[start..<min(start + chunkSize, activeBatches.count)])
+                    let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                    let siblings = try EntitlementRecord.fetchAll(
+                        db,
+                        sql: "SELECT * FROM entitlements WHERE deleted_at IS NULL AND issuance_batch_id IN (\(placeholders))",
+                        arguments: StatementArguments(chunk)
+                    )
+                    for row in siblings where rawEntitlementsByID[row.id] == nil {
+                        rawEntitlementsByID[row.id] = row
+                    }
+                }
+            }
+            let rawEntitlements = Array(rawEntitlementsByID.values)
             let entitlements = Self.sortProjectedEntitlements(Self.projectVoucherGroups(rawEntitlements))
             let holdings = try HoldingRecord
                 .filter(Column("active") == true)

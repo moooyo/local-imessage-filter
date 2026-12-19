@@ -229,28 +229,32 @@ public enum CalendarPlanner {
                       !isCampaignExplicitlyStopped(offer),
                       let rawDeadline = offer.deadline,
                       let parsed = parseDeadline(rawDeadline) else { continue }
-                let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
-                guard fitStatus != .ineligible || part.enrollmentState == .enrolled else { continue }
-                let govTZ = governingTimeZone(for: offer)
                 let pBounds = periodBounds(for: part.periodKey)
+                let govTZ: TimeZone
                 let localDate: CivilDate
                 let exactTime: Date?
                 let slotKey: String
                 switch parsed {
                 case .dateOnly(let civil):
+                    if let pBounds, civil < pBounds.start || civil > pBounds.end { continue }
+                    guard civil >= startCivil && civil <= endCivil else { continue }
                     localDate = civil
                     exactTime = nil
                     slotKey = OccurrenceIdentity.dateSlotKey(civil)
+                    govTZ = governingTimeZone(for: offer)
                 case .timed(let instant):
+                    govTZ = governingTimeZone(for: offer)
                     let cal = ISO8601Timestamp.gregorianCalendar(for: govTZ)
                     let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: instant)
                     localDate = CivilDate(year: comps.year ?? 1970, month: comps.month ?? 1, day: comps.day ?? 1)
+                    if let pBounds, localDate < pBounds.start || localDate > pBounds.end { continue }
+                    guard localDate >= startCivil && localDate <= endCivil else { continue }
                     exactTime = instant
                     slotKey = OccurrenceIdentity.timedSlotKey(localDate, hour: comps.hour ?? 0, minute: comps.minute ?? 0)
                 }
-                if let pBounds, localDate < pBounds.start || localDate > pBounds.end { continue }
-                guard localDate >= startCivil && localDate <= endCivil else { continue }
                 if enrollmentDatesByParticipation[part.id]?.contains(localDate) == true { continue }
+                let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)
+                guard fitStatus != .ineligible || part.enrollmentState == .enrolled else { continue }
 
                 let identity = OccurrenceIdentity(
                     participationID: part.id,
@@ -518,16 +522,20 @@ public enum CalendarPlanner {
         if let override = offer.fitOverride {
             return override == .eligible ? .eligible : .ineligible
         }
-        guard offer.fitPredicate != nil else { return .eligible }
+        guard let predicate = offer.fitPredicate else { return .eligible }
         return FitEvaluator.evaluate(
             offer: offer,
+            predicate: predicate,
             holdings: holdings,
             catalogInitialized: profile.catalogInitialized
         )
     }
 
     public static func governingTimeZone(for offer: OfferRecord) -> TimeZone {
-        governingTimeZone(for: offer.planningRules)
+        guard let raw = offer.planningJSON, raw.contains("dropSchedule") else {
+            return ISO8601Timestamp.shanghaiTimeZone
+        }
+        return governingTimeZone(for: offer.planningRules)
     }
 
     static func governingTimeZone(for planning: OfferPlanningRules?) -> TimeZone {
@@ -552,17 +560,22 @@ public enum CalendarPlanner {
         let bounds = periodKey.flatMap(periodBounds(for:))
         guard parsedDeadline != nil || bounds != nil else { return nil }
 
+        // Fast path: timed deadline with no period bounds does not depend on governingTimeZone.
+        if case .timed(let instant) = parsedDeadline, bounds == nil {
+            return instant
+        }
+
         let govTZ = governingTimeZone(for: offer)
-        var cutoffs: [Date] = []
+        var earliest: Date?
         if let deadline = parsedDeadline,
            let cutoff = validityCutoffInstant(for: deadline, in: govTZ) {
-            cutoffs.append(cutoff)
+            earliest = cutoff
         }
         if let bounds,
            let periodEnd = bounds.end.addingDays(1).date(in: govTZ.identifier, hour: 0, minute: 0) {
-            cutoffs.append(periodEnd)
+            earliest = earliest.map { min($0, periodEnd) } ?? periodEnd
         }
-        return cutoffs.min()
+        return earliest
     }
 
     public static func civilDate(of date: Date, in timeZone: TimeZone) -> CivilDate {

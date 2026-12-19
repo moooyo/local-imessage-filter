@@ -2668,6 +2668,12 @@ struct OfferPosterZoomSheet: View {
     @State private var gestureBaseZoom: Int?
     @State private var panOffset: CGSize = .zero
     @GestureState private var dragDelta: CGSize = .zero
+    private let posterSourceId: String?
+    private let hasSecondRegion: Bool
+    private let recognizedRows: [(region: Int, label: String, value: String)]
+    private let validEvidenceBBoxes: [CGRect]
+    private let cachedSubtitle: String
+    private let cachedIsWxDBSource: Bool
     #if canImport(AppKit)
     @State private var loadedPosterImage: NSImage?
     #endif
@@ -2677,6 +2683,30 @@ struct OfferPosterZoomSheet: View {
         self.detail = detail
         self.posterURL = posterURL
         _zoomPercent = State(initialValue: isZoomed ? 150 : 100)
+        let srcId = detail.offer.evidence.first(where: { $0.assetHash != nil })?.sourceId ?? detail.offer.evidence.first?.sourceId
+        self.posterSourceId = srcId
+        let hasPath = !(detail.offer.path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let entries = detail.offer.entries
+        let hasQRHint = detail.offer.evidence.contains { ev in
+            ev.note.contains("二维码") || ev.note.contains("扫码") || ev.note.contains("太阳码")
+        }
+        let secondRegion = hasPath || !entries.isEmpty || hasQRHint
+        self.hasSecondRegion = secondRegion
+        self.validEvidenceBBoxes = detail.offer.evidence.compactMap(\.regionBBox).compactMap { arr in
+            guard arr.count == 4, arr[0] >= 0, arr[1] >= 0, arr[2] > 0.05, arr[3] > 0.05,
+                  (arr[0] + arr[2]) <= 1.01, (arr[1] + arr[3]) <= 1.01 else {
+                return nil
+            }
+            return CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
+        }
+        self.recognizedRows = Self.buildRecognizedRows(detail: detail, entries: entries, hasSecondRegion: secondRegion)
+        if let srcId, let src = store?.sourceRecord(id: srcId) {
+            self.cachedSubtitle = Self.formatSubtitle(for: src, issuer: detail.offer.issuer)
+            self.cachedIsWxDBSource = store?.isWxDBSource(src) ?? false
+        } else {
+            self.cachedSubtitle = "\(IssuerRegistry.canonicalName(for: detail.offer.issuer)) · \(detail.offer.title)"
+            self.cachedIsWxDBSource = false
+        }
         #if canImport(AppKit)
         _loadedPosterImage = State(initialValue: posterURL.flatMap {
             PosterImageCache.cachedImage(for: $0, maxPixelSize: Self.maxPosterPixelSize)
@@ -2684,49 +2714,37 @@ struct OfferPosterZoomSheet: View {
         #endif
     }
 
-    private var posterSourceId: String? {
-        detail.offer.evidence.first(where: { $0.assetHash != nil })?.sourceId ?? detail.offer.evidence.first?.sourceId
-    }
-
-    private var posterSubtitle: String {
-        if let sourceId = posterSourceId, let src = store?.sourceRecord(id: sourceId) {
-            let prefix: String = switch src.kind {
-            case .wxGroup: "群聊「\(src.senderId ?? src.streamKey)」"
-            case .wxOfficial: "公众号「\(src.senderId ?? src.streamKey)」"
-            case .messages: "短信 \(src.senderId ?? "")"
-            case .poster, .manual: IssuerRegistry.canonicalName(for: detail.offer.issuer)
-            }
-            let ts: String = {
-                if let date = ISO8601Timestamp.date(from: src.receivedAt) {
-                    let comps = DRCalendar.gregorian.dateComponents(in: .current, from: date)
-                    if let m = comps.month, let d = comps.day, let h = comps.hour, let min = comps.minute {
-                        return String(format: "%d月%d日 %02d:%02d", m, d, h, min)
-                    }
+    private static func formatSubtitle(for src: SourceRecord, issuer: String) -> String {
+        let prefix: String = switch src.kind {
+        case .wxGroup: "群聊「\(src.senderId ?? src.streamKey)」"
+        case .wxOfficial: "公众号「\(src.senderId ?? src.streamKey)」"
+        case .messages: "短信 \(src.senderId ?? "")"
+        case .poster, .manual: IssuerRegistry.canonicalName(for: issuer)
+        }
+        let ts: String = {
+            if let date = ISO8601Timestamp.date(from: src.receivedAt) {
+                let comps = DRCalendar.gregorian.dateComponents(in: .current, from: date)
+                if let m = comps.month, let d = comps.day, let h = comps.hour, let min = comps.minute {
+                    return String(format: "%d月%d日 %02d:%02d", m, d, h, min)
                 }
-                return String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
-            }()
-            return "\(prefix) · \(ts)"
-        }
-        return "\(IssuerRegistry.canonicalName(for: detail.offer.issuer)) · \(detail.offer.title)"
+            }
+            return String(src.receivedAt.prefix(16)).replacingOccurrences(of: "T", with: " ")
+        }()
+        return "\(prefix) · \(ts)"
     }
 
-    private var hasSecondRegion: Bool {
-        let hasPath = !(detail.offer.path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let hasEntries = !detail.offer.entries.isEmpty
-        let hasQRHint = detail.offer.evidence.contains { ev in
-            ev.note.contains("二维码") || ev.note.contains("扫码") || ev.note.contains("太阳码")
-        }
-        return hasPath || hasEntries || hasQRHint
-    }
-
-    private var recognizedRows: [(region: Int, label: String, value: String)] {
+    private static func buildRecognizedRows(
+        detail: OfferDetailProjection,
+        entries: [OfferEntry],
+        hasSecondRegion: Bool
+    ) -> [(region: Int, label: String, value: String)] {
         var rows: [(Int, String, String)] = [
             (1, "权益", detail.offer.benefit)
         ]
         if let cadence = detail.offer.cadence, !cadence.isEmpty {
             rows.append((1, "频次", cadence))
         }
-        if let capText = posterQuotaCapRowValue {
+        if let capText = posterQuotaCapRowValue(for: detail) {
             rows.append((1, "上限", capText))
         }
         if let timeText = formatOfferActivityTimeRange(detail) {
@@ -2734,7 +2752,7 @@ struct OfferPosterZoomSheet: View {
         }
         if let path = detail.offer.path, !path.isEmpty {
             rows.append((2, "参与方式", path))
-        } else if !detail.offer.entries.isEmpty {
+        } else if !entries.isEmpty {
             rows.append((2, "参与方式", "扫码或复制链接报名"))
         } else if hasSecondRegion {
             rows.append((2, "参与方式", "扫描海报二维码参与"))
@@ -2742,7 +2760,7 @@ struct OfferPosterZoomSheet: View {
         return rows
     }
 
-    private var posterQuotaCapRowValue: String? {
+    private static func posterQuotaCapRowValue(for detail: OfferDetailProjection) -> String? {
         if let cap = extractExplicitMonetaryCap(detail) {
             if let quota = detail.offer.planningRules?.periodQuota {
                 let p: String = switch quota.period {
@@ -2763,16 +2781,6 @@ struct OfferPosterZoomSheet: View {
             return summary
         }
         return nil
-    }
-
-    private var validEvidenceBBoxes: [CGRect] {
-        detail.offer.evidence.compactMap(\.regionBBox).compactMap { arr in
-            guard arr.count == 4, arr[0] >= 0, arr[1] >= 0, arr[2] > 0.05, arr[3] > 0.05,
-                  (arr[0] + arr[2]) <= 1.01, (arr[1] + arr[3]) <= 1.01 else {
-                return nil
-            }
-            return CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
-        }
     }
 
     private var normalizedRegionOneRect: CGRect {
@@ -3118,13 +3126,13 @@ struct OfferPosterZoomSheet: View {
                     Text("海报原图")
                         .font(DRFont.sheetTitle)
                         .foregroundStyle(DRColor.ink)
-                    Text(posterSubtitle)
+                    Text(cachedSubtitle)
                         .font(DRFont.footnote)
                         .foregroundStyle(DRColor.dim)
                         .monospacedDigit()
                 }
                 Spacer(minLength: 8)
-                if let store, let sourceId = posterSourceId, store.isWxDBSource(id: sourceId) {
+                if let store, let sourceId = posterSourceId, cachedIsWxDBSource {
                     Button {
                         Task { await store.openWxDBContextInBrowser(sourceId: sourceId) }
                     } label: {

@@ -177,6 +177,8 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var wxDBConsecutiveFailures: Int = 0
     @ObservationIgnored private var queueKnownEmpty: Bool = false
     @ObservationIgnored private var needsAnotherQueuePass: Bool = false
+    @ObservationIgnored private var offlineAIProbeFailures: Int = 0
+    @ObservationIgnored private var nextOfflineAIProbeAt: Date?
     @ObservationIgnored private var lastNotificationReconcileAt: Date?
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
@@ -691,9 +693,11 @@ public final class MacEngineRuntime {
     /// Marks the pending source queue as potentially non-empty after manual retry or requeue operations.
     public func markPendingQueueDirty() {
         queueKnownEmpty = false
+        offlineAIProbeFailures = 0
+        nextOfflineAIProbeAt = nil
     }
 
-    public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20) async {
+    public func processPendingQueue(priority: InferencePriority = .live, limit: Int = 20, forceProbe: Bool = false) async {
         guard !isPaused else { return }
         if isProcessingQueue {
             needsAnotherQueuePass = true
@@ -713,9 +717,22 @@ public final class MacEngineRuntime {
         queueKnownEmpty = false
 
         if let omlxClient {
+            let now = Date()
+            if !forceProbe && priority != .interactive,
+               let retryAfter = nextOfflineAIProbeAt,
+               now < retryAfter {
+                return
+            }
             let health = await omlxClient.probeHealth()
             if aiHealth != health { aiHealth = health }
-            guard health.isReady else { return }
+            guard health.isReady else {
+                offlineAIProbeFailures = min(offlineAIProbeFailures + 1, 4)
+                let delaySeconds: TimeInterval = min(180, 30 * pow(2.0, Double(offlineAIProbeFailures - 1)))
+                nextOfflineAIProbeAt = now.addingTimeInterval(delaySeconds)
+                return
+            }
+            offlineAIProbeFailures = 0
+            nextOfflineAIProbeAt = nil
         }
 
         isProcessingQueue = true
@@ -789,7 +806,7 @@ public final class MacEngineRuntime {
                                 hasAnyContentDelta = true
                             }
                             let now = Date()
-                            if now.timeIntervalSince(lastUIRefresh) >= 2.5 {
+                            if now.timeIntervalSince(lastUIRefresh) >= 4.0 {
                                 lastUIRefresh = now
                                 if hasDeltaSinceRefresh {
                                     hasDeltaSinceRefresh = false

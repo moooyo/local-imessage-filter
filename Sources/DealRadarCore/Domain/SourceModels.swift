@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GRDB
 
@@ -206,10 +207,24 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
     public var factStatus: LaneStatus
     public var attachmentRetryAttempts: Int
     public var failureReason: String?
-    public var rawText: String
+    public var rawText: String {
+        didSet {
+            if rawText != oldValue {
+                repostFingerprint = Self.computeRepostFingerprint(rawText: rawText, assetHashesJSON: assetHashesJSON)
+            }
+        }
+    }
     public var blocksJSON: String
     public var visionCodesJSON: String
-    public var assetHashesJSON: String
+    public var assetHashesJSON: String {
+        didSet {
+            if assetHashesJSON != oldValue {
+                repostFingerprint = Self.computeRepostFingerprint(rawText: rawText, assetHashesJSON: assetHashesJSON)
+            }
+        }
+    }
+    /// Compact indexed SHA-256 fingerprint of normalized repost text + sorted asset hashes (nil when trivial).
+    public internal(set) var repostFingerprint: String?
     /// Query projection only. The source row itself never persists receipt decisions.
     public internal(set) var pendingFacts: [PendingFactItem] = []
     public var errorFlag: Bool
@@ -237,6 +252,7 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         case blocksJSON = "blocks_json"
         case visionCodesJSON = "vision_codes_json"
         case assetHashesJSON = "asset_hashes_json"
+        case repostFingerprint = "repost_fingerprint"
         case errorFlag = "error_flag"
         case errorCategory = "error_category"
         case errorNote = "error_note"
@@ -284,13 +300,43 @@ public struct SourceRecord: Codable, Hashable, Sendable, FetchableRecord, Persis
         self.rawText = rawText
         self.blocksJSON = CoreJSON.encode(blocks)
         self.visionCodesJSON = CoreJSON.encode(visionCodes)
-        self.assetHashesJSON = CoreJSON.encode(assetHashes)
+        let encodedAssets = CoreJSON.encode(assetHashes)
+        self.assetHashesJSON = encodedAssets
+        self.repostFingerprint = Self.computeRepostFingerprint(rawText: rawText, assetHashes: assetHashes)
         self.errorFlag = errorFlag
         self.errorCategory = errorCategory
         self.errorNote = errorNote
         self.flaggedAt = flaggedAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    public static func normalizeTextForExactRepostMatch(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+    }
+
+    public static func computeRepostFingerprint(rawText: String, assetHashesJSON: String) -> String? {
+        let hashes = CoreJSON.decode([String].self, from: assetHashesJSON, default: [])
+        return computeRepostFingerprint(rawText: rawText, assetHashes: hashes)
+    }
+
+    public static func computeRepostFingerprint(rawText: String, assetHashes: [String]) -> String? {
+        let normText = normalizeTextForExactRepostMatch(rawText)
+        let cleanedAssets = Array(
+            Set(assetHashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        if cleanedAssets.isEmpty && normText.count < 30 {
+            return nil
+        }
+        var payload = Data()
+        if !cleanedAssets.isEmpty {
+            payload.append(contentsOf: cleanedAssets.joined(separator: ",").utf8)
+        }
+        payload.append(0)
+        payload.append(contentsOf: normText.utf8)
+        let digest = SHA256.hash(data: payload)
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     public var blocks: [SourceBlock] {

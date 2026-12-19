@@ -1,5 +1,34 @@
 import Foundation
 import GRDB
+import os
+
+private final class OffersVersionObserver: TransactionObserver, @unchecked Sendable {
+    private let versionLock = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private var offersTouchedInTx = false
+
+    var version: UInt64 {
+        versionLock.withLock { $0 }
+    }
+
+    func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+        eventKind.tableName == "offers"
+    }
+
+    func databaseDidChange(with event: DatabaseEvent) {
+        offersTouchedInTx = true
+    }
+
+    func databaseDidCommit(_ db: Database) {
+        if offersTouchedInTx {
+            offersTouchedInTx = false
+            versionLock.withLock { $0 &+= 1 }
+        }
+    }
+
+    func databaseDidRollback(_ db: Database) {
+        offersTouchedInTx = false
+    }
+}
 
 /// Private Mac-local GRDB SQLite container (WAL mode, 9 local tables, no App Group, no CloudKit sync).
 /// Supports both on-disk `DatabasePool` for production apps and in-memory `DatabaseQueue` for fast unit tests.
@@ -7,6 +36,12 @@ public final class DatabaseContainer: Sendable {
     public let writer: any DatabaseWriter
     public let databaseURL: URL?
     let undoScope = UUID()
+    private let offersObserver = OffersVersionObserver()
+
+    /// Monotonically incremented on every committed SQLite transaction that mutates the `offers` table.
+    public var offersVersion: UInt64 {
+        offersObserver.version
+    }
 
     public init(databaseURL: URL) throws {
         let dir = databaseURL.deletingLastPathComponent()
@@ -26,6 +61,7 @@ public final class DatabaseContainer: Sendable {
         self.writer = pool
         self.databaseURL = databaseURL
         try Self.migrator.migrate(pool)
+        pool.add(transactionObserver: offersObserver, extent: .observerLifetime)
     }
 
     public init(inMemory: Bool = true) throws {
@@ -33,6 +69,7 @@ public final class DatabaseContainer: Sendable {
         self.writer = queue
         self.databaseURL = nil
         try Self.migrator.migrate(queue)
+        queue.add(transactionObserver: offersObserver, extent: .observerLifetime)
     }
 
     public static func defaultLibraryRoot() throws -> URL {
@@ -76,6 +113,7 @@ public final class DatabaseContainer: Sendable {
                     blocks_json               TEXT NOT NULL DEFAULT '[]',
                     vision_codes_json         TEXT NOT NULL DEFAULT '[]',
                     asset_hashes_json         TEXT NOT NULL DEFAULT '[]',
+                    repost_fingerprint        TEXT,
                     error_flag                INTEGER NOT NULL DEFAULT 0,
                     error_category            TEXT,
                     error_note                TEXT,
@@ -346,6 +384,49 @@ public final class DatabaseContainer: Sendable {
                     ELSE 'untracked'
                 END
                 WHERE tracking_state NOT IN ('untracked', 'auto_tracked', 'explicit_tracked', 'explicit_stopped');
+            """)
+        }
+
+        migrator.registerMigration("v6_perf_indexes_and_repost_fingerprint") { db in
+            let hasRepostColumn = try db.columns(in: "sources").contains { $0.name == "repost_fingerprint" }
+            if !hasRepostColumn {
+                try db.execute(sql: "ALTER TABLE sources ADD COLUMN repost_fingerprint TEXT;")
+            }
+
+            let cursor = try Row.fetchCursor(
+                db,
+                sql: "SELECT id, raw_text, asset_hashes_json FROM sources WHERE discover_status = 'done' AND error_flag = 0 AND repost_fingerprint IS NULL"
+            )
+            var updates: [(id: String, fp: String)] = []
+            while let row = try cursor.next() {
+                guard let id: String = row["id"] else { continue }
+                let rawText: String = row["raw_text"] ?? ""
+                let assetHashesJSON: String = row["asset_hashes_json"] ?? "[]"
+                if let fp = SourceRecord.computeRepostFingerprint(rawText: rawText, assetHashesJSON: assetHashesJSON) {
+                    updates.append((id, fp))
+                }
+            }
+            for item in updates {
+                try db.execute(
+                    sql: "UPDATE sources SET repost_fingerprint = ? WHERE id = ?",
+                    arguments: [item.fp, item.id]
+                )
+            }
+
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_sources_repost_fingerprint
+                    ON sources(repost_fingerprint, julianday(received_at) DESC)
+                    WHERE discover_status = 'done' AND error_flag = 0 AND repost_fingerprint IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_participations_tracked_active
+                    ON participations(period_key DESC, created_at DESC)
+                    WHERE tracking_enabled = 1 AND enrollment_state != 'skipped';
+                CREATE INDEX IF NOT EXISTS idx_entitlements_voucher_group
+                    ON entitlements(family, canonical_issuer)
+                    WHERE deleted_at IS NULL AND instr(metadata_json, '"voucherGroup"') > 0;
+                DROP INDEX IF EXISTS idx_sources_kind_received;
+                DROP INDEX IF EXISTS idx_offers_feed;
+                DROP INDEX IF EXISTS idx_offers_issuer;
+                DROP INDEX IF EXISTS idx_offers_active_published;
             """)
         }
         return migrator

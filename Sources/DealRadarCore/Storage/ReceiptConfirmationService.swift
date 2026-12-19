@@ -629,7 +629,13 @@ public final class ReceiptConfirmationService: Sendable {
     }
 
     /// Recomputes live eligible allowance-pool candidates for pending pool `ReceiptFact` rows.
-    static func refreshPendingPoolReviews(_ facts: inout [ReceiptFact], sources loaded: [SourceRecord]? = nil, in db: Database) throws {
+    static func refreshPendingPoolReviews(
+        _ facts: inout [ReceiptFact],
+        sources loaded: [SourceRecord]? = nil,
+        activeEntitlements: [EntitlementRecord]? = nil,
+        activeHoldings: [HoldingRecord]? = nil,
+        in db: Database
+    ) throws {
         let pendingPoolIndices = facts.indices.filter {
             facts[$0].decision == .pending && facts[$0].review.isAmbiguousEntitlementPoolReceipt
         }
@@ -638,6 +644,37 @@ public final class ReceiptConfirmationService: Sendable {
         let records = try loaded ?? SourceRecord.filter(keys: sourceIDs).fetchAll(db)
         let sources = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
         var cache: [String: (pools: [EntitlementRecord], holdings: [HoldingRecord])] = [:]
+        if let activeEntitlements, let activeHoldings {
+            let holdingsByID = Dictionary(uniqueKeysWithValues: activeHoldings.filter(\.active).map { ($0.id, $0) })
+            let poolsByIssuer = Dictionary(
+                grouping: activeEntitlements
+                    .filter { $0.deletedAt == nil && $0.state == .available && $0.family == .allowancePool }
+                    .sorted { $0.id < $1.id },
+                by: \.canonicalIssuer
+            )
+            for idx in pendingPoolIndices {
+                guard let source = sources[facts[idx].sourceID] else { continue }
+                let canonicalIssuer = IssuerRegistry.canonicalName(for: facts[idx].review.fact.issuer)
+                let (pools, holdings): ([EntitlementRecord], [HoldingRecord])
+                if let cached = cache[canonicalIssuer] {
+                    (pools, holdings) = cached
+                } else {
+                    let issuerPools = poolsByIssuer[canonicalIssuer] ?? []
+                    let linkedIds = Set(issuerPools.flatMap(\.linkedHoldingIds))
+                    let issuerHoldings = linkedIds.compactMap { holdingsByID[$0] }
+                    let entry = (issuerPools, issuerHoldings)
+                    cache[canonicalIssuer] = entry
+                    (pools, holdings) = entry
+                }
+                let anchor = facts[idx].review.fact.src.trimmingCharacters(in: .whitespacesAndNewlines)
+                var updated = facts[idx].review
+                updated.candidateEntitlementIds = EvidenceGuard.resolveAllowancePoolCandidates(
+                    for: updated.fact, source: source, anchor: anchor, candidateEntitlements: pools, holdings: holdings
+                ).map(\.id)
+                facts[idx].review = updated
+            }
+            return
+        }
         for idx in pendingPoolIndices {
             guard let source = sources[facts[idx].sourceID] else { continue }
             facts[idx].review = try refreshedPendingPoolItem(facts[idx].review, source: source, cache: &cache, in: db)

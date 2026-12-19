@@ -182,6 +182,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private var pendingSources: [SourceRecord] = []
     private var revision: Int = 0
     public var stateVersion: Int { revision }
+    public private(set) var sourcesStateVersion: Int = 0
 
     @ObservationIgnored private var container: DatabaseContainer
     @ObservationIgnored private var offerRepo: OfferRepository
@@ -234,7 +235,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedCalendarEvents: (key: CalendarEventsCacheKey, value: [CalendarEvent])?
     @ObservationIgnored private var cachedOfferTitlesByID: (revision: Int, map: [String: String])?
     @ObservationIgnored private var cachedOffersByID: (revision: Int, map: [String: OfferRecord])?
-    @ObservationIgnored private var cachedOfferDetail: (revision: Int, refDay: CivilDate, offerId: String, value: OfferDetailProjection)?
+    @ObservationIgnored private var cachedOfferDetail: (revision: Int, refDay: CivilDate, entries: [String: OfferDetailProjection])?
+    @ObservationIgnored private var cachedEntitlementDetail: (revision: Int, refDay: CivilDate, entries: [String: EntitlementDetailProjection])?
+    @ObservationIgnored private var cachedSeriesDisplayNames: (revision: Int, map: [String: String])?
     @ObservationIgnored private var cachedActiveParticipationByOfferID: (revision: Int, map: [String: ParticipationRecord])?
     @ObservationIgnored private var cachedEntitlementsByLinkedOfferID: (revision: Int, map: [String: [EntitlementRecord]])?
     @ObservationIgnored private var cachedFilteredDiscovery: [DiscoveryProjectionCacheKey: [OfferSummary]] = [:]
@@ -1170,8 +1173,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if let cached = cachedOfferDetail,
            cached.revision == rev,
            cached.refDay == today,
-           cached.offerId == offerId {
-            return cached.value
+           let hit = cached.entries[offerId] {
+            return hit
         }
         guard let offer = offersByIDMap()[offerId] else { return nil }
         let meta = catalog.offerMeta[offer.id]
@@ -1226,7 +1229,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             personalReminders: activePersonalReminders,
             ruleFacts: ruleFacts
         )
-        cachedOfferDetail = (rev, today, offerId, projection)
+        var entries: [String: OfferDetailProjection]
+        if let existing = cachedOfferDetail, existing.revision == rev, existing.refDay == today {
+            entries = existing.entries.count >= 32 ? [:] : existing.entries
+        } else {
+            entries = [:]
+        }
+        entries[offerId] = projection
+        cachedOfferDetail = (rev, today, entries)
         return projection
     }
 
@@ -1863,7 +1873,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 return true
             }
             .map { ent in
-                let holding = holdings.first { ent.linkedHoldingIds.contains($0.id) }
+                let linkedIDSet = Set(ent.linkedHoldingIds)
+                let holding = holdings.first { linkedIDSet.contains($0.id) }
                 let balance = BalanceCalculator.remainingBalance(from: ent.logs) ?? ScaledQuantity(minorUnits: 0, unit: .miles)
                 let events = allEvents
                     .filter { $0.entitlementID == ent.id }
@@ -1895,17 +1906,71 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
+    public func seriesDisplayName(for key: String) -> String {
+        let rev = revision
+        let map: [String: String]
+        if let cached = cachedSeriesDisplayNames, cached.revision == rev {
+            map = cached.map
+        } else {
+            var built: [String: String] = [:]
+            for offer in offers where offer.deletedAt == nil {
+                let sKey = offer.effectiveSeriesKey
+                if built[sKey] == nil {
+                    built[sKey] = "\(offer.canonicalIssuer) · \(offer.title)"
+                }
+            }
+            for offer in trashedOffers {
+                let sKey = offer.effectiveSeriesKey
+                if built[sKey] == nil {
+                    built[sKey] = "\(offer.canonicalIssuer) · \(offer.title)"
+                }
+            }
+            cachedSeriesDisplayNames = (rev, built)
+            map = built
+        }
+        if let matched = map[key] {
+            return matched
+        }
+        let parts = key.split(separator: ":", maxSplits: 1).map(String.init)
+        if parts.count == 2 {
+            let issuerName = IssuerRegistry.canonicalName(for: parts[0])
+            let slug = parts[1].replacingOccurrences(of: "-", with: " ")
+            return issuerName.isEmpty ? slug : "\(issuerName) · \(slug)"
+        }
+        return key
+    }
+
     public func entitlementDetail(entitlementId: String, contextHoldingId: String?) -> EntitlementDetailProjection? {
+        let rev = revision
+        let today = referenceDate
+        let cacheKey = "\(entitlementId)|\(contextHoldingId ?? "")"
+        if let cached = cachedEntitlementDetail,
+           cached.revision == rev,
+           cached.refDay == today,
+           let hit = cached.entries[cacheKey] {
+            return hit
+        }
         guard let raw = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else { return nil }
         let item = effectiveWalletEntitlement(raw)
-        return EntitlementDetailProjection(
+        let linkedIDSet = Set(item.linkedHoldingIds)
+        let itemLogs = item.logs
+        let projection = EntitlementDetailProjection(
             entitlement: item,
             contextHoldingId: contextHoldingId,
-            linkedHoldings: holdings.filter { item.linkedHoldingIds.contains($0.id) },
-            remainingBalance: item.family == .voucherInstance ? nil : BalanceCalculator.remainingBalance(from: item.logs),
-            activeLogs: item.logs.filter { $0.deletedAt == nil }.sorted { EntitlementLogEntry.chronological($1, $0) },
-            linkedOfferTitle: item.linkedOfferId.flatMap { oid in offers.first(where: { $0.id == oid })?.title }
+            linkedHoldings: linkedIDSet.isEmpty ? [] : holdings.filter { linkedIDSet.contains($0.id) },
+            remainingBalance: item.family == .voucherInstance ? nil : BalanceCalculator.remainingBalance(from: itemLogs),
+            activeLogs: itemLogs.filter { $0.deletedAt == nil }.sorted { EntitlementLogEntry.chronological($1, $0) },
+            linkedOfferTitle: item.linkedOfferId.flatMap { offersByIDMap()[$0]?.title }
         )
+        var entries: [String: EntitlementDetailProjection]
+        if let existing = cachedEntitlementDetail, existing.revision == rev, existing.refDay == today {
+            entries = existing.entries.count >= 32 ? [:] : existing.entries
+        } else {
+            entries = [:]
+        }
+        entries[cacheKey] = projection
+        cachedEntitlementDetail = (rev, today, entries)
+        return projection
     }
 
     // MARK: - Pending Projections (M2 — 3 Counted Sections + 4th Non-Counted Active Progress)
@@ -2209,8 +2274,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let prevNote = existing?.errorNote
         _ = try sourceRepo.flagSourceError(id: id, category: category, note: note, now: nextTimestamp())
         cachedSourceRecordsByID.removeValue(forKey: id)
-        refreshSourceHealthStats()
-        revision += 1
+        sourcesStateVersion += 1
+        scheduleAsyncStatsRefresh()
         let token = TargetedUndoToken(kind: .sourceErrorFlag(
             sourceId: id,
             hadFlag: hadFlag,
@@ -2233,8 +2298,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let prevNote = existing?.errorNote
         _ = try sourceRepo.clearSourceError(id: id, now: nextTimestamp())
         cachedSourceRecordsByID.removeValue(forKey: id)
-        refreshSourceHealthStats()
-        revision += 1
+        sourcesStateVersion += 1
+        scheduleAsyncStatsRefresh()
         let token = TargetedUndoToken(kind: .sourceErrorFlag(
             sourceId: id,
             hadFlag: hadFlag,
@@ -2308,7 +2373,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             throw mapCoreError(error, defaultMessage: "本期报名状态已变更，请刷新后核对。")
         }
 
-        reload()
+        reloadTrackingMutation(affectedOfferId: identity.offerID)
         let token = TargetedUndoToken(kind: .occurrenceConfirmation(identity: identity, previousEnrollmentState: base.enrollmentState))
         let label = catalog.offerMeta[identity.offerID]?.periodDisplay ?? identity.periodKey
         activeToast = WorkspaceToast(message: "已记录「\(label)」报名", undoToken: token)
@@ -2335,7 +2400,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "场次状态可能已变更，请刷新后重试。")
         }
-        reload()
+        reloadTrackingMutation(affectedOfferId: identity.offerID)
         activeToast = WorkspaceToast(message: skip ? "已跳过本场" : "已恢复本场")
     }
 
@@ -2363,7 +2428,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
         }
-        reload()
+        reloadTrackingMutation(affectedOfferId: offerId)
         let periodShort: String = {
             let parts = part.periodKey.split(separator: "-")
             if parts.count == 2, let m = Int(parts[1]) { return "\(m)月" }
@@ -2406,7 +2471,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "更新提醒级别失败。")
         }
-        reload()
+        reloadTrackingMutation(affectedOfferId: offerId)
         activeToast = WorkspaceToast(message: "已设为「\(reminderLevelDisplay(level))」")
     }
 
@@ -2434,7 +2499,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "个人提醒时间需晚于当前时间且早于活动截止日期。")
         }
-        reload()
+        reloadTrackingMutation(affectedOfferId: offerId)
         activeToast = WorkspaceToast(message: "已添加个人提醒（与官方规则独立叠加）")
         return reminder
     }
@@ -2451,7 +2516,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "更新个人提醒状态失败。")
         }
-        reload()
+        reloadTrackingMutation(affectedOfferId: offerId)
         activeToast = WorkspaceToast(message: enabled ? "已开启个人提醒" : "已关闭个人提醒")
     }
 
@@ -2468,7 +2533,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "删除个人提醒失败。")
         }
-        reload()
+        reloadTrackingMutation(affectedOfferId: offerId)
         activeToast = WorkspaceToast(message: "已移除个人提醒")
     }
 
@@ -2519,8 +2584,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             origin: .manualMac,
             createdAt: now
         )
+        let updated: EntitlementRecord
         do {
-            _ = try walletRepo.recordBalanceCheckpoint(
+            updated = try walletRepo.recordBalanceCheckpoint(
                 entitlementId: entitlementId,
                 checkpoint: checkpoint,
                 basedOn: item,
@@ -2529,7 +2595,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "校准余额失败，请刷新后重试。")
         }
-        reload()
+        applyUpdatedEntitlement(updated)
         activeToast = WorkspaceToast(message: "余额已校准为 \(qty.formattedString)")
     }
 
@@ -2570,8 +2636,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
             throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
         }
+        let updated: EntitlementRecord
         do {
-            _ = try walletRepo.recordManualClaim(
+            updated = try walletRepo.recordManualClaim(
                 entitlementId: entitlementId,
                 basedOn: item,
                 expectedPayoutDeadline: expectedPayoutDeadline,
@@ -2580,7 +2647,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "确认领取失败，当前状态可能已变更。")
         }
-        reload()
+        applyUpdatedEntitlement(updated)
         activeToast = WorkspaceToast(message: "已标记领取，等待发放")
     }
 
@@ -2741,6 +2808,103 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return .inTrash(offerId: trashed.id)
         }
         return .new
+    }
+
+    /// Off-main-thread variant of `detectOfferDedupStatus` so typing in manual/AI forms never stalls `@MainActor`.
+    public func detectOfferDedupStatusAsync(
+        issuer: String,
+        title: String,
+        benefit: String,
+        category: OfferCategory? = nil,
+        deadline: String? = nil,
+        path: String? = nil,
+        rawText: String = ""
+    ) async -> AIRecognitionDedupStatus {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return .new }
+        let trimmedIssuer = issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBenefit = benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trimmedDeadline = deadline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let receivedISO = ISO8601Timestamp.string(from: previewInstant)
+        let rev = revision
+
+        let existingPrepared: (
+            active: [HardCandidateFilter.PreparedCandidate],
+            dismissed: [HardCandidateFilter.PreparedCandidate],
+            trashed: [HardCandidateFilter.PreparedCandidate]
+        )? = (cachedDedupCandidates?.revision == rev)
+            ? (cachedDedupCandidates!.active, cachedDedupCandidates!.dismissed, cachedDedupCandidates!.trashed)
+            : nil
+        let rawOffersSnapshot = existingPrepared == nil ? (activeOffers, dismissedOffers, trashedOffers) : nil
+
+        let (status, newlyPrepared) = await Task.detached(priority: .userInitiated) {
+            let prepared: (
+                active: [HardCandidateFilter.PreparedCandidate],
+                dismissed: [HardCandidateFilter.PreparedCandidate],
+                trashed: [HardCandidateFilter.PreparedCandidate]
+            )
+            let builtNew: (
+                active: [HardCandidateFilter.PreparedCandidate],
+                dismissed: [HardCandidateFilter.PreparedCandidate],
+                trashed: [HardCandidateFilter.PreparedCandidate]
+            )?
+            if let existingPrepared {
+                prepared = existingPrepared
+                builtNew = nil
+            } else if let raw = rawOffersSnapshot {
+                let built = (
+                    active: HardCandidateFilter.prepareCandidates(raw.0),
+                    dismissed: HardCandidateFilter.prepareCandidates(raw.1),
+                    trashed: HardCandidateFilter.prepareCandidates(raw.2, includeDeleted: true)
+                )
+                prepared = built
+                builtNew = built
+            } else {
+                prepared = ([], [], [])
+                builtNew = nil
+            }
+
+            let urls = IssuerRegistry.extractOrderedURLs(from: [trimmedPath ?? "", rawText].joined(separator: " "))
+            let target = CandidateTarget(
+                issuer: trimmedIssuer,
+                title: trimmedTitle,
+                text: "\(trimmedBenefit) \(trimmedPath ?? "")",
+                category: category,
+                deadline: trimmedDeadline,
+                urls: urls,
+                receivedAt: receivedISO
+            )
+            func match(in pool: [HardCandidateFilter.PreparedCandidate]) -> OfferRecord? {
+                guard !pool.isEmpty else { return nil }
+                let candidates = HardCandidateFilter.selectCandidates(
+                    for: target,
+                    fromPrepared: pool,
+                    mode: .offerDedup
+                )
+                return HardCandidateFilter.deterministicOfferMatch(
+                    for: target,
+                    benefit: trimmedBenefit,
+                    from: candidates
+                )
+            }
+            let result: AIRecognitionDedupStatus
+            if let existing = match(in: prepared.active) {
+                result = .merge(existingOfferId: existing.id, title: existing.title)
+            } else if let dismissed = match(in: prepared.dismissed) {
+                result = .dismissed(offerId: dismissed.id)
+            } else if let trashed = match(in: prepared.trashed) {
+                result = .inTrash(offerId: trashed.id)
+            } else {
+                result = .new
+            }
+            return (result, builtNew)
+        }.value
+
+        if let newlyPrepared, revision == rev {
+            cachedDedupCandidates = (rev, newlyPrepared.active, newlyPrepared.dismissed, newlyPrepared.trashed)
+        }
+        return status
     }
 
     @discardableResult
@@ -3173,9 +3337,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func retryFailedSources() {
         let count = (try? sourceRepo.retryFailedSources(now: nextTimestamp())) ?? 0
-        refreshSourceHealthStats()
+        scheduleAsyncStatsRefresh()
         if count > 0 {
-            revision += 1
+            sourcesStateVersion += 1
             if let runtime {
                 runtime.markPendingQueueDirty()
                 Task { await runtime.processPendingQueue() }
@@ -3199,13 +3363,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
             return try LibraryMaintenanceService.cleanupExistingLibrary(container: db, now: stamp)
         }.value
-        reload()
+        await reloadAsync()
         return report
     }
 
-    public func stalePendingReceiptCount(olderThanDays days: Int = 30) -> Int {
+    public func stalePendingReceiptCount(olderThanDays days: Int = 30, in receipts: [SyntheticPendingReceipt]? = nil) -> Int {
         let cutoff = previewInstant.addingTimeInterval(-Double(max(1, days)) * 86_400)
-        return pendingReceipts().filter { receipt in
+        let list = receipts ?? pendingReceipts()
+        return list.filter { receipt in
             guard let ts = ISO8601Timestamp.date(from: receipt.pendingFact.createdAt) else { return false }
             return ts < cutoff
         }.count
@@ -3354,6 +3519,23 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return cached
         }
         let fetched = try? sourceRepo.fetchSource(id: sourceId)
+        if cachedSourceRecordsByID.count >= Self.maxCachedSourceRecords {
+            cachedSourceRecordsByID.removeAll(keepingCapacity: false)
+        }
+        cachedSourceRecordsByID[sourceId] = fetched
+        return fetched
+    }
+
+    /// Off-main-thread lookup for a single `SourceRecord`, populating the in-memory cache.
+    public func sourceRecordAsync(id sourceId: String) async -> SourceRecord? {
+        guard !sourceId.isEmpty else { return nil }
+        if let cached = cachedSourceRecordsByID[sourceId] {
+            return cached
+        }
+        let repo = sourceRepo
+        let fetched = await Task.detached(priority: .userInitiated) {
+            try? repo.fetchSource(id: sourceId)
+        }.value
         if cachedSourceRecordsByID.count >= Self.maxCachedSourceRecords {
             cachedSourceRecordsByID.removeAll(keepingCapacity: false)
         }
@@ -3528,9 +3710,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func openWxDBContextInBrowser(sourceId: String) async {
-        guard !sourceId.isEmpty,
-              let runtime,
-              let source = try? sourceRepo.fetchSource(id: sourceId),
+        guard !sourceId.isEmpty, let runtime else {
+            showToast("无法打开 wx-db 原上下文链接，请检查 wx-db 服务配置")
+            return
+        }
+        let source: SourceRecord?
+        if let cached = cachedSourceRecordsByID[sourceId] {
+            source = cached
+        } else {
+            let repo = sourceRepo
+            source = await Task.detached(priority: .userInitiated) {
+                try? repo.fetchSource(id: sourceId)
+            }.value
+            cachedSourceRecordsByID[sourceId] = source
+        }
+        guard let source,
               let url = await runtime.resolveWxDBContextURL(for: source) else {
             showToast("无法打开 wx-db 原上下文链接，请检查 wx-db 服务配置")
             return
@@ -3631,9 +3825,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         guard let offer = offers.first(where: { $0.id == offerId }) else { return }
         let ids = Array(Set(offer.sourceIds + offer.evidence.map(\.sourceId)))
         let count = (try? sourceRepo.requeueSourcesForReanalysis(ids: ids, now: nextTimestamp())) ?? 0
-        refreshSourceHealthStats()
+        scheduleAsyncStatsRefresh()
         if count > 0 {
-            revision += 1
+            sourcesStateVersion += 1
             if let runtime {
                 runtime.markPendingQueueDirty()
                 Task { await runtime.processPendingQueue() }
@@ -3655,9 +3849,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             ISO8601Timestamp.date(from: source.receivedAt) == nextDay ? nil : source.id
         }
         let count = try sourceRepo.requeueSourcesForReanalysis(ids: ids, now: nextTimestamp())
-        refreshSourceHealthStats()
+        scheduleAsyncStatsRefresh()
         if count > 0 {
-            revision += 1
+            sourcesStateVersion += 1
             if let runtime {
                 runtime.markPendingQueueDirty()
                 Task { await runtime.processPendingQueue() }
@@ -3685,7 +3879,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }.value
         scheduleAsyncStatsRefresh()
         if count > 0 {
-            revision += 1
+            sourcesStateVersion += 1
             if let runtime {
                 runtime.markPendingQueueDirty()
                 Task { await runtime.processPendingQueue() }
@@ -3695,19 +3889,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func updateNotificationSettings(quietStartHour: Int, quietEndHour: Int, daytimeReminderHour: Int) {
-        _ = try? walletRepo.updateUserProfile(
+        if let updated = try? walletRepo.updateUserProfile(
             quietStartHour: quietStartHour,
             quietEndHour: quietEndHour,
             daytimeReminderHour: daytimeReminderHour,
             now: nextTimestamp()
-        )
-        reload()
+        ) {
+            applyUpdatedUserProfile(updated)
+        }
         activeToast = WorkspaceToast(message: "已更新提醒与免打扰设置")
     }
 
     public func setCatalogInitialized(_ initialized: Bool) {
-        _ = try? walletRepo.updateUserProfile(catalogInitialized: initialized, now: nextTimestamp())
-        reload()
+        if let updated = try? walletRepo.updateUserProfile(catalogInitialized: initialized, now: nextTimestamp()) {
+            applyUpdatedUserProfile(updated)
+        }
         activeToast = WorkspaceToast(message: initialized ? "已标记初始持卡录入完成" : "已切换为未完成持卡录入")
     }
 
@@ -4262,6 +4458,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         cachedOfferTitlesByID = nil
         cachedOffersByID = nil
         cachedOfferDetail = nil
+        cachedEntitlementDetail = nil
+        cachedSeriesDisplayNames = nil
         cachedActiveParticipationByOfferID = nil
         cachedEntitlementsByLinkedOfferID = nil
         cachedFilteredDiscovery.removeAll(keepingCapacity: true)
@@ -4398,10 +4596,30 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private func applyReloadSnapshot(_ snap: WalletRepository.WorkspaceReloadSnapshot, forceRevisionBump: Bool) {
         reloadGeneration &+= 1
         var anyDataChanged = false
-        var offersChanged = false
         if holdings != snap.holdings { holdings = snap.holdings; anyDataChanged = true }
         if userProfile != snap.userProfile { userProfile = snap.userProfile; anyDataChanged = true }
-        if offers != snap.offers { offers = snap.offers; anyDataChanged = true; offersChanged = true }
+        if offers != snap.offers {
+            // Selectively invalidate only offers whose `attachmentsJSON` changed or were removed,
+            // avoiding flushing the whole `cachedPosterURLByOfferID` and re-running FileManager.fileExists().
+            if !cachedPosterURLByOfferID.isEmpty {
+                var prevAttachmentsByID: [String: String] = [:]
+                prevAttachmentsByID.reserveCapacity(offers.count)
+                for old in offers { prevAttachmentsByID[old.id] = old.attachmentsJSON }
+                var nextIDs = Set<String>()
+                nextIDs.reserveCapacity(snap.offers.count)
+                for next in snap.offers {
+                    nextIDs.insert(next.id)
+                    if prevAttachmentsByID[next.id] != next.attachmentsJSON {
+                        cachedPosterURLByOfferID.removeValue(forKey: next.id)
+                    }
+                }
+                for cachedID in Array(cachedPosterURLByOfferID.keys) where !nextIDs.contains(cachedID) {
+                    cachedPosterURLByOfferID.removeValue(forKey: cachedID)
+                }
+            }
+            offers = snap.offers
+            anyDataChanged = true
+        }
         if participations != snap.participations { participations = snap.participations; anyDataChanged = true }
         if entitlements != snap.entitlements { entitlements = snap.entitlements; anyDataChanged = true }
         if pendingSources != snap.pendingSources { pendingSources = snap.pendingSources; anyDataChanged = true }
@@ -4413,7 +4631,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             sourceHealthStats = stats
         }
         if anyDataChanged || forceRevisionBump || revision == 0 {
-            invalidateDerivedCaches(clearOfferAttachmentCache: offersChanged)
+            invalidateDerivedCaches(clearOfferAttachmentCache: false)
             revision += 1
         }
     }
@@ -4520,7 +4738,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: errorMessage)
         }
-        reload()
+        applyUpdatedEntitlement(updated)
         return (updated, TargetedUndoToken(kind: .entitlementUse(entitlementId: entitlementId, logEntryId: entry.id)))
     }
 

@@ -177,6 +177,28 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    /// Lightweight ID-only existence check avoiding hydrating multi-KB `raw_text`/`blocks_json` columns.
+    public func fetchExistingSourceIDs(ids: [String]) throws -> Set<String> {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [] }
+        return try db.read { db in
+            var existing = Set<String>()
+            existing.reserveCapacity(unique.count)
+            let chunkSize = 400
+            for start in stride(from: 0, to: unique.count, by: chunkSize) {
+                let chunk = Array(unique[start..<min(start + chunkSize, unique.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let found = try String.fetchAll(
+                    db,
+                    sql: "SELECT id FROM sources WHERE id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                existing.formUnion(found)
+            }
+            return existing
+        }
+    }
+
     /// Fetches a captured `SourceRecord` together with chronological neighboring messages in the same stream
     /// (same WeChat group / official account, or same SMS sender shortcode) for on-demand context inspection.
     public func fetchSourceContext(
@@ -547,7 +569,7 @@ public final class SourceRepository: Sendable {
             if let endISO {
                 req = req.filter(sql: "julianday(received_at) <= julianday(?)", arguments: [endISO])
             }
-            req = req.order(Column("received_at").desc, Column("id").asc)
+            req = req.order(sql: "julianday(received_at) DESC, id ASC")
             if let limit {
                 req = req.limit(max(0, limit))
             }
@@ -902,52 +924,181 @@ public final class SourceRepository: Sendable {
         limit: Int?,
         in db: Database
     ) throws -> [ConsumedSourceSummary] {
-        var baseReq = SourceRecord.all()
-        if let channel {
-            let kinds: [String] = switch channel {
-            case .sms:
-                [SourceKind.messages.rawValue]
-            case .wechat:
-                [SourceKind.wxGroup.rawValue, SourceKind.wxOfficial.rawValue]
-            case .manualImport:
-                [SourceKind.manual.rawValue, SourceKind.poster.rawValue]
-            }
-            baseReq = baseReq.filter(kinds.contains(Column("kind")))
+        if let limit, limit <= 0 { return [] }
+
+        struct NarrowRow {
+            let id: String
+            let kind: SourceKind
+            let discoverStatus: LaneStatus
+            let factStatus: LaneStatus
+            let jd: Double
         }
+
+        struct MatchedMeta {
+            let id: String
+            let kind: SourceKind
+            let outcome: SourceConsumptionOutcome
+            let linkedOffers: [String]
+            let linkedFacts: [String]
+        }
+
+        var staticPredicates: [String] = []
+        var staticArgs: [any DatabaseValueConvertible] = []
         if flaggedOnly {
-            baseReq = baseReq.filter(Column("error_flag") == true)
+            staticPredicates.append("error_flag = 1")
         }
-        // Push lane-status outcome predicates into SQL to avoid materializing non-matching rows.
         let sqlExactOutcome: Bool
         switch outcome {
         case nil:
             sqlExactOutcome = true
         case .failed:
-            baseReq = baseReq.filter(
-                Column("discover_status") == LaneStatus.failed.rawValue
-                    || Column("fact_status") == LaneStatus.failed.rawValue
-            )
+            staticPredicates.append("(discover_status = ? OR fact_status = ?)")
+            staticArgs.append(LaneStatus.failed.rawValue)
+            staticArgs.append(LaneStatus.failed.rawValue)
             sqlExactOutcome = true
         case .pending:
-            baseReq = baseReq.filter(
-                Column("discover_status") != LaneStatus.failed.rawValue
-                    && Column("fact_status") != LaneStatus.failed.rawValue
-                    && (Column("discover_status") == LaneStatus.pending.rawValue
-                        || Column("fact_status") == LaneStatus.pending.rawValue)
-            )
+            staticPredicates.append("discover_status != ? AND fact_status != ? AND (discover_status = ? OR fact_status = ?)")
+            staticArgs.append(LaneStatus.failed.rawValue)
+            staticArgs.append(LaneStatus.failed.rawValue)
+            staticArgs.append(LaneStatus.pending.rawValue)
+            staticArgs.append(LaneStatus.pending.rawValue)
             sqlExactOutcome = true
         case .ingested, .merged, .filteredOut:
-            baseReq = baseReq.filter(
-                Column("discover_status") != LaneStatus.failed.rawValue
-                    && Column("fact_status") != LaneStatus.failed.rawValue
-                    && Column("discover_status") != LaneStatus.pending.rawValue
-                    && Column("fact_status") != LaneStatus.pending.rawValue
-            )
+            staticPredicates.append("discover_status != ? AND fact_status != ? AND discover_status != ? AND fact_status != ?")
+            staticArgs.append(LaneStatus.failed.rawValue)
+            staticArgs.append(LaneStatus.failed.rawValue)
+            staticArgs.append(LaneStatus.pending.rawValue)
+            staticArgs.append(LaneStatus.pending.rawValue)
             sqlExactOutcome = false
         }
-        baseReq = baseReq.order(sql: "julianday(received_at) DESC, id ASC")
 
-        // Build offer -> source_ids map in a single O(O) scan instead of O((S/400) * O) repeated full-table json_each scans.
+        // Stream each source kind independently over `idx_sources_kind_received_jd` (or `idx_sources_received_jd` /
+        // `idx_sources_flagged_jd` when channel is nil) with keyset pagination so SQLite never builds a temp B-tree
+        // for multi-kind channels (`.wechat`, `.manualImport`) and never pays O(N^2) OFFSET costs.
+        let streamKinds: [String?] = switch channel {
+        case nil: [nil]
+        case .sms: [SourceKind.messages.rawValue]
+        case .wechat: [SourceKind.wxGroup.rawValue, SourceKind.wxOfficial.rawValue]
+        case .manualImport: [SourceKind.manual.rawValue, SourceKind.poster.rawValue]
+        }
+
+        final class KindStream {
+            let kindFilter: String?
+            var buffer: [NarrowRow] = []
+            var cursorIndex: Int = 0
+            var lastJD: Double?
+            var lastID: String?
+            var exhausted: Bool = false
+
+            init(kindFilter: String?) {
+                self.kindFilter = kindFilter
+            }
+
+            func peek(
+                batchSize: Int,
+                staticPredicates: [String],
+                staticArgs: [any DatabaseValueConvertible],
+                in db: Database
+            ) throws -> NarrowRow? {
+                if cursorIndex < buffer.count {
+                    return buffer[cursorIndex]
+                }
+                if exhausted { return nil }
+                var preds: [String] = []
+                var args: [any DatabaseValueConvertible] = []
+                if let kindFilter {
+                    preds.append("kind = ?")
+                    args.append(kindFilter)
+                }
+                preds.append(contentsOf: staticPredicates)
+                args.append(contentsOf: staticArgs)
+                if let lastJD, let lastID {
+                    preds.append("(julianday(received_at) < ? OR (julianday(received_at) = ? AND id > ?))")
+                    args.append(lastJD)
+                    args.append(lastJD)
+                    args.append(lastID)
+                }
+                let whereSQL = preds.isEmpty ? "" : "WHERE " + preds.joined(separator: " AND ")
+                let limitSQL = batchSize > 0 ? "LIMIT \(batchSize)" : ""
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        SELECT id, kind, discover_status, fact_status, julianday(received_at) AS jd
+                        FROM sources
+                        \(whereSQL)
+                        ORDER BY julianday(received_at) DESC, id ASC
+                        \(limitSQL)
+                    """,
+                    arguments: StatementArguments(args)
+                )
+                buffer = rows.compactMap { row in
+                    guard let id: String = row["id"],
+                          let rawKind: String = row["kind"],
+                          let kind = SourceKind(rawValue: rawKind),
+                          let rawDisc: String = row["discover_status"],
+                          let disc = LaneStatus(rawValue: rawDisc),
+                          let rawFact: String = row["fact_status"],
+                          let fact = LaneStatus(rawValue: rawFact) else {
+                        return nil
+                    }
+                    let jd: Double = row["jd"] ?? 0
+                    return NarrowRow(id: id, kind: kind, discoverStatus: disc, factStatus: fact, jd: jd)
+                }
+                cursorIndex = 0
+                if let tail = buffer.last {
+                    lastJD = tail.jd
+                    lastID = tail.id
+                }
+                if batchSize <= 0 || rows.count < batchSize {
+                    exhausted = true
+                }
+                return cursorIndex < buffer.count ? buffer[cursorIndex] : nil
+            }
+
+            func pop() {
+                cursorIndex += 1
+            }
+        }
+
+        let streams = streamKinds.map { KindStream(kindFilter: $0) }
+        let fetchPageSize: Int = {
+            if let limit {
+                return sqlExactOutcome ? limit : max(limit * 2, 200)
+            }
+            return 0 // unbounded
+        }()
+
+        func nextNarrowBatch(maxCount: Int) throws -> [NarrowRow] {
+            var batch: [NarrowRow] = []
+            if maxCount > 0 { batch.reserveCapacity(maxCount) }
+            while maxCount <= 0 || batch.count < maxCount {
+                var bestIdx: Int?
+                var bestRow: NarrowRow?
+                for idx in streams.indices {
+                    guard let cand = try streams[idx].peek(
+                        batchSize: fetchPageSize,
+                        staticPredicates: staticPredicates,
+                        staticArgs: staticArgs,
+                        in: db
+                    ) else { continue }
+                    if let current = bestRow {
+                        if cand.jd > current.jd || (cand.jd == current.jd && cand.id < current.id) {
+                            bestRow = cand
+                            bestIdx = idx
+                        }
+                    } else {
+                        bestRow = cand
+                        bestIdx = idx
+                    }
+                }
+                guard let chosenIdx = bestIdx, let chosenRow = bestRow else { break }
+                streams[chosenIdx].pop()
+                batch.append(chosenRow)
+            }
+            return batch
+        }
+
+        // Build offer -> source_ids map lazily (only when at least one candidate row exists).
         var offerIDsBySourceAll: [String: Set<String>] = [:]
         var primarySourceByOffer: [String: String] = [:]
         var loadedOfferLinks = false
@@ -972,10 +1123,10 @@ public final class SourceRepository: Sendable {
         }
 
         let chunkSize = 400
-        func enrichAndAppend(
-            _ page: [SourceRecord],
-            into summaries: inout [ConsumedSourceSummary]
-        ) throws {
+        var matched: [MatchedMeta] = []
+        if let limit { matched.reserveCapacity(limit) }
+
+        func filterBatch(_ page: [NarrowRow]) throws {
             guard !page.isEmpty else { return }
             try ensureOfferLinksLoaded()
             let pageIDs = page.map(\.id)
@@ -1035,42 +1186,60 @@ public final class SourceRepository: Sendable {
                 if let outcome, computedOutcome != outcome {
                     continue
                 }
-                summaries.append(
-                    ConsumedSourceSummary(
-                        source: src,
-                        channel: src.kind.consumedChannel,
+                matched.append(
+                    MatchedMeta(
+                        id: src.id,
+                        kind: src.kind,
                         outcome: computedOutcome,
-                        linkedOfferIds: linkedOffers,
-                        linkedReceiptFactIds: linkedFacts
+                        linkedOffers: linkedOffers,
+                        linkedFacts: linkedFacts
                     )
                 )
-                if let limit, summaries.count >= limit {
+                if let limit, matched.count >= limit {
                     return
                 }
             }
         }
 
-        var summaries: [ConsumedSourceSummary] = []
         if sqlExactOutcome || limit == nil {
-            let req = limit.map { baseReq.limit($0) } ?? baseReq
-            let sources = try req.fetchAll(db)
-            summaries.reserveCapacity(limit.map { min($0, sources.count) } ?? sources.count)
-            try enrichAndAppend(sources, into: &summaries)
-            return summaries
+            let batch = try nextNarrowBatch(maxCount: limit ?? 0)
+            try filterBatch(batch)
+        } else {
+            let targetLimit = limit!
+            while matched.count < targetLimit {
+                let batch = try nextNarrowBatch(maxCount: fetchPageSize)
+                if batch.isEmpty { break }
+                try filterBatch(batch)
+            }
         }
 
-        // Bounded paging for derived outcomes (`.ingested`, `.merged`, `.filteredOut`) with a `limit`
-        // so we stop reading `sources` as soon as `limit` matching rows are collected.
-        let targetLimit = limit!
-        summaries.reserveCapacity(targetLimit)
-        let pageSize = max(targetLimit * 2, 200)
-        var offset = 0
-        while summaries.count < targetLimit {
-            let page = try baseReq.limit(pageSize, offset: offset).fetchAll(db)
-            if page.isEmpty { break }
-            try enrichAndAppend(page, into: &summaries)
-            if page.count < pageSize { break }
-            offset += page.count
+        guard !matched.isEmpty else { return [] }
+
+        // Hydrate full `SourceRecord` rows ONLY for the final matched IDs.
+        var fullByID: [String: SourceRecord] = [:]
+        fullByID.reserveCapacity(matched.count)
+        let matchedIDs = matched.map(\.id)
+        for start in stride(from: 0, to: matchedIDs.count, by: chunkSize) {
+            let chunk = Array(matchedIDs[start..<min(start + chunkSize, matchedIDs.count)])
+            let rows = try SourceRecord.filter(keys: chunk).fetchAll(db)
+            for row in rows {
+                fullByID[row.id] = row
+            }
+        }
+
+        var summaries: [ConsumedSourceSummary] = []
+        summaries.reserveCapacity(matched.count)
+        for item in matched {
+            guard let full = fullByID[item.id] else { continue }
+            summaries.append(
+                ConsumedSourceSummary(
+                    source: full,
+                    channel: item.kind.consumedChannel,
+                    outcome: item.outcome,
+                    linkedOfferIds: item.linkedOffers,
+                    linkedReceiptFactIds: item.linkedFacts
+                )
+            )
         }
         return summaries
     }
@@ -1087,57 +1256,42 @@ public final class SourceRepository: Sendable {
 
     /// Finds a recently discovered source (`discover_status = 'done'`, `error_flag = 0`, within `±windowDays`)
     /// carrying the exact same non-trivial text (>= 30 normalized chars, no posters) OR the exact same poster
-    /// attachment hash set with identical text. Used by `PipelineOrchestrator` to short-circuit redundant
-    /// cross-group reposts without re-running 4B LLM/VLM extraction.
+    /// attachment hash set with identical text. Uses the `idx_sources_repost_fingerprint` partial index so
+    /// non-duplicate messages short-circuit in O(log N) with zero main-table reads.
     public func findRecentIdenticalDiscoveredSource(
         for source: SourceRecord,
         windowDays: Double = 14.0
     ) throws -> RecentDuplicateSourceMatch? {
         guard source.kind != .manual, source.discoveredRevision == 0 else { return nil }
-        let normText = Self.normalizeTextForExactRepostMatch(source.rawText)
+        let normText = SourceRecord.normalizeTextForExactRepostMatch(source.rawText)
         let targetAssets = Set(source.assetHashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-        if targetAssets.isEmpty && normText.count < 30 {
+        guard let fingerprint = source.repostFingerprint
+            ?? SourceRecord.computeRepostFingerprint(rawText: source.rawText, assetHashes: Array(targetAssets)) else {
             return nil
         }
 
         return try db.read { db in
-            let sql: String
-            let args: StatementArguments
-            if !targetAssets.isEmpty {
-                sql = """
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
                     SELECT id, raw_text, asset_hashes_json
                     FROM sources
-                    WHERE id != ?
+                    WHERE repost_fingerprint = ?
                       AND discover_status = 'done'
                       AND error_flag = 0
-                      AND asset_hashes_json != '[]'
-                      AND julianday(received_at) BETWEEN julianday(?) - ? AND julianday(?) + ?
-                    ORDER BY julianday(received_at) DESC
-                    LIMIT 200
-                    """
-                args = [source.id, source.receivedAt, windowDays, source.receivedAt, windowDays]
-            } else {
-                sql = """
-                    SELECT id, raw_text, asset_hashes_json
-                    FROM sources
-                    WHERE id != ?
-                      AND discover_status = 'done'
-                      AND error_flag = 0
-                      AND asset_hashes_json = '[]'
-                      AND raw_text = ?
+                      AND repost_fingerprint IS NOT NULL
+                      AND id != ?
                       AND julianday(received_at) BETWEEN julianday(?) - ? AND julianday(?) + ?
                     ORDER BY julianday(received_at) DESC
                     LIMIT 20
-                    """
-                args = [source.id, source.rawText, source.receivedAt, windowDays, source.receivedAt, windowDays]
-            }
-
-            let rows = try Row.fetchAll(db, sql: sql, arguments: args)
+                    """,
+                arguments: [fingerprint, source.id, source.receivedAt, windowDays, source.receivedAt, windowDays]
+            )
             var matchedSourceID: String?
             for row in rows {
                 guard let candID: String = row["id"] else { continue }
                 let candRaw: String = row["raw_text"] ?? ""
-                guard Self.normalizeTextForExactRepostMatch(candRaw) == normText else { continue }
+                guard SourceRecord.normalizeTextForExactRepostMatch(candRaw) == normText else { continue }
                 if !targetAssets.isEmpty {
                     let rawAssetsJSON: String = row["asset_hashes_json"] ?? "[]"
                     let candAssets = Set(
@@ -1146,6 +1300,9 @@ public final class SourceRepository: Sendable {
                             .filter { !$0.isEmpty }
                     )
                     guard candAssets == targetAssets else { continue }
+                } else {
+                    let rawAssetsJSON: String = row["asset_hashes_json"] ?? "[]"
+                    guard rawAssetsJSON == "[]" else { continue }
                 }
                 matchedSourceID = candID
                 break
@@ -1167,10 +1324,5 @@ public final class SourceRepository: Sendable {
             let activeIDs = offerRows.compactMap { $0["offer_id"] as String? }.sorted()
             return RecentDuplicateSourceMatch(matchedSourceId: matchedSourceID, activeOfferIds: activeIDs)
         }
-    }
-
-    private static func normalizeTextForExactRepostMatch(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\r\n", with: "\n")
     }
 }
