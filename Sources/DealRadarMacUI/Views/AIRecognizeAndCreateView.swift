@@ -171,8 +171,9 @@ public struct AIRecognizeSheetView: View {
                     if draft.result != nil {
                         ScrollView {
                             inputStackBody
+                                .padding(.bottom, 8)
                         }
-                        .frame(maxHeight: 420)
+                        .frame(maxHeight: 540)
                         .scrollEdgeEffectStyle(.soft, for: .bottom)
                     } else {
                         inputStackBody
@@ -740,10 +741,17 @@ public struct AIRecognizeSheetView: View {
                 SemanticTag(dedupLabel(snapshot.dedupStatus), tone: dedupTone(snapshot.dedupStatus))
             }
 
-            Picker("机构", selection: result.issuerKey) {
-                ForEach(selectableIssuers(for: snapshot.kind), id: \.key) { issuer in
-                    Text(issuer.canonicalName).tag(issuer.key)
+            HStack(spacing: 10) {
+                Text("机构")
+                    .font(DRFont.callout)
+                    .foregroundStyle(DRColor.dim)
+                    .frame(width: 68, alignment: .leading)
+                Picker("机构", selection: result.issuerKey) {
+                    ForEach(selectableIssuers(for: snapshot.kind), id: \.key) { issuer in
+                        Text(issuer.canonicalName).tag(issuer.key)
+                    }
                 }
+                .labelsHidden()
             }
 
             if snapshot.kind == .card {
@@ -760,16 +768,35 @@ public struct AIRecognizeSheetView: View {
                     type: result.cardType
                 )
             } else {
-                TextField("活动名称", text: result.title)
-                    .textFieldStyle(.roundedBorder)
-                TextField("优惠收益与门槛", text: result.benefit)
-                    .textFieldStyle(.roundedBorder)
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("活动名称")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 68, alignment: .leading)
+                    TextField("活动名称", text: result.title)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack(spacing: 10) {
+                    Text("优惠与门槛")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 68, alignment: .leading)
+                    TextField("优惠收益与门槛", text: result.benefit)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack(spacing: 10) {
+                    Text("类别")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 68, alignment: .leading)
                     Picker("类别", selection: result.category) {
                         ForEach(OfferCategory.allCases, id: \.self) { cat in
                             Text(offerCategoryDisplay(cat)).tag(cat)
                         }
                     }
+                    .labelsHidden()
                 }
                 HStack(spacing: 8) {
                     TextField("截止时间（选填）", text: result.deadline)
@@ -780,7 +807,7 @@ public struct AIRecognizeSheetView: View {
             }
         }
         .padding(14)
-        .drElevatedCard(cornerRadius: 12)
+        .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     @ViewBuilder

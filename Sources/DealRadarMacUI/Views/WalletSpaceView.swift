@@ -1533,7 +1533,7 @@ struct PoolDeductionSheet: View {
                 HStack(spacing: 8) {
                     ForEach(presetMinorUnits, id: \.self) { minorUnits in
                         let preset = ScaledQuantity(minorUnits: minorUnits, unit: balance.unit)
-                        Button(preset.formattedString) {
+                        Button(formattedGroupedQuantity(preset)) {
                             amountText = NSDecimalNumber(decimal: preset.decimalValue).stringValue
                         }
                         .buttonStyle(DRPillButtonStyle(deduction == preset ? .secondary : .neutral, compact: true))
@@ -1559,7 +1559,7 @@ struct PoolDeductionSheet: View {
 
             if let deduction, let balance = detail.remainingBalance {
                 let remaining = ScaledQuantity(minorUnits: balance.minorUnits - deduction.minorUnits, unit: balance.unit)
-                Text("扣减后预计剩余：\(remaining.formattedString)")
+                Text("扣减后预计剩余：\(formattedGroupedQuantity(remaining))")
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .monospacedDigit()

@@ -38,10 +38,10 @@ public enum DRColor {
         dark: (0.165, 0.165, 0.180, 1.0)
     )
 
-    /// Opaque modal sheet surface (`--sheet`: #F7F7F9 / #26262A)
+    /// Opaque modal sheet surface (`--sheet`: #F7F7F9 / #222226)
     public static let sheetBackground = dynamic(
         light: (0.969, 0.969, 0.976, 1.0),
-        dark: (0.149, 0.149, 0.165, 1.0)
+        dark: (0.133, 0.133, 0.149, 1.0)
     )
 
     /// Subtle hairline border for cards in high-contrast or outlined containers (`--sep`)
@@ -158,10 +158,10 @@ public enum DRColor {
         dark: (1.0, 0.839, 0.039, 0.26)
     )
 
-    /// Elevated reading card inside popovers, menu bar panel, and sheets (pure white in light, lifted #2A2A2E in dark so it never sinks darker than the glass/sheet container)
+    /// Elevated reading card inside popovers, menu bar panel, and sheets (pure white in light, lifted #303036 in dark so it cleanly elevates above `#222226` sheet chrome)
     public static let popoverCard = dynamic(
         light: (1.0, 1.0, 1.0, 1.0),
-        dark: (0.165, 0.165, 0.180, 1.0)
+        dark: (0.188, 0.188, 0.212, 1.0)
     )
 
     /// Elevated chip / active segmented pill fill inside grouped cards (pure white in light mode, clear lifted fill in dark mode)
@@ -386,10 +386,15 @@ extension View {
         modifier(DROutlinedCardModifier(cornerRadius: cornerRadius))
     }
 
-    /// Applies the opaque sheet surface background (`#F7F7F9` / `#26262A`) to both content and system sheet container.
+    /// Applies the opaque sheet surface background (`#F7F7F9` / `#222226`) and clears AppKit's unintended initial auto-focus ring.
     func drOpaqueSheetSurface() -> some View {
         background(DRColor.sheetBackground)
             .presentationBackground(DRColor.sheetBackground)
+            .background {
+                #if canImport(AppKit)
+                DRSheetInitialFocusResetter()
+                #endif
+            }
     }
 }
 
@@ -745,6 +750,28 @@ struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
 }
 
 #if canImport(AppKit)
+/// Clears AppKit's default initial first-responder assignment on modal sheets once upon presentation
+/// so pickers, toggles, preset chips, and prefilled text fields never open with stray blue focus rings or auto-selected text.
+struct DRSheetInitialFocusResetter: NSViewRepresentable {
+    final class HostView: NSView {
+        private var didReset = false
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard !didReset, let window else { return }
+            didReset = true
+            DispatchQueue.main.async { [weak window] in
+                window?.makeFirstResponder(nil)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        HostView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: HostView, context: Context) {}
+}
+
 /// Native drag area backing the open 56pt custom Liquid Glass toolbar bar so dragging empty space moves the window.
 struct DRWindowDragArea: NSViewRepresentable {
     final class DragView: NSView {

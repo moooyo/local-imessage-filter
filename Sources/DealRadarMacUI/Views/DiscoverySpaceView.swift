@@ -598,19 +598,21 @@ public struct DiscoveryFilterSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var institutionOptions: [(key: String, name: String)] {
+        var seen = Set<String>()
+        var options: [(key: String, name: String)] = []
+        // Prioritize institutions actually active in the user's workspace (banks, payment platforms, airlines) first.
+        for group in store.institutionGroups() {
+            for item in group.items where item.key != WorkspacePaymentGrouping.otherPaymentPlatformKey {
+                if seen.insert(item.key).inserted {
+                    options.append((item.key, item.name))
+                }
+            }
+        }
         let base = IssuerRegistry.allIssuers.filter { issuer in
             issuer.domain == .bank || issuer.domain == .airline || WorkspacePaymentGrouping.sidebarPaymentKeys.contains(issuer.key)
         }
-        var seen = Set(base.map(\.key))
-        var options = base.map { ($0.key, $0.canonicalName) }
-        if !store.isSyntheticPreview {
-            for group in store.institutionGroups() {
-                for item in group.items where item.key != WorkspacePaymentGrouping.otherPaymentPlatformKey {
-                    if seen.insert(item.key).inserted {
-                        options.append((item.key, item.name))
-                    }
-                }
-            }
+        for issuer in base where seen.insert(issuer.key).inserted {
+            options.append((issuer.key, issuer.canonicalName))
         }
         options.append((WorkspacePaymentGrouping.otherPaymentPlatformKey, "其他支付平台"))
         return options
@@ -658,8 +660,11 @@ public struct DiscoveryFilterSheetView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .focusEffectDisabled()
                         }
                     }
+                    .padding(6)
+                    .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                     EditorialSectionHeading("机构（可多选）")
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 7)], alignment: .leading, spacing: 7) {
