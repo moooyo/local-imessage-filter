@@ -308,6 +308,80 @@ struct TrivialGroupNoiseFilterTests {
         #expect(try walletRepo.fetchActiveEntitlements().contains(where: { $0.id == spamEnt.id }) == false)
     }
 
+    @Test("EvidenceGuard records confirmed cash-credit reversals with deterministic negative amount while rejecting other negations")
+    func cashCreditReversalAndSecondPassDiscoverGuards() throws {
+        let reversalText = "【中国农业银行】您6688的信用卡9月15日16:03刷卡金撤销10.00元，可用余额40641.42元。"
+        let revSource = makeSource(kind: .messages, text: reversalText)
+        #expect(TrivialGroupNoiseFilter.shouldForceFactGatePass(revSource) == true)
+
+        let revItem = FactReadItem(
+            src: "B1",
+            category: .awardDelivered,
+            polarity: .negatedOrFailed,
+            issuer: "中国农业银行",
+            summary: "农行尾号6688信用卡刷卡金撤销10.00元",
+            quantity: 1,
+            amount: 10.0,
+            unit: .cny,
+            cardLast4: "6688",
+            rewardKind: .cashCredit,
+            evidenceQuote: "刷卡金撤销10.00元"
+        )
+        let decision = EvidenceGuard.validateFact(revItem, source: revSource)
+        guard case .grantEntitlements(let records) = decision else {
+            Issue.record("Expected negative cash-credit reversal grant, got \(decision)")
+            return
+        }
+        #expect(records.count == 1)
+        #expect(records[0].state == .credited)
+        #expect(records[0].valueDisplay == "-¥10")
+        #expect(records[0].rewardMetadata.amountMinorUnits == -1000)
+
+        // Ordinary failed enrollment/achievement remains strictly rejected.
+        let failItem = FactReadItem(
+            src: "B1", category: .enrollment, polarity: .negatedOrFailed,
+            issuer: "中国农业银行", campaignName: "月月返现", summary: "报名失败"
+        )
+        if case .rejected(let reason) = EvidenceGuard.validateFact(failItem, source: revSource) {
+            #expect(reason == "negated_or_failed_no_positive_mutation")
+        } else {
+            Issue.record("Non-reversal negation must stay rejected")
+        }
+
+        // Second-pass DiscoverCodec guards: reseller, orphan branch, social-security card, WeChat normalization
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "银河权益", title: "屈臣氏30元浦发券", benefit: "¥26.5购买屈臣氏30元代金券，必须浦发渠道，其他不要",
+            category: .directDiscount, audience: .all
+        )) == nil)
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "湘江支行", title: "尊享白金卡领立减金", benefit: "消费满2000元领微信立减金",
+            category: .taskCampaign, audience: .all
+        )) == nil)
+        let wxNorm = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "微信", title: "10元微信立减金任务", benefit: "完成指定任务得10元微信立减金",
+            category: .taskCampaign, audience: .all
+        ))
+        #expect(wxNorm?.issuer == "微信支付")
+        let ssCard = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国银行", title: "激活社保保障随行", benefit: "开通社保卡至高得200元立减金券包",
+            category: .cardApply, audience: .all
+        ))
+        #expect(ssCard?.category == .taskCampaign)
+
+        // End-to-end commitFacts persistence check (verifies ReceiptObservation does not drop cash-credit reversals)
+        let db = try DatabaseContainer(inMemory: true)
+        let sourceRepo = SourceRepository(container: db)
+        let walletRepo = WalletRepository(container: db)
+        let savedSrc = try sourceRepo.captureSource(revSource)
+        let res = try sourceRepo.commitFacts([SourceRepository.FactPlan(fact: revItem, unresolved: [])], source: savedSrc)
+        #expect(res.applied == 1)
+        let activeEnts = try walletRepo.fetchActiveEntitlements()
+        #expect(activeEnts.count == 1)
+        #expect(activeEnts[0].state == .credited)
+        #expect(activeEnts[0].valueDisplay == "-¥10")
+        #expect(activeEnts[0].rewardMetadata.amountMinorUnits == -1000)
+    }
+
     @Test("skips routine bank transaction, bill, limit, refund, and paid installment SMS while preserving reward signals")
     func skipsRoutineBankSMSOnlyWithoutBenefitSignals() {
         #expect(TrivialGroupNoiseFilter.shouldSkipRoutineBankSMS(makeSource(

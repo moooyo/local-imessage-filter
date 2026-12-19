@@ -115,7 +115,7 @@ public enum TrivialGroupNoiseFilter {
     ]
 
     private static let deterministicFactPassRegex = try! NSRegularExpression(
-        pattern: #"刷卡金转入|刷卡金返还|您已达标|您本月已达标|已满足.{0,24}达标条件|已报名成功|报名成功|立减金.{0,16}券码|券码为[A-Za-z0-9]{6,}|可获得.{0,8}返现"#
+        pattern: #"刷卡金转入|刷卡金返还|刷卡金撤销|返现撤销|返现扣回|返现退回|刷卡金退回|刷卡金扣回|立返金撤销|您已达标|您本月已达标|已满足.{0,24}达标条件|已报名成功|报名成功|立减金.{0,16}券码|券码为[A-Za-z0-9]{6,}|可获得.{0,8}返现"#
     )
 
     private static let deterministicFactExclusionMarkers: [String] = [

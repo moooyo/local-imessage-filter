@@ -85,6 +85,10 @@ public enum LibraryMaintenanceService {
             var updated = offer
             var changed = false
 
+            if !offer.isFieldProtected("issuer"), updated.issuer != normalized.issuer {
+                updated.issuer = normalized.issuer
+                changed = true
+            }
             if !offer.isFieldProtected("category"), updated.category != normalized.category {
                 updated.category = normalized.category
                 normalizedCategories += 1

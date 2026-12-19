@@ -20,7 +20,7 @@ public enum FactAndExtractCodec {
     - 本人活动消费/笔数进度或距达标剩余缺口（如“已累计消费”“还差/距达标差”）
     - 活动奖励预计发放/次月入账/待发奖通知（如“预计下周发放”“次月15日前自动发放”）
     - 奖励领取资格已开放、待手动领取、或领取失败
-    - 代金券/立减金/刷卡金/返现已实际发放、到账、自动入账或打入余额
+    - 代金券/立减金/刷卡金/返现已实际发放、到账、自动入账、打入余额，或已入账刷卡金/返现被撤销冲回扣回（如“刷卡金撤销10.00元”）
     - 权益/贵宾厅/卡券已实际核销使用，或明确的权益剩余次数/余额快照
     - 微信群中他人转发的银行回执、到账晒单、或关于活动规则/避坑的经验反馈
 
@@ -100,6 +100,7 @@ public enum FactAndExtractCodec {
        - 尚未到账的预计/待发放通知用 category="award_promised" 且 polarity="expected_future"（仅官方明确最迟发放日填 payoutDeadline，预计时间填 null），绝不能标为 award_delivered。
        - “已获领取资格请手动领取”用 category="claim_unlocked" 且 polarity="confirmed"（领取截止日填 expiresAt）。
        - 实际已发放券码或刷卡金/返现已自动入账，统一用 category="award_delivered" 且 polarity="confirmed"（现金入账填 rewardKind="cash_credit"，券/立减金填 rewardKind="voucher"；两张不同券码拆为两条各填 quantity=1 与 credentialCode）。
+       - 已入账的刷卡金/返现因退款等原因被撤销冲回（如“刷卡金撤销10.00元”“返现扣回”），填 category="award_delivered", polarity="negated_or_failed", rewardKind="cash_credit", amount 填正数金额（如 10.0），unit="cny"（负向冲回符号由程序自动处理）。
     3. 微信群硬边界：当 sourceKind="wechat_group" 时，绝不能输出任何个人 confirmed 事实！群友转发银行报名短信、晒单到账、分享避坑/不计入规则经验，必须输出 category="community_report" 且 polarity="attributed_other"（切勿漏判返回 []）；普通群聊问句、闲聊、或纯公开活动分享返回 []。
     4. 噪声与纯公开活动宣传硬排除：普通刷卡消费/入账/退款/可用额度提醒、信用卡账单、验证码、快递、12306出票、贵宾厅预约确认/邀请评价、信用卡升级/提额/分期营销邀请（如“白金卡升级资格/可提额度”绝不能标为 claim_unlocked）、普通餐饮/零售门店自身发送的会员赠菜/到期券提醒（如海底捞免费菜等）、通信运营商（移动/联通/电信）自身发送的宽带营销/话费积分/流量包或套餐附赠视频会员通知（无银行/支付/卡组织/航司/酒店常旅客背景）、以及纯公开优惠活动宣传/预告广告（无针对“您”的报名/达标/进度/发奖/核销状态），一律返回 []！混合消息前半段是个人回执、后半段另附公开新活动宣传时，只提取前半段个人事实，绝对禁止把后半段公开活动写成 award_promised/usage/enrollment！
     5. 进度缺口与权益核销：“目标8000元，距达标还差2400元”是当前确认进度，必须填 category="progress", polarity="confirmed", progressKind="remaining_gap", amount=2400, unit="cny"，禁止标为 expected_future，禁止自行减法编造 5600；明确“已核销1次，剩余5次”输出两条："usage"(confirmed) 与 "balance_checkpoint"(confirmed)。

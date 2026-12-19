@@ -71,6 +71,17 @@ public enum EvidenceGuard {
             guard let quote = item.evidenceQuote, !quote.isEmpty else { return true }
             return block?.text.contains(quote) == true
         }
+        var isCashCreditReversal: Bool {
+            guard item.polarity == .negatedOrFailed,
+                  item.category == .awardDelivered,
+                  let amt = amount, amt.minorUnits > 0,
+                  code == nil,
+                  reward == .cashCredit || reward == nil else {
+                return false
+            }
+            let text = block?.text ?? source.rawText
+            return EvidenceGuard.cashCreditReversalIndicators.contains(where: { text.contains($0) })
+        }
         let actionText: String
         var key: String
 
@@ -386,8 +397,11 @@ public enum EvidenceGuard {
             return .rejected(reason: "public_or_quoted_personal_mutation_blocked")
         }
 
-        // 3. Negation & failure safety: negatedOrFailed can never confirm enrollment, achieve goals, or grant/debit.
-        if item.polarity == .negatedOrFailed {
+        // 3. Negation & failure safety: negatedOrFailed can never confirm enrollment, achieve goals, or grant/debit,
+        //    with one deterministic exception: confirmed cash-credit reversals/clawbacks (e.g. "刷卡金撤销10.00元").
+        let blockText = matchedBlock?.text ?? source.rawText
+        let isCashCreditReversal = fact.isCashCreditReversal
+        if item.polarity == .negatedOrFailed && !isCashCreditReversal {
             return .rejected(reason: "negated_or_failed_no_positive_mutation")
         }
 
@@ -400,7 +414,6 @@ public enum EvidenceGuard {
 
         // 5. Reservation vs. usage check: reservations, redemption codes, future instructions,
         //    negated usage clauses, and rating invites never debit logs_json unless completed usage is proven in source text.
-        let blockText = matchedBlock?.text ?? source.rawText
         if item.category == .usage,
            (reservationOrNonUsageIndicators.contains(where: { blockText.contains($0) })
                 || reservationSummaryIndicators.contains(where: { item.summary.contains($0) })),
@@ -457,19 +470,21 @@ public enum EvidenceGuard {
             // Payout stage separation:
             // promised -> .promised (with explicit official payout deadline only),
             // claim_unlocked -> .claimable,
-            // delivered -> .credited for settled cash credits, .available for redeemable vouchers.
-            if (item.category == .awardDelivered || item.category == .claimUnlocked) && item.polarity != .confirmed {
+            // delivered -> .credited for settled cash credits (and signed negative reversals), .available for redeemable vouchers.
+            if (item.category == .awardDelivered || item.category == .claimUnlocked)
+                && item.polarity != .confirmed
+                && !isCashCreditReversal {
                 return .rejected(reason: "\(item.category.rawValue)_requires_confirmed_polarity")
             }
             if item.category == .claimUnlocked && isNonRewardClaimMarketing(blockText: blockText, summary: item.summary) {
                 return .rejected(reason: "non_reward_upgrade_or_giftcard_binding_notice")
             }
             let code = fact.code
-            if item.rewardKind == .cashCredit && code != nil {
+            if (item.rewardKind == .cashCredit || isCashCreditReversal) && code != nil {
                 return .rejected(reason: "ambiguous_cash_credit_with_credential_code")
             }
 
-            let cash = fact.reward == .cashCredit
+            let cash = isCashCreditReversal || fact.reward == .cashCredit
             let state: EntitlementState
             let family: WalletFamily
             switch item.category {
@@ -485,22 +500,37 @@ public enum EvidenceGuard {
             }
             let effectiveCode = state == .available ? code : nil
             let count = cash || effectiveCode != nil ? 1 : max(1, item.quantity ?? 1)
+            let signedAmount: ScaledQuantity? = fact.amount.map { qty in
+                isCashCreditReversal
+                    ? ScaledQuantity(minorUnits: -abs(qty.minorUnits), unit: qty.unit)
+                    : qty
+            }
             let rewardMetadata = RewardMetadata(
-                rewardKind: fact.reward, amountMinorUnits: fact.amount?.minorUnits,
-                amountUnit: fact.amount?.unit, estimatedPayoutDate: fact.payout.estimatedDate
+                rewardKind: isCashCreditReversal ? .cashCredit : fact.reward,
+                amountMinorUnits: signedAmount?.minorUnits,
+                amountUnit: signedAmount?.unit,
+                estimatedPayoutDate: fact.payout.estimatedDate
             )
+            let valueText: String = {
+                guard let qty = fact.amount else { return item.summary }
+                if isCashCreditReversal {
+                    let absQty = ScaledQuantity(minorUnits: abs(qty.minorUnits), unit: qty.unit)
+                    return "-\(absQty.formattedString)"
+                }
+                return qty.formattedString
+            }()
             let records = (0..<count).map { index in
                 EntitlementRecord(
                     originKey: "\(stableKey):\(index)",
                     family: family,
                     issuer: item.issuer,
-                    title: campaign.isEmpty ? item.summary : campaign,
-                    valueDisplay: fact.amount?.formattedString ?? item.summary,
+                    title: campaign.isEmpty ? item.summary : (isCashCreditReversal ? "冲回 · \(campaign)" : campaign),
+                    valueDisplay: valueText,
                     credentialCode: effectiveCode,
                     linkedOfferId: selected,
                     periodKey: fact.period,
                     issuanceBatchId: "\(source.id):\(anchor)",
-                    expiresAt: fact.expiry,
+                    expiresAt: isCashCreditReversal ? nil : fact.expiry,
                     expectedPayoutDeadline: fact.payout.officialDeadline,
                     rewardMetadata: rewardMetadata.isEmpty ? nil : rewardMetadata,
                     state: state,
@@ -620,6 +650,10 @@ public enum EvidenceGuard {
     private static let voucherRewardIndicators = [
         "代金券", "优惠券", "立减金", "消费券", "满减券", "兑换券", "体验券", "折扣券",
         "券码", "卡券", "礼品卡", "元券", "张券", "券", "voucher", "coupon",
+    ]
+
+    private static let cashCreditReversalIndicators = [
+        "刷卡金撤销", "返现撤销", "返现扣回", "返现退回", "刷卡金退回", "刷卡金扣回", "立返金撤销", "返现冲回", "刷卡金冲回",
     ]
 
     private static let cashCreditRewardIndicators = [

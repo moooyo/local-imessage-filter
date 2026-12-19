@@ -93,7 +93,7 @@ extension SourceRepository {
         let inputs = plans.map { ($0, EvidenceGuard.ResolvedFact($0.fact, source: source)) }
             .sorted { (priority($0.1), $0.1.key) < (priority($1.1), $1.1.key) }
         for (plan, input) in inputs {
-            guard input.item.polarity != .negatedOrFailed, input.hasValidQuote else { continue }
+            guard (input.item.polarity != .negatedOrFailed || input.isCashCreditReversal), input.hasValidQuote else { continue }
             // No suggestion may change an existing unit unless it passes the same personal
             // delivery gate as a new grant. A quote alone does not establish authority.
             if input.item.category == .awardDelivered, input.code != nil {

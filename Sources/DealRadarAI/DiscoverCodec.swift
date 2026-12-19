@@ -153,14 +153,18 @@ public enum DiscoverCodec {
     ]
     private static let proxyBookingOrSecondhandMarkers = [
         "卖家代订", "代订", "代拍", "闲鱼", "咸鱼", "转转", "拍前联系", "联系卖家", "私聊卖家",
-        "过期不管", "其他渠道报这里",
+        "过期不管", "其他渠道报这里", "其他不要", "银河权益",
     ]
     private static let exactVagueIssuers: Set<String> = [
         "银行", "未知", "未明确", "未知银行", "未明确银行", "信用卡", "借记卡", "积分礼遇", "活动", "暂无", "无", "商户", "商家",
     ]
     private static let vagueIssuerSubstrings = [
         "未明确", "未知银行", "具体名称未", "海报未显示", "疑为", "合资格信用卡", "合資格信用卡", "信用卡皇冠会员",
+        "发卡银行",
     ]
+    private static let orphanBranchIssuerRegex = try! NSRegularExpression(
+        pattern: #"^.{2,4}(?:分行|支行)$"#
+    )
     private static let vagueBenefitSubstrings = [
         "具体权益金额未详", "具体金额未详", "具体礼品/金额未在图中列明", "具体权益未在图中列明",
         "具体奖品未在图中列明", "因图片模糊", "待确认",
@@ -200,7 +204,7 @@ public enum DiscoverCodec {
         pattern: #"(?:\d+倍积分|多倍积分|双倍积分|三倍积分|五倍积分|积分加赠|积分抵现|积分抵扣|积分兑|积分换|积点兑|里程加赠|里程兑)"#
     )
     private static let debitOrDepositOpeningMarkers = [
-        "一类户", "二类户", "二类账户", "储蓄卡", "借记卡", "开户礼", "定存", "资产达标",
+        "一类户", "二类户", "二类账户", "储蓄卡", "借记卡", "社保卡", "开户礼", "定存", "资产达标",
     ]
     private static let creditCardApplyMarkers = [
         "信用卡", "白金卡", "金卡", "黑金卡", "贷记卡", "首刷", "核卡", "办卡", "申卡", "下卡",
@@ -231,14 +235,19 @@ public enum DiscoverCodec {
         _ card: DiscoverCard,
         receivedAt: String? = nil
     ) -> DiscoverCard? {
-        let issuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawIssuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let issuer = rawIssuer == "微信" ? "微信支付" : rawIssuer
         let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let benefit = card.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
-        let combined = "\(title) \(benefit) \(card.path ?? "")"
+        let combined = "\(issuer) \(title) \(benefit) \(card.path ?? "")"
 
-        // 1. Vague / unknown issuer or blurry unverified benefit
+        // 1. Vague / unknown issuer, orphan bank branch without parent bank, or blurry unverified benefit
+        let issuerRange = NSRange(issuer.startIndex..<issuer.endIndex, in: issuer)
+        let isOrphanBranch = orphanBranchIssuerRegex.firstMatch(in: issuer, range: issuerRange) != nil
+            && IssuerRegistry.matchKnownIssuer(rawIssuer: issuer) == nil
         if issuer.isEmpty
             || exactVagueIssuers.contains(issuer)
+            || isOrphanBranch
             || vagueIssuerSubstrings.contains(where: { issuer.contains($0) })
             || vagueBenefitSubstrings.contains(where: { benefit.contains($0) }) {
             return nil
