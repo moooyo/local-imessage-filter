@@ -231,10 +231,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedAllTrackedRows: (revision: Int, refDay: CivilDate, rows: [TrackedCampaignRow], byOfferID: [String: TrackedCampaignRow])?
     @ObservationIgnored private var cachedCalendarEvents: (key: CalendarEventsCacheKey, value: [CalendarEvent])?
     @ObservationIgnored private var cachedOfferTitlesByID: (revision: Int, map: [String: String])?
+    @ObservationIgnored private var cachedOffersByID: (revision: Int, map: [String: OfferRecord])?
+    @ObservationIgnored private var cachedOfferDetail: (revision: Int, refDay: CivilDate, offerId: String, value: OfferDetailProjection)?
     @ObservationIgnored private var cachedActiveParticipationByOfferID: (revision: Int, map: [String: ParticipationRecord])?
     @ObservationIgnored private var cachedEntitlementsByLinkedOfferID: (revision: Int, map: [String: [EntitlementRecord]])?
     @ObservationIgnored private var cachedFilteredDiscovery: (key: DiscoveryProjectionCacheKey, value: [OfferSummary])?
     @ObservationIgnored private var cachedGroupedDiscovery: (key: DiscoveryProjectionCacheKey, value: [DiscoveryOfferGroup])?
+    @ObservationIgnored private var cachedFlatDiscoveryRows: (key: DiscoveryProjectionCacheKey, isInstitution: Bool, value: [DiscoveryListRowItem])?
     @ObservationIgnored private var cachedWalletCardGroups: (key: WalletGroupsCacheKey, value: [WalletHoldingGroup])?
     @ObservationIgnored private var cachedWalletExpiryBuckets: (key: WalletExpiryCacheKey, value: [WalletExpiryBucket])?
     @ObservationIgnored private var cachedAirlineAccounts: (revision: Int, refDay: CivilDate, key: String?, value: [AirlineAccountProjection])?
@@ -840,6 +843,69 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return list
     }
 
+    /// Flat cached row model for `LazyVStack` virtualization (avoids nested `ForEach` overhead on 1,000+ offers).
+    public enum DiscoveryListRowItem: Identifiable {
+        case header(id: String, title: String)
+        case offer(OfferSummary)
+
+        public var id: String {
+            switch self {
+            case .header(let id, _): return "hdr:\(id)"
+            case .offer(let summary): return summary.id
+            }
+        }
+    }
+
+    public func flatDiscoveryRows(isInstitutionView: Bool) -> [DiscoveryListRowItem] {
+        let key = currentDiscoveryCacheKey()
+        if let cached = cachedFlatDiscoveryRows,
+           cached.key == key,
+           cached.isInstitution == isInstitutionView {
+            return cached.value
+        }
+        let groups = groupedDiscoveryOffers()
+        guard !groups.isEmpty else {
+            cachedFlatDiscoveryRows = (key, isInstitutionView, [])
+            return []
+        }
+        var rows: [DiscoveryListRowItem] = []
+        if isInstitutionView {
+            let total = groups.reduce(0) { $0 + $1.items.count }
+            rows.reserveCapacity(total + 1)
+            rows.append(.header(id: "inst-active", title: "进行中 · \(total)"))
+            for group in groups {
+                for item in group.items {
+                    rows.append(.offer(item))
+                }
+            }
+        } else {
+            let total = groups.reduce(0) { $0 + $1.items.count + 1 }
+            rows.reserveCapacity(total)
+            for group in groups {
+                rows.append(.header(id: group.id, title: group.title))
+                for item in group.items {
+                    rows.append(.offer(item))
+                }
+            }
+        }
+        cachedFlatDiscoveryRows = (key, isInstitutionView, rows)
+        return rows
+    }
+
+    private func offersByIDMap() -> [String: OfferRecord] {
+        let rev = revision
+        if let cached = cachedOffersByID, cached.revision == rev {
+            return cached.map
+        }
+        var map: [String: OfferRecord] = [:]
+        map.reserveCapacity(offers.count)
+        for offer in offers where offer.deletedAt == nil {
+            map[offer.id] = offer
+        }
+        cachedOffersByID = (rev, map)
+        return map
+    }
+
     /// Date- or institution-grouped Discovery sections matching `feed()` in `docs/design/views.js`.
     public func groupedDiscoveryOffers() -> [DiscoveryOfferGroup] {
         let key = currentDiscoveryCacheKey()
@@ -1023,7 +1089,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func offerToolbarState(
         offerId: String
     ) -> (id: String, isFavorite: Bool, hasAISummary: Bool, isTracked: Bool)? {
-        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else { return nil }
+        guard let offer = offersByIDMap()[offerId] else { return nil }
         let part = activeParticipation(for: offerId)
         return (
             id: offer.id,
@@ -1034,7 +1100,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func offerDetail(offerId: String) -> OfferDetailProjection? {
-        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else { return nil }
+        let rev = revision
+        let today = referenceDate
+        if let cached = cachedOfferDetail,
+           cached.revision == rev,
+           cached.refDay == today,
+           cached.offerId == offerId {
+            return cached.value
+        }
+        guard let offer = offersByIDMap()[offerId] else { return nil }
         let meta = catalog.offerMeta[offer.id]
         let part = activeParticipation(for: offer.id)
         let activePersonalReminders = (part?.personalReminders ?? []).filter { $0.deletedAt == nil }
@@ -1069,7 +1143,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             OfferRuleFact(index: 3, label: "次数与限制", value: quota ?? "未记录"),
             OfferRuleFact(index: 4, label: "奖励发放", value: "详见原文"),
         ]
-        return OfferDetailProjection(
+        let projection = OfferDetailProjection(
             offer: offer,
             fitStatus: effectiveFit,
             automaticFitStatus: automaticFit,
@@ -1087,6 +1161,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             personalReminders: activePersonalReminders,
             ruleFacts: ruleFacts
         )
+        cachedOfferDetail = (rev, today, offerId, projection)
+        return projection
     }
 
     /// Protocol-required single-filter tracking query.
@@ -1828,7 +1904,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             let daysRemaining = calendarDayDistance(from: referenceDate, to: item.localDate)
             switch item.identity {
             case .trackedOccurrence(let slot):
-                let offer = offers.first(where: { $0.id == slot.offerID })
+                let offer = offersByIDMap()[slot.offerID]
                 let issuer = offer?.issuer ?? ""
                 let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
                 let part = participations.first(where: { $0.offerId == slot.offerID && $0.periodKey == slot.periodKey })
@@ -3926,10 +4002,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         cachedAllTrackedRows = nil
         cachedCalendarEvents = nil
         cachedOfferTitlesByID = nil
+        cachedOffersByID = nil
+        cachedOfferDetail = nil
         cachedActiveParticipationByOfferID = nil
         cachedEntitlementsByLinkedOfferID = nil
         cachedFilteredDiscovery = nil
         cachedGroupedDiscovery = nil
+        cachedFlatDiscoveryRows = nil
         cachedWalletCardGroups = nil
         cachedWalletExpiryBuckets = nil
         cachedAirlineAccounts = nil

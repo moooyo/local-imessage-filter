@@ -90,6 +90,9 @@ public struct MacRootView: View {
     @State private var reminderOfferId: IdentifiableID?
     @State private var progressOfferId: IdentifiableID?
     @State private var editOfferId: IdentifiableID?
+    @State private var confirmIgnoreOfferId: String?
+    @State private var confirmDeleteOfferId: String?
+    @State private var rowActionErrorMessage: String?
     @State private var selectedWalletExpiryRowId: String?
     @State private var warningBannerDismissed = false
     @State private var isCompactWorkspace = false
@@ -136,8 +139,10 @@ public struct MacRootView: View {
             }
 
             VStack(spacing: 0) {
-                workspaceTopToolbar
-                    .zIndex(1)
+                MacIsolatedView {
+                    workspaceTopToolbar
+                }
+                .zIndex(1)
 
                 HStack(spacing: 0) {
                     MacIsolatedView {
@@ -201,6 +206,10 @@ public struct MacRootView: View {
                 if store.globalSearchQuery == nil {
                     store.globalSearchQuery = ""
                 }
+            } else if store.globalSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                searchController.reset()
+                isSearchPresented = false
+                store.endGlobalSearch()
             }
         }
         .onChange(of: isSearchPresented) { _, presented in
@@ -512,7 +521,9 @@ public struct MacRootView: View {
 
     private var detailToolbarSegment: some View {
         HStack(spacing: 10) {
-            detailActionBarItems
+            MacIsolatedView {
+                detailActionBarItems
+            }
 
             Spacer(minLength: 10)
 
@@ -1393,11 +1404,11 @@ public struct MacRootView: View {
     }
 
     var discoveryListColumn: some View {
-        let groups = store.isInitialLoading ? [] : store.groupedDiscoveryOffers()
-        let hasFilters = store.hasActiveDiscoveryFilters
         let isInstitutionView = store.selectedInstitutionKey != nil
+        let flatRows = store.isInitialLoading ? [] : store.flatDiscoveryRows(isInstitutionView: isInstitutionView)
+        let hasFilters = store.hasActiveDiscoveryFilters
 
-        let showEmptyOnboarding = !store.isInitialLoading && groups.isEmpty && !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && !hasFilters
+        let showEmptyOnboarding = !store.isInitialLoading && flatRows.isEmpty && !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && !hasFilters
 
         return VStack(spacing: 0) {
             if !isInstitutionView && !showEmptyOnboarding && !store.isInitialLoading {
@@ -1413,7 +1424,7 @@ public struct MacRootView: View {
                         .foregroundStyle(DRColor.dim)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if groups.isEmpty {
+            } else if flatRows.isEmpty {
                 if !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && !hasFilters {
                     emptyLibraryOnboardingView
                 } else if hasFilters {
@@ -1450,54 +1461,36 @@ public struct MacRootView: View {
                 let scrollContextId = isInstitutionView
                     ? "inst:\(store.selectedInstitutionKey ?? "")"
                     : "space:\(store.activeSpace.rawValue):\(store.discoveryScope.rawValue):\(store.sortOrder.rawValue)"
+                let showDateInMeta = store.sortOrder == .byInstitution
+                let instKey = store.selectedInstitutionKey
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 2) {
-                            if isInstitutionView {
-                                let allItems = groups.flatMap(\.items)
-                                Text("进行中 · \(allItems.count)")
-                                    .font(DRFont.captionStrong)
-                                    .foregroundStyle(DRColor.dim)
-                                    .monospacedDigit()
-                                    .padding(.horizontal, 20)
-                                    .padding(.top, 14)
-                                    .padding(.bottom, 6)
-
-                                ForEach(allItems) { summary in
-                                    DiscoveryOfferRowCell(
-                                        summary: summary,
-                                        store: store,
-                                        showDateInMeta: store.sortOrder == .byInstitution,
-                                        hideIssuerLogo: true,
-                                        institutionContextKey: store.selectedInstitutionKey,
-                                        onSelect: { store.selectedOfferId = summary.id },
-                                        onEdit: { editOfferId = IdentifiableID(id: summary.id) }
-                                    )
-                                    .padding(.horizontal, 8)
-                                    .id(summary.id)
-                                }
-                            } else {
-                                ForEach(groups) { group in
-                                    Text(group.title)
+                            ForEach(flatRows) { row in
+                                switch row {
+                                case .header(_, let title):
+                                    Text(title)
                                         .font(DRFont.captionStrong)
                                         .foregroundStyle(DRColor.dim)
+                                        .monospacedDigit()
                                         .padding(.horizontal, 20)
                                         .padding(.top, 14)
                                         .padding(.bottom, 6)
-
-                                    ForEach(group.items) { summary in
-                                        DiscoveryOfferRowCell(
-                                            summary: summary,
-                                            store: store,
-                                            showDateInMeta: store.sortOrder == .byInstitution,
-                                            hideIssuerLogo: false,
-                                            institutionContextKey: nil,
-                                            onSelect: { store.selectedOfferId = summary.id },
-                                            onEdit: { editOfferId = IdentifiableID(id: summary.id) }
-                                        )
-                                        .padding(.horizontal, 8)
-                                        .id(summary.id)
-                                    }
+                                case .offer(let summary):
+                                    DiscoveryOfferRowCell(
+                                        summary: summary,
+                                        store: store,
+                                        showDateInMeta: showDateInMeta,
+                                        hideIssuerLogo: isInstitutionView,
+                                        institutionContextKey: instKey,
+                                        onSelect: { store.selectedOfferId = summary.id },
+                                        onEdit: { editOfferId = IdentifiableID(id: summary.id) },
+                                        onRequestIgnoreSeries: { confirmIgnoreOfferId = summary.id },
+                                        onRequestDelete: { confirmDeleteOfferId = summary.id },
+                                        onActionError: { rowActionErrorMessage = $0 }
+                                    )
+                                    .padding(.horizontal, 8)
+                                    .id(summary.id)
                                 }
                             }
                         }
@@ -1519,6 +1512,53 @@ public struct MacRootView: View {
                     }
                 }
             }
+        }
+        .confirmationDialog(
+            "永久忽略此系列？",
+            isPresented: Binding(
+                get: { confirmIgnoreOfferId != nil },
+                set: { if !$0 { confirmIgnoreOfferId = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let offerId = confirmIgnoreOfferId {
+                Button("永久忽略系列", role: .destructive) {
+                    confirmIgnoreOfferId = nil
+                    do { _ = try store.ignoreSeries(for: offerId) }
+                    catch { rowActionErrorMessage = error.localizedDescription }
+                }
+            }
+        } message: {
+            Text("后续同系列活动将不再出现在发现中，可在设置恢复。")
+        }
+        .confirmationDialog(
+            "移入回收站？",
+            isPresented: Binding(
+                get: { confirmDeleteOfferId != nil },
+                set: { if !$0 { confirmDeleteOfferId = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let offerId = confirmDeleteOfferId {
+                Button("移入回收站", role: .destructive) {
+                    confirmDeleteOfferId = nil
+                    do { _ = try store.softDeleteOffer(id: offerId) }
+                    catch { rowActionErrorMessage = error.localizedDescription }
+                }
+            }
+        } message: {
+            Text("30 天内可在回收站恢复。")
+        }
+        .alert(
+            "操作未完成",
+            isPresented: Binding(
+                get: { rowActionErrorMessage != nil },
+                set: { if !$0 { rowActionErrorMessage = nil } }
+            )
+        ) {
+            Button("确定", role: .cancel) { rowActionErrorMessage = nil }
+        } message: {
+            Text(rowActionErrorMessage ?? "")
         }
     }
 
@@ -2343,20 +2383,10 @@ public struct OnboardingSetupSheet: View {
         .background {
             if reduceTransparency {
                 shape.fill(DRColor.page)
+            } else if colorScheme == .dark {
+                shape.fill(Color(red: 0.153, green: 0.153, blue: 0.173))
             } else {
-                ZStack {
-                    if colorScheme == .dark {
-                        shape.fill(Color(red: 0.153, green: 0.153, blue: 0.173, opacity: 0.94))
-                        Color.clear
-                            .glassEffect(.regular, in: shape)
-                            .opacity(0.18)
-                    } else {
-                        Color.clear
-                            .glassEffect(.regular, in: shape)
-                            .opacity(0.18)
-                        shape.fill(Color(red: 0.961, green: 0.965, blue: 0.980, opacity: 0.92))
-                    }
-                }
+                shape.fill(Color(red: 0.961, green: 0.965, blue: 0.980))
             }
         }
         .clipShape(shape)
@@ -3585,6 +3615,9 @@ private struct DiscoveryOfferRowCell: View {
     let institutionContextKey: String?
     let onSelect: () -> Void
     let onEdit: () -> Void
+    let onRequestIgnoreSeries: () -> Void
+    let onRequestDelete: () -> Void
+    let onActionError: (String) -> Void
 
     var body: some View {
         DiscoveryOfferRowView(
@@ -3595,8 +3628,12 @@ private struct DiscoveryOfferRowCell: View {
             hideIssuerLogo: hideIssuerLogo,
             institutionContextKey: institutionContextKey,
             onSelect: onSelect,
-            onEdit: onEdit
+            onEdit: onEdit,
+            onRequestIgnoreSeries: onRequestIgnoreSeries,
+            onRequestDelete: onRequestDelete,
+            onActionError: onActionError
         )
+        .equatable()
     }
 }
 

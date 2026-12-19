@@ -596,20 +596,10 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
         .background {
             if reduceTransparency {
                 shape.fill(DRColor.page)
+            } else if colorScheme == .dark {
+                shape.fill(Color(red: 0.153, green: 0.153, blue: 0.173))
             } else {
-                ZStack {
-                    if colorScheme == .dark {
-                        shape.fill(Color(red: 0.153, green: 0.153, blue: 0.173, opacity: 0.92))
-                        Color.clear
-                            .glassEffect(.regular, in: shape)
-                            .opacity(0.20)
-                    } else {
-                        Color.clear
-                            .glassEffect(.regular, in: shape)
-                            .opacity(0.20)
-                        shape.fill(Color(red: 0.961, green: 0.965, blue: 0.980, opacity: 0.90))
-                    }
-                }
+                shape.fill(Color(red: 0.961, green: 0.965, blue: 0.980))
             }
         }
         .clipShape(shape)
@@ -637,10 +627,39 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
             .allowsHitTesting(false)
         }
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.085),
-            radius: 10,
+            color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.075),
+            radius: 8,
             y: 3
         )
+    }
+}
+
+/// Isolated row hover/selection background so pointer hover never invalidates the row's content body.
+struct DRRowHoverBackground: ViewModifier {
+    let isSelected: Bool
+    let selectedFill: Color
+    let hoverFill: Color
+    let cornerRadius: CGFloat
+    let highContrastBorderColor: Color?
+    @State private var isHovered = false
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(
+                isSelected ? selectedFill : (isHovered ? hoverFill : .clear),
+                in: shape
+            )
+            .overlay {
+                if contrast == .increased && isSelected, let border = highContrastBorderColor {
+                    shape
+                        .strokeBorder(border, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(shape)
+            .onHover { isHovered = $0 }
     }
 }
 
@@ -652,8 +671,6 @@ struct DRSidebarRow<Leading: View, Trailing: View>: View {
     let action: () -> Void
     let leading: Leading
     let trailing: Trailing
-    @State private var isHovered = false
-    @Environment(\.colorSchemeContrast) private var contrast
 
     init(
         title: String,
@@ -670,7 +687,6 @@ struct DRSidebarRow<Leading: View, Trailing: View>: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         Button(action: action) {
             HStack(spacing: 9) {
                 leading
@@ -684,21 +700,15 @@ struct DRSidebarRow<Leading: View, Trailing: View>: View {
             .padding(.horizontal, 10)
             .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? DRColor.hover : (isHovered ? DRColor.hover.opacity(0.6) : .clear),
-                in: shape
-            )
-            .overlay {
-                if isSelected && contrast == .increased {
-                    shape
-                        .strokeBorder(DRColor.ink.opacity(0.35), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(shape)
+            .modifier(DRRowHoverBackground(
+                isSelected: isSelected,
+                selectedFill: DRColor.hover,
+                hoverFill: DRColor.hover.opacity(0.6),
+                cornerRadius: 9,
+                highContrastBorderColor: DRColor.ink.opacity(0.35)
+            ))
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -1095,10 +1105,17 @@ struct DRToolbarSearchField: View {
         .frame(minWidth: min(width, 150), idealWidth: width, maxWidth: width)
         .frame(height: 36)
         .background {
-            if showFocusRing {
-                shape.fill(focusedFill)
-            } else {
-                Color.clear.modifier(DRGlassToolbarSurface(cornerRadius: 18))
+            ZStack {
+                if showFocusRing {
+                    shape.fill(focusedFill)
+                } else {
+                    Color.clear.modifier(DRGlassToolbarSurface(cornerRadius: 18))
+                }
+                #if canImport(AppKit)
+                DROutsideClickBlurMonitor(isFocused: isFocused) {
+                    focusBinding.wrappedValue = false
+                }
+                #endif
             }
         }
         .overlay {
@@ -1118,6 +1135,65 @@ struct DRToolbarSearchField: View {
 }
 
 #if canImport(AppKit)
+/// Monitors mouse-down events ONLY while the toolbar search field is focused so clicking anywhere outside
+/// the search capsule immediately resigns first responder without swallowing the user's click target.
+private struct DROutsideClickBlurMonitor: NSViewRepresentable {
+    let isFocused: Bool
+    let onBlur: () -> Void
+
+    @MainActor
+    final class Coordinator {
+        var monitor: Any?
+        weak var hostView: NSView?
+        var onBlur: () -> Void = {}
+
+        func setActive(_ active: Bool) {
+            if active {
+                guard monitor == nil else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                    guard let self, let hostView = self.hostView, let window = hostView.window else { return event }
+                    guard event.window === window else { return event }
+                    let localPoint = hostView.convert(event.locationInWindow, from: nil)
+                    if !hostView.bounds.contains(localPoint) {
+                        window.makeFirstResponder(nil)
+                        self.onBlur()
+                    }
+                    return event
+                }
+            } else if let existing = monitor {
+                NSEvent.removeMonitor(existing)
+                monitor = nil
+            }
+        }
+
+        isolated deinit {
+            if let existing = monitor {
+                NSEvent.removeMonitor(existing)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.hostView = view
+        context.coordinator.onBlur = onBlur
+        context.coordinator.setActive(isFocused)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
+        context.coordinator.onBlur = onBlur
+        context.coordinator.setActive(isFocused)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.setActive(false)
+    }
+}
+
 /// Configures the hosting NSWindow so custom Liquid Glass toolbar capsules and floating sidebars sit seamlessly
 /// over the opaque reading canvas with unified traffic-light geometry and zero titlebar seam.
 struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
@@ -1127,22 +1203,17 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
 
     final class HostView: NSView {
         var onWindowChanged: ((NSWindow?) -> Void)?
-        var onLayout: ((NSWindow?) -> Void)?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             onWindowChanged?(window)
-        }
-
-        override func layout() {
-            super.layout()
-            onLayout?(window)
         }
     }
 
     @MainActor
     final class Coordinator {
         var lastResetToken: Int?
+        var configuredWindowNumber: Int?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1153,14 +1224,12 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
         context.coordinator.lastResetToken = firstResponderResetToken
         let view = HostView(frame: .zero)
         let config = self
+        let coordinator = context.coordinator
         view.onWindowChanged = { window in
-            config.apply(to: window, clearResponder: config.clearInitialFirstResponder)
+            config.apply(to: window, coordinator: coordinator, clearResponder: config.clearInitialFirstResponder)
             DispatchQueue.main.async {
-                config.apply(to: window, clearResponder: config.clearInitialFirstResponder)
+                config.apply(to: window, coordinator: coordinator, clearResponder: config.clearInitialFirstResponder)
             }
-        }
-        view.onLayout = { window in
-            config.apply(to: window, clearResponder: false)
         }
         return view
     }
@@ -1169,16 +1238,19 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
         let shouldResetResponder = clearInitialFirstResponder
             && context.coordinator.lastResetToken != firstResponderResetToken
         context.coordinator.lastResetToken = firstResponderResetToken
-        apply(to: nsView.window, clearResponder: false)
+        if context.coordinator.configuredWindowNumber != nsView.window?.windowNumber {
+            apply(to: nsView.window, coordinator: context.coordinator, clearResponder: false)
+        }
         if shouldResetResponder {
             DispatchQueue.main.async {
-                apply(to: nsView.window, clearResponder: true)
+                apply(to: nsView.window, coordinator: context.coordinator, clearResponder: true)
             }
         }
     }
 
-    private func apply(to window: NSWindow?, clearResponder: Bool) {
+    private func apply(to window: NSWindow?, coordinator: Coordinator, clearResponder: Bool) {
         guard let window else { return }
+        coordinator.configuredWindowNumber = window.windowNumber
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
         }
@@ -1192,7 +1264,10 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
             let emptyToolbar = NSToolbar(identifier: NSToolbar.Identifier("DealRadarUnifiedEmptyToolbar"))
             window.toolbar = emptyToolbar
         }
-        window.backgroundColor = DRColor.paperNSColor
+        let targetBg = DRColor.paperNSColor
+        if window.backgroundColor != targetBg {
+            window.backgroundColor = targetBg
+        }
         if clearResponder {
             window.makeFirstResponder(nil)
         }

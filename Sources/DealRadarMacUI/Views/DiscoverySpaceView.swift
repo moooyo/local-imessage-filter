@@ -54,7 +54,7 @@ public struct InstitutionSpaceSwitcherView: View {
 }
 
 /// Clean 3-line benefit-led Discovery row matching `Main.dc.html` and `Institution.dc.html`.
-public struct DiscoveryOfferRowView: View {
+public struct DiscoveryOfferRowView: View, Equatable {
     let summary: OfferSummary
     let store: WorkspaceStore?
     let isSelected: Bool
@@ -63,12 +63,28 @@ public struct DiscoveryOfferRowView: View {
     let institutionContextKey: String?
     let onSelect: (() -> Void)?
     let onEdit: (() -> Void)?
+    let onRequestIgnoreSeries: (() -> Void)?
+    let onRequestDelete: (() -> Void)?
+    let onActionError: ((String) -> Void)?
 
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var isHovered = false
-    @State private var confirmIgnoreSeries = false
-    @State private var confirmDelete = false
-    @State private var errorMessage: String?
+    nonisolated public static func == (lhs: DiscoveryOfferRowView, rhs: DiscoveryOfferRowView) -> Bool {
+        lhs.summary.id == rhs.summary.id
+            && lhs.summary.offer.isFavorite == rhs.summary.offer.isFavorite
+            && lhs.summary.offer.title == rhs.summary.offer.title
+            && lhs.summary.offer.benefit == rhs.summary.offer.benefit
+            && lhs.summary.offer.issuer == rhs.summary.offer.issuer
+            && lhs.summary.offer.publishedAt == rhs.summary.offer.publishedAt
+            && lhs.summary.offer.deadline == rhs.summary.offer.deadline
+            && lhs.summary.fitStatus == rhs.summary.fitStatus
+            && lhs.summary.conditionSummary == rhs.summary.conditionSummary
+            && lhs.summary.deadlineDisplay == rhs.summary.deadlineDisplay
+            && lhs.summary.isTracked == rhs.summary.isTracked
+            && lhs.summary.openOccurrence?.slotKey == rhs.summary.openOccurrence?.slotKey
+            && lhs.isSelected == rhs.isSelected
+            && lhs.showDateInMeta == rhs.showDateInMeta
+            && lhs.hideIssuerLogo == rhs.hideIssuerLogo
+            && lhs.institutionContextKey == rhs.institutionContextKey
+    }
 
     public init(
         summary: OfferSummary,
@@ -78,7 +94,10 @@ public struct DiscoveryOfferRowView: View {
         hideIssuerLogo: Bool = false,
         institutionContextKey: String? = nil,
         onSelect: (() -> Void)? = nil,
-        onEdit: (() -> Void)? = nil
+        onEdit: (() -> Void)? = nil,
+        onRequestIgnoreSeries: (() -> Void)? = nil,
+        onRequestDelete: (() -> Void)? = nil,
+        onActionError: ((String) -> Void)? = nil
     ) {
         self.summary = summary
         self.store = store
@@ -88,6 +107,9 @@ public struct DiscoveryOfferRowView: View {
         self.institutionContextKey = institutionContextKey
         self.onSelect = onSelect
         self.onEdit = onEdit
+        self.onRequestIgnoreSeries = onRequestIgnoreSeries
+        self.onRequestDelete = onRequestDelete
+        self.onActionError = onActionError
     }
 
     public var body: some View {
@@ -170,22 +192,16 @@ public struct DiscoveryOfferRowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(
-            isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-            if contrast == .increased && isSelected {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
-        .contentShape(Rectangle())
+        .modifier(DRRowHoverBackground(
+            isSelected: isSelected,
+            selectedFill: DRColor.tint,
+            hoverFill: DRColor.hover,
+            cornerRadius: 12,
+            highContrastBorderColor: DRColor.accent.opacity(0.6)
+        ))
         .onTapGesture {
             onSelect?()
         }
-        .onHover { isHovered = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("discovery.offer.\(summary.id)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -226,7 +242,11 @@ public struct DiscoveryOfferRowView: View {
                 }
 
                 Button {
-                    confirmIgnoreSeries = true
+                    if let onRequestIgnoreSeries {
+                        onRequestIgnoreSeries()
+                    } else {
+                        perform { _ = try store.ignoreSeries(for: summary.id) }
+                    }
                 } label: {
                     Label("永久忽略此系列", systemImage: "nosign")
                 }
@@ -234,42 +254,20 @@ public struct DiscoveryOfferRowView: View {
                 Divider()
 
                 Button(role: .destructive) {
-                    confirmDelete = true
+                    if let onRequestDelete {
+                        onRequestDelete()
+                    } else {
+                        perform { _ = try store.softDeleteOffer(id: summary.id) }
+                    }
                 } label: {
                     Label("移入回收站", systemImage: "trash")
                 }
             }
         }
-        .confirmationDialog("永久忽略此系列？", isPresented: $confirmIgnoreSeries, titleVisibility: .visible) {
-            if let store {
-                Button("永久忽略系列", role: .destructive) {
-                    perform { _ = try store.ignoreSeries(for: summary.id) }
-                }
-            }
-        } message: {
-            Text("后续同系列活动将不再出现在发现中，可在设置恢复。")
-        }
-        .confirmationDialog("移入回收站？", isPresented: $confirmDelete, titleVisibility: .visible) {
-            if let store {
-                Button("移入回收站", role: .destructive) {
-                    perform { _ = try store.softDeleteOffer(id: summary.id) }
-                }
-            }
-        } message: {
-            Text("30 天内可在回收站恢复。")
-        }
-        .alert("操作未完成", isPresented: Binding(
-            get: { errorMessage != nil },
-            set: { if !$0 { errorMessage = nil } }
-        )) {
-            Button("确定", role: .cancel) {}
-        } message: {
-            Text(errorMessage ?? "")
-        }
     }
 
     private func perform(_ action: () throws -> Void) {
-        do { try action() } catch { errorMessage = error.localizedDescription }
+        do { try action() } catch { onActionError?(error.localizedDescription) }
     }
 
     private var institutionMetaDisplay: String {
