@@ -110,6 +110,8 @@ public struct MacRootView: View {
             MacIsolatedView {
                 sidebarView
             }
+            .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(min: 236, ideal: 248, max: 272)
         } content: {
             MacIsolatedView {
                 contentColumnView
@@ -139,7 +141,7 @@ public struct MacRootView: View {
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background {
             #if canImport(AppKit)
-            WindowTitlebarChromeConfigurator()
+            WindowTitlebarChromeConfigurator(hideLeadingSplitDivider: true)
             #endif
         }
         .searchable(
@@ -270,6 +272,19 @@ public struct MacRootView: View {
 
     @ToolbarContentBuilder
     private var contentColumnToolbar: some ToolbarContent {
+        if columnVisibility == .detailOnly {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        columnVisibility = .all
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                }
+                .help("显示边栏")
+                .accessibilityLabel("显示边栏")
+            }
+        }
         if store.isGlobalSearch {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -627,6 +642,7 @@ public struct MacRootView: View {
                                     ui.triggerDetailAction(.walletCalibrate(ent.id))
                                 }
                                 .buttonStyle(.borderless)
+                                .fixedSize()
                                 .padding(.leading, 4)
                                 walletToolbarMoreMenu(ent)
                             }
@@ -649,6 +665,7 @@ public struct MacRootView: View {
                                     ui.triggerDetailAction(.walletMarkUsed(ent.id))
                                 }
                                 .buttonStyle(.borderless)
+                                .fixedSize()
                                 .padding(.leading, 4)
                                 walletToolbarMoreMenu(ent)
                             }
@@ -1004,80 +1021,97 @@ public struct MacRootView: View {
     }
 
     private var sidebarView: some View {
-        VStack(spacing: 0) {
-            List(selection: sidebarSelection) {
-                ForEach(PrimarySpace.allCases) { space in
-                    let count = store.sidebarBadgeCount(for: space)
-                    let isSelected = store.selectedInstitutionKey == nil && store.selectedSpace == space
-                    HStack(spacing: 9) {
-                        Image(systemName: space.systemImage)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(DRColor.accent)
-                            .frame(width: 18)
-                        Text(space.title)
-                            .font(isSelected ? DRFont.bodyStrong : DRFont.body)
-                            .foregroundStyle(DRColor.ink)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if count > 0 {
-                            Text(count.formatted(.number.grouping(.automatic)))
-                                .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                    }
-                    .tag(SidebarDestination.space(space))
-                    .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
+        DRFloatingGlassSidebar(topClearance: 36) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                    columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
                 }
-
-                ForEach(store.institutionGroups()) { group in
-                    let isExpanded = expandedGroups.contains(group.id)
-                    Section {
-                        if isExpanded {
-                            ForEach(group.items) { item in
-                                let isSelected = store.selectedInstitutionKey == item.key
-                                HStack(spacing: 9) {
-                                    IssuerMarkView(issuer: item.key, size: 18, cornerRadius: 5)
-                                    Text(item.name)
-                                        .font(isSelected ? DRFont.bodyStrong : DRFont.body)
-                                        .foregroundStyle(DRColor.ink)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    if let countText = store.sidebarCardCountBadge(forInstitutionKey: item.key) {
-                                        Text(countText)
-                                            .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                    }
-                                }
-                                .tag(SidebarDestination.institution(item.key))
-                                .accessibilityLabel(item.name)
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(DRColor.dim)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("隐藏边栏")
+            .accessibilityLabel("隐藏边栏")
+        } content: {
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(PrimarySpace.allCases) { space in
+                        let count = store.sidebarBadgeCount(for: space)
+                        let isSelected = store.selectedInstitutionKey == nil && store.selectedSpace == space
+                        DRSidebarRow(
+                            title: space.title,
+                            isSelected: isSelected,
+                            action: { store.openSpace(space) }
+                        ) {
+                            Image(systemName: space.systemImage)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(DRColor.accent)
+                                .frame(width: 18)
+                        } trailing: {
+                            if count > 0 {
+                                Text(count.formatted(.number.grouping(.automatic)))
+                                    .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
                             }
                         }
-                    } header: {
+                        .accessibilityIdentifier("workspace.sidebar.\(space.rawValue)")
+                    }
+
+                    ForEach(store.institutionGroups()) { group in
+                        let isExpanded = expandedGroups.contains(group.id)
                         Button {
                             groupExpandedBinding(for: group.id).wrappedValue.toggle()
                         } label: {
                             HStack {
                                 Text(group.title)
                                     .font(DRFont.captionStrong)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(DRColor.dim)
                                 Spacer(minLength: 4)
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(DRColor.dim)
                                     .rotationEffect(.degrees(isExpanded ? 0 : -90))
                             }
-                            .padding(.leading, 2)
-                            .padding(.trailing, 12)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 14)
+                            .padding(.bottom, 4)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+
+                        if isExpanded {
+                            ForEach(group.items) { item in
+                                let isSelected = store.selectedInstitutionKey == item.key
+                                DRSidebarRow(
+                                    title: item.name,
+                                    isSelected: isSelected,
+                                    action: { store.openInstitution(item.key, fromSidebar: true) }
+                                ) {
+                                    IssuerMarkView(issuer: item.key, size: 18, cornerRadius: 5)
+                                } trailing: {
+                                    if let countText = store.sidebarCardCountBadge(forInstitutionKey: item.key) {
+                                        Text(countText)
+                                            .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                                            .foregroundStyle(DRColor.dim)
+                                            .monospacedDigit()
+                                    }
+                                }
+                                .accessibilityLabel(item.name)
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, 8)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
             }
-            .listStyle(.sidebar)
             .scrollEdgeEffectStyle(.soft, for: .top)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
 
             Rectangle()
                 .fill(DRColor.line)
@@ -1086,7 +1120,13 @@ public struct MacRootView: View {
 
             sidebarHealthFooter
         }
-        .navigationSplitViewColumnWidth(min: 220, ideal: 232, max: 260)
+        .padding(.leading, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .padding(.trailing, 12)
+        .frame(minWidth: 236, idealWidth: 248)
+        .ignoresSafeArea(.container, edges: .top)
+        .background(DRColor.paper, ignoresSafeAreaEdges: .all)
     }
 
     /// Plain status footer row isolated into its own View so hover & stats ticks never invalidate `MacRootView.body`.

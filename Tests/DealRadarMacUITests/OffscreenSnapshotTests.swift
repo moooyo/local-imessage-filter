@@ -378,11 +378,15 @@ final class OffscreenSnapshotTests: XCTestCase {
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.transient, .ignoresCycle, .stationary]
         window.appearance = appearance
-        window.toolbarStyle = isSettingsWindow ? .unifiedCompact : .unified
+        window.toolbarStyle = .unified
         window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .none
         window.titlebarAppearsTransparent = true
         window.backgroundColor = DRColor.paperNSColor
+        if isSettingsWindow {
+            let emptyToolbar = NSToolbar(identifier: NSToolbar.Identifier("DealRadarSnapshotSettingsToolbar"))
+            window.toolbar = emptyToolbar
+        }
         window.contentView = host
         window.orderBack(nil)
         defer { window.orderOut(nil) }

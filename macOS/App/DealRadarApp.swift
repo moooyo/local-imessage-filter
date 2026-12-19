@@ -76,7 +76,7 @@ struct DealRadarApp: App {
         Settings {
             WorkspaceSettingsView(store: store, ui: ui)
         }
-        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
+        .windowToolbarStyle(.unified(showsTitle: false))
 
         MenuBarExtra {
             WorkspaceMenuBarView(store: store, ui: ui)

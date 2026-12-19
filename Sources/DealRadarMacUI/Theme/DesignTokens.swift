@@ -512,6 +512,132 @@ struct DRFlowLayout: Layout {
     }
 }
 
+/// Floating concentric rounded Liquid Glass sidebar container (`r: 16`, inset from window edges)
+/// matching the macOS 27 Liquid Glass specification across main workspace, Settings, and Onboarding.
+struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
+    let topClearance: CGFloat
+    let topAccessory: TopAccessory
+    let content: Content
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    init(
+        topClearance: CGFloat = 46,
+        @ViewBuilder topAccessory: () -> TopAccessory = { EmptyView() },
+        @ViewBuilder content: () -> Content
+    ) {
+        self.topClearance = topClearance
+        self.topAccessory = topAccessory()
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                topAccessory
+            }
+            .padding(.horizontal, 12)
+            .frame(height: topClearance, alignment: .center)
+            content
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
+            if reduceTransparency {
+                shape.fill(DRColor.page)
+            } else {
+                ZStack {
+                    if colorScheme == .dark {
+                        shape.fill(Color(red: 0.145, green: 0.145, blue: 0.165, opacity: 0.72))
+                        Color.clear
+                            .glassEffect(.regular, in: shape)
+                            .opacity(0.38)
+                    } else {
+                        Color.clear
+                            .glassEffect(.regular, in: shape)
+                            .opacity(0.22)
+                        shape.fill(Color(red: 0.972, green: 0.978, blue: 0.992, opacity: 0.88))
+                    }
+                }
+            }
+        }
+        .clipShape(shape)
+        .overlay {
+            shape
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06),
+                    lineWidth: 0.5
+                )
+                .allowsHitTesting(false)
+        }
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.055),
+            radius: 6,
+            y: 2
+        )
+    }
+}
+
+/// Custom sidebar navigation row using soft neutral `--selN` (`DRColor.hover`) selection
+/// so active windows never paint the row solid electric blue or swallow accent icons.
+struct DRSidebarRow<Leading: View, Trailing: View>: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+    let leading: Leading
+    let trailing: Trailing
+    @State private var isHovered = false
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    init(
+        title: String,
+        isSelected: Bool,
+        action: @escaping () -> Void,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) {
+        self.title = title
+        self.isSelected = isSelected
+        self.action = action
+        self.leading = leading()
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 9) {
+                leading
+                Text(title)
+                    .font(isSelected ? DRFont.bodyStrong : DRFont.body)
+                    .foregroundStyle(DRColor.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                trailing
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? DRColor.hover : (isHovered ? DRColor.hover.opacity(0.6) : .clear),
+                in: shape
+            )
+            .overlay {
+                if isSelected && contrast == .increased {
+                    shape
+                        .strokeBorder(DRColor.ink.opacity(0.35), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
 /// Full-width capsule segmented control whose segments expand evenly across the container width.
 struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
     let accessibilityLabel: String
@@ -559,9 +685,12 @@ struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
 }
 
 #if canImport(AppKit)
-/// Configures the hosting NSWindow so toolbar capsules float seamlessly over the opaque reading canvas
-/// with zero titlebar color step or horizontal separator line in both Light and Dark appearances.
+/// Configures the hosting NSWindow so toolbar capsules and floating Liquid Glass sidebars sit seamlessly
+/// over the opaque reading canvas with unified traffic-light geometry and zero titlebar seam.
 struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
+    var ensureUnifiedToolbar: Bool = false
+    var hideLeadingSplitDivider: Bool = false
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
         DispatchQueue.main.async {
@@ -572,6 +701,11 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         apply(to: nsView.window)
+        if hideLeadingSplitDivider {
+            DispatchQueue.main.async {
+                apply(to: nsView.window)
+            }
+        }
     }
 
     private func apply(to window: NSWindow?) {
@@ -582,7 +716,37 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
         if !window.titlebarAppearsTransparent {
             window.titlebarAppearsTransparent = true
         }
+        if window.toolbarStyle != .unified {
+            window.toolbarStyle = .unified
+        }
+        if ensureUnifiedToolbar && window.toolbar == nil {
+            let emptyToolbar = NSToolbar(identifier: NSToolbar.Identifier("DealRadarUnifiedEmptyToolbar"))
+            window.toolbar = emptyToolbar
+        }
         window.backgroundColor = DRColor.paperNSColor
+        if hideLeadingSplitDivider, let root = window.contentView {
+            hideSidebarDivider(in: root)
+        }
+    }
+
+    private func hideSidebarDivider(in view: NSView) {
+        if let splitView = view as? NSSplitView, splitView.isVertical, splitView.arrangedSubviews.count >= 2 {
+            let sidebarRightEdge = splitView.arrangedSubviews[0].frame.maxX
+            let arranged = Set(splitView.arrangedSubviews.map(ObjectIdentifier.init))
+            for subview in splitView.subviews where !arranged.contains(ObjectIdentifier(subview)) {
+                if subview.frame.width <= 3 && abs(subview.frame.midX - sidebarRightEdge) <= 4 {
+                    subview.alphaValue = 0
+                }
+            }
+            if let sublayers = splitView.layer?.sublayers {
+                for layer in sublayers where layer.frame.width <= 3 && abs(layer.frame.midX - sidebarRightEdge) <= 4 {
+                    layer.opacity = 0
+                }
+            }
+        }
+        for child in view.subviews {
+            hideSidebarDivider(in: child)
+        }
     }
 }
 #endif

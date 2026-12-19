@@ -158,17 +158,14 @@ public struct SettingsSplitView: View {
     }
 
     public var body: some View {
-        NavigationSplitView {
+        HStack(spacing: 0) {
             SettingsSidebarListView(
                 store: store,
-                selection: sidebarSelection,
+                selection: $activeTab,
                 iconColor: tabIconColor
             )
-            .listStyle(.sidebar)
-            .scrollEdgeEffectStyle(.soft, for: .top)
-            .toolbar(removing: .sidebarToggle)
-            .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 260)
-        } detail: {
+            .frame(width: 250)
+
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     switch activeTab {
@@ -188,21 +185,23 @@ public struct SettingsSplitView: View {
                 }
                 .frame(maxWidth: 780, alignment: .leading)
                 .padding(.horizontal, 30)
-                .padding(.top, 8)
-                .padding(.bottom, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 24)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
+            .ignoresSafeArea(.container, edges: .top)
             .background(DRColor.paper, ignoresSafeAreaEdges: .all)
             .id(activeTab)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(DRColor.paper, ignoresSafeAreaEdges: .all)
         .navigationTitle("")
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background {
             #if canImport(AppKit)
-            WindowTitlebarChromeConfigurator()
+            WindowTitlebarChromeConfigurator(ensureUnifiedToolbar: true)
             #endif
         }
         .frame(minWidth: 760, idealWidth: 1080, minHeight: 630, idealHeight: 760)
@@ -982,8 +981,7 @@ public struct SettingsSplitView: View {
                         .foregroundStyle(DRColor.dim)
                     Toggle("", isOn: consumedFlaggedSelection)
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(.drGreenSwitch)
                 }
             }
 
@@ -1599,8 +1597,7 @@ public struct SettingsSplitView: View {
         settingsRow("启用 wx-db 微信数据源") {
             Toggle("", isOn: $wxDBPrefs.enabled)
                 .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                .toggleStyle(.drGreenSwitch)
                 .onChange(of: wxDBPrefs.enabled) { _, enabled in
                     if !enabled && runtime.wxDBPreferences.enabled {
                         let nextPrefs = wxDBPrefs
@@ -1846,8 +1843,7 @@ public struct SettingsSplitView: View {
                 settingsRow("开启免打扰时段") {
                     Toggle("", isOn: $quietHoursEnabled)
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(.drGreenSwitch)
                 }
 
                 settingsCardDivider
@@ -1971,8 +1967,7 @@ public struct SettingsSplitView: View {
                         )
                     )
                     .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
+                    .toggleStyle(.drGreenSwitch)
                 }
 
                 settingsCardDivider
@@ -2391,7 +2386,7 @@ public struct SettingsSplitView: View {
 /// never recomputes `operationsAttentionCount` / `airlineAccounts` or invalidates the sidebar.
 private struct SettingsSidebarListView: View {
     let store: WorkspaceStore
-    let selection: Binding<SettingsTab?>
+    @Binding var selection: SettingsTab
     let iconColor: (SettingsTab) -> Color
 
     private var operationsAttentionCount: Int {
@@ -2408,22 +2403,43 @@ private struct SettingsSidebarListView: View {
 
     var body: some View {
         let attentionCount = operationsAttentionCount
-        List(SettingsTab.allCases, selection: selection) { tab in
-            HStack(spacing: 10) {
-                Image(systemName: tab.systemImage)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 22, height: 22)
-                    .background(iconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text(tab.title)
-                    .font(selection.wrappedValue == tab ? DRFont.bodyStrong : DRFont.body)
-                    .foregroundStyle(DRColor.ink)
-                    .lineLimit(1)
+        DRFloatingGlassSidebar(topClearance: 46) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(SettingsTab.allCases, id: \.self) { tab in
+                        let isSelected = selection == tab
+                        DRSidebarRow(
+                            title: tab.title,
+                            isSelected: isSelected,
+                            action: { selection = tab }
+                        ) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 22, height: 22)
+                                .background(iconColor(tab), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        } trailing: {
+                            if tab == .operations && attentionCount > 0 {
+                                Text("\(attentionCount)")
+                                    .font(isSelected ? DRFont.footnoteStrong : DRFont.footnote)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
+                            }
+                        }
+                        .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 12)
             }
-            .badge(tab == .operations ? attentionCount : 0)
-            .accessibilityIdentifier("settings.tab.\(tab.rawValue)")
-            .tag(tab)
+            .scrollEdgeEffectStyle(.soft, for: .top)
         }
+        .padding(.leading, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .padding(.trailing, 10)
+        .ignoresSafeArea(.container, edges: .top)
     }
 }
 
