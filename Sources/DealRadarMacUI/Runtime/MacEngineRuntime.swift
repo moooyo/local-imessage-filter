@@ -169,6 +169,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let useSystemKeychain: Bool
     @ObservationIgnored private var isStarted: Bool = false
+    @ObservationIgnored private var hasLoadedKeychainToken: Bool = false
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
     @ObservationIgnored private var needsAnotherQueuePass: Bool = false
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
@@ -183,7 +184,8 @@ public final class MacEngineRuntime {
         notificationClient: any NotificationCenterClient = LiveNotificationCenterClient(),
         chatDBURL: URL = MessagesAdapter.defaultChatDBURL,
         defaults: UserDefaults = .standard,
-        useSystemKeychain: Bool = true
+        useSystemKeychain: Bool = true,
+        deferKeychainLoad: Bool = false
     ) {
         self.attachmentStore = attachmentStore
         self.offerRepo = OfferRepository(container: container)
@@ -210,7 +212,14 @@ public final class MacEngineRuntime {
             selectedRooms: decodedRooms
         )
         self.wxDBPreferences = loadedWxDBPrefs
-        let storedWxDBToken = useSystemKeychain ? KeychainSecretStore.load(account: Self.wxDBAPITokenAccount) : nil
+        let storedWxDBToken: String?
+        if useSystemKeychain && !deferKeychainLoad {
+            storedWxDBToken = KeychainSecretStore.load(account: Self.wxDBAPITokenAccount)
+            self.hasLoadedKeychainToken = true
+        } else {
+            storedWxDBToken = nil
+            self.hasLoadedKeychainToken = !useSystemKeychain
+        }
         self.hasStoredWxDBToken = (storedWxDBToken?.isEmpty == false)
 
         self.wxDBAdapter = WxDBAdapter(
@@ -275,10 +284,25 @@ public final class MacEngineRuntime {
         guard !isStarted else { return }
         isStarted = true
 
-        // Check local Messages permission first (off @MainActor) so live SMS monitoring starts immediately
-        // without waiting on remote HTTP health probe timeouts.
+        // Check local Messages permission & load deferred Keychain secret concurrently off @MainActor
+        // so live SMS monitoring starts immediately without blocking cold launch before first frame.
         let adapter = self.messagesAdapter
-        let initialPerm = await Task.detached(priority: .userInitiated) { adapter.checkPermission() }.value
+        let needsKeychain = self.useSystemKeychain && !self.hasLoadedKeychainToken
+        let tokenAccount = Self.wxDBAPITokenAccount
+        async let permTask = Task.detached(priority: .userInitiated) { adapter.checkPermission() }.value
+        async let tokenTask: String? = needsKeychain
+            ? Task.detached(priority: .userInitiated) {
+                KeychainSecretStore.load(account: tokenAccount)
+            }.value
+            : nil
+
+        let (initialPerm, loadedToken) = await (permTask, tokenTask)
+        if needsKeychain {
+            hasLoadedKeychainToken = true
+            let hasToken = (loadedToken?.isEmpty == false)
+            if hasStoredWxDBToken != hasToken { hasStoredWxDBToken = hasToken }
+            wxDBAdapter.config = wxDBPreferences.resolvedConfig(apiToken: loadedToken)
+        }
         if messagesPermission != initialPerm {
             messagesPermission = initialPerm
         }

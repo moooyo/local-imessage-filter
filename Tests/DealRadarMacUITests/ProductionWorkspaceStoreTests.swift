@@ -473,4 +473,68 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(store.pendingReceipts().count, 1)
         XCTAssertEqual(store.pendingReceipts().first?.pendingFact.createdAt, newSrc.receivedAt)
     }
+
+    @MainActor
+    func testDeferredInitialColdLaunchLoadsAsynchronouslyInStartProductionRuntime() async throws {
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.coldlaunch.\(UUID().uuidString)")!
+
+        // Seed on-disk library first.
+        let fakeChatDB = root.appendingPathComponent("nonexistent-chat.db")
+        let transport = StubProductionAITransport(discoverJSON: "[]")
+        let notifClient = StubNotificationClient()
+        let seedStore = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: transport,
+            notificationClient: notifClient,
+            chatDBURL: fakeChatDB,
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+        let holding = try seedStore.createManualHolding(
+            kind: .card,
+            institution: "招商银行",
+            name: "经典白金卡",
+            network: .unionpay,
+            tier: .platinum,
+            cardType: .credit,
+            last4: "8888",
+            region: nil
+        )
+        let offer = try seedStore.createManualOffer(
+            issuer: "招商银行",
+            title: "周五消费立减",
+            benefit: "满 100 减 20",
+            category: .directDiscount,
+            deadline: "2027-01-31",
+            cadence: "每周五",
+            path: nil,
+            notes: nil
+        )
+
+        // Reopen with deferInitialLoad: true (same path as DealRadarApp.init()).
+        let coldStore = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: transport,
+            notificationClient: notifClient,
+            chatDBURL: fakeChatDB,
+            defaults: defaults,
+            useSystemKeychain: false,
+            deferInitialLoad: true
+        )
+        XCTAssertTrue(coldStore.isInitialLoading)
+        XCTAssertTrue(coldStore.holdings.isEmpty)
+        XCTAssertNil(coldStore.selectedOfferId)
+
+        // Async runtime startup performs off-@MainActor snapshot load + default selections.
+        await coldStore.startProductionRuntime()
+        coldStore.runtime?.stop()
+
+        XCTAssertFalse(coldStore.isInitialLoading)
+        XCTAssertEqual(coldStore.holdings.map(\.id), [holding.id])
+        XCTAssertEqual(coldStore.selectedOfferId, offer.id)
+        XCTAssertTrue(coldStore.filteredDiscoveryOffers().contains(where: { $0.id == offer.id }))
+        coldStore.globalSearchQuery = "周五消费"
+        XCTAssertTrue(coldStore.globalSearchResults.offers.contains(where: { $0.offer.id == offer.id }))
+    }
 }

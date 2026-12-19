@@ -48,7 +48,7 @@ struct DealRadarApp: App {
 
     init() {
         do {
-            _store = State(initialValue: try WorkspaceStore.production())
+            _store = State(initialValue: try WorkspaceStore.production(deferInitialLoad: true))
         } catch {
             fatalError("Failed to open local Rewards Filter library: \(error)")
         }

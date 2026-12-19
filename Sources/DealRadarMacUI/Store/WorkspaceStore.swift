@@ -168,6 +168,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // Operations & Consumed Messages State
     public var isRecognitionPaused: Bool = false
+    public private(set) var isInitialLoading: Bool = false
     public var consumedChannel: ConsumedSourceChannel = .sms
     public var consumedOutcomeFilter: SourceConsumptionOutcome? = nil
     public var consumedFlaggedOnly: Bool = false
@@ -230,6 +231,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     /// Creates the real on-disk production macOS store wired to `MacEngineRuntime`.
+    /// Pass `deferInitialLoad: true` from `DealRadarApp.init()` so the window renders its first frame immediately
+    /// while SQLite snapshot loading, search indexing, and Keychain XPC run asynchronously in `startProductionRuntime()`.
     public static func production(
         libraryRoot: URL? = nil,
         transport: (any AIInferenceTransport)? = nil,
@@ -237,7 +240,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         notificationClient: any NotificationCenterClient = LiveNotificationCenterClient(),
         chatDBURL: URL = MessagesAdapter.defaultChatDBURL,
         defaults: UserDefaults = .standard,
-        useSystemKeychain: Bool = true
+        useSystemKeychain: Bool = true,
+        deferInitialLoad: Bool = false
     ) throws -> WorkspaceStore {
         let root = try libraryRoot ?? DatabaseContainer.defaultLibraryRoot()
         let dbURL = root.appendingPathComponent("library.sqlite")
@@ -251,13 +255,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             notificationClient: notificationClient,
             chatDBURL: chatDBURL,
             defaults: defaults,
-            useSystemKeychain: useSystemKeychain
+            useSystemKeychain: useSystemKeychain,
+            deferKeychainLoad: deferInitialLoad
         )
         return WorkspaceStore(
             container: container,
             runtime: runtime,
             libraryRootURL: root,
-            isSyntheticPreview: false
+            isSyntheticPreview: false,
+            deferInitialLoad: deferInitialLoad
         )
     }
 
@@ -273,6 +279,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         sidebarBankKeysOverride: [String]? = nil,
         sidebarAirlineKeysOverride: [String]? = nil,
         initialSelection: (offerId: String?, trackedOfferId: String?, walletRowId: String?) = (nil, nil, nil),
+        deferInitialLoad: Bool = false,
         resetHandler: (() -> (DatabaseContainer, OfferRepository, WalletRepository, SourceRepository))? = nil
     ) {
         let resolvedZone = timeZone ?? (fixedReferenceDate != nil ? (TimeZone(identifier: "Asia/Shanghai") ?? .current) : .current)
@@ -302,8 +309,22 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         self.walletRepo = WalletRepository(container: container)
         self.sourceRepo = SourceRepository(container: container)
 
-        reload()
+        if deferInitialLoad {
+            self.isInitialLoading = true
+        } else {
+            reload()
+            populateInitialSelectionsIfNeeded()
+        }
 
+        runtime?.attachDataChangeHandler { [weak self] in
+            self?.scheduleAsyncReload()
+        }
+        runtime?.attachStatsChangeHandler { [weak self] in
+            self?.scheduleAsyncStatsRefresh()
+        }
+    }
+
+    private func populateInitialSelectionsIfNeeded() {
         if selectedOfferId == nil {
             selectedOfferId = filteredDiscoveryOffers().first?.id
         }
@@ -312,13 +333,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         if selectedWalletRowId == nil, let firstGroup = filteredWalletCardGroups().first, let firstRow = firstGroup.rows.first {
             selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
-        }
-
-        runtime?.attachDataChangeHandler { [weak self] in
-            self?.scheduleAsyncReload()
-        }
-        runtime?.attachStatsChangeHandler { [weak self] in
-            self?.scheduleAsyncStatsRefresh()
         }
     }
 
@@ -2672,13 +2686,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func startProductionRuntime() async {
         guard !hasStartedProductionRuntime else { return }
         hasStartedProductionRuntime = true
+        if isInitialLoading {
+            await reloadAsync()
+            populateInitialSelectionsIfNeeded()
+            isInitialLoading = false
+        }
         await runtime?.start()
         if let runtime {
             if isRecognitionPaused != runtime.isPaused {
                 isRecognitionPaused = runtime.isPaused
             }
         }
-        await reloadAsync()
     }
 
     public func triggerLiveMessageScan() async {

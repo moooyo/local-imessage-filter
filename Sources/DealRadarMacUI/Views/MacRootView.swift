@@ -1125,18 +1125,27 @@ public struct MacRootView: View {
     }
 
     var discoveryListColumn: some View {
-        let groups = store.groupedDiscoveryOffers()
+        let groups = store.isInitialLoading ? [] : store.groupedDiscoveryOffers()
         let hasFilters = store.hasActiveDiscoveryFilters
         let isInstitutionView = store.selectedInstitutionKey != nil
 
-        let showEmptyOnboarding = groups.isEmpty && !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && !hasFilters
+        let showEmptyOnboarding = !store.isInitialLoading && groups.isEmpty && !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && !hasFilters
 
         return VStack(spacing: 0) {
-            if !isInstitutionView && !showEmptyOnboarding {
+            if !isInstitutionView && !showEmptyOnboarding && !store.isInitialLoading {
                 DiscoveryFilterHeaderView(store: store)
             }
 
-            if groups.isEmpty {
+            if store.isInitialLoading {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在载入本地资料库…")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if groups.isEmpty {
                 if !store.isSyntheticPreview && store.isEmptyLibrary && store.selectedInstitutionKey == nil && !hasFilters {
                     emptyLibraryOnboardingView
                 } else if hasFilters {
@@ -1545,7 +1554,9 @@ public struct MacRootView: View {
 
     @ViewBuilder
     private var detailColumnView: some View {
-        if store.isGlobalSearch {
+        if store.isInitialLoading {
+            Color.clear
+        } else if store.isGlobalSearch {
             switch store.effectiveGlobalSearchPreviewTarget {
             case .entitlement(let id, let holdingId):
                 WalletDetailView(
