@@ -383,10 +383,10 @@ final class OffscreenSnapshotTests: XCTestCase {
         window.titlebarSeparatorStyle = .none
         window.titlebarAppearsTransparent = true
         window.backgroundColor = DRColor.paperNSColor
-        if isSettingsWindow {
-            let emptyToolbar = NSToolbar(identifier: NSToolbar.Identifier("DealRadarSnapshotSettingsToolbar"))
-            window.toolbar = emptyToolbar
-        }
+        let emptyToolbar = NSToolbar(identifier: NSToolbar.Identifier(
+            isSettingsWindow ? "DealRadarSnapshotSettingsToolbar" : "DealRadarSnapshotWorkspaceToolbar"
+        ))
+        window.toolbar = emptyToolbar
         window.contentView = host
         window.orderBack(nil)
         defer { window.orderOut(nil) }

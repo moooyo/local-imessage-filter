@@ -94,6 +94,9 @@ public struct MacRootView: View {
     @State private var warningBannerDismissed = false
     @State private var isCompactWorkspace = false
     @State private var isSearchPresented = false
+    @State private var userMiddleColumnWidth: CGFloat = 388
+    @State private var dragStartMiddleWidth: CGFloat?
+    @FocusState private var isSearchFieldFocused: Bool
     @State private var searchController = SearchDebounceController()
 
     public init(store: WorkspaceStore, ui: PreviewUIActions) {
@@ -105,55 +108,68 @@ public struct MacRootView: View {
         !store.isGlobalSearch && store.activeSpace == .tracking && store.trackingDisplayMode == .calendar
     }
 
-    public var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            MacIsolatedView {
-                sidebarView
-            }
-            .toolbar(removing: .sidebarToggle)
-            .navigationSplitViewColumnWidth(min: 224, ideal: 236, max: 260)
-        } content: {
-            MacIsolatedView {
-                contentColumnView
-                    .toolbar { contentColumnToolbar }
-            }
-            .navigationSplitViewColumnWidth(
-                min: isCalendarWideMode ? (isCompactWorkspace ? 340 : 620) : (isCompactWorkspace ? 260 : 356),
-                ideal: isCalendarWideMode ? (isCompactWorkspace ? 380 : 680) : (isCompactWorkspace ? 300 : 388),
-                max: isCalendarWideMode ? 820 : 460
-            )
-        } detail: {
-            MacIsolatedView {
-                detailColumnView
-                    .adaptiveDetailLayout()
-                    .background(DRColor.paper, ignoresSafeAreaEdges: .all)
-                    .toolbar { detailColumnToolbar }
-                    .overlay(alignment: .bottom) {
-                        DetailToastOverlayView(
-                            store: store,
-                            onOpenReminder: { offerId in
-                                reminderOfferId = IdentifiableID(id: offerId)
-                            }
-                        )
-                    }
-            }
+    private var activeMiddleColumnWidth: CGFloat {
+        if isCalendarWideMode {
+            return isCompactWorkspace ? 380 : 680
         }
+        return isCompactWorkspace ? 300 : userMiddleColumnWidth
+    }
+
+    public var body: some View {
+        HStack(spacing: 0) {
+            if columnVisibility != .detailOnly {
+                MacIsolatedView {
+                    sidebarView
+                }
+                .frame(width: 248)
+                .transition(.move(edge: .leading).combined(with: .opacity))
+            }
+
+            VStack(spacing: 0) {
+                workspaceTopToolbar
+                    .zIndex(1)
+
+                HStack(spacing: 0) {
+                    MacIsolatedView {
+                        contentColumnView
+                    }
+                    .frame(width: activeMiddleColumnWidth)
+                    .frame(maxHeight: .infinity)
+
+                    middleColumnDivider
+
+                    MacIsolatedView {
+                        detailColumnView
+                            .adaptiveDetailLayout()
+                            .background(DRColor.paper)
+                            .overlay(alignment: .bottom) {
+                                DetailToastOverlayView(
+                                    store: store,
+                                    onOpenReminder: { offerId in
+                                        reminderOfferId = IdentifiableID(id: offerId)
+                                    }
+                                )
+                            }
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(.container, edges: .top)
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.container, edges: .top)
+        .background(DRColor.paper, ignoresSafeAreaEdges: .all)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background {
             #if canImport(AppKit)
             WindowTitlebarChromeConfigurator(
-                hideLeadingSplitDivider: true,
-                tuneWorkspaceToolbar: true,
+                ensureUnifiedToolbar: true,
                 clearInitialFirstResponder: true
             )
             #endif
         }
-        .searchable(
-            text: nativeSearchTextBinding,
-            isPresented: $isSearchPresented,
-            placement: .toolbar,
-            prompt: isCompactWorkspace ? "搜索…" : "搜索活动、跟踪与卡包"
-        )
         .onChange(of: ui.detailActionTrigger) { _, _ in
             if case .openAirlineAccount(let entitlementId, let focus) = ui.pendingDetailAction {
                 ui.pendingDetailAction = nil
@@ -163,8 +179,18 @@ public struct MacRootView: View {
         .onChange(of: ui.focusSearchTrigger) { _, _ in
             ui.toolbarPanel = nil
             isSearchPresented = true
+            isSearchFieldFocused = true
             if store.globalSearchQuery == nil {
                 store.globalSearchQuery = ""
+            }
+        }
+        .onChange(of: isSearchFieldFocused) { _, focused in
+            if focused {
+                ui.toolbarPanel = nil
+                isSearchPresented = true
+                if store.globalSearchQuery == nil {
+                    store.globalSearchQuery = ""
+                }
             }
         }
         .onChange(of: isSearchPresented) { _, presented in
@@ -175,6 +201,7 @@ public struct MacRootView: View {
                 }
             } else if store.globalSearchQuery != nil {
                 searchController.reset()
+                isSearchFieldFocused = false
                 store.endGlobalSearch()
             }
         }
@@ -183,6 +210,9 @@ public struct MacRootView: View {
                 searchController.reset()
                 if isSearchPresented {
                     isSearchPresented = false
+                }
+                if isSearchFieldFocused {
+                    isSearchFieldFocused = false
                 }
             } else if let next, !next.isEmpty, !isSearchPresented {
                 isSearchPresented = true
@@ -198,7 +228,9 @@ public struct MacRootView: View {
                 ui.toolbarPanel = nil
                 return .handled
             }
-            if store.isGlobalSearch {
+            if store.isGlobalSearch || isSearchFieldFocused {
+                isSearchFieldFocused = false
+                isSearchPresented = false
                 store.endGlobalSearch()
                 return .handled
             }
@@ -273,65 +305,127 @@ public struct MacRootView: View {
         openSettings()
     }
 
-    // MARK: - Column-Scoped Native Liquid Glass Toolbars (Handoff §3.1 & §3.2)
+    // MARK: - Open 56pt Liquid Glass Workspace Toolbar (Design Spec 1:1)
 
-    @ToolbarContentBuilder
-    private var contentColumnToolbar: some ToolbarContent {
-        if columnVisibility == .detailOnly {
-            ToolbarItem(placement: .navigation) {
+    private var workspaceTopToolbar: some View {
+        HStack(spacing: 0) {
+            middleToolbarSegment
+                .frame(width: activeMiddleColumnWidth, height: 56, alignment: .leading)
+
+            detailToolbarSegment
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: 56, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 56)
+        .background {
+            #if canImport(AppKit)
+            DRWindowDragArea()
+            #endif
+        }
+    }
+
+    private var middleColumnDivider: some View {
+        Rectangle()
+            .fill(DRColor.line)
+            .frame(width: 1)
+            .overlay {
+                if !isCalendarWideMode && !isCompactWorkspace {
+                    Color.clear
+                        .frame(width: 8)
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            #if canImport(AppKit)
+                            if hovering {
+                                NSCursor.resizeLeftRight.push()
+                            } else {
+                                NSCursor.pop()
+                            }
+                            #endif
+                        }
+                        .gesture(
+                            DragGesture(minimumDistance: 1)
+                                .onChanged { value in
+                                    let base = dragStartMiddleWidth ?? userMiddleColumnWidth
+                                    if dragStartMiddleWidth == nil {
+                                        dragStartMiddleWidth = base
+                                    }
+                                    userMiddleColumnWidth = min(480, max(320, base + value.translation.width))
+                                }
+                                .onEnded { _ in
+                                    dragStartMiddleWidth = nil
+                                }
+                        )
+                }
+            }
+    }
+
+    private var middleToolbarSegment: some View {
+        HStack(spacing: 0) {
+            if columnVisibility == .detailOnly {
+                Spacer().frame(width: 76)
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         columnVisibility = .all
                     }
                 } label: {
                     Image(systemName: "sidebar.left")
+                        .font(.system(size: 13.5, weight: .medium))
                 }
+                .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 11))
                 .help("显示边栏")
                 .accessibilityLabel("显示边栏")
+                Spacer().frame(width: 10)
             }
-        }
-        if store.isGlobalSearch {
-            ToolbarItem(placement: .navigation) {
+
+            if store.isGlobalSearch {
                 Button {
-                    store.endGlobalSearch()
+                    isSearchFieldFocused = false
                     isSearchPresented = false
+                    store.endGlobalSearch()
                 } label: {
-                    Label("退出搜索", systemImage: "xmark")
-                        .labelStyle(.titleAndIcon)
+                    HStack(spacing: 6) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("退出搜索")
+                    }
                 }
+                .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 13))
                 .accessibilityIdentifier("workspace.search.exit")
-            }
+                .padding(.leading, columnVisibility == .detailOnly ? 0 : 8)
 
-            ToolbarSpacer(.fixed, placement: .navigation)
-
-            ToolbarItem(placement: .navigation) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("搜索结果")
                         .accessibilityIdentifier("workspace.toolbar.title")
                         .font(DRFont.toolbarTitle)
+                        .foregroundStyle(DRColor.ink)
                     Text("\(store.globalSearchResults.totalCount) 项")
                         .font(DRFont.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DRColor.dim)
                         .monospacedDigit()
                 }
-                .padding(.leading, 8)
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            if store.canNavigateBack {
-                ToolbarItem(placement: .navigation) {
+                .padding(.leading, 12)
+
+                Spacer(minLength: 0)
+            } else {
+                let isPlainPrimarySpace = store.selectedInstitutionKey == nil
+                    && !store.canNavigateBack
+                    && columnVisibility != .detailOnly
+                    && !isCompactWorkspace
+
+                if store.canNavigateBack {
                     Button {
                         store.navigateBack()
                     } label: {
-                        Label(store.backButtonTitle, systemImage: "chevron.left")
-                            .labelStyle(.iconOnly)
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 12.5, weight: .semibold))
                     }
+                    .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 12))
                     .help(store.backButtonTitle)
                     .accessibilityLabel(store.backButtonTitle)
+                    .padding(.leading, columnVisibility == .detailOnly ? 0 : 8)
+                    .padding(.trailing, 8)
                 }
-            }
 
-            ToolbarItem(placement: .navigation) {
                 HStack(spacing: 8) {
                     if let key = store.selectedInstitutionKey {
                         IssuerMarkView(issuer: key, size: 24, cornerRadius: 6)
@@ -339,28 +433,26 @@ public struct MacRootView: View {
                     Text(store.currentNavigationTitle())
                         .accessibilityIdentifier("workspace.toolbar.title")
                         .font(DRFont.toolbarTitle)
+                        .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
                 }
-                .padding(.leading, isCompactWorkspace ? 0 : 10)
-                .padding(.trailing, isCompactWorkspace ? 4 : ((store.isSelectedInstitutionAirline || store.activeSpace == .wallet) ? 10 : 24))
-            }
-            .sharedBackgroundVisibility(.hidden)
+                .padding(.leading, (store.canNavigateBack || columnVisibility == .detailOnly) ? 0 : 8.5)
+                .frame(width: isPlainPrimarySpace ? 92 : nil, alignment: .leading)
 
-            if store.isSelectedInstitutionAirline && !isCompactWorkspace {
-                ToolbarItem(placement: .navigation) {
+                if store.isSelectedInstitutionAirline && !isCompactWorkspace {
                     airlineAccountButton(inToolbar: true)
+                        .padding(.leading, 12)
                 }
-            }
 
-            if !isCompactWorkspace {
-                workspaceModeSegmentedToolbarItem
-            }
+                if !isCompactWorkspace && (store.selectedInstitutionKey != nil || store.activeSpace != .cardApply) {
+                    workspaceModePickerView
+                        .padding(.leading, isPlainPrimarySpace ? 0 : 12)
+                }
 
-            if isCalendarWideMode && !isCompactWorkspace {
-                ToolbarSpacer(.flexible, placement: .primaryAction)
+                Spacer(minLength: 0)
 
-                ToolbarItem(placement: .primaryAction) {
-                    HStack(spacing: 0) {
+                if isCalendarWideMode && !isCompactWorkspace {
+                    DRToolbarGlassGroup {
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
                                 store.shiftCalendarMonth(by: -1)
@@ -368,13 +460,13 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 28, height: 26)
-                                .contentShape(Rectangle())
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 11))
                         .help("上个月")
                         .accessibilityLabel("上个月")
+
+                        DRToolbarPillDivider()
 
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -383,12 +475,10 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Text("今天")
-                                .font(DRFont.calloutStrong)
-                                .padding(.horizontal, 12)
-                                .frame(height: 26)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 13, trailingPadding: 13))
+
+                        DRToolbarPillDivider()
 
                         Button {
                             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
@@ -397,18 +487,45 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 28, height: 26)
-                                .contentShape(Rectangle())
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 11, trailingPadding: 13))
                         .help("下个月")
                         .accessibilityLabel("下个月")
                     }
-                    .padding(.horizontal, 2)
+                    .padding(.trailing, 14)
                 }
             }
         }
+    }
+
+    private var detailToolbarSegment: some View {
+        HStack(spacing: 10) {
+            detailActionBarItems
+
+            Spacer(minLength: 10)
+
+            DRToolbarGlassGroup {
+                pendingToolbarButton
+                DRToolbarPillDivider()
+                addToolbarMenu
+            }
+
+            DRToolbarSearchField(
+                text: nativeSearchTextBinding,
+                prompt: isCompactWorkspace ? "搜索…" : "搜索活动、跟踪与卡包",
+                width: isCompactWorkspace ? 180 : 250,
+                focusBinding: $isSearchFieldFocused,
+                onClear: {
+                    searchController.reset()
+                    store.endGlobalSearch()
+                    isSearchPresented = false
+                    isSearchFieldFocused = false
+                }
+            )
+        }
+        .padding(.leading, 24)
+        .padding(.trailing, 14)
     }
 
     private func syncCalendarSelectionToVisibleMonth() {
@@ -420,106 +537,74 @@ public struct MacRootView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var detailColumnToolbar: some ToolbarContent {
-        // 1. Detail item actions with breathing room off the middle/detail column divider (at most ONE `.glassProminent`)
-        ToolbarSpacer(.fixed, placement: .primaryAction)
-        detailActionToolbarItems
-
-        ToolbarSpacer(.flexible, placement: .primaryAction)
-
-        // 2. Global trailing actions anchored directly beside the native toolbar search field
-        ToolbarItemGroup(placement: .primaryAction) {
-            pendingToolbarButton
-            addToolbarMenu
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var workspaceModeSegmentedToolbarItem: some ToolbarContent {
-        if store.selectedInstitutionKey != nil || store.activeSpace != .cardApply {
-            ToolbarItem(placement: .navigation) {
-                workspaceModePickerView
-            }
-        }
-    }
-
     @ViewBuilder
     private var workspaceModePickerView: some View {
         if store.selectedInstitutionKey != nil {
             let spaces: [PrimarySpace] = store.isSelectedInstitutionAirline
                 ? [.discovery, .tracking]
                 : [.discovery, .tracking, .wallet]
-            Picker("机构内容", selection: $store.institutionSpace) {
-                ForEach(spaces, id: \.self) { space in
-                    Text(space.institutionTabTitle).tag(space)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("机构内容")
+            DRToolbarSegmentedControl(
+                accessibilityLabel: "机构内容",
+                options: spaces,
+                selection: $store.institutionSpace,
+                title: \.institutionTabTitle
+            )
         } else if store.activeSpace == .discovery {
-            Picker("发现范围", selection: $store.discoveryScope) {
-                ForEach(DiscoveryScope.allCases, id: \.self) { scope in
-                    Text(scope.title).tag(scope)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("发现范围")
+            DRToolbarSegmentedControl(
+                accessibilityLabel: "发现范围",
+                options: DiscoveryScope.allCases,
+                selection: $store.discoveryScope,
+                title: \.title
+            )
         } else if store.activeSpace == .tracking {
-            Picker("跟踪视图", selection: $store.trackingDisplayMode) {
-                ForEach(TrackingDisplayMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("跟踪视图")
+            DRToolbarSegmentedControl(
+                accessibilityLabel: "跟踪视图",
+                options: TrackingDisplayMode.allCases,
+                selection: $store.trackingDisplayMode,
+                title: \.title
+            )
         } else if store.activeSpace == .wallet {
-            Picker("卡包视图", selection: $store.walletDisplayMode) {
-                ForEach(WalletDisplayMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .accessibilityLabel("卡包视图")
+            DRToolbarSegmentedControl(
+                accessibilityLabel: "卡包视图",
+                options: WalletDisplayMode.allCases,
+                selection: $store.walletDisplayMode,
+                title: \.title
+            )
         }
     }
 
-    @ToolbarContentBuilder
-    private var detailActionToolbarItems: some ToolbarContent {
+    @ViewBuilder
+    private var detailActionBarItems: some View {
         if store.isGlobalSearch {
             if let target = store.effectiveGlobalSearchPreviewTarget {
                 switch target {
                 case .entitlement(let id, _):
-                    ToolbarItem(placement: .primaryAction) {
-                        Button("在卡包中打开") {
-                            store.openEntitlement(id: id, fromTitle: "全局搜索")
-                        }
+                    Button("在卡包中打开") {
+                        store.openEntitlement(id: id, fromTitle: "全局搜索")
                     }
+                    .buttonStyle(DRGlassToolbarButtonStyle())
                 case .offer(let id):
-                    ToolbarItem(placement: .primaryAction) {
-                        Button("在发现中打开") {
-                            store.openOffer(id: id, fromTitle: "全局搜索")
-                        }
+                    Button("在发现中打开") {
+                        store.openOffer(id: id, fromTitle: "全局搜索")
                     }
+                    .buttonStyle(DRGlassToolbarButtonStyle())
                 case .tracking(let offerId, let periodKey):
-                    ToolbarItem(placement: .primaryAction) {
-                        Button("在跟踪中打开") {
-                            store.openTrackedOffer(id: offerId, fromTitle: "全局搜索", periodKey: periodKey)
-                        }
+                    Button("在跟踪中打开") {
+                        store.openTrackedOffer(id: offerId, fromTitle: "全局搜索", periodKey: periodKey)
                     }
+                    .buttonStyle(DRGlassToolbarButtonStyle())
                 case .holding(let id):
                     if let holding = store.holdings.first(where: { $0.id == id }) {
-                        ToolbarItemGroup(placement: .primaryAction) {
+                        DRToolbarGlassGroup {
                             Button("编辑资料") {
                                 editingHolding = IdentifiableHolding(holding: holding)
                             }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 14, trailingPadding: 12))
+                            DRToolbarPillDivider()
                             Button("在卡包中打开") {
                                 store.openHolding(id: id, fromTitle: "全局搜索")
                             }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 12, trailingPadding: 14))
                         }
                     }
                 }
@@ -529,19 +614,21 @@ public struct MacRootView: View {
             case .discovery, .cardApply:
                 if let offerId = store.selectedOfferId,
                    let toolbarState = store.offerToolbarState(offerId: offerId) {
-                    ToolbarItemGroup(placement: .primaryAction) {
+                    DRToolbarGlassGroup {
                         Button {
                             _ = store.toggleFavorite(offerId: toolbarState.id)
                         } label: {
                             if toolbarState.isFavorite {
                                 Image(systemName: "star.fill")
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(DRColor.gold)
                             } else {
                                 Image(systemName: "star")
-                                    .font(.system(size: 13, weight: .medium))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(DRColor.ink)
                             }
                         }
+                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 14, trailingPadding: 10))
                         .help(toolbarState.isFavorite ? "取消收藏" : "收藏")
                         .accessibilityLabel(toolbarState.isFavorite ? "取消收藏" : "收藏")
 
@@ -563,33 +650,42 @@ public struct MacRootView: View {
                             Button("移入回收站…", role: .destructive) { ui.triggerDetailAction(.offerDelete(toolbarState.id)) }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(DRColor.ink)
+                                .frame(width: 32, height: 36)
+                                .contentShape(Rectangle())
                         }
+                        .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
+                        .focusEffectDisabled()
+                        .fixedSize()
+                        .padding(.trailing, 6)
                         .help("更多操作")
                         .accessibilityLabel("更多操作")
                     }
 
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-
-                    ToolbarItem(placement: .primaryAction) {
-                        if toolbarState.isTracked {
-                            Button {
-                                _ = store.toggleTracking(offerId: toolbarState.id)
-                            } label: {
-                                Label("已跟踪", systemImage: "checklist")
-                                    .labelStyle(.titleAndIcon)
+                    if toolbarState.isTracked {
+                        Button {
+                            _ = store.toggleTracking(offerId: toolbarState.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: 12, weight: .medium))
+                                Text("已跟踪")
                             }
-                        } else {
-                            Button {
-                                _ = store.toggleTracking(offerId: toolbarState.id)
-                            } label: {
-                                Label("跟踪", systemImage: "checklist")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                            .buttonStyle(.glassProminent)
-                            .tint(DRColor.solid)
                         }
+                        .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 15))
+                    } else {
+                        Button {
+                            _ = store.toggleTracking(offerId: toolbarState.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("跟踪")
+                            }
+                        }
+                        .buttonStyle(DRProminentToolbarButtonStyle())
                     }
                 }
 
@@ -600,20 +696,21 @@ public struct MacRootView: View {
                     let remLevel = row.currentParticipation.reminderLevel
                     let remOn = remLevel != .off
                     let remLabel = remLevel == .mustGrab ? "必抢提醒" : (remOn ? "提醒 · 开" : "提醒 · 关")
-                    ToolbarItemGroup(placement: .primaryAction) {
+                    DRToolbarGlassGroup {
                         if !row.isStopped {
                             Button {
                                 ui.triggerDetailAction(.trackingReminder(row.id))
                             } label: {
-                                Label {
-                                    Text(remLabel)
-                                } icon: {
+                                HStack(spacing: 6) {
                                     Image(systemName: remLevel == .mustGrab ? "bell.badge" : "bell")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(remOn ? DRColor.accent : .primary)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(remOn ? DRColor.accent : DRColor.ink)
+                                    Text(remLabel)
                                 }
-                                .labelStyle(.titleAndIcon)
                             }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 14, trailingPadding: 12))
+
+                            DRToolbarPillDivider()
                         }
 
                         Menu {
@@ -629,20 +726,24 @@ public struct MacRootView: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 13, weight: .medium))
-                                .padding(.horizontal, 4)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(DRColor.ink)
+                                .frame(width: 34, height: 36)
+                                .contentShape(Rectangle())
                         }
+                        .menuStyle(.borderlessButton)
                         .menuIndicator(.hidden)
+                        .focusEffectDisabled()
+                        .fixedSize()
+                        .padding(.horizontal, 4)
                         .help("更多操作")
+                        .accessibilityLabel("更多操作")
                     }
 
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-
-                    ToolbarItem(placement: .primaryAction) {
-                        Button("查看原活动") {
-                            store.openOffer(id: row.id, fromTitle: "跟踪")
-                        }
+                    Button("查看原活动") {
+                        store.openOffer(id: row.id, fromTitle: "跟踪")
                     }
+                    .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 14))
                 }
 
             case .wallet:
@@ -652,85 +753,66 @@ public struct MacRootView: View {
                     let ent = detail.entitlement
                     switch ent.family {
                     case .allowancePool:
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            Button {
+                        DRToolbarGlassGroup {
+                            Button("校准余额") {
                                 ui.triggerDetailAction(.walletCalibrate(ent.id))
-                            } label: {
-                                Text("校准余额")
-                                    .fixedSize()
                             }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
+                            DRToolbarPillDivider()
                             walletToolbarMoreMenu(ent)
                         }
                         if let balance = detail.remainingBalance, balance.minorUnits > 0 {
-                            ToolbarSpacer(.fixed, placement: .primaryAction)
-                            ToolbarItem(placement: .primaryAction) {
-                                Button("记录使用") {
-                                    ui.triggerDetailAction(.walletDeduct(ent.id))
-                                }
-                                .buttonStyle(.glassProminent)
-                                .tint(DRColor.solid)
+                            Button("记录使用") {
+                                ui.triggerDetailAction(.walletDeduct(ent.id))
                             }
+                            .buttonStyle(DRProminentToolbarButtonStyle())
                         }
 
                     case .voucherInstance where canMarkWalletVoucherUsed(ent):
-                        ToolbarItemGroup(placement: .primaryAction) {
-                            Button {
+                        DRToolbarGlassGroup {
+                            Button("标记已用…") {
                                 ui.triggerDetailAction(.walletMarkUsed(ent.id))
-                            } label: {
-                                Text("标记已用…")
-                                    .fixedSize()
                             }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
+                            DRToolbarPillDivider()
                             walletToolbarMoreMenu(ent)
                         }
                         if ent.credentialCode != nil {
-                            ToolbarSpacer(.fixed, placement: .primaryAction)
-                            ToolbarItem(placement: .primaryAction) {
-                                Button {
-                                    ui.triggerDetailAction(.walletCredential(ent.id))
-                                } label: {
-                                    Label("查看券码", systemImage: "qrcode")
-                                        .labelStyle(.titleAndIcon)
+                            Button {
+                                ui.triggerDetailAction(.walletCredential(ent.id))
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "qrcode")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text("查看券码")
                                 }
-                                .buttonStyle(.glassProminent)
-                                .tint(DRColor.solid)
                             }
+                            .buttonStyle(DRProminentToolbarButtonStyle())
                         }
 
                     case .pointsMilesAccount:
-                        ToolbarItem(placement: .primaryAction) {
+                        DRToolbarGlassGroup {
                             walletToolbarMoreMenu(ent)
                         }
-                        ToolbarSpacer(.fixed, placement: .primaryAction)
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("校准里程") {
-                                ui.triggerDetailAction(.walletCalibrate(ent.id))
-                            }
-                            .buttonStyle(.glassProminent)
-                            .tint(DRColor.solid)
+                        Button("校准里程") {
+                            ui.triggerDetailAction(.walletCalibrate(ent.id))
                         }
+                        .buttonStyle(DRProminentToolbarButtonStyle())
 
                     default:
-                        ToolbarItem(placement: .primaryAction) {
+                        DRToolbarGlassGroup {
                             walletToolbarMoreMenu(ent)
                         }
                         if ent.state == .claimable {
-                            ToolbarSpacer(.fixed, placement: .primaryAction)
-                            ToolbarItem(placement: .primaryAction) {
-                                Button("我已领取") {
-                                    ui.triggerDetailAction(.walletClaim(ent.id))
-                                }
-                                .buttonStyle(.glassProminent)
-                                .tint(DRColor.solid)
+                            Button("我已领取") {
+                                ui.triggerDetailAction(.walletClaim(ent.id))
                             }
+                            .buttonStyle(DRProminentToolbarButtonStyle())
                         } else if ent.state == .promised {
-                            ToolbarSpacer(.fixed, placement: .primaryAction)
-                            ToolbarItem(placement: .primaryAction) {
-                                Button("确认已到账") {
-                                    ui.triggerDetailAction(.walletDelivery(ent.id))
-                                }
-                                .buttonStyle(.glassProminent)
-                                .tint(DRColor.solid)
+                            Button("确认已到账") {
+                                ui.triggerDetailAction(.walletDelivery(ent.id))
                             }
+                            .buttonStyle(DRProminentToolbarButtonStyle())
                         }
                     }
                 }
@@ -758,9 +840,16 @@ public struct MacRootView: View {
             }
         } label: {
             Image(systemName: "ellipsis")
-                .padding(.horizontal, 4)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(DRColor.ink)
+                .frame(width: 34, height: 36)
+                .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .focusEffectDisabled()
+        .fixedSize()
+        .padding(.horizontal, 4)
         .help("更多操作")
         .accessibilityLabel("更多操作")
     }
@@ -778,21 +867,14 @@ public struct MacRootView: View {
         return Button {
             isPresented.wrappedValue.toggle()
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 5) {
                 Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .bold))
-            }
-            .padding(.leading, 6)
-            .padding(.trailing, 3)
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(DRColor.line)
-                    .frame(width: 1, height: 14)
-                    .offset(x: -6)
+                    .font(.system(size: 8, weight: .bold))
             }
         }
+        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 12, trailingPadding: 14))
         .accessibilityLabel("新建")
         .accessibilityIdentifier("workspace.add")
         .accessibilityAddTraits(isPresented.wrappedValue ? .isSelected : [])
@@ -834,6 +916,15 @@ public struct MacRootView: View {
             }
             if inToolbar {
                 menu
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .focusEffectDisabled()
+                    .fixedSize()
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(DRColor.ink)
+                    .padding(.horizontal, 13)
+                    .frame(height: 32)
+                    .modifier(DRGlassToolbarSurface(cornerRadius: 16))
             } else {
                 menu
                     .menuStyle(.borderlessButton)
@@ -854,6 +945,7 @@ public struct MacRootView: View {
             }
             if inToolbar {
                 btn
+                    .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 11, height: 32))
             } else {
                 btn
                     .buttonStyle(.drFlatChip)
@@ -899,6 +991,7 @@ public struct MacRootView: View {
             }
             if inToolbar {
                 btn
+                    .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 11, height: 32))
             } else if showAirlinePopover {
                 btn
                     .buttonStyle(.drFlatChipAccent)
@@ -1142,7 +1235,7 @@ public struct MacRootView: View {
         .padding(.top, 8)
         .padding(.bottom, 8)
         .padding(.trailing, 8)
-        .frame(minWidth: 224, idealWidth: 236)
+        .frame(width: 248)
         .ignoresSafeArea(.container, edges: .top)
         .background(DRColor.paper, ignoresSafeAreaEdges: .all)
     }
@@ -1290,7 +1383,7 @@ public struct MacRootView: View {
                 }
             }
         }
-        .background(DRColor.listBackground, ignoresSafeAreaEdges: .all)
+        .background(DRColor.listBackground)
     }
 
     var discoveryListColumn: some View {
@@ -3052,21 +3145,21 @@ private struct PendingToolbarButtonView: View {
         Button {
             isPresented.toggle()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 7) {
                 Image(systemName: "tray")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                 if count > 0 {
                     Text(count > 99 ? "99+" : "\(count)")
-                        .font(.system(size: 10.5, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(.white)
                         .monospacedDigit()
                         .padding(.horizontal, 5)
-                        .frame(minWidth: 17, minHeight: 16)
+                        .frame(minWidth: 18, minHeight: 18)
                         .background(DRColor.badgeRed, in: Capsule())
                 }
             }
-            .padding(.horizontal, 4)
         }
+        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 10))
         .help("待办汇总（未来 7 天）")
         .accessibilityLabel("待办汇总")
         .accessibilityValue(count > 0 ? "\(count) 项" : "暂无待办")

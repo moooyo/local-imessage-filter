@@ -557,7 +557,7 @@ public struct WalletDetailView: View {
                         .padding(.horizontal, compact ? 16 : 36)
                         .padding(.top, 18)
                         .padding(.bottom, 28)
-                        .containerRelativeFrame(.horizontal, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)

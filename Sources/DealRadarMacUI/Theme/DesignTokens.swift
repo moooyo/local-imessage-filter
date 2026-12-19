@@ -577,7 +577,7 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -594,15 +594,15 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
             } else {
                 ZStack {
                     if colorScheme == .dark {
-                        shape.fill(Color(red: 0.145, green: 0.145, blue: 0.162, opacity: 0.86))
+                        shape.fill(Color(red: 0.153, green: 0.153, blue: 0.173, opacity: 0.92))
                         Color.clear
                             .glassEffect(.regular, in: shape)
-                            .opacity(0.24)
+                            .opacity(0.20)
                     } else {
                         Color.clear
                             .glassEffect(.regular, in: shape)
-                            .opacity(0.24)
-                        shape.fill(Color(red: 0.952, green: 0.960, blue: 0.978, opacity: 0.88))
+                            .opacity(0.20)
+                        shape.fill(Color(red: 0.961, green: 0.965, blue: 0.980, opacity: 0.90))
                     }
                 }
             }
@@ -612,7 +612,7 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
             ZStack {
                 shape
                     .strokeBorder(
-                        colorScheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.085),
+                        colorScheme == .dark ? Color.black.opacity(0.60) : Color.black.opacity(0.12),
                         lineWidth: 0.5
                     )
                 shape
@@ -620,21 +620,21 @@ struct DRFloatingGlassSidebar<TopAccessory: View, Content: View>: View {
                     .strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.08 : 0.88),
+                                Color.white.opacity(colorScheme == .dark ? 0.15 : 0.92),
                                 Color.clear
                             ],
                             startPoint: .top,
                             endPoint: UnitPoint(x: 0.5, y: 0.08)
                         ),
-                        lineWidth: 0.75
+                        lineWidth: 1
                     )
             }
             .allowsHitTesting(false)
         }
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.07),
-            radius: 6,
-            y: 2
+            color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.085),
+            radius: 10,
+            y: 3
         )
     }
 }
@@ -745,12 +745,322 @@ struct CompactCapsuleSegmentedControl<Option: Hashable>: View {
 }
 
 #if canImport(AppKit)
-/// Configures the hosting NSWindow so toolbar capsules and floating Liquid Glass sidebars sit seamlessly
+/// Native drag area backing the open 56pt custom Liquid Glass toolbar bar so dragging empty space moves the window.
+struct DRWindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+
+    func makeNSView(context: Context) -> DragView {
+        DragView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: DragView, context: Context) {}
+}
+#endif
+
+/// Shared Liquid Glass navigation pill surface matching the macOS 27 design specification
+/// (`#F5F6FA` Light / `#26272B` Dark, 0.5pt outer stroke, 1pt top inner highlight, soft drop shadow).
+struct DRGlassToolbarSurface: ViewModifier {
+    var cornerRadius: CGFloat = 18
+    var isHovered: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fill: Color = {
+            if colorScheme == .dark {
+                return isHovered
+                    ? Color(red: 0.185, green: 0.188, blue: 0.208)
+                    : Color(red: 0.153, green: 0.157, blue: 0.173)
+            } else {
+                return isHovered
+                    ? Color(red: 0.935, green: 0.941, blue: 0.961)
+                    : Color(red: 0.961, green: 0.965, blue: 0.980)
+            }
+        }()
+        content
+            .background(fill, in: shape)
+            .overlay {
+                ZStack {
+                    shape
+                        .strokeBorder(
+                            contrast == .increased
+                                ? Color.primary.opacity(0.35)
+                                : (colorScheme == .dark ? Color.black.opacity(0.60) : Color.black.opacity(0.12)),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
+                    shape
+                        .inset(by: 0.5)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(colorScheme == .dark ? 0.15 : 0.92),
+                                    Color.clear
+                                ],
+                                startPoint: .top,
+                                endPoint: UnitPoint(x: 0.5, y: 0.55)
+                            ),
+                            lineWidth: 1
+                        )
+                }
+                .allowsHitTesting(false)
+            }
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.085),
+                radius: 9,
+                y: 3
+            )
+    }
+}
+
+/// Fused 36pt Liquid Glass toolbar container (`[★ ⋯]`, `[待办 N | + ▾]`, `[校准余额 | ⋯]`, `[< | 今天 | >]`).
+struct DRToolbarGlassGroup<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            content
+        }
+        .frame(height: 36)
+        .modifier(DRGlassToolbarSurface(cornerRadius: 18))
+    }
+}
+
+/// Centered 1pt × 18pt vertical hairline inside fused Liquid Glass toolbar pills.
+struct DRToolbarPillDivider: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Rectangle()
+            .fill(colorScheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.09))
+            .frame(width: 1, height: 18)
+    }
+}
+
+/// Standalone neutral Liquid Glass toolbar pill button (`[查看原活动]`, `[已跟踪]`, `[✕ 退出搜索]`).
+struct DRGlassToolbarButtonStyle: ButtonStyle {
+    var horizontalPadding: CGFloat = 14
+    var height: CGFloat = 36
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(DRColor.ink)
+            .padding(.horizontal, horizontalPadding)
+            .frame(height: height)
+            .modifier(DRGlassToolbarSurface(cornerRadius: height / 2, isHovered: isHovered))
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.84 : 1)
+            .scaleEffect(reduceMotion || !configuration.isPressed ? 1 : 0.985)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// Interactive button segment inside a fused `DRToolbarGlassGroup` pill.
+struct DRToolbarGroupSegmentButtonStyle: ButtonStyle {
+    var leadingPadding: CGFloat = 14
+    var trailingPadding: CGFloat = 14
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(DRColor.ink)
+            .padding(.leading, leadingPadding)
+            .padding(.trailing, trailingPadding)
+            .frame(height: 36)
+            .background(
+                isHovered || configuration.isPressed ? DRColor.hover.opacity(0.65) : Color.clear,
+                in: Capsule()
+            )
+            .contentShape(Rectangle())
+            .opacity(configuration.isPressed ? 0.82 : 1)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// Prominent 36pt solid-blue Liquid Glass primary CTA pill (`[跟踪]`, `[记录使用]`, `[查看券码]`)
+/// with top specular highlight and colored blue glow shadow — preserves full contrast in active and inactive windows.
+struct DRProminentToolbarButtonStyle: ButtonStyle {
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = Capsule()
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .frame(height: 36)
+            .background(DRColor.solid.opacity(isHovered ? 0.92 : 1.0), in: shape)
+            .overlay {
+                shape
+                    .inset(by: 0.5)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.clear],
+                            startPoint: .top,
+                            endPoint: UnitPoint(x: 0.5, y: 0.55)
+                        ),
+                        lineWidth: 1
+                    )
+                    .allowsHitTesting(false)
+            }
+            .shadow(
+                color: DRColor.solid.opacity(colorScheme == .dark ? 0.36 : 0.30),
+                radius: 10,
+                y: 3
+            )
+            .contentShape(shape)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .scaleEffect(reduceMotion || !configuration.isPressed ? 1 : 0.985)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// 32pt Liquid Glass toolbar segmented capsule (`[发现 | 收藏]`, `[列表 | 日历]`, `[按卡片 / 账户 | 按到期]`)
+/// with 26pt solid white (Light) / `#4A4A4E` (Dark) elevated active pill matching the design spec 1:1.
+struct DRToolbarSegmentedControl<Option: Hashable>: View {
+    let accessibilityLabel: String
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let activeFill = colorScheme == .dark
+            ? Color(red: 0.290, green: 0.290, blue: 0.306)
+            : Color.white
+
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let isSelected = selection == option
+                Button {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                        selection = option
+                    }
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? DRColor.ink : DRColor.dim)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 14)
+                        .frame(height: 26)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(activeFill)
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.09),
+                                        radius: 2.5,
+                                        y: 1
+                                    )
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .frame(height: 32)
+        .modifier(DRGlassToolbarSurface(cornerRadius: 16))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// 250pt × 36pt Liquid Glass toolbar search capsule with `🔍`, prompt, trailing `⌘K` hint,
+/// clear button, and focused blue ring matching `发现 · 列表与活动详情.png` & `全局搜索 · 原位结果.png`.
+struct DRToolbarSearchField: View {
+    @Binding var text: String
+    var prompt: String
+    var width: CGFloat = 250
+    var focusBinding: FocusState<Bool>.Binding
+    var onClear: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isFocused = focusBinding.wrappedValue
+        let shape = Capsule()
+        let focusedFill = colorScheme == .dark
+            ? Color(red: 0.169, green: 0.169, blue: 0.188)
+            : Color.white
+
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isFocused ? DRColor.accent : DRColor.dim)
+
+            TextField("", text: $text, prompt: Text(prompt).foregroundStyle(DRColor.dim))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(DRColor.ink)
+                .focused(focusBinding)
+
+            if !text.isEmpty {
+                Button(action: onClear) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(DRColor.dim)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            } else if !isFocused {
+                Text("⌘K")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(DRColor.dim.opacity(0.85))
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 12)
+        .frame(width: width, height: 36)
+        .background {
+            if isFocused {
+                shape.fill(focusedFill)
+            } else {
+                Color.clear.modifier(DRGlassToolbarSurface(cornerRadius: 18))
+            }
+        }
+        .overlay {
+            if isFocused {
+                ZStack {
+                    shape.strokeBorder(Color(red: 0.0, green: 0.380, blue: 0.851), lineWidth: 1)
+                    shape.stroke(Color(red: 0.0, green: 0.392, blue: 0.882, opacity: 0.26), lineWidth: 3)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .contentShape(shape)
+        .onTapGesture {
+            focusBinding.wrappedValue = true
+        }
+    }
+}
+
+#if canImport(AppKit)
+/// Configures the hosting NSWindow so custom Liquid Glass toolbar capsules and floating sidebars sit seamlessly
 /// over the opaque reading canvas with unified traffic-light geometry and zero titlebar seam.
 struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
     var ensureUnifiedToolbar: Bool = false
-    var hideLeadingSplitDivider: Bool = false
-    var tuneWorkspaceToolbar: Bool = false
     var clearInitialFirstResponder: Bool = false
     var firstResponderResetToken: Int = 0
 
@@ -772,115 +1082,6 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var lastResetToken: Int?
-        private weak var observedWindow: NSWindow?
-        private weak var observedToolbar: NSToolbar?
-        private var toolbarKVO: NSKeyValueObservation?
-        private nonisolated(unsafe) var toolbarAddObserver: NSObjectProtocol?
-        private nonisolated(unsafe) var windowUpdateObserver: NSObjectProtocol?
-        private var pendingTune = false
-
-        deinit {
-            if let toolbarAddObserver {
-                NotificationCenter.default.removeObserver(toolbarAddObserver)
-            }
-            if let windowUpdateObserver {
-                NotificationCenter.default.removeObserver(windowUpdateObserver)
-            }
-        }
-
-        func attachWindowObserver(to window: NSWindow) {
-            if observedWindow !== window {
-                if let windowUpdateObserver {
-                    NotificationCenter.default.removeObserver(windowUpdateObserver)
-                }
-                observedWindow = window
-                toolbarKVO = window.observe(\.toolbar, options: [.initial, .new]) { [weak self, weak window] _, _ in
-                    Task { @MainActor in
-                        guard let self, let toolbar = window?.toolbar else { return }
-                        self.attachToolbarObserver(to: toolbar)
-                    }
-                }
-                windowUpdateObserver = NotificationCenter.default.addObserver(
-                    forName: NSWindow.didUpdateNotification,
-                    object: window,
-                    queue: .main
-                ) { [weak self, weak window] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, let toolbar = window?.toolbar else { return }
-                        self.attachToolbarObserver(to: toolbar)
-                    }
-                }
-            }
-            if let toolbar = window.toolbar {
-                attachToolbarObserver(to: toolbar)
-            }
-        }
-
-        private func attachToolbarObserver(to toolbar: NSToolbar) {
-            if observedToolbar !== toolbar {
-                if let toolbarAddObserver {
-                    NotificationCenter.default.removeObserver(toolbarAddObserver)
-                }
-                observedToolbar = toolbar
-                toolbarAddObserver = NotificationCenter.default.addObserver(
-                    forName: NSToolbar.willAddItemNotification,
-                    object: toolbar,
-                    queue: .main
-                ) { [weak self, weak toolbar] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, let toolbar else { return }
-                        self.scheduleTune(toolbar)
-                    }
-                }
-            }
-            scheduleTune(toolbar)
-        }
-
-        private func scheduleTune(_ toolbar: NSToolbar) {
-            guard !pendingTune else { return }
-            pendingTune = true
-            DispatchQueue.main.async { [weak self, weak toolbar] in
-                guard let self else { return }
-                self.pendingTune = false
-                if let toolbar {
-                    Self.tuneToolbar(toolbar)
-                }
-            }
-        }
-
-        static func tuneToolbar(_ toolbar: NSToolbar) {
-            let items = toolbar.items
-            for item in items {
-                if let searchItem = item as? NSSearchToolbarItem {
-                    if searchItem.preferredWidthForSearchField != 240 {
-                        searchItem.preferredWidthForSearchField = 240
-                    }
-                    let sf = searchItem.searchField
-                    let constraintID = "DealRadarSearchMaxWidth"
-                    if !sf.constraints.contains(where: { $0.identifier == constraintID }) {
-                        let maxWidth = sf.widthAnchor.constraint(lessThanOrEqualToConstant: 240)
-                        maxWidth.priority = .init(999)
-                        maxWidth.identifier = constraintID
-                        maxWidth.isActive = true
-                    }
-                }
-            }
-            if let searchIndex = items.firstIndex(where: { $0 is NSSearchToolbarItem }),
-               searchIndex > 0,
-               items[searchIndex - 1].itemIdentifier == .flexibleSpace {
-                let lastSeparator = items[..<searchIndex].lastIndex(where: {
-                    $0.itemIdentifier == .sidebarTrackingSeparator
-                        || $0.itemIdentifier.rawValue.contains("TrackingSeparator")
-                        || $0.itemIdentifier.rawValue.contains("splitViewSeparator")
-                }) ?? -1
-                let hasEarlierDetailSpacer = items[(lastSeparator + 1)..<(searchIndex - 1)].contains {
-                    $0.itemIdentifier == .flexibleSpace
-                }
-                if hasEarlierDetailSpacer {
-                    toolbar.removeItem(at: searchIndex - 1)
-                }
-            }
-        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -890,16 +1091,15 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> HostView {
         context.coordinator.lastResetToken = firstResponderResetToken
         let view = HostView(frame: .zero)
-        let coordinator = context.coordinator
         let config = self
         view.onWindowChanged = { window in
-            config.apply(to: window, coordinator: coordinator, clearResponder: config.clearInitialFirstResponder)
+            config.apply(to: window, clearResponder: config.clearInitialFirstResponder)
             DispatchQueue.main.async {
-                config.apply(to: window, coordinator: coordinator, clearResponder: config.clearInitialFirstResponder)
+                config.apply(to: window, clearResponder: config.clearInitialFirstResponder)
             }
         }
         view.onLayout = { window in
-            config.apply(to: window, coordinator: coordinator, clearResponder: false)
+            config.apply(to: window, clearResponder: false)
         }
         return view
     }
@@ -908,16 +1108,15 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
         let shouldResetResponder = clearInitialFirstResponder
             && context.coordinator.lastResetToken != firstResponderResetToken
         context.coordinator.lastResetToken = firstResponderResetToken
-        let coordinator = context.coordinator
-        apply(to: nsView.window, coordinator: coordinator, clearResponder: false)
-        if hideLeadingSplitDivider || tuneWorkspaceToolbar || shouldResetResponder {
+        apply(to: nsView.window, clearResponder: false)
+        if shouldResetResponder {
             DispatchQueue.main.async {
-                apply(to: nsView.window, coordinator: coordinator, clearResponder: shouldResetResponder)
+                apply(to: nsView.window, clearResponder: true)
             }
         }
     }
 
-    private func apply(to window: NSWindow?, coordinator: Coordinator, clearResponder: Bool) {
+    private func apply(to window: NSWindow?, clearResponder: Bool) {
         guard let window else { return }
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
@@ -935,32 +1134,6 @@ struct WindowTitlebarChromeConfigurator: NSViewRepresentable {
         window.backgroundColor = DRColor.paperNSColor
         if clearResponder {
             window.makeFirstResponder(nil)
-        }
-        if tuneWorkspaceToolbar {
-            coordinator.attachWindowObserver(to: window)
-        }
-        if hideLeadingSplitDivider, let root = window.contentView {
-            hideSidebarDivider(in: root)
-        }
-    }
-
-    private func hideSidebarDivider(in view: NSView) {
-        if let splitView = view as? NSSplitView, splitView.isVertical, splitView.arrangedSubviews.count >= 2 {
-            let sidebarRightEdge = splitView.arrangedSubviews[0].frame.maxX
-            let arranged = Set(splitView.arrangedSubviews.map(ObjectIdentifier.init))
-            for subview in splitView.subviews where !arranged.contains(ObjectIdentifier(subview)) {
-                if subview.frame.width <= 3 && abs(subview.frame.midX - sidebarRightEdge) <= 4 {
-                    subview.alphaValue = 0
-                }
-            }
-            if let sublayers = splitView.layer?.sublayers {
-                for layer in sublayers where layer.frame.width <= 3 && abs(layer.frame.midX - sidebarRightEdge) <= 4 {
-                    layer.opacity = 0
-                }
-            }
-        }
-        for child in view.subviews {
-            hideSidebarDivider(in: child)
         }
     }
 }
