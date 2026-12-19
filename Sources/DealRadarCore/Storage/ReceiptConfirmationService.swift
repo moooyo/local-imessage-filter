@@ -488,6 +488,29 @@ public final class ReceiptConfirmationService: Sendable {
         }
     }
 
+    /// Bulk-dismisses stale pending receipts whose observed timestamp is older than `days` before `now`.
+    @discardableResult
+    public func dismissPendingReceiptsOlderThan(
+        days: Int = 30,
+        now: Date = Date()
+    ) throws -> Int {
+        let cutoff = now.addingTimeInterval(-Double(max(1, days)) * 86_400)
+        return try db.write { db in
+            let pending = try ReceiptFact
+                .filter(Column("decision") == ReceiptFact.Decision.pending.rawValue)
+                .fetchAll(db)
+            var dismissedCount = 0
+            for var record in pending {
+                let rawDate = (try SourceRecord.fetchOne(db, key: record.sourceID))?.receivedAt
+                    ?? record.review.createdAt
+                guard let ts = ISO8601Timestamp.date(from: rawDate), ts < cutoff else { continue }
+                try record.transition(to: .dismissed, in: db)
+                dismissedCount += 1
+            }
+            return dismissedCount
+        }
+    }
+
     /// Targeted entry-scoped undo: soft-deletes ONLY the exact confirmed `EntitlementLogEntry` identified by
     /// `handle.logEntryId` (preserving all unrelated fields, user timestamps, other logs, and sibling pools)
     /// and optionally restores the pending decision atomically.

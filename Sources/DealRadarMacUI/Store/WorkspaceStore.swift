@@ -2513,6 +2513,25 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return report
     }
 
+    public func stalePendingReceiptCount(olderThanDays days: Int = 30) -> Int {
+        let cutoff = previewInstant.addingTimeInterval(-Double(max(1, days)) * 86_400)
+        return pendingReceipts().filter { receipt in
+            guard let ts = ISO8601Timestamp.date(from: receipt.pendingFact.createdAt) else { return false }
+            return ts < cutoff
+        }.count
+    }
+
+    @discardableResult
+    public func dismissStalePendingReceipts(olderThanDays days: Int = 30) throws -> Int {
+        let service = ReceiptConfirmationService(container: container)
+        let count = try service.dismissPendingReceiptsOlderThan(days: days, now: previewInstant)
+        reload()
+        if count > 0 {
+            showToast("已忽略 \(count) 条 \(days) 天前的历史回执")
+        }
+        return count
+    }
+
     // MARK: - Production Engine Actions (AI Recognition, AI Summary, Posters, Native File Export, Notification Routing)
 
     public func startProductionRuntime() async {

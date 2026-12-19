@@ -112,7 +112,22 @@ public struct PendingPanelView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         if !projection.receipts.isEmpty {
-                            sectionHeader("待确认 · \(projection.receipts.count)")
+                            let staleCount = store.stalePendingReceiptCount(olderThanDays: 30)
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                sectionHeader("待确认 · \(projection.receipts.count)")
+                                Spacer()
+                                if staleCount > 0 {
+                                    Button("忽略 30 天前 (\(staleCount))") {
+                                        do {
+                                            _ = try store.dismissStalePendingReceipts(olderThanDays: 30)
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                    .buttonStyle(.drCompactNeutral)
+                                    .accessibilityIdentifier("pending.dismissStaleReceipts")
+                                }
+                            }
                             ForEach(projection.receipts) { receipt in
                                 inlineReceiptCard(receipt)
                                     .accessibilityIdentifier("pending.receipt.\(receipt.id)")

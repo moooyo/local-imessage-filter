@@ -52,10 +52,28 @@ public enum OfferVisibility {
         }
     }
 
+    public static let staleUndatedOfferMaxAgeDays: Double = 90
+
+    private static let recurringCadenceKeywords = [
+        "每周", "每月", "每日", "每天", "每逢", "逢周", "每季", "每年", "每期", "长期",
+    ]
+
     /// Single campaign-cutoff predicate shared by discovery/favorites visibility and backfill fit-extraction gating.
+    /// Non-manual offers with neither an explicit deadline nor a recurring cadence auto-archive after 90 days.
     public static func hasEnded(_ offer: OfferRecord, now: Date = Date()) -> Bool {
-        guard let cutoff = CalendarPlanner.offerValidityCutoff(for: offer) else { return false }
-        return now >= cutoff
+        if let cutoff = CalendarPlanner.offerValidityCutoff(for: offer) {
+            return now >= cutoff
+        }
+        guard !offer.isManual else { return false }
+        let rawDeadline = offer.deadline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard rawDeadline.isEmpty else { return false }
+        if let cadence = offer.cadence?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cadence.isEmpty,
+           recurringCadenceKeywords.contains(where: { cadence.contains($0) }) {
+            return false
+        }
+        guard let published = ISO8601Timestamp.date(from: offer.publishedAt) else { return false }
+        return now.timeIntervalSince(published) >= staleUndatedOfferMaxAgeDays * 86_400
     }
 
     static func normalizeProviderKeys(_ rawKeys: [String]) -> [String] {

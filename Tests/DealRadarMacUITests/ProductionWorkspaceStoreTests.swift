@@ -399,4 +399,78 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(try offerRepo.fetchActiveOffers().count, 1)
         XCTAssertEqual(store.trashedOffers.count, 1)
     }
+
+    @MainActor
+    func testStaleUndatedOffersAutoExpireAfter90DaysAndStalePendingReceiptsBulkDismiss() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
+        let now = ISO8601Timestamp.date(from: "2026-12-19T00:00:00Z")!
+
+        // 1. Undated non-manual non-recurring offer > 90 days old -> ended
+        let staleOffer = OfferRecord(
+            issuer: "中信银行", title: "旧活动", benefit: "1积分兑20元券",
+            category: .pointsBonus, deadline: nil, publishedAt: "2024-04-20T00:00:00Z", isManual: false
+        )
+        XCTAssertTrue(OfferVisibility.hasEnded(staleOffer, now: now))
+
+        // 2. Recurring undated offer > 90 days old -> still active
+        let recurringOffer = OfferRecord(
+            issuer: "招商银行", title: "周五满减", benefit: "满100减20",
+            category: .directDiscount, cadence: "每周五", deadline: nil,
+            publishedAt: "2026-01-01T00:00:00Z", isManual: false
+        )
+        XCTAssertFalse(OfferVisibility.hasEnded(recurringOffer, now: now))
+
+        // 3. Manual undated offer > 90 days old -> still active
+        let manualOffer = OfferRecord(
+            issuer: "招商银行", title: "手动记录", benefit: "满100减20",
+            category: .directDiscount, deadline: nil,
+            publishedAt: "2025-01-01T00:00:00Z", isManual: true
+        )
+        XCTAssertFalse(OfferVisibility.hasEnded(manualOffer, now: now))
+
+        // 4. Bulk dismiss stale pending receipts (>30d) while keeping recent ones
+        let candA = try offerRepo.insertOffer(OfferRecord(
+            issuer: "中国农业银行", title: "月月返现A", benefit: "满1万返50",
+            category: .taskCampaign, deadline: "2026-12-31", publishedAt: "2026-12-01T00:00:00Z"
+        ))
+        let candB = try offerRepo.insertOffer(OfferRecord(
+            issuer: "中国农业银行", title: "月月返现B", benefit: "满2万返100",
+            category: .taskCampaign, deadline: "2026-12-31", publishedAt: "2026-12-02T00:00:00Z"
+        ))
+
+        let oldSrc = try sourceRepo.captureSource(SourceRecord(
+            id: "src-old-pending", kind: .messages, streamKey: "messages", upstreamId: "old-1",
+            receivedAt: "2026-10-01T08:00:00Z",
+            rawText: "【中国农业银行】您已报名月月返现活动",
+            blocks: [SourceBlock(id: "B1", author: "95599", text: "【中国农业银行】您已报名月月返现活动")]
+        ))
+        let newSrc = try sourceRepo.captureSource(SourceRecord(
+            id: "src-new-pending", kind: .messages, streamKey: "messages", upstreamId: "new-1",
+            receivedAt: "2026-12-15T08:00:00Z",
+            rawText: "【中国农业银行】您已报名月月返现活动",
+            blocks: [SourceBlock(id: "B1", author: "95599", text: "【中国农业银行】您已报名月月返现活动")]
+        ))
+
+        let enrollFact = FactReadItem(
+            src: "B1", category: .enrollment, polarity: .confirmed,
+            issuer: "中国农业银行", campaignName: "月月返现", summary: "已报名月月返现活动",
+            evidenceQuote: "您已报名月月返现活动"
+        )
+        _ = try sourceRepo.commitFacts([.init(fact: enrollFact, unresolved: [candA, candB])], source: oldSrc)
+        _ = try sourceRepo.commitFacts([.init(fact: enrollFact, unresolved: [candA, candB])], source: newSrc)
+
+        let store = WorkspaceStore(
+            container: container,
+            fixedReferenceDate: CivilDate(year: 2026, month: 12, day: 19)
+        )
+        XCTAssertEqual(store.pendingReceipts().count, 2)
+        XCTAssertEqual(store.stalePendingReceiptCount(olderThanDays: 30), 1)
+
+        let dismissed = try store.dismissStalePendingReceipts(olderThanDays: 30)
+        XCTAssertEqual(dismissed, 1)
+        XCTAssertEqual(store.pendingReceipts().count, 1)
+        XCTAssertEqual(store.pendingReceipts().first?.pendingFact.createdAt, newSrc.receivedAt)
+    }
 }
