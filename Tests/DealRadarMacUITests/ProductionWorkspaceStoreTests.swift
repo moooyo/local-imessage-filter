@@ -272,21 +272,23 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertTrue(store.holdings.isEmpty)
 
         // Discovered offers (including non-manual AI offers when catalogInitialized == false)
-        // for known bank, app-suffixed bank variants, open-world new bank, payment platforms, and airline
-        // — with ZERO manual holdings created!
+        // for known banks (>=5 offers => standalone), app-suffixed bank variants, low-count open-world bank (<5 => folded into 「其他银行」),
+        // payment platforms, and airline — with ZERO manual holdings created!
         let offerRepo = OfferRepository(container: container)
-        _ = try offerRepo.insertOffer(OfferRecord(
-            id: "ai-cmb", issuer: "招商银行", title: "周五满100减20", benefit: "满100减20",
-            category: .directDiscount, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
-        ))
-        _ = try offerRepo.insertOffer(OfferRecord(
-            id: "ai-citic-app", issuer: "中信银行（动卡空间）", title: "9分享兑", benefit: "9积分兑饮品",
-            category: .pointsBonus, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
-        ))
-        _ = try offerRepo.insertOffer(OfferRecord(
-            id: "ai-abc-app", issuer: "农业银行掌银", title: "月月返现", benefit: "满100返10",
-            category: .taskCampaign, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
-        ))
+        for idx in 1...WorkspaceBankGrouping.minStandaloneOfferCount {
+            _ = try offerRepo.insertOffer(OfferRecord(
+                id: "ai-cmb-\(idx)", issuer: "招商银行", title: "周五满100减20 #\(idx)", benefit: "满100减20",
+                category: .directDiscount, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+            ))
+            _ = try offerRepo.insertOffer(OfferRecord(
+                id: "ai-citic-app-\(idx)", issuer: "中信银行（动卡空间）", title: "9分享兑 #\(idx)", benefit: "9积分兑饮品",
+                category: .pointsBonus, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+            ))
+            _ = try offerRepo.insertOffer(OfferRecord(
+                id: "ai-abc-app-\(idx)", issuer: "农业银行掌银", title: "月月返现 #\(idx)", benefit: "满100返10",
+                category: .taskCampaign, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+            ))
+        }
         _ = try store.createManualOffer(issuer: "江苏银行", title: "苏银满50减10", benefit: "满50减10", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
         _ = try store.createManualOffer(issuer: "京东支付", title: "周末立减", benefit: "满20减5", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
         _ = try store.createManualOffer(issuer: "华为支付", title: "首绑立减", benefit: "立减8元", category: .directDiscount, deadline: "2027-01-31", cadence: nil, path: nil, notes: nil)
@@ -294,7 +296,7 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         store.reload()
 
         // Non-manual AI offers are visible in Discovery without requiring manual card setup.
-        XCTAssertTrue(store.filteredDiscoveryOffers().contains(where: { $0.offer.id == "ai-cmb" }))
+        XCTAssertTrue(store.filteredDiscoveryOffers().contains(where: { $0.offer.id == "ai-cmb-1" }))
 
         let groups = store.institutionGroups()
         let bankItems = groups.first(where: { $0.id == "banks" })?.items ?? []
@@ -302,7 +304,9 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertTrue(bankItems.contains(where: { $0.key == "citic" && $0.name == "中信银行" }))
         XCTAssertTrue(bankItems.contains(where: { $0.key == "abc" && $0.name == "中国农业银行" }))
         XCTAssertFalse(bankItems.contains(where: { $0.name.contains("动卡空间") || $0.name.contains("掌银") }))
-        XCTAssertTrue(bankItems.contains(where: { $0.name == "江苏银行" }))
+        // Low-count unheld bank folds into 「其他银行」 instead of cluttering the sidebar.
+        XCTAssertFalse(bankItems.contains(where: { $0.name == "江苏银行" }))
+        XCTAssertTrue(bankItems.contains(where: { $0.key == WorkspaceBankGrouping.otherBankKey && $0.name == "其他银行" && $0.offerCount == 1 }))
 
         let paymentItems = groups.first(where: { $0.id == "payments" })?.items ?? []
         XCTAssertTrue(paymentItems.contains(where: { $0.key == "jdpay" && $0.name == "京东支付" }))
@@ -330,6 +334,63 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertFalse(currentRows.contains(where: { $0.entitlement.id == expiredEnt.id }))
         let expiredRows = store.walletCardGroups(statusFilter: .expired, institutionKey: nil).flatMap(\.rows)
         XCTAssertEqual(expiredRows.first(where: { $0.entitlement.id == expiredEnt.id })?.entitlement.state, .expired)
+    }
+
+    func testSidebarFoldsLowCountBanksIntoOtherBankUnlessAddedToWallet() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let offerRepo = OfferRepository(container: container)
+        let store = WorkspaceStore(container: container)
+
+        // 5 offers for CMB -> standalone; 2 offers for Bank of Ningbo & 1 offer for Bank of Shanghai -> folded into 「其他银行」.
+        for idx in 1...WorkspaceBankGrouping.minStandaloneOfferCount {
+            _ = try offerRepo.insertOffer(OfferRecord(
+                id: "cmb-\(idx)", issuer: "招商银行", title: "招行活动 #\(idx)", benefit: "满100减20",
+                category: .directDiscount, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+            ))
+        }
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "nbcb-1", issuer: "宁波银行", title: "宁行周二满减1", benefit: "满50减10",
+            category: .directDiscount, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+        ))
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "nbcb-2", issuer: "宁波银行", title: "宁行周二满减2", benefit: "满100减20",
+            category: .directDiscount, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: false
+        ))
+        _ = try offerRepo.insertOffer(OfferRecord(
+            id: "bosc-1", issuer: "上海银行", title: "上行加油立减", benefit: "满200减20",
+            category: .directDiscount, deadline: "2027-01-31", publishedAt: "2026-12-18T00:00:00Z", isManual: true
+        ))
+        store.reload()
+
+        let initialBanks = store.institutionGroups().first(where: { $0.id == "banks" })?.items ?? []
+        XCTAssertEqual(initialBanks.map(\.key), ["cmb", WorkspaceBankGrouping.otherBankKey])
+        XCTAssertEqual(initialBanks.last?.name, "其他银行")
+        XCTAssertEqual(initialBanks.last?.offerCount, 3)
+        XCTAssertEqual(store.sidebarCardCountBadge(forInstitutionKey: WorkspaceBankGrouping.otherBankKey), "3")
+
+        // Opening 「其他银行」 displays all offers from folded banks and excludes standalone banks.
+        store.openInstitution(WorkspaceBankGrouping.otherBankKey, fromSidebar: true)
+        XCTAssertEqual(store.selectedInstitutionName, "其他银行")
+        let otherBankOfferIDs = Set(store.filteredDiscoveryOffers().map(\.offer.id))
+        XCTAssertEqual(otherBankOfferIDs, ["nbcb-1", "nbcb-2", "bosc-1"])
+
+        // Adding a Bank of Ningbo card to Wallet immediately promotes 宁波银行 to standalone, leaving only 上海银行 in 「其他银行」.
+        _ = try store.createManualHolding(
+            kind: .card,
+            institution: "宁波银行",
+            name: "宁波银行白金卡",
+            network: .unionpay,
+            tier: .platinum,
+            cardType: .credit,
+            last4: "8888",
+            region: nil
+        )
+        let afterWalletBanks = store.institutionGroups().first(where: { $0.id == "banks" })?.items ?? []
+        XCTAssertTrue(afterWalletBanks.contains(where: { $0.key == "nbcb" && $0.name == "宁波银行" }))
+        XCTAssertFalse(afterWalletBanks.contains(where: { $0.key == "bosc" }))
+        XCTAssertEqual(afterWalletBanks.first(where: { $0.key == WorkspaceBankGrouping.otherBankKey })?.offerCount, 1)
+        XCTAssertEqual(store.sidebarCardCountBadge(forInstitutionKey: WorkspaceBankGrouping.otherBankKey), "1")
+        XCTAssertEqual(Set(store.filteredDiscoveryOffers().map(\.offer.id)), ["bosc-1"])
     }
 
     func testCardApplyAndNewCustomerOffersAreIsolatedIntoDedicatedCardApplyTab() throws {

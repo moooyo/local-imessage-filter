@@ -1550,7 +1550,7 @@ public struct MacRootView: View {
                                         summary: summary,
                                         store: store,
                                         showDateInMeta: showDateInMeta,
-                                        hideIssuerLogo: isInstitutionView,
+                                        hideIssuerLogo: isInstitutionView && instKey != WorkspaceBankGrouping.otherBankKey,
                                         institutionContextKey: instKey,
                                         onSelect: { store.selectedOfferId = summary.id },
                                         onEdit: { editOfferId = IdentifiableID(id: summary.id) },

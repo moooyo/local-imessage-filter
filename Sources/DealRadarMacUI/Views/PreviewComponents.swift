@@ -205,11 +205,13 @@ public struct IssuerMarkView: View {
 
     private var fallbackBadge: some View {
         let isOtherPay = issuer == WorkspacePaymentGrouping.otherPaymentPlatformKey
+        let isOtherBank = issuer == WorkspaceBankGrouping.otherBankKey
         let domain: IssuerDomain? = isOtherPay
             ? .payment
-            : IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain
+            : (isOtherBank ? .bank : IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain)
         let symbol: String = {
             if isOtherPay { return "ellipsis.circle" }
+            if isOtherBank { return "building.columns" }
             if issuer == "alipayhk" { return "globe" }
             switch domain {
             case .bank: return "building.columns"
@@ -220,9 +222,9 @@ public struct IssuerMarkView: View {
             }
         }()
         return Group {
-            if isOtherPay {
+            if isOtherPay || isOtherBank {
                 Image(systemName: symbol)
-                    .font(.system(size: size * 0.85, weight: .medium))
+                    .font(.system(size: isOtherPay ? size * 0.85 : size * 0.72, weight: .medium))
                     .foregroundStyle(DRColor.accent)
                     .frame(width: size, height: size)
             } else if size >= 28 && !issuer.isEmpty {

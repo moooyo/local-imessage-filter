@@ -226,8 +226,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedGlobalSearch: (revision: Int, term: String, results: WorkspaceSearchResults)?
     @ObservationIgnored private var cachedPendingProjection: (revision: Int, refDay: CivilDate, value: PendingProjection)?
     @ObservationIgnored private var cachedInstitutionGroups: (revision: Int, refDay: CivilDate, value: [InstitutionSidebarGroup])?
+    @ObservationIgnored private var cachedFoldedOtherBankKeys: (revision: Int, refDay: CivilDate, keys: Set<String>)?
     @ObservationIgnored private var cachedSidebarBadgeCounts: (revision: Int, refDay: CivilDate, counts: [PrimarySpace: Int])?
     @ObservationIgnored private var cachedOtherPayBadge: (revision: Int, refDay: CivilDate, value: String?)?
+    @ObservationIgnored private var cachedOtherBankBadge: (revision: Int, refDay: CivilDate, value: String?)?
     @ObservationIgnored private var cachedAllTrackedRows: (revision: Int, refDay: CivilDate, rows: [TrackedCampaignRow], byOfferID: [String: TrackedCampaignRow])?
     @ObservationIgnored private var cachedCalendarEvents: (key: CalendarEventsCacheKey, value: [CalendarEvent])?
     @ObservationIgnored private var cachedOfferTitlesByID: (revision: Int, map: [String: String])?
@@ -414,6 +416,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if key == WorkspacePaymentGrouping.otherPaymentPlatformKey {
             return "其他支付平台"
         }
+        if key == WorkspaceBankGrouping.otherBankKey {
+            return "其他银行"
+        }
         if let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) {
             return known.canonicalName
         }
@@ -439,10 +444,23 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return nil
     }
 
+    public func foldedOtherBankKeys() -> Set<String> {
+        let rev = revision
+        let today = referenceDate
+        if let cached = cachedFoldedOtherBankKeys, cached.revision == rev, cached.refDay == today {
+            return cached.keys
+        }
+        _ = institutionGroups()
+        return cachedFoldedOtherBankKeys?.keys ?? []
+    }
+
     public func matchesInstitution(_ rawIssuer: String, filterKey: String) -> Bool {
         let canonical = IssuerRegistry.canonicalKey(for: rawIssuer)
         if filterKey == WorkspacePaymentGrouping.otherPaymentPlatformKey {
             return WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(canonical)
+        }
+        if filterKey == WorkspaceBankGrouping.otherBankKey {
+            return foldedOtherBankKeys().contains(canonical)
         }
         return canonical == filterKey
     }
@@ -703,14 +721,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             offerCountsByKey[key, default: 0] += 1
         }
 
+        var foldedBankKeySet = Set<String>()
         func items(_ keys: [String]) -> [InstitutionSidebarItem] {
             keys.compactMap { key in
                 let isOtherPay = key == WorkspacePaymentGrouping.otherPaymentPlatformKey
+                let isOtherBank = key == WorkspaceBankGrouping.otherBankKey
                 let displayName: String
                 let domain: IssuerDomain
                 if isOtherPay {
                     displayName = "其他支付平台"
                     domain = .payment
+                } else if isOtherBank {
+                    displayName = "其他银行"
+                    domain = .bank
                 } else if let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) {
                     displayName = known.canonicalName
                     domain = known.domain
@@ -723,6 +746,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 let count: Int
                 if isOtherPay {
                     count = visibleOffers.filter { matchesInstitution($0.issuer, filterKey: key) }.count
+                } else if isOtherBank {
+                    count = foldedBankKeySet.reduce(0) { $0 + (offerCountsByKey[$1] ?? 0) }
                 } else {
                     count = offerCountsByKey[key] ?? 0
                 }
@@ -732,6 +757,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
         // Only surface institutions that actually have at least one active holding, active entitlement,
         // or visible Discovery offer so the sidebar never displays empty banks or payment platforms.
+        let heldBankKeys = Set(
+            holdings
+                .filter { $0.active && IssuerRegistry.inferDomain(for: $0.institution) == .bank }
+                .map { IssuerRegistry.canonicalKey(for: $0.institution) }
+        )
+
         func autoCollectKeys(for targetDomain: IssuerDomain) -> [String] {
             var seen = Set<String>()
             var heldOrdered: [String] = []
@@ -763,7 +794,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return heldOrdered + discoveredKeys
         }
 
-        let bankKeys: [String] = sidebarBankKeysOverride ?? autoCollectKeys(for: .bank)
+        let bankKeys: [String]
+        if let overrideKeys = sidebarBankKeysOverride {
+            bankKeys = overrideKeys
+            foldedBankKeySet = []
+        } else {
+            let collectedBanks = autoCollectKeys(for: .bank)
+            var standaloneBanks: [String] = []
+            for key in collectedBanks {
+                let count = offerCountsByKey[key] ?? 0
+                if heldBankKeys.contains(key) || count >= WorkspaceBankGrouping.minStandaloneOfferCount {
+                    standaloneBanks.append(key)
+                } else {
+                    foldedBankKeySet.insert(key)
+                }
+            }
+            if !foldedBankKeySet.isEmpty {
+                standaloneBanks.append(WorkspaceBankGrouping.otherBankKey)
+            }
+            bankKeys = standaloneBanks
+        }
+        cachedFoldedOtherBankKeys = (rev, today, foldedBankKeySet)
         let paymentKeys: [String] = isSyntheticPreview
             ? WorkspacePaymentGrouping.sidebarPaymentKeys
             : autoCollectKeys(for: .payment)
@@ -1022,7 +1073,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         var tokens: [SearchTokenFilter] = []
         var aggregateKeys: [String] = []
         if let key = institutionKey, !key.isEmpty {
-            if key == WorkspacePaymentGrouping.otherPaymentPlatformKey {
+            if key == WorkspacePaymentGrouping.otherPaymentPlatformKey || key == WorkspaceBankGrouping.otherBankKey {
                 aggregateKeys.append(key)
             } else {
                 let name = IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
@@ -1030,7 +1081,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
         if let issuerFilter, !issuerFilter.isEmpty {
-            if issuerFilter == WorkspacePaymentGrouping.otherPaymentPlatformKey {
+            if issuerFilter == WorkspacePaymentGrouping.otherPaymentPlatformKey || issuerFilter == WorkspaceBankGrouping.otherBankKey {
                 aggregateKeys.append(issuerFilter)
             } else {
                 let name = IssuerRegistry.allIssuers.first(where: { $0.key == issuerFilter })?.canonicalName ?? issuerFilter
@@ -3433,6 +3484,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             cachedOtherPayBadge = (rev, today, val)
             return val
         }
+        if key == WorkspaceBankGrouping.otherBankKey {
+            let rev = revision
+            let today = referenceDate
+            if let cached = cachedOtherBankBadge, cached.revision == rev, cached.refDay == today {
+                return cached.value
+            }
+            let count = discoveryOffers(scope: .discovery, institutionKey: key, includeIneligible: false, searchQuery: "").count
+            let val = count > 0 ? "\(count)" : nil
+            cachedOtherBankBadge = (rev, today, val)
+            return val
+        }
         let cardCount = holdings.filter {
             $0.kind == .card && IssuerRegistry.canonicalKey(for: $0.institution) == key
         }.count
@@ -4191,8 +4253,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         cachedGlobalSearch = nil
         cachedPendingProjection = nil
         cachedInstitutionGroups = nil
+        cachedFoldedOtherBankKeys = nil
         cachedSidebarBadgeCounts = nil
         cachedOtherPayBadge = nil
+        cachedOtherBankBadge = nil
         cachedAllTrackedRows = nil
         cachedCalendarEvents = nil
         cachedOfferTitlesByID = nil
@@ -4276,8 +4340,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             if let existing = cachedInstitutionGroups {
                 cachedInstitutionGroups = (nextRev, existing.refDay, existing.value)
             }
+            if let existing = cachedFoldedOtherBankKeys {
+                cachedFoldedOtherBankKeys = (nextRev, existing.refDay, existing.keys)
+            }
             if let existing = cachedOtherPayBadge {
                 cachedOtherPayBadge = (nextRev, existing.refDay, existing.value)
+            }
+            if let existing = cachedOtherBankBadge {
+                cachedOtherBankBadge = (nextRev, existing.refDay, existing.value)
             }
             if let existing = cachedPendingProjection {
                 cachedPendingProjection = (nextRev, existing.refDay, existing.value)

@@ -959,6 +959,13 @@ public enum WorkspacePaymentGrouping {
     ]
 }
 
+public enum WorkspaceBankGrouping {
+    public static let otherBankKey = "otherbank"
+    /// Banks with fewer than this many visible Discovery offers (and no active wallet holding)
+    /// fold into the single 「其他银行」 sidebar tab so long-tail regional banks don't clutter navigation.
+    public static let minStandaloneOfferCount = 5
+}
+
 public struct OfferDisplayMeta: Hashable, Sendable {
     public let conditionSummary: String
     public let deadlineDisplay: String

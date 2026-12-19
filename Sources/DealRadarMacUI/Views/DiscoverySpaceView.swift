@@ -628,9 +628,13 @@ public struct DiscoveryFilterHeaderView: View {
                             activeFilterToken(store.discoveryFitMode.title) { store.discoveryFitMode = .defaultRelevant }
                         }
                         ForEach(Array(store.selectedIssuerFilters).sorted(), id: \.self) { key in
-                            let label = key == WorkspacePaymentGrouping.otherPaymentPlatformKey
-                                ? "其他支付平台"
-                                : (IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key)
+                            let label: String = if key == WorkspacePaymentGrouping.otherPaymentPlatformKey {
+                                "其他支付平台"
+                            } else if key == WorkspaceBankGrouping.otherBankKey {
+                                "其他银行"
+                            } else {
+                                IssuerRegistry.allIssuers.first(where: { $0.key == key })?.canonicalName ?? key
+                            }
                             activeFilterToken(label) { store.selectedIssuerFilters.remove(key) }
                         }
                         ForEach(Array(store.selectedCategoryFilters).sorted(by: { $0.rawValue < $1.rawValue }), id: \.self) { cat in
@@ -672,7 +676,8 @@ public struct DiscoveryFilterSheetView: View {
         var options: [(key: String, name: String)] = []
         // Prioritize institutions actually active in the user's workspace (banks, payment platforms, airlines) first.
         for group in store.institutionGroups() {
-            for item in group.items where item.key != WorkspacePaymentGrouping.otherPaymentPlatformKey {
+            for item in group.items where item.key != WorkspacePaymentGrouping.otherPaymentPlatformKey
+                && item.key != WorkspaceBankGrouping.otherBankKey {
                 if seen.insert(item.key).inserted {
                     options.append((item.key, item.name))
                 }
@@ -683,6 +688,9 @@ public struct DiscoveryFilterSheetView: View {
         }
         for issuer in base where seen.insert(issuer.key).inserted {
             options.append((issuer.key, issuer.canonicalName))
+        }
+        if !store.foldedOtherBankKeys().isEmpty {
+            options.append((WorkspaceBankGrouping.otherBankKey, "其他银行"))
         }
         options.append((WorkspacePaymentGrouping.otherPaymentPlatformKey, "其他支付平台"))
         return options
@@ -1035,8 +1043,13 @@ public struct OfferDetailView: View {
             ? "\(formatPublishedDate(detail.offer.publishedAt)) 发布"
             : "\(detail.offer.title) · \(formatPublishedDate(detail.offer.publishedAt)) 发布"
         let rawIssuerKey = IssuerRegistry.canonicalKey(for: detail.offer.issuer)
-        let targetIssuerKey = WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(rawIssuerKey)
-            ? WorkspacePaymentGrouping.otherPaymentPlatformKey : rawIssuerKey
+        let targetIssuerKey: String = if WorkspacePaymentGrouping.otherPaymentPlatformKeys.contains(rawIssuerKey) {
+            WorkspacePaymentGrouping.otherPaymentPlatformKey
+        } else if store.foldedOtherBankKeys().contains(rawIssuerKey) {
+            WorkspaceBankGrouping.otherBankKey
+        } else {
+            rawIssuerKey
+        }
         let isAlreadyInIssuerSpace = store.selectedInstitutionKey == targetIssuerKey
 
         return RecordIdentityHeaderView(
