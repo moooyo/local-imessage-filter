@@ -14,6 +14,7 @@ public enum DiscoverCodec {
        - 同一通知中两期需分别独立报名的活动，拆成两条并保留各自日期窗口。
        - 绝对不要把文章总标题、或文末统一适用的报名/上限总则单独输出成数组元素；应将适用的公共前提/上限融入对应活动的描述中。
        - 银行或支付平台活动页展示的多个合作商户代金券列表（如交通银行「最红星期五」、招商银行「周三五折」、广发「超级广发日」、或某行白金卡/权益领券页下展示的名创优品/奈雪/必胜客/海底捞/肯德基/霸王茶姬等合作品牌列表），`issuer` 必须填写主办银行或支付平台（如“交通银行”“招商银行”），合并为一条活动并保留适用范围，绝不能把每个合作商家拆成独立条目或把商家名写成 `issuer`。
+       - 通过支付宝、微信支付、云闪付、京东金融、抖音支付等渠道付款但**明确仅限某一家银行卡**参与的活动（如支付宝还建行/中行信用卡满减、京东金融农行数币还款、云闪付工行满减），`issuer` 必须填写该银行（如“中国建设银行”“中国农业银行”），付款方式写在 `path` 中；只有不限银行或多行通用的支付平台补贴，才把支付平台写成 `issuer`。
     4. 明确正收益边界：
        - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay/翼支付等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品、限时免首年年费、以及银行存款/资产提升达标送明确立减金/卡券的活动属于有效优惠。
        - 必须明确识别出具体主办机构；若截图/正文无法确认具体银行、卡组织、支付平台、航司或酒店品牌，直接返回 {"offers": []}，绝不要填“银行”“未知”“未明确”“信用卡”或活动名充当 `issuer`。
@@ -155,6 +156,36 @@ public enum DiscoverCodec {
         "卖家代订", "代订", "代拍", "闲鱼", "咸鱼", "转转", "拍前联系", "联系卖家", "私聊卖家",
         "过期不管", "其他渠道报这里", "其他不要", "银河权益",
     ]
+    private static let multiBankGenericMarkers = [
+        "多行", "各行", "多家银行", "不限银行", "部分银行", "指定银行", "任意银行", "他行卡",
+    ]
+    private static let bankIssuersByKey: [String: CanonicalIssuer] = Dictionary(
+        uniqueKeysWithValues: IssuerRegistry.allIssuers
+            .filter { $0.domain == .bank }
+            .map { ($0.key, $0) }
+    )
+
+    private static func resolveSponsoringBankIssuer(rawIssuer: String, title: String, benefit: String) -> String {
+        let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed == "微信" ? "微信支付" : trimmed
+        let isPaymentChannelIssuer = (IssuerRegistry.inferDomain(for: normalized) == .payment)
+            || normalized == "京东金融"
+            || normalized == "中国银联"
+        guard isPaymentChannelIssuer else { return normalized }
+
+        let text = "\(title) \(benefit)"
+        if multiBankGenericMarkers.contains(where: { text.contains($0) }) {
+            return normalized
+        }
+        let bankKeys = Set(
+            IssuerRegistry.extractEntityKeys(issuer: "", title: title, text: benefit)
+                .filter { bankIssuersByKey[$0] != nil }
+        )
+        guard bankKeys.count == 1, let onlyKey = bankKeys.first, let bank = bankIssuersByKey[onlyKey] else {
+            return normalized
+        }
+        return bank.canonicalName
+    }
     private static let exactVagueIssuers: Set<String> = [
         "银行", "未知", "未明确", "未知银行", "未明确银行", "信用卡", "借记卡", "积分礼遇", "活动", "暂无", "无", "商户", "商家",
     ]
@@ -236,9 +267,9 @@ public enum DiscoverCodec {
         receivedAt: String? = nil
     ) -> DiscoverCard? {
         let rawIssuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
-        let issuer = rawIssuer == "微信" ? "微信支付" : rawIssuer
         let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let benefit = card.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let issuer = resolveSponsoringBankIssuer(rawIssuer: rawIssuer, title: title, benefit: benefit)
         let combined = "\(issuer) \(title) \(benefit) \(card.path ?? "")"
 
         // 1. Vague / unknown issuer, orphan bank branch without parent bank, or blurry unverified benefit

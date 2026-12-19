@@ -208,9 +208,10 @@ public enum HardCandidateFilter {
     }
 
     /// Deterministic pre-Match fast path for offer deduplication.
-    /// When `candidates` (already vetted by Stage-1 issuer/card-type/region/split/window guards) contains an offer
-    /// with the exact same canonical issuer and normalized title, compatible deadline, and aligned numeric/benefit
-    /// fingerprint, return the newest matching record directly so duplicate snowballs never require AI disambiguation.
+    /// Matches Stage-1 vetted candidates that share the same canonical issuer and compatible deadline when either:
+    /// 1. Normalized titles match (stripping invitation annotations & normalizing Chinese numerals like 满万 -> 满10000), or
+    /// 2. High-confidence fuzzy overlap (`title+benefit` 2-gram Jaccard >= 0.72 with title Jaccard >= 0.55, or >= 0.80 overall)
+    ///    with identical numeric fingerprints and no conflicting specific card product names.
     public static func deterministicOfferMatch(
         for target: CandidateTarget,
         benefit: String,
@@ -221,43 +222,101 @@ public enum HardCandidateFilter {
         let normTargetTitle = normalizeTitleForDedup(target.title)
         guard !targetIssuerKey.isEmpty, normTargetTitle.count >= 4 else { return nil }
 
-        let targetNums = extractNumericFingerprints("\(target.title) \(benefit)")
-        let targetGrams = extractCJK2GramsAndTokens("\(target.title) \(benefit)")
+        let targetCanonicalText = normalizeChineseNumerals("\(target.title) \(String(benefit.prefix(60)))")
+        let targetNums = extractNumericFingerprints(normalizeChineseNumerals("\(target.title) \(benefit)"))
+        let targetGrams = extractCJK2GramsAndTokens(targetCanonicalText)
+        let targetTitleGrams = extractCJK2GramsAndTokens(normTargetTitle)
+        let targetProducts = extractDistinctCardProductTokens(target.title)
 
         let matching = candidates.filter { cand in
             guard IssuerRegistry.canonicalKey(for: cand.issuer) == targetIssuerKey else { return false }
-            guard normalizeTitleForDedup(cand.title) == normTargetTitle else { return false }
             guard deadlinesCompatibleForDedup(target.deadline, cand.deadline) else { return false }
 
-            let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit)")
-            if !targetNums.isEmpty && !candNums.isEmpty {
-                if targetNums == candNums { return true }
-                // Distinct numeric thresholds on the exact same title (e.g. 满3000减9 vs 满1000减2) stay separate.
-                if targetNums.isDisjoint(with: candNums) { return false }
+            let normCandTitle = normalizeTitleForDedup(cand.title)
+            let candNums = extractNumericFingerprints(normalizeChineseNumerals("\(cand.title) \(cand.benefit)"))
+            let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(60)))")
+            let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
+            let overallJacc = jaccardSimilarity(targetGrams, candGrams)
+
+            // Exact normalized title match path
+            if normCandTitle == normTargetTitle {
+                if !targetNums.isEmpty && !candNums.isEmpty {
+                    if targetNums == candNums { return true }
+                    if targetNums.isDisjoint(with: candNums) { return false }
+                }
+                return overallJacc >= 0.45
             }
-            let candGrams = extractCJK2GramsAndTokens("\(cand.title) \(cand.benefit)")
-            guard !targetGrams.isEmpty, !candGrams.isEmpty else { return true }
-            let union = targetGrams.union(candGrams).count
-            guard union > 0 else { return true }
-            let jaccard = Double(targetGrams.intersection(candGrams).count) / Double(union)
-            return jaccard >= 0.45
+
+            // High-confidence fuzzy match path: protect distinct card products (e.g. 兴青年白 vs 车主白) and distinct tiers.
+            let candProducts = extractDistinctCardProductTokens(cand.title)
+            if (!targetProducts.isEmpty || !candProducts.isEmpty) && targetProducts != candProducts {
+                return false
+            }
+            if !targetNums.isEmpty || !candNums.isEmpty {
+                guard targetNums == candNums else { return false }
+            }
+
+            let candTitleGrams = extractCJK2GramsAndTokens(normCandTitle)
+            let titleJacc = jaccardSimilarity(targetTitleGrams, candTitleGrams)
+            return overallJacc >= 0.80 || (overallJacc >= 0.72 && titleJacc >= 0.55)
         }
 
         guard !matching.isEmpty else { return nil }
-        // Prefer the offer with the richest benefit description, breaking ties by newest publishedAt.
         return matching.max { lhs, rhs in
             if lhs.publishedAt != rhs.publishedAt { return lhs.publishedAt < rhs.publishedAt }
             return lhs.benefit.count < rhs.benefit.count
         }
     }
 
+    private static let dedupAnnotationRegex = try! NSRegularExpression(
+        pattern: #"[（(]\s*(?:受邀|特邀|限时|邀约|专享)\s*[）)]"#
+    )
+    private static let chineseNumeralSubstitutions: [(String, String)] = [
+        ("满万", "满10000"), ("一万", "10000"), ("1万", "10000"),
+        ("五千", "5000"), ("三千", "3000"), ("两千", "2000"), ("二千", "2000"), ("一千", "1000"), ("满千", "满1000"),
+        ("五十", "50"), ("三十", "30"), ("二十", "20"),
+        ("十倍", "10倍"), ("六倍", "6倍"), ("五倍", "5倍"), ("三倍", "3倍"), ("双倍", "2倍"),
+        ("五折", "5折"), ("半价", "5折"),
+    ]
+    private static let distinctCardProductMarkers: [String] = [
+        "兴青年", "车主", "商旅", "健康", "尊然", "鼎致", "经典白", "百夫长", "safari",
+        "运通", "visa", "万事达", "jcb", "南航", "东航", "海航", "国航", "厦航", "川航",
+        "希尔顿", "万豪", "洲际", "华住", "星青年", "沃德", "优享白", "臻萃", "悦卡", "超然",
+        "全球支付", "黑金", "大山白", "正青春", "星座", "航司白",
+    ]
+
+    public static func normalizeChineseNumerals(_ text: String) -> String {
+        var result = text
+        for (src, dst) in chineseNumeralSubstitutions {
+            if result.contains(src) {
+                result = result.replacingOccurrences(of: src, with: dst)
+            }
+        }
+        return result
+    }
+
     public static func normalizeTitleForDedup(_ title: String) -> String {
-        let stripped = title.lowercased().unicodeScalars.filter { scalar in
+        let range = NSRange(title.startIndex..<title.endIndex, in: title)
+        let noNote = dedupAnnotationRegex.stringByReplacingMatches(in: title, range: range, withTemplate: "")
+        let numNorm = normalizeChineseNumerals(noNote)
+        let stripped = numNorm.lowercased().unicodeScalars.filter { scalar in
             !CharacterSet.whitespacesAndNewlines.contains(scalar)
                 && !CharacterSet.punctuationCharacters.contains(scalar)
                 && !CharacterSet.symbols.contains(scalar)
         }
         return String(String.UnicodeScalarView(stripped))
+    }
+
+    private static func extractDistinctCardProductTokens(_ title: String) -> Set<String> {
+        let lowered = title.lowercased()
+        return Set(distinctCardProductMarkers.filter { lowered.contains($0) })
+    }
+
+    private static func jaccardSimilarity(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return 0.0 }
+        let union = lhs.union(rhs).count
+        guard union > 0 else { return 0.0 }
+        return Double(lhs.intersection(rhs).count) / Double(union)
     }
 
     private static func deadlinesCompatibleForDedup(_ lhs: String?, _ rhs: String?) -> Bool {

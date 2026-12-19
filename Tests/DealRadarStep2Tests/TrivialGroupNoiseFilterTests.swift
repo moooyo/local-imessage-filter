@@ -254,6 +254,54 @@ struct TrivialGroupNoiseFilterTests {
             from: [existing1]
         )
         #expect(distinctTier == nil)
+
+        // Invitation annotations & Chinese numerals normalize cleanly (满万 == 满10000; （受邀） stripped)
+        let psbc1 = OfferRecord(
+            id: "psbc1", issuer: "中国邮政储蓄银行", title: "支付宝扫码满10000减66",
+            benefit: "支付宝扫码消费满10000元立减66元", category: .timedDrop, publishedAt: "2026-12-10T00:00:00Z"
+        )
+        let psbcMatch = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(issuer: "中国邮政储蓄银行", title: "支付宝扫码满万减66", text: "满10000减66"),
+            benefit: "支付宝扫码消费满10000元立减66元",
+            from: [psbc1]
+        )
+        #expect(psbcMatch?.id == "psbc1")
+
+        // High-confidence fuzzy match merges phrasing variants while protecting distinct card products
+        let spdb1 = OfferRecord(
+            id: "spdb1", issuer: "浦发银行", title: "盒马礼品卡满50减5",
+            benefit: "浦发银行信用卡购买盒马礼品卡满50元立减5元", category: .directDiscount, publishedAt: "2026-12-10T00:00:00Z"
+        )
+        let spdbMatch = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(issuer: "浦发银行", title: "盒马购卡满50减5", text: "浦发银行信用卡购买盒马礼品卡满50元立减5元"),
+            benefit: "浦发银行信用卡购买盒马礼品卡满50元立减5元",
+            from: [spdb1]
+        )
+        #expect(spdbMatch?.id == "spdb1")
+
+        let cibYouth = OfferRecord(
+            id: "cib-youth", issuer: "兴业银行", title: "兴青年白金卡开卡礼",
+            benefit: "新户核卡60天内消费满2000元送200元微信立减金", category: .cardApply, publishedAt: "2026-12-10T00:00:00Z"
+        )
+        let cibCar = HardCandidateFilter.deterministicOfferMatch(
+            for: CandidateTarget(issuer: "兴业银行", title: "车主白金卡开卡礼", text: "新户核卡60天内消费满2000元送200元微信立减金"),
+            benefit: "新户核卡60天内消费满2000元送200元微信立减金",
+            from: [cibYouth]
+        )
+        #expect(cibCar == nil)
+
+        // Single-bank payment-channel offers re-attribute to the sponsoring bank; multi-bank promos stay on payment platform
+        let ccbViaAlipay = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "支付宝", title: "建行缴费积分翻倍", benefit: "使用建设银行信用卡支付生活缴费享多得1倍积分",
+            category: .pointsBonus, audience: .all
+        ))
+        #expect(ccbViaAlipay?.issuer == "中国建设银行")
+
+        let genericAlipay = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "支付宝", title: "多行信用卡还款满减", benefit: "不限银行使用支付宝还款满2000元随机立减",
+            category: .directDiscount, audience: .all
+        ))
+        #expect(genericAlipay?.issuer == "支付宝")
     }
 
     @Test("LibraryMaintenanceService soft-deletes noise, normalizes categories/deadlines, merges duplicates, and cleans upgrade spam entitlements")
