@@ -84,4 +84,84 @@ struct DiscoveryOwnershipTests {
             #expect(outputs == 0 && count == 0)
         }
     }
+
+    @Test func v2MigrationRepairsOrphanedDiscoveryResultsAndRetiresOrphanedReceiptFacts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.sqlite")
+
+        // Create a v1-only database with out-of-band orphaned offer references (foreign_keys=OFF).
+        do {
+            var config = Configuration()
+            config.foreignKeysEnabled = false
+            let v1Queue = try DatabaseQueue(path: url.path, configuration: config)
+            try DatabaseContainer.migrator.migrate(v1Queue, upTo: "v1_mac_local")
+
+            try v1Queue.write { db in
+                let src = source("src-1")
+                try src.insert(db)
+                let keptOffer = OfferRecord(
+                    id: "offer-kept",
+                    issuer: "Bank",
+                    title: "Kept",
+                    benefit: "10",
+                    category: .directDiscount
+                )
+                try keptOffer.insert(db)
+
+                try db.execute(
+                    sql: "INSERT INTO discovery_results(result_id, source_id, offer_id) VALUES (?, ?, ?)",
+                    arguments: ["res-kept", src.id, keptOffer.id]
+                )
+                try db.execute(
+                    sql: "INSERT INTO discovery_results(result_id, source_id, offer_id) VALUES (?, ?, ?)",
+                    arguments: ["res-orphaned", src.id, "offer-deleted-externally"]
+                )
+
+                let reviewJSON = """
+                {"candidateEntitlementIds":[],"candidateHoldingIds":[],"candidateOfferIds":["offer-deleted-externally"],"candidatePeriodKeys":[],"candidateSlots":[],"createdAt":"\(t0)","fact":{"campaignName":"Old","category":"community_report","evidenceQuote":"ok","issuer":"Bank","polarity":"confirmed","src":"B1","summary":"ok"},"id":"fact-orphaned","selections":[]}
+                """
+                let keptReviewJSON = """
+                {"candidateEntitlementIds":[],"candidateHoldingIds":[],"candidateOfferIds":[],"candidatePeriodKeys":[],"candidateSlots":[],"createdAt":"\(t0)","fact":{"campaignName":"Kept","category":"community_report","evidenceQuote":"ok","issuer":"Bank","polarity":"confirmed","src":"B1","summary":"ok"},"id":"fact-kept","selections":[]}
+                """
+                try db.execute(
+                    sql: """
+                    INSERT INTO receipt_facts(
+                        id, source_id, source_revision, anchor, category, evidence_offset,
+                        decision, version, review_json, offer_id, entitlement_ids
+                    ) VALUES (?, ?, 1, 'B1', 'community_report', NULL, 'applied', 1, ?, ?, '[]')
+                    """,
+                    arguments: ["fact-orphaned", src.id, reviewJSON, "offer-deleted-externally"]
+                )
+                try db.execute(
+                    sql: """
+                    INSERT INTO receipt_facts(
+                        id, source_id, source_revision, anchor, category, evidence_offset,
+                        decision, version, review_json, offer_id, entitlement_ids
+                    ) VALUES (?, ?, 1, 'B1', 'community_report', NULL, 'applied', 1, ?, ?, '[]')
+                    """,
+                    arguments: ["fact-kept", src.id, keptReviewJSON, keptOffer.id]
+                )
+            }
+        }
+
+        // Opening with DatabaseContainer runs v2_performance_indexes and passes GRDB's PRAGMA foreign_key_check.
+        let migrated = try DatabaseContainer(databaseURL: url)
+        try migrated.writer.read { db in
+            let keptOwner = try String.fetchOne(db, sql: "SELECT offer_id FROM discovery_results WHERE result_id = 'res-kept'")
+            let orphanedOwner = try String.fetchOne(db, sql: "SELECT offer_id FROM discovery_results WHERE result_id = 'res-orphaned'")
+            #expect(keptOwner == "offer-kept")
+            #expect(orphanedOwner == nil)
+
+            let orphanedFact = try #require(try ReceiptFact.fetchOne(db, key: "fact-orphaned"))
+            #expect(orphanedFact.decision == .retired)
+            #expect(orphanedFact.offerID == nil)
+            #expect(orphanedFact.review.candidateOfferIds.isEmpty)
+
+            let keptFact = try #require(try ReceiptFact.fetchOne(db, key: "fact-kept"))
+            #expect(keptFact.decision == .applied)
+            #expect(keptFact.offerID == "offer-kept")
+        }
+    }
 }

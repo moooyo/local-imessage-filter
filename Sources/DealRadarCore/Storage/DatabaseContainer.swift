@@ -265,6 +265,24 @@ public final class DatabaseContainer: Sendable {
         }
 
         migrator.registerMigration("v2_performance_indexes") { db in
+            // Repair pre-existing orphaned offer references left by out-of-band deletions
+            // (matching discovery_results' ON DELETE SET NULL and OfferRepository's receipt retirement).
+            try db.execute(sql: """
+                UPDATE discovery_results
+                SET offer_id = NULL
+                WHERE offer_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM offers WHERE offers.id = discovery_results.offer_id);
+            """)
+            let orphanedFactOfferIDs = Set(try String.fetchAll(db, sql: """
+                SELECT DISTINCT rf.offer_id
+                FROM receipt_facts rf
+                LEFT JOIN offers o ON rf.offer_id = o.id
+                WHERE rf.offer_id IS NOT NULL AND o.id IS NULL
+            """))
+            if !orphanedFactOfferIDs.isEmpty {
+                try ReceiptFact.retire(offerIDs: orphanedFactOfferIDs, in: db)
+            }
+
             try db.execute(sql: """
                 CREATE INDEX IF NOT EXISTS idx_sources_stream_received
                     ON sources(stream_key, received_at DESC, id DESC);
