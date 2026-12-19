@@ -549,34 +549,41 @@ public struct WalletDetailView: View {
                 let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
                     && detail.entitlement.airlineMetadata.sessionNeedsReauth
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        detailHeader(detail, isStaleAirline: isStaleAirline)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            detailHeader(detail, isStaleAirline: isStaleAirline)
+                                .id("wallet-detail-top")
 
-                        heroValueBlock(detail, isStaleAirline: isStaleAirline)
+                            heroValueBlock(detail, isStaleAirline: isStaleAirline)
 
-                        if detail.entitlement.family == .allowancePool {
-                            sharedPoolBody(detail, compact: compact)
-                        } else if detail.entitlement.family == .voucherInstance {
-                            voucherBody(detail)
-                        } else if detail.entitlement.family == .pointsMilesAccount {
-                            airlineBody(detail)
-                        } else {
-                            genericEntitlementBody(detail)
+                            if detail.entitlement.family == .allowancePool {
+                                sharedPoolBody(detail, compact: compact)
+                            } else if detail.entitlement.family == .voucherInstance {
+                                voucherBody(detail)
+                            } else if detail.entitlement.family == .pointsMilesAccount {
+                                airlineBody(detail)
+                            } else {
+                                genericEntitlementBody(detail)
+                            }
+
+                            if canToggleWalletMute(detail.entitlement) {
+                                expiryReminderRow(detail.entitlement)
+                            }
                         }
-
-                        if canToggleWalletMute(detail.entitlement) {
-                            expiryReminderRow(detail.entitlement)
-                        }
-                    }
                         .padding(.horizontal, compact ? 16 : 36)
                         .padding(.top, 18)
                         .padding(.bottom, 28)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .scrollEdgeEffectStyle(.soft, for: .bottom)
-                .clipped()
+                    .scrollEdgeEffectStyle(.soft, for: .top)
+                    .scrollEdgeEffectStyle(.soft, for: .bottom)
+                    .clipped()
+                    .onChange(of: entitlementId) { _, _ in
+                        revealVoucherCode = false
+                        proxy.scrollTo("wallet-detail-top", anchor: .top)
+                    }
+                }
                 .background(DRColor.paper)
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
                     guard let action = ui?.pendingDetailAction else { return }

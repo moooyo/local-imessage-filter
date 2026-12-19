@@ -289,6 +289,47 @@ public final class LocalSearchEngine: @unchecked Sendable {
         }
     }
 
+    /// Incrementally updates only the tracking index (and optionally one offer) without re-scanning all offers/entitlements.
+    public func rebuildParticipations(
+        _ participations: [ParticipationRecord],
+        offersByID: [String: OfferRecord],
+        generation: UInt64? = nil
+    ) {
+        let (prevOffersByID, prevTracking, prevHoldings) = lock.withLock {
+            (
+                Dictionary(uniqueKeysWithValues: self.index.map { ($0.offer.id, $0) }),
+                Dictionary(uniqueKeysWithValues: self.trackingIndex.map { ($0.participation.id, $0) }),
+                Dictionary(uniqueKeysWithValues: self.holdingsSnapshot.map { ($0.id, $0) })
+            )
+        }
+        let builtTracking: [IndexedTracking] = participations.compactMap { part in
+            guard part.enrollmentState != .skipped,
+                  part.trackingEnabled || part.enrollmentState == .enrolled,
+                  let offer = offersByID[part.offerId],
+                  !offer.trackingState.isExplicitlyStopped else { return nil }
+            let linkedHolding = part.subjectHoldingId.flatMap { prevHoldings[$0] }
+            if let cached = prevTracking[part.id],
+               cached.participation == part,
+               cached.offer == offer,
+               cached.holding == linkedHolding {
+                return cached
+            }
+            return buildTrackingEntry(
+                participation: part,
+                offer: offer,
+                indexedOffer: prevOffersByID[offer.id],
+                holding: linkedHolding
+            )
+        }
+        lock.withLock {
+            if let generation {
+                guard generation >= self.committedGeneration else { return }
+                self.committedGeneration = generation
+            }
+            self.trackingIndex = builtTracking
+        }
+    }
+
     /// Incrementally updates a single offer (and any tracking entries referencing it) without rebuilding
     /// the entire workspace index.
     public func upsertOffer(_ offer: OfferRecord, generation: UInt64? = nil) {

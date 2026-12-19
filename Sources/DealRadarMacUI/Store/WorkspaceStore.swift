@@ -201,7 +201,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let institutionKey: String?
         let phases: Set<TrackingPhaseFilter>
     }
-    private struct DiscoveryProjectionCacheKey: Equatable {
+    private struct DiscoveryProjectionCacheKey: Hashable {
         let revision: Int
         let refDay: CivilDate
         let isCardApplyTab: Bool
@@ -235,9 +235,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedOfferDetail: (revision: Int, refDay: CivilDate, offerId: String, value: OfferDetailProjection)?
     @ObservationIgnored private var cachedActiveParticipationByOfferID: (revision: Int, map: [String: ParticipationRecord])?
     @ObservationIgnored private var cachedEntitlementsByLinkedOfferID: (revision: Int, map: [String: [EntitlementRecord]])?
-    @ObservationIgnored private var cachedFilteredDiscovery: (key: DiscoveryProjectionCacheKey, value: [OfferSummary])?
-    @ObservationIgnored private var cachedGroupedDiscovery: (key: DiscoveryProjectionCacheKey, value: [DiscoveryOfferGroup])?
-    @ObservationIgnored private var cachedFlatDiscoveryRows: (key: DiscoveryProjectionCacheKey, isInstitution: Bool, value: [DiscoveryListRowItem])?
+    @ObservationIgnored private var cachedFilteredDiscovery: [DiscoveryProjectionCacheKey: [OfferSummary]] = [:]
+    @ObservationIgnored private var cachedGroupedDiscovery: [DiscoveryProjectionCacheKey: [DiscoveryOfferGroup]] = [:]
+    @ObservationIgnored private var cachedFlatDiscoveryRows: [DiscoveryProjectionCacheKey: [Bool: [DiscoveryListRowItem]]] = [:]
+    private static let maxDiscoveryCacheEntries = 24
     @ObservationIgnored private var cachedWalletCardGroups: (key: WalletGroupsCacheKey, value: [WalletHoldingGroup])?
     @ObservationIgnored private var cachedWalletExpiryBuckets: (key: WalletExpiryCacheKey, value: [WalletExpiryBucket])?
     @ObservationIgnored private var cachedAirlineAccounts: (revision: Int, refDay: CivilDate, key: String?, value: [AirlineAccountProjection])?
@@ -813,8 +814,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     /// Full 4-dimension filtered and sorted Discovery / Card-Apply query for the Mac workspace.
     public func filteredDiscoveryOffers() -> [OfferSummary] {
         let key = currentDiscoveryCacheKey()
-        if let cached = cachedFilteredDiscovery, cached.key == key {
-            return cached.value
+        if let cached = cachedFilteredDiscovery[key] {
+            return cached
         }
         let isCardApplyTab = key.isCardApplyTab
         var list = discoveryOffers(
@@ -839,7 +840,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if !key.categoryFilters.isEmpty {
             list = list.filter { key.categoryFilters.contains($0.offer.category) }
         }
-        cachedFilteredDiscovery = (key, list)
+        if cachedFilteredDiscovery.count >= Self.maxDiscoveryCacheEntries {
+            cachedFilteredDiscovery.removeAll(keepingCapacity: true)
+        }
+        cachedFilteredDiscovery[key] = list
         return list
     }
 
@@ -858,14 +862,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func flatDiscoveryRows(isInstitutionView: Bool) -> [DiscoveryListRowItem] {
         let key = currentDiscoveryCacheKey()
-        if let cached = cachedFlatDiscoveryRows,
-           cached.key == key,
-           cached.isInstitution == isInstitutionView {
-            return cached.value
+        if let cached = cachedFlatDiscoveryRows[key]?[isInstitutionView] {
+            return cached
         }
         let groups = groupedDiscoveryOffers()
         guard !groups.isEmpty else {
-            cachedFlatDiscoveryRows = (key, isInstitutionView, [])
+            cachedFlatDiscoveryRows[key, default: [:]][isInstitutionView] = []
             return []
         }
         var rows: [DiscoveryListRowItem] = []
@@ -888,7 +890,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 }
             }
         }
-        cachedFlatDiscoveryRows = (key, isInstitutionView, rows)
+        if cachedFlatDiscoveryRows.count >= Self.maxDiscoveryCacheEntries {
+            cachedFlatDiscoveryRows.removeAll(keepingCapacity: true)
+        }
+        cachedFlatDiscoveryRows[key, default: [:]][isInstitutionView] = rows
         return rows
     }
 
@@ -909,12 +914,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     /// Date- or institution-grouped Discovery sections matching `feed()` in `docs/design/views.js`.
     public func groupedDiscoveryOffers() -> [DiscoveryOfferGroup] {
         let key = currentDiscoveryCacheKey()
-        if let cached = cachedGroupedDiscovery, cached.key == key {
-            return cached.value
+        if let cached = cachedGroupedDiscovery[key] {
+            return cached
         }
         let items = filteredDiscoveryOffers()
         guard !items.isEmpty else {
-            cachedGroupedDiscovery = (key, [])
+            cachedGroupedDiscovery[key] = []
             return []
         }
         var buckets: [(id: String, title: String, items: [OfferSummary])] = []
@@ -945,7 +950,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
         let result = buckets.map { DiscoveryOfferGroup(id: $0.id, title: $0.title, items: $0.items) }
-        cachedGroupedDiscovery = (key, result)
+        if cachedGroupedDiscovery.count >= Self.maxDiscoveryCacheEntries {
+            cachedGroupedDiscovery.removeAll(keepingCapacity: true)
+        }
+        cachedGroupedDiscovery[key] = result
         return result
     }
 
@@ -2188,11 +2196,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     @discardableResult
     public func toggleFavorite(offerId: String) -> TargetedUndoToken? {
-        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }),
+        guard let offer = offersByIDMap()[offerId],
               let updated = try? offerRepo.setFavorite(offerId: offerId, isFavorite: !offer.isFavorite, now: nextTimestamp()) else {
             return nil
         }
-        applyUpdatedOffer(updated)
+        applyUpdatedOffer(updated, favoriteOnly: true)
         let token = TargetedUndoToken(kind: .favoriteToggle(offerId: offerId, previousValue: offer.isFavorite))
         activeToast = WorkspaceToast(message: updated.isFavorite ? "已加入收藏" : "已取消收藏", undoToken: token)
         return token
@@ -2200,7 +2208,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     @discardableResult
     public func toggleTracking(offerId: String) -> TargetedUndoToken? {
-        guard let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else { return nil }
+        guard let offer = offersByIDMap()[offerId] else { return nil }
         let existing = activeParticipation(for: offerId)
         let periodKey = existing?.periodKey ?? catalog.offerMeta[offerId]?.periodKey ?? currentPeriodKey
         let holdingId = existing?.subjectHoldingId ?? matchedHoldingId(for: offer)
@@ -2218,7 +2226,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         } catch { return nil }
 
-        reload()
+        reloadTrackingMutation(affectedOfferId: offerId)
         let token = TargetedUndoToken(kind: .trackingToggle(
             offerId: offerId, periodKey: periodKey, subjectHoldingId: holdingId,
             existedBefore: existing != nil, previousTrackingEnabled: prevEnabled, previousReminderLevel: prevReminder
@@ -3133,7 +3141,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         )
     }
 
-    private static let maxCachedSourceRecords = 128
+    private static let maxCachedSourceRecords = 1024
 
     public func sourceRecord(id sourceId: String) -> SourceRecord? {
         guard !sourceId.isEmpty else { return nil }
@@ -3146,6 +3154,41 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         cachedSourceRecordsByID[sourceId] = fetched
         return fetched
+    }
+
+    /// Pure O(1) in-memory lookup with zero SQLite access on the main thread.
+    public func cachedSourceRecords(ids: [String]) -> (cached: [String: SourceRecord], missingIDs: [String]) {
+        var cached: [String: SourceRecord] = [:]
+        var missing: [String] = []
+        for id in ids where !id.isEmpty {
+            if let entry = cachedSourceRecordsByID[id] {
+                if let rec = entry { cached[id] = rec }
+            } else {
+                missing.append(id)
+            }
+        }
+        return (cached, missing)
+    }
+
+    /// Fetches uncached `SourceRecord`s off the main thread and populates the in-memory cache.
+    public func loadSourceRecordsAsync(ids: [String]) async -> [String: SourceRecord] {
+        let initial = cachedSourceRecords(ids: ids)
+        guard !initial.missingIDs.isEmpty else { return initial.cached }
+        let repo = sourceRepo
+        let missing = initial.missingIDs
+        let fetched = await Task.detached(priority: .userInitiated) {
+            (try? repo.fetchSources(ids: missing)) ?? [:]
+        }.value
+        if cachedSourceRecordsByID.count + missing.count >= Self.maxCachedSourceRecords {
+            cachedSourceRecordsByID.removeAll(keepingCapacity: false)
+        }
+        var result = initial.cached
+        for id in missing {
+            let rec = fetched[id]
+            cachedSourceRecordsByID[id] = rec
+            if let rec { result[id] = rec }
+        }
+        return result
     }
 
     /// Batch-loads any uncached `SourceRecord`s in a single SQLite read and returns all matches.
@@ -4006,9 +4049,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         cachedOfferDetail = nil
         cachedActiveParticipationByOfferID = nil
         cachedEntitlementsByLinkedOfferID = nil
-        cachedFilteredDiscovery = nil
-        cachedGroupedDiscovery = nil
-        cachedFlatDiscoveryRows = nil
+        cachedFilteredDiscovery.removeAll(keepingCapacity: true)
+        cachedGroupedDiscovery.removeAll(keepingCapacity: true)
+        cachedFlatDiscoveryRows.removeAll(keepingCapacity: true)
         cachedWalletCardGroups = nil
         cachedWalletExpiryBuckets = nil
         cachedAirlineAccounts = nil
@@ -4017,7 +4060,44 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
-    private func applyUpdatedOffer(_ updated: OfferRecord) {
+    private func reloadTrackingMutation(affectedOfferId: String) {
+        reloadGeneration &+= 1
+        let gen = reloadGeneration
+        if let updatedOffer = try? offerRepo.fetchOffer(id: affectedOfferId) {
+            if let idx = offers.firstIndex(where: { $0.id == updatedOffer.id }) {
+                offers[idx] = updatedOffer
+            }
+            searchEngine.upsertOffer(updatedOffer, generation: gen)
+        }
+        if let latestParticipations = try? walletRepo.fetchParticipations() {
+            participations = latestParticipations
+        }
+        // Rebuild only the small tracking index without re-reading or re-indexing 1,000+ offers.
+        var activeMap: [String: OfferRecord] = [:]
+        activeMap.reserveCapacity(offers.count)
+        for offer in offers where offer.deletedAt == nil {
+            activeMap[offer.id] = offer
+        }
+        searchEngine.rebuildParticipations(participations, offersByID: activeMap, generation: gen)
+        cachedOffersByID = nil
+        cachedOfferDetail = nil
+        cachedActiveParticipationByOfferID = nil
+        cachedAllTrackedRows = nil
+        cachedCalendarEvents = nil
+        cachedPendingProjection = nil
+        cachedGlobalSearch = nil
+        cachedFilteredDiscovery.removeAll(keepingCapacity: true)
+        cachedGroupedDiscovery.removeAll(keepingCapacity: true)
+        cachedFlatDiscoveryRows.removeAll(keepingCapacity: true)
+        if let existing = cachedSidebarBadgeCounts {
+            var nextCounts = existing.counts
+            nextCounts.removeValue(forKey: .tracking)
+            cachedSidebarBadgeCounts = (revision + 1, existing.refDay, nextCounts)
+        }
+        revision += 1
+    }
+
+    private func applyUpdatedOffer(_ updated: OfferRecord, favoriteOnly: Bool = false) {
         reloadGeneration &+= 1
         let gen = reloadGeneration
         if let idx = offers.firstIndex(where: { $0.id == updated.id }) {
@@ -4035,8 +4115,38 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             offers.insert(updated, at: 0)
         }
         searchEngine.upsertOffer(updated, generation: gen)
-        invalidateDerivedCaches()
-        revision += 1
+        if favoriteOnly {
+            // Toggling favorite never changes sidebar counts, institutions, pending, tracking, or wallet.
+            let nextRev = revision + 1
+            if let existing = cachedSidebarBadgeCounts {
+                cachedSidebarBadgeCounts = (nextRev, existing.refDay, existing.counts)
+            }
+            if let existing = cachedInstitutionGroups {
+                cachedInstitutionGroups = (nextRev, existing.refDay, existing.value)
+            }
+            if let existing = cachedOtherPayBadge {
+                cachedOtherPayBadge = (nextRev, existing.refDay, existing.value)
+            }
+            if let existing = cachedPendingProjection {
+                cachedPendingProjection = (nextRev, existing.refDay, existing.value)
+            }
+            if let existing = cachedAllTrackedRows {
+                cachedAllTrackedRows = (nextRev, existing.refDay, existing.rows, existing.byOfferID)
+            }
+            if var map = cachedOffersByID?.map {
+                map[updated.id] = updated
+                cachedOffersByID = (nextRev, map)
+            }
+            cachedOfferDetail = nil
+            cachedGlobalSearch = nil
+            cachedFilteredDiscovery.removeAll(keepingCapacity: true)
+            cachedGroupedDiscovery.removeAll(keepingCapacity: true)
+            cachedFlatDiscoveryRows.removeAll(keepingCapacity: true)
+            revision = nextRev
+        } else {
+            invalidateDerivedCaches()
+            revision += 1
+        }
     }
 
     private func applyUpdatedEntitlement(_ updated: EntitlementRecord) {

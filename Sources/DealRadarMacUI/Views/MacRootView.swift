@@ -1490,7 +1490,6 @@ public struct MacRootView: View {
                                         onActionError: { rowActionErrorMessage = $0 }
                                     )
                                     .padding(.horizontal, 8)
-                                    .id(summary.id)
                                 }
                             }
                         }
@@ -1892,7 +1891,6 @@ public struct MacRootView: View {
         case .discovery, .cardApply:
             if let offerId = store.selectedOfferId {
                 OfferDetailView(store: store, offerId: offerId, ui: ui)
-                    .id(offerId)
             } else if store.filteredDiscoveryOffers().isEmpty {
                 DRColor.paper
             } else {
@@ -1918,7 +1916,6 @@ public struct MacRootView: View {
                     },
                     ui: ui
                 )
-                .id(offerId)
             } else if store.filteredTrackedCampaigns().isEmpty {
                 DRColor.paper
             } else {
@@ -1941,7 +1938,6 @@ public struct MacRootView: View {
                     onOpenAirlineMember: { openAirlineAccount($0) },
                     ui: ui
                 )
-                .id(rowId)
             } else if store.filteredWalletCardGroups().isEmpty && store.walletExpiryRows().isEmpty {
                 DRColor.paper
             } else {

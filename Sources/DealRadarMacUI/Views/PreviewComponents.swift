@@ -159,9 +159,9 @@ public struct IssuerMarkView: View {
             if let url = IssuerLogoResources.imageURL(for: issuer),
                let cached = Self.cachedImage(for: url) {
                 if circular {
-                    logoImage(cached.image, darkModeStyle: cached.darkModeStyle, shape: Circle())
+                    logoImage(cached, shape: Circle())
                 } else {
-                    logoImage(cached.image, darkModeStyle: cached.darkModeStyle, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    logoImage(cached, shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 }
             } else {
                 fallbackBadge
@@ -181,11 +181,10 @@ public struct IssuerMarkView: View {
     }
 
     @ViewBuilder
-    private func logoImage<S: InsettableShape>(_ nsImage: NSImage, darkModeStyle: DarkModeLogoStyle, shape: S) -> some View {
-        if darkModeStyle == .lightBacking && colorScheme == .dark {
-            Image(nsImage: nsImage)
+    private func logoImage<S: InsettableShape>(_ cached: CachedLogo, shape: S) -> some View {
+        if cached.darkModeStyle == .lightBacking && colorScheme == .dark {
+            Image(nsImage: cached.image)
                 .resizable()
-                .interpolation(.high)
                 .scaledToFit()
                 .padding(max(2, size * 0.12))
                 .frame(width: size, height: size)
@@ -195,12 +194,9 @@ public struct IssuerMarkView: View {
                 }
                 .clipShape(shape)
         } else {
-            Image(nsImage: nsImage)
+            Image(nsImage: colorScheme == .dark ? (cached.darkLiftedImage ?? cached.image) : cached.image)
                 .resizable()
-                .interpolation(.high)
                 .scaledToFit()
-                .brightness(darkModeStyle == .liftBrightness && colorScheme == .dark ? 0.16 : 0)
-                .saturation(darkModeStyle == .liftBrightness && colorScheme == .dark ? 1.15 : 1)
                 .frame(width: size, height: size)
                 .clipShape(shape)
         }
@@ -248,6 +244,7 @@ public struct IssuerMarkView: View {
     #if canImport(AppKit)
     private struct CachedLogo {
         let image: NSImage
+        let darkLiftedImage: NSImage?
         let darkModeStyle: DarkModeLogoStyle
     }
 
@@ -258,9 +255,50 @@ public struct IssuerMarkView: View {
         if let existing = imageCache[url] { return existing }
         guard let loaded = NSImage(contentsOf: url) else { return nil }
         let style = detectDarkModeLogoStyle(loaded)
-        let entry = CachedLogo(image: loaded, darkModeStyle: style)
+        let darkLifted = (style == .liftBrightness) ? bakeLiftedDarkImage(loaded) : nil
+        let entry = CachedLogo(image: loaded, darkLiftedImage: darkLifted, darkModeStyle: style)
         imageCache[url] = entry
         return entry
+    }
+
+    /// Pre-bakes the +0.16 brightness / 1.15x saturation lift once into a cached bitmap so scrolling
+    /// hundreds of bank logos never attaches live per-frame Metal color-matrix filters.
+    private static func bakeLiftedDarkImage(_ image: NSImage) -> NSImage? {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = Double(pixels[i + 3]) / 255.0
+            guard a > 0.001 else { continue }
+            var r = Double(pixels[i]) / (255.0 * a)
+            var g = Double(pixels[i + 1]) / (255.0 * a)
+            var b = Double(pixels[i + 2]) / (255.0 * a)
+            // Brightness +0.16, saturation * 1.15 (matching SwiftUI .brightness(0.16).saturation(1.15))
+            r = min(1, max(0, r + 0.16))
+            g = min(1, max(0, g + 0.16))
+            b = min(1, max(0, b + 0.16))
+            let gray = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            r = min(1, max(0, gray + (r - gray) * 1.15))
+            g = min(1, max(0, gray + (g - gray) * 1.15))
+            b = min(1, max(0, gray + (b - gray) * 1.15))
+            pixels[i] = UInt8((r * a * 255.0).rounded())
+            pixels[i + 1] = UInt8((g * a * 255.0).rounded())
+            pixels[i + 2] = UInt8((b * a * 255.0).rounded())
+        }
+        guard let outCG = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: outCG, size: image.size)
     }
 
     /// Only pure-black transparent marks (e.g. Apple Pay) need a light backing in Dark Mode.

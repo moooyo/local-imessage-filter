@@ -11,9 +11,6 @@ public struct TrackedCampaignRowView: View {
     let onOpenProgress: (() -> Void)?
     let onOpenPriorPeriod: (() -> Void)?
 
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var isHovered = false
-
     public init(
         row: TrackedCampaignRow,
         store: WorkspaceStore? = nil,
@@ -95,22 +92,16 @@ public struct TrackedCampaignRowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
-        .background(
-            isSelected ? DRColor.tint : (isHovered ? DRColor.hover : .clear),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-            if isSelected && contrast == .increased {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(DRColor.accent.opacity(0.6), lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
-        .contentShape(Rectangle())
+        .modifier(DRRowHoverBackground(
+            isSelected: isSelected,
+            selectedFill: DRColor.tint,
+            hoverFill: DRColor.hover,
+            cornerRadius: 12,
+            highContrastBorderColor: DRColor.accent.opacity(0.6)
+        ))
         .onTapGesture {
             onSelect?()
         }
-        .onHover { isHovered = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("tracking.row.\(row.id)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1284,6 +1275,11 @@ public struct TrackingDetailView: View {
                     .onChange(of: focusID, initial: true) { _, target in
                         if let target { proxy.scrollTo(target) }
                     }
+                    .onChange(of: offerId) { _, _ in
+                        if focusID == nil {
+                            proxy.scrollTo("tracking-detail-top", anchor: .top)
+                        }
+                    }
                 }
                 .background(DRColor.paper)
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
@@ -1347,6 +1343,7 @@ public struct TrackingDetailView: View {
                         SemanticTag("已停止", tone: .neutral)
                     }
                 }
+                .id("tracking-detail-top")
 
                 Text(row.offer.title)
                     .font(DRFont.detailTitle)

@@ -283,39 +283,72 @@ public struct DiscoveryOfferRowView: View, Equatable {
         return rowTimeDisplay
     }
 
+    private struct RowTimeCacheKey: Hashable {
+        let iso: String
+        let hideIssuerLogo: Bool
+        let showDateInMeta: Bool
+        let refDay: CivilDate?
+    }
+
+    private struct RowDeadlineCacheKey: Hashable {
+        let raw: String
+        let enrollRaw: String?
+        let offerDeadline: String?
+        let slotKey: String?
+        let occDeadline: String?
+        let occIsTimedDrop: Bool
+        let occIsEnrollment: Bool
+        let refDay: CivilDate?
+    }
+
+    @MainActor private static var rowTimeCache: [RowTimeCacheKey: String] = [:]
+    @MainActor private static var rowDeadlineCache: [RowDeadlineCacheKey: (text: String, isSoon: Bool)?] = [:]
+
     private var rowTimeDisplay: String {
         let iso = summary.offer.publishedAt
-        if hideIssuerLogo {
+        let refDay: CivilDate? = hideIssuerLogo ? (store?.referenceDate ?? CalendarPlanner.civilDate(of: Date(), in: .current)) : nil
+        let cacheKey = RowTimeCacheKey(iso: iso, hideIssuerLogo: hideIssuerLogo, showDateInMeta: showDateInMeta, refDay: refDay)
+        if let cached = Self.rowTimeCache[cacheKey] {
+            return cached
+        }
+        let computed: String = {
+            if hideIssuerLogo {
+                if let date = ISO8601Timestamp.date(from: iso) {
+                    let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
+                    let day = CalendarPlanner.civilDate(of: date, in: .current)
+                    let effectiveRef = refDay ?? CalendarPlanner.civilDate(of: Date(), in: .current)
+                    let diff = daysBetween(day, effectiveRef)
+                    if diff == 0, let h = c.hour, let m = c.minute {
+                        return String(format: "今天 %02d:%02d", h, m)
+                    }
+                    if diff == 1, let h = c.hour, let m = c.minute {
+                        return String(format: "昨天 %02d:%02d", h, m)
+                    }
+                    return "\(day.month)月\(day.day)日"
+                }
+                return shortMonthDay(iso)
+            }
+            if showDateInMeta {
+                return shortMonthDay(iso)
+            }
             if let date = ISO8601Timestamp.date(from: iso) {
                 let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
-                let day = CalendarPlanner.civilDate(of: date, in: .current)
-                let refDay = store?.referenceDate ?? CalendarPlanner.civilDate(of: Date(), in: .current)
-                let diff = daysBetween(day, refDay)
-                if diff == 0, let h = c.hour, let m = c.minute {
-                    return String(format: "今天 %02d:%02d", h, m)
+                if let h = c.hour, let m = c.minute {
+                    return String(format: "%02d:%02d", h, m)
                 }
-                if diff == 1, let h = c.hour, let m = c.minute {
-                    return String(format: "昨天 %02d:%02d", h, m)
-                }
-                return "\(day.month)月\(day.day)日"
+            }
+            if iso.count >= 16 {
+                let start = iso.index(iso.startIndex, offsetBy: 11)
+                let end = iso.index(iso.startIndex, offsetBy: 16)
+                return String(iso[start..<end])
             }
             return shortMonthDay(iso)
+        }()
+        if Self.rowTimeCache.count >= 2048 {
+            Self.rowTimeCache.removeAll(keepingCapacity: true)
         }
-        if showDateInMeta {
-            return shortMonthDay(iso)
-        }
-        if let date = ISO8601Timestamp.date(from: iso) {
-            let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
-            if let h = c.hour, let m = c.minute {
-                return String(format: "%02d:%02d", h, m)
-            }
-        }
-        if iso.count >= 16 {
-            let start = iso.index(iso.startIndex, offsetBy: 11)
-            let end = iso.index(iso.startIndex, offsetBy: 16)
-            return String(iso[start..<end])
-        }
-        return shortMonthDay(iso)
+        Self.rowTimeCache[cacheKey] = computed
+        return computed
     }
 
     private static let hiddenDeadlinePlaceholders: Set<String> = [
@@ -324,6 +357,29 @@ public struct DiscoveryOfferRowView: View, Equatable {
 
     private var formattedRowDeadline: (text: String, isSoon: Bool)? {
         let ref = store?.referenceDate
+        let occ = summary.openOccurrence
+        let cacheKey = RowDeadlineCacheKey(
+            raw: summary.deadlineDisplay,
+            enrollRaw: summary.offer.planningRules?.enrollmentDeadline,
+            offerDeadline: summary.offer.deadline,
+            slotKey: occ?.slotKey,
+            occDeadline: occ?.deadlineLabel,
+            occIsTimedDrop: occ?.kind == .timedDrop,
+            occIsEnrollment: occ?.kind == .enrollmentWindow,
+            refDay: ref
+        )
+        if let cached = Self.rowDeadlineCache[cacheKey] {
+            return cached
+        }
+        let computed = computeFormattedRowDeadline(ref: ref)
+        if Self.rowDeadlineCache.count >= 1024 {
+            Self.rowDeadlineCache.removeAll(keepingCapacity: true)
+        }
+        Self.rowDeadlineCache[cacheKey] = computed
+        return computed
+    }
+
+    private func computeFormattedRowDeadline(ref: CivilDate?) -> (text: String, isSoon: Bool)? {
 
         // 1. Timed drop today ("今天 HH:mm 开抢")
         if let occ = summary.openOccurrence, occ.kind == .timedDrop {
@@ -802,6 +858,7 @@ public struct OfferDetailView: View {
     @State private var entryPreviewSheet: OfferEntry?
     @State private var openingWxDBSourceId: String?
     @State private var errorMessage: String?
+    @State private var asyncLoadedSources: [String: SourceRecord] = [:]
 
     public init(store: WorkspaceStore, offerId: String, ui: PreviewUIActions? = nil) {
         self.store = store
@@ -817,14 +874,17 @@ public struct OfferDetailView: View {
         let compact = isCompact
         Group {
             if let detail = store.offerDetail(offerId: offerId) {
+                let posterURL = store.posterImageURL(for: detail.offer)
+                let evidenceSourceIDs = detail.officialEvidence.map(\.sourceId) + detail.communityEvidence.map(\.sourceId)
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             recordHeader(detail)
+                                .id("offer-detail-top")
 
                             offerHeadlines(detail)
 
-                            statusAndNextStepRow(detail, compact: compact)
+                            statusAndNextStepRow(detail, compact: compact, posterURL: posterURL)
 
                             metadataFactsStrip(detail, compact: compact)
 
@@ -837,7 +897,7 @@ public struct OfferDetailView: View {
                                 changeNoticeBanner(latestChange, detail: detail, proxy: proxy)
                             }
 
-                            if let posterURL = store.posterImageURL(for: detail.offer) {
+                            if let posterURL {
                                 realPosterPreviewRow(detail: detail, posterURL: posterURL)
                             }
 
@@ -851,6 +911,22 @@ public struct OfferDetailView: View {
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .scrollEdgeEffectStyle(.soft, for: .bottom)
                     .clipped()
+                    .onChange(of: offerId) { _, _ in
+                        showFullEvidence = false
+                        showAutoFitReason = false
+                        highlightedFact = nil
+                        openingWxDBSourceId = nil
+                        asyncLoadedSources = [:]
+                        proxy.scrollTo("offer-detail-top", anchor: .top)
+                    }
+                    .task(id: offerId) {
+                        let missingCheck = store.cachedSourceRecords(ids: evidenceSourceIDs)
+                        guard !missingCheck.missingIDs.isEmpty else { return }
+                        let loaded = await store.loadSourceRecordsAsync(ids: evidenceSourceIDs)
+                        if !Task.isCancelled {
+                            asyncLoadedSources = loaded
+                        }
+                    }
                     .sheet(item: $displayedSummary, onDismiss: {
                         if inspectOriginalAfterSummary {
                             inspectOriginalAfterSummary = false
@@ -1039,9 +1115,9 @@ public struct OfferDetailView: View {
     // MARK: - 3. Two-Column Status + Next Step Cards
 
     @ViewBuilder
-    private func statusAndNextStepRow(_ detail: OfferDetailProjection, compact: Bool) -> some View {
+    private func statusAndNextStepRow(_ detail: OfferDetailProjection, compact: Bool, posterURL: URL?) -> some View {
         let primaryEntry = detail.offer.entries.first(where: { entry in
-            EntryPresentationMode.classify(entry) != .posterSunCode || store.posterImageURL(for: detail.offer) != nil
+            EntryPresentationMode.classify(entry) != .posterSunCode || posterURL != nil
         })
         let hasNextStep = primaryEntry != nil
             || detail.offer.planningRules?.enrollmentDeadline != nil
@@ -1051,14 +1127,14 @@ public struct OfferDetailView: View {
             VStack(alignment: .leading, spacing: 12) {
                 applicabilityCard(detail, compact: compact)
                 if hasNextStep {
-                    nextStepCard(detail, primaryEntry: primaryEntry, compact: compact)
+                    nextStepCard(detail, primaryEntry: primaryEntry, compact: compact, posterURL: posterURL)
                 }
             }
         } else {
             HStack(alignment: .top, spacing: 12) {
                 applicabilityCard(detail, compact: false)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                nextStepCard(detail, primaryEntry: primaryEntry, compact: false)
+                nextStepCard(detail, primaryEntry: primaryEntry, compact: false, posterURL: posterURL)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -1120,7 +1196,7 @@ public struct OfferDetailView: View {
             || trimmed == "根据当前已录入卡片自动判断"
     }
 
-    private func nextStepCard(_ detail: OfferDetailProjection, primaryEntry: OfferEntry?, compact: Bool) -> some View {
+    private func nextStepCard(_ detail: OfferDetailProjection, primaryEntry: OfferEntry?, compact: Bool, posterURL: URL?) -> some View {
         let deadlineRaw = detail.offer.planningRules?.enrollmentDeadline ?? detail.offer.deadline
         let deadlineText: String = {
             if let enroll = detail.offer.planningRules?.enrollmentDeadline {
@@ -1184,7 +1260,7 @@ public struct OfferDetailView: View {
                         prominent: false,
                         compact: true,
                         onCopied: { msg, url in store.showToast(msg, openURL: url) },
-                        posterImageURL: store.posterImageURL(for: detail.offer),
+                        posterImageURL: posterURL,
                         onOpenPoster: { showPosterSheet = true }
                     )
                     .fixedSize(horizontal: true, vertical: false)
@@ -1510,9 +1586,9 @@ public struct OfferDetailView: View {
                 }
 
                 if !allEvidence.isEmpty {
-                    let sourcesByID = store.batchSourceRecords(ids: allEvidence.map(\.sourceId))
+                    let cachedSources = store.cachedSourceRecords(ids: allEvidence.map(\.sourceId)).cached
                     let chipItems = allEvidence.map { item -> (item: OfferEvidence, label: String, canOpenWxDB: Bool) in
-                        let src = sourcesByID[item.sourceId]
+                        let src = cachedSources[item.sourceId] ?? asyncLoadedSources[item.sourceId]
                         let label = sourceChipLabel(item: item, source: src)
                         let canOpen = src.map { store.isWxDBSource($0) } ?? false
                         return (item, label, canOpen)
