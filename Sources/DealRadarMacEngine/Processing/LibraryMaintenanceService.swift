@@ -46,18 +46,48 @@ public enum LibraryMaintenanceService {
     @discardableResult
     public static func cleanupExistingLibrary(
         container: DatabaseContainer,
+        attachmentStore: AttachmentStore? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> LibraryCleanupReport {
-        try cleanupExistingLibraryWithSurvivors(container: container, now: now).report
+        try cleanupExistingLibraryWithSurvivors(container: container, attachmentStore: attachmentStore, now: now).report
     }
 
     private static func cleanupExistingLibraryWithSurvivors(
         container: DatabaseContainer,
+        attachmentStore: AttachmentStore?,
         now: String
     ) throws -> (report: LibraryCleanupReport, survivors: [OfferRecord]) {
         let offerRepo = OfferRepository(container: container)
+        let sourceRepo = SourceRepository(container: container)
         let initialOffers = try offerRepo.fetchActiveOffers()
         let initialCount = initialOffers.count
+
+        // Preload sources referenced by non-manual untouched offers to detect pure checkout-screen false positives.
+        let allSourceIDs = Array(Set(initialOffers.filter { !$0.isManual }.flatMap(\.sourceIds)))
+        let sourcesByID = (try? sourceRepo.fetchSources(ids: allSourceIDs)) ?? [:]
+
+        func isPureCheckoutSource(_ source: SourceRecord) -> Bool {
+            guard source.kind != .manual else { return false }
+            if !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               VisionPosterAnalyzer.isCheckoutScreenText(source.rawText) {
+                return true
+            }
+            if let attachmentStore, !source.assetHashes.isEmpty {
+                var checkedAny = false
+                for raw in source.assetHashes {
+                    let parts = raw.split(separator: ".", maxSplits: 1)
+                    guard parts.count == 2 else { continue }
+                    let ref = AttachmentRef(sha256: String(parts[0]), ext: String(parts[1]), role: .poster, sourceId: source.id)
+                    guard let data = try? attachmentStore.readData(for: ref), !data.isEmpty else { continue }
+                    checkedAny = true
+                    if !VisionPosterAnalyzer.isCheckoutScreenshot(data, assetHash: ref.sha256) {
+                        return false
+                    }
+                }
+                return checkedAny
+            }
+            return false
+        }
 
         var softDeletedNoise = 0
         var normalizedCategories = 0
@@ -82,6 +112,15 @@ public enum LibraryMaintenanceService {
             let isUserTouched = offer.isFavorite
                 || offer.trackingState.isTracked
                 || !offer.userFieldTimestamps.isEmpty
+
+            if !isUserTouched, !offer.sourceIds.isEmpty {
+                let backingSources = offer.sourceIds.compactMap { sourcesByID[$0] }
+                if !backingSources.isEmpty && backingSources.allSatisfy(isPureCheckoutSource) {
+                    toSoftDelete.append(offer.id)
+                    softDeletedNoise += 1
+                    continue
+                }
+            }
 
             guard let normalized = DiscoverCodec.normalizeAndFilterCard(draft, receivedAt: offer.publishedAt) else {
                 if !isUserTouched {
@@ -256,10 +295,15 @@ public enum LibraryMaintenanceService {
     @discardableResult
     public static func cleanupExistingLibraryWithAI(
         container: DatabaseContainer,
+        attachmentStore: AttachmentStore? = nil,
         decisionTransport: (any AIDecisionTransport)?,
         now: String = ISO8601Timestamp.string()
     ) async throws -> LibraryCleanupReport {
-        let (baseReport, baseSurvivors) = try cleanupExistingLibraryWithSurvivors(container: container, now: now)
+        let (baseReport, baseSurvivors) = try cleanupExistingLibraryWithSurvivors(
+            container: container,
+            attachmentStore: attachmentStore,
+            now: now
+        )
         guard let decisionTransport else { return baseReport }
 
         let offerRepo = OfferRepository(container: container)

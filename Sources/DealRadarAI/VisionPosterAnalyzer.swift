@@ -212,6 +212,142 @@ public enum VisionPosterAnalyzer {
         return max(dims.width, dims.height) < minimumReadablePosterLongEdge
     }
 
+    // MARK: - Checkout / Payment-Selection Screenshot Guard (Preserving Legitimate First-Bind Posters)
+
+    private struct CheckoutCacheState {
+        var entries: [String: Bool] = [:]
+        var order: [String] = []
+    }
+    private static let checkoutCache = OSAllocatedUnfairLock(initialState: CheckoutCacheState())
+    private static let maxCheckoutCacheEntries = 512
+
+    private static let officialCampaignGuardMarkers: [String] = [
+        "活动时间", "活动规则", "活动期间", "参与方式", "活动对象", "活动详情",
+        "使用须知", "票券有效期", "使用说明", "使用限制", "适用银行卡",
+        "每人限", "名额有限", "先到先得", "一图速览", "薅羊毛", "今日剩余",
+        "扫码参与", "如何参与", "报名", "有效期至", "领取攻略", "还款优惠",
+    ]
+
+    private static let checkoutScreenHeaderMarkers: [String] = [
+        "选择支付方式", "选择付款方式", "确认付款", "立即付款", "确认支付", "去付款", "密码支付",
+    ]
+
+    private static let checkoutRowChromeMarkers: [String] = [
+        "最近使用过", "使用银行卡支付", "使用新卡支付", "更换银行卡", "添加银行卡",
+        "还需支付", "优惠合计", "免息+减", "订单信息", "确认付款",
+    ]
+
+    private static let maskedCardTailRegex = try! NSRegularExpression(
+        pattern: #"(?:[（(\[［]\d{4}[）)\]］]|尾号\s*为?\s*\d{4}|\*{4}\s*\d{4}|(?:MasterCard|Visa|UNIONPAY\s*CARD)\s+\d{4})"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let explicitEndDateRegex = try! NSRegularExpression(
+        pattern: #"\d{4}[./年-]\d{1,2}[./月-]\d{1,2}日?\s*(?:结束|截止|到期)"#
+    )
+
+    /// Returns `true` strictly for payment checkout / card-selection screens (e.g., Douyin / WeChat /
+    /// Alipay / JD / UnionPay "选择支付方式 / 确认付款 / 密码支付" or stacked-voucher checkout pages).
+    /// Explicitly returns `false` for legitimate first-bind campaign posters, official coupon rule pages,
+    /// and editorial roundup guides.
+    public static func isCheckoutScreenText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 10 else { return false }
+
+        // Hard guard: never drop legitimate official campaign / coupon / first-bind posters or guides.
+        if officialCampaignGuardMarkers.contains(where: { trimmed.contains($0) }) {
+            return false
+        }
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        if explicitEndDateRegex.firstMatch(in: trimmed, range: fullRange) != nil {
+            return false
+        }
+
+        let hasMaskedCardTail = maskedCardTailRegex.firstMatch(in: trimmed, range: fullRange) != nil
+        let hasCheckoutHeader = checkoutScreenHeaderMarkers.contains(where: { trimmed.contains($0) })
+        let hasCheckoutChrome = checkoutRowChromeMarkers.contains(where: { trimmed.contains($0) })
+        let hasPaymentMethodLabel = trimmed.contains("付款方式") || trimmed.contains("支付方式")
+
+        // Pattern A: Explicit checkout selection / confirmation header + personal card tail or checkout picker chrome
+        if hasCheckoutHeader && (hasMaskedCardTail || hasCheckoutChrome) {
+            return true
+        }
+        // Pattern B: Stacked personal checkout breakdown ("原价" + "优惠合计" + "付款方式")
+        if hasPaymentMethodLabel && trimmed.contains("原价") && trimmed.contains("优惠合计") {
+            return true
+        }
+        // Pattern C: Repayment / installment checkout screen with concrete order/repayment amount + masked personal card
+        if hasMaskedCardTail && hasPaymentMethodLabel && (trimmed.contains("信用卡还款") || trimmed.contains("还款金额") || trimmed.contains("合计：") || trimmed.contains("免息+")) {
+            return true
+        }
+        // Pattern D: Installment checkout picker ("合计：" + "免息+分期立减" / "免息+减" + masked personal card)
+        if hasMaskedCardTail && (trimmed.contains("合计：") || trimmed.contains("合计:")) && (trimmed.contains("分期立减") || trimmed.contains("免息+减")) {
+            return true
+        }
+        return false
+    }
+
+    /// Runs native offline Apple Vision OCR (`.accurate` for CJK) to detect whether a raw image
+    /// is a personal payment checkout / card-selection screen.
+    public static func isCheckoutScreenshot(_ imageData: Data, assetHash: String? = nil) -> Bool {
+        if let key = assetHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty,
+           let cached = checkoutCache.withLock({ $0.entries[key] }) {
+            return cached
+        }
+        guard !imageData.isEmpty,
+              let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
+            return false
+        }
+        let cgImage: CGImage?
+        if let dims = pixelDimensions(of: cgSource), min(dims.width, dims.height) > 1200 {
+            let maxEdge = max(dims.width, dims.height)
+            let targetMax = Int(Double(maxEdge) * (1200.0 / Double(min(dims.width, dims.height))))
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: min(targetMax, 2400),
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, opts as CFDictionary)
+        } else {
+            let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, opts as CFDictionary)
+        }
+        guard let cgImage else { return false }
+
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.recognitionLanguages = ["zh-Hans", "en-US"]
+        req.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let matched: Bool
+        do {
+            try handler.perform([req])
+            let text = (req.results ?? [])
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: " ")
+            matched = isCheckoutScreenText(text)
+        } catch {
+            matched = false
+        }
+
+        if let key = assetHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty {
+            checkoutCache.withLock { state in
+                if state.entries[key] == nil {
+                    state.order.append(key)
+                    if state.entries.count >= maxCheckoutCacheEntries {
+                        let evict = max(1, maxCheckoutCacheEntries / 2)
+                        for old in state.order.prefix(evict) {
+                            state.entries.removeValue(forKey: old)
+                        }
+                        state.order.removeFirst(min(evict, state.order.count))
+                    }
+                }
+                state.entries[key] = matched
+            }
+        }
+        return matched
+    }
+
     public static func isPNGData(_ data: Data) -> Bool {
         let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
         return data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)

@@ -3865,17 +3865,23 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @discardableResult
     public func runLibraryCleanup() async throws -> LibraryCleanupReport {
         let db = container
+        let attachments = runtime?.attachmentStore
         let stamp = nextTimestamp()
         let decisionTransport = await runtime?.activeLocalDecisionTransport()
         let report = try await Task.detached(priority: .userInitiated) {
             if let decisionTransport {
                 return try await LibraryMaintenanceService.cleanupExistingLibraryWithAI(
                     container: db,
+                    attachmentStore: attachments,
                     decisionTransport: decisionTransport,
                     now: stamp
                 )
             }
-            return try LibraryMaintenanceService.cleanupExistingLibrary(container: db, now: stamp)
+            return try LibraryMaintenanceService.cleanupExistingLibrary(
+                container: db,
+                attachmentStore: attachments,
+                now: stamp
+            )
         }.value
         await reloadAsync()
         return report

@@ -1,0 +1,171 @@
+import DealRadarAI
+import DealRadarCore
+@testable import DealRadarMacEngine
+import Foundation
+import Testing
+
+@Suite("Checkout Screenshot Guard — Blocks Checkout UI While Preserving First-Bind Posters")
+struct CheckoutScreenshotFilterTests {
+
+    @Test("Identifies genuine payment checkout / card-selection screens accurately")
+    func blocksCheckoutScreens() {
+        let douyinCheckout = """
+        ¥3000
+        选择支付方式
+        抖音支付
+        最近使用过
+        农业银行储蓄卡 （1671）
+        +
+        使用银行卡支付
+        最高减5元
+        浙江农商联合银行储蓄卡
+        银联62卡首绑立减5元
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(douyinCheckout))
+
+        let douyinRepayCheckout = """
+        信用卡还款-浦发银行 ¥3001.00
+        抖音支付随机立减最高10元
+        付款方式 浦发银行储蓄卡 （9072）
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(douyinRepayCheckout))
+
+        let yijieStackedCheckout = """
+        易捷加油 中国石化深圳石油分公司（线上充值）
+        ¥81.66 原价 ￥300.00
+        优惠合计 共3个优惠，优惠218.34元
+        付款方式 建设银行信用卡
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(yijieStackedCheckout))
+
+        let jdInstallmentCheckout = """
+        合计： ¥1494.00 京东支付 国家贴息
+        农业银行信用卡（5079） 6期免息+分期立减6.39元
+        浦发银行信用卡（0072） 免息+减10.89元
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(jdInstallmentCheckout))
+
+        let cncbiCheckout = """
+        金额 ¥4180.00 密码支付 订单信息
+        满2随机立减每日1次，每月最多15次
+        付款方式 信銀國際信用卡［7413］ 确认付款
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(cncbiCheckout))
+    }
+
+    @Test("Preserves legitimate first-bind campaign posters, official coupon pages, and roundup guides")
+    func preservesLegitimateFirstBindAndCampaignPosters() {
+        let firstBindPoster = """
+        中国农业银行储蓄卡首绑抖音支付立减5元
+        活动时间：2026年12月1日-12月31日
+        参与方式：首次绑定农行62开头储蓄卡至抖音支付，消费满5.01元立减5元
+        每人限享1次，名额有限先到先得
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(firstBindPoster))
+
+        let shortFirstBindPoster = """
+        银联62卡首绑微信支付立减5元
+        农行借记卡新绑卡专享
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(shortFirstBindPoster))
+
+        let officialUnionPayCoupon = """
+        农业银行 农行云闪付收银台立减 满2000元减50元
+        适用于：全场景 今日剩余51% 出示付款码
+        使用方式 云闪付APP付款码支付 使用须知 票券有效期 适用银行卡 使用限制
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(officialUnionPayCoupon))
+
+        let pinganCouponDetail = """
+        抖音支付满300元立减15元 有效日期 2026-12-18 至 2026-12-20
+        使用说明 1、【使用方式】：使用抖音支付选择平安银行信用卡，实际使用范围以收银台展示为准
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(pinganCouponDetail))
+
+        let roundupGuide = """
+        12月信用卡还款薅羊毛全清单 一图速览（先看这张）
+        邮储借记卡x支付宝 满1500减5 兴业信用卡 需收银台显示
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(roundupGuide))
+
+        let jdPromoWithEndDate = """
+        京东金融 信用卡还款 浦发银行（0072）
+        还款优惠 满2500减0.75元 2026.12.31结束 满3500减1.05元 2026.12.31结束
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(jdPromoWithEndDate))
+
+        // Verify DiscoverCodec itself still preserves genuine first-bind offers
+        let genuineFirstBind = DiscoverCard(
+            issuer: "中国农业银行",
+            title: "农行储蓄卡首绑抖音支付立减5元",
+            benefit: "首绑立减5元",
+            category: .directDiscount,
+            audience: .newCustomer,
+            cadence: "每人限1次",
+            deadline: "2026-12-31",
+            path: "抖音支付绑定农行储蓄卡支付"
+        )
+        #expect(DiscoverCodec.normalizeAndFilterCard(genuineFirstBind, receivedAt: "2026-12-20T00:00:00Z") != nil)
+    }
+
+    @Test("LibraryMaintenanceService soft-deletes untouched offers backed exclusively by checkout-screen sources")
+    func maintenanceSoftDeletesPureCheckoutOffersOnly() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let sourceRepo = SourceRepository(container: container)
+        let offerRepo = OfferRepository(container: container)
+        let now = "2026-12-20T02:00:00Z"
+
+        let checkoutSource = SourceRecord(
+            id: "src-checkout-1",
+            kind: .wxGroup,
+            streamKey: "wxdb:room:1",
+            senderId: "群友A",
+            receivedAt: now,
+            rawText: "¥3000 选择支付方式 抖音支付 最近使用过 农业银行储蓄卡 （1671） 银联62卡首绑立减5元"
+        )
+        let genuineSource = SourceRecord(
+            id: "src-genuine-1",
+            kind: .wxGroup,
+            streamKey: "wxdb:room:1",
+            senderId: "群友B",
+            receivedAt: now,
+            rawText: "农行储蓄卡首绑微信支付立减5元，活动时间：12月1日-12月31日，每人限1次"
+        )
+        _ = try sourceRepo.captureSource(checkoutSource, now: now)
+        _ = try sourceRepo.captureSource(genuineSource, now: now)
+
+        let checkoutOffer = OfferRecord(
+            id: "offer-checkout",
+            issuer: "中国农业银行",
+            title: "农行储蓄卡首绑立减5元",
+            benefit: "首绑立减5元",
+            category: .directDiscount,
+            audience: .newCustomer,
+            path: "选择农行储蓄卡支付",
+            sourceIds: [checkoutSource.id],
+            publishedAt: now,
+            createdAt: now
+        )
+        let genuineOffer = OfferRecord(
+            id: "offer-genuine",
+            issuer: "中国农业银行",
+            title: "农行储蓄卡首绑微信支付立减5元",
+            benefit: "首绑立减5元",
+            category: .directDiscount,
+            audience: .newCustomer,
+            cadence: "每人限1次",
+            deadline: "2026-12-31",
+            path: "微信支付绑定农行储蓄卡",
+            sourceIds: [genuineSource.id],
+            publishedAt: now,
+            createdAt: now
+        )
+        _ = try offerRepo.insertOffer(checkoutOffer)
+        _ = try offerRepo.insertOffer(genuineOffer)
+
+        let report = try LibraryMaintenanceService.cleanupExistingLibrary(container: container, now: now)
+        #expect(report.softDeletedNoiseOffers == 1)
+        let survivors = try offerRepo.fetchActiveOffers()
+        #expect(survivors.map(\.id) == ["offer-genuine"])
+    }
+}

@@ -178,6 +178,14 @@ public final class PipelineOrchestrator: Sendable {
             ) {
                 mergedIDs = attached
                 discoverAlreadyShortCircuited = true
+            } else if source.kind != .manual && hasTextMaterial && VisionPosterAnalyzer.isCheckoutScreenText(source.rawText) {
+                try sourceRepo.markSourceLaneStatus(
+                    sourceId: source.id,
+                    discoverStatus: .done,
+                    failureReason: nil,
+                    expectedRevision: source.revision
+                )
+                discoverAlreadyShortCircuited = true
             }
         }
 
@@ -873,6 +881,9 @@ public final class PipelineOrchestrator: Sendable {
                 )
                 if let imgData = try? store.readData(for: ref), !imgData.isEmpty {
                     if isWxDBMedia && VisionPosterAnalyzer.isUnreadableThumbnail(imgData) {
+                        continue
+                    }
+                    if source.kind != .manual && VisionPosterAnalyzer.isCheckoutScreenshot(imgData, assetHash: ref.sha256) {
                         continue
                     }
                     attachments.append(ref)
