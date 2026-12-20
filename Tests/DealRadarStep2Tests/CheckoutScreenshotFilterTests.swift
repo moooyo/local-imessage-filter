@@ -51,6 +51,31 @@ struct CheckoutScreenshotFilterTests {
         付款方式 信銀國際信用卡［7413］ 确认付款
         """
         #expect(VisionPosterAnalyzer.isCheckoutScreenText(cncbiCheckout))
+
+        let douyinRepaySuccessReceipt = """
+        支付成功 ¥99.16 银行处理中 还款已到账 立减优惠 -¥0.84 还款金额 ¥100.00
+        支付方式 农业银行储蓄卡（1472） 办卡得160元券 卡片免年费 光大银行信用卡新客户可享
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(douyinRepaySuccessReceipt))
+
+        let alipayHKReceipt = """
+        支付成功 HKD 53.59 HKD 103.59（CNY 87.22）
+        AlipayHK Overseas Payment Discounts -HKD 50.00
+        付款方式 UNIONPAY CARD 6770
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(alipayHKReceipt))
+
+        let unionPaySuccessReceipt = """
+        支付成功 延长壳牌石油加油站 ¥1,950.00 原价 ¥2,000.00
+        优惠 农行云闪付收银台立减-¥50.00 付款方式 农业银行银联信用卡［6172］
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(unionPaySuccessReceipt))
+
+        let jdOrderReceipt = """
+        ¥52.50 收款方 廊坊市津美生活 付款方式 兴业银行（3197）
+        订单编号 123456 订单金额 ¥52.50 交易时间 2026-11-08 22:42
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(jdOrderReceipt))
     }
 
     @Test("Preserves legitimate first-bind campaign posters, official coupon pages, and roundup guides")

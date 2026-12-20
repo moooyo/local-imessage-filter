@@ -284,6 +284,20 @@ public enum VisionPosterAnalyzer {
         if hasMaskedCardTail && (trimmed.contains("合计：") || trimmed.contains("合计:")) && (trimmed.contains("分期立减") || trimmed.contains("免息+减")) {
             return true
         }
+        // Pattern E: Personal payment-success or repayment-settled receipt screenshot
+        // (e.g. Douyin repayment receipt, UnionPay/AlipayHK "支付成功 + 付款方式 + masked card", often with unrelated bottom ads)
+        let isPaymentSuccessHeader = trimmed.contains("支付成功")
+            || (trimmed.contains("银行处理中") && trimmed.contains("还款已到账"))
+        if isPaymentSuccessHeader && (hasPaymentMethodLabel || hasMaskedCardTail || trimmed.contains("立减优惠") || trimmed.contains("原价")) {
+            return true
+        }
+        // Pattern F: Personal transaction / order detail receipt ("收款方 + 订单编号 + 交易时间/订单金额" or SMS-banner + "原价 + 付款方式")
+        if trimmed.contains("收款方") && trimmed.contains("订单编号") && (trimmed.contains("交易时间") || trimmed.contains("订单金额")) {
+            return true
+        }
+        if hasMaskedCardTail && hasPaymentMethodLabel && trimmed.contains("原价") && trimmed.contains("消费") {
+            return true
+        }
         return false
     }
 
