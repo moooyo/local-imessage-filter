@@ -66,7 +66,8 @@ public enum CalendarPlanner {
     /// shared across Calendar, Pending Actions, and Notifications (deduplicated once per entitlement ID).
     static func projectWalletEvents(
         entitlements: [EntitlementRecord],
-        localTimeZone: TimeZone = .current
+        localTimeZone: TimeZone = .current,
+        asOf referenceDay: CivilDate? = nil
     ) -> [ProjectedWalletEvent] {
         var seenIDs = Set<String>()
         var events: [ProjectedWalletEvent] = []
@@ -76,27 +77,53 @@ public enum CalendarPlanner {
 
             // Airline / points-miles accounts project validity exclusively through `planAirlineValidityEvents`
             // from verified expiry batches and qualification cutoffs, never from account-level `expiresAt`.
-            if isActiveExpirableEntitlement(ent),
-               !isAirlineValidityAccount(ent),
-               let expStr = ent.expiresAt,
-               let parsed = parseDeadline(expStr) {
-                if let bal = BalanceCalculator.remainingBalance(from: ent.logs), bal.minorUnits <= 0 {
-                    continue
-                }
-                let (civil, exact) = resolveDeadline(parsed, in: localTimeZone)
-                events.append(
-                    ProjectedWalletEvent(
-                        identity: .walletExpiry(entitlementID: ent.id),
-                        issuer: ent.issuer,
-                        title: ent.title,
-                        periodKey: ent.periodKey,
-                        kind: .expiry(isClaimable: ent.state == .claimable),
-                        deadline: parsed,
-                        localDate: civil,
-                        exactTime: exact,
-                        isMuted: ent.muted
+            if isActiveExpirableEntitlement(ent), !isAirlineValidityAccount(ent) {
+                if ent.usesRollingBatches {
+                    let today = referenceDay ?? CivilDate(year: 1970, month: 1, day: 1)
+                    let resolved = ent.resolvedRollingBatches(asOf: today, timeZoneIdentifier: localTimeZone.identifier)
+                    var totalsByDate: [CivilDate: Int64] = [:]
+                    for batch in resolved.active + resolved.pending {
+                        guard batch.quantity.minorUnits > 0, let expDate = batch.expiresAt else { continue }
+                        if let avail = batch.availableFrom, avail > expDate { continue }
+                        if let referenceDay, expDate < referenceDay { continue }
+                        totalsByDate[expDate, default: 0] += batch.quantity.minorUnits
+                    }
+                    for expDate in totalsByDate.keys.sorted() {
+                        guard let minorUnits = totalsByDate[expDate], minorUnits > 0 else { continue }
+                        let qty = ScaledQuantity(minorUnits: minorUnits, unit: resolved.unit)
+                        events.append(
+                            ProjectedWalletEvent(
+                                identity: .rollingBatchExpiry(entitlementID: ent.id, expiresAt: expDate),
+                                issuer: ent.issuer,
+                                title: "\(ent.title)（\(qty.formattedString)到期）",
+                                periodKey: ent.periodKey,
+                                kind: .expiry(isClaimable: false),
+                                deadline: .dateOnly(expDate),
+                                localDate: expDate,
+                                exactTime: nil,
+                                isMuted: ent.muted
+                            )
+                        )
+                    }
+                } else if let expStr = ent.expiresAt, let parsed = parseDeadline(expStr) {
+                    if let bal = BalanceCalculator.remainingBalance(from: ent.logs), bal.minorUnits <= 0 {
+                        continue
+                    }
+                    let (civil, exact) = resolveDeadline(parsed, in: localTimeZone)
+                    events.append(
+                        ProjectedWalletEvent(
+                            identity: .walletExpiry(entitlementID: ent.id),
+                            issuer: ent.issuer,
+                            title: ent.title,
+                            periodKey: ent.periodKey,
+                            kind: .expiry(isClaimable: ent.state == .claimable),
+                            deadline: parsed,
+                            localDate: civil,
+                            exactTime: exact,
+                            isMuted: ent.muted
+                        )
                     )
-                )
+                }
             }
 
             if ent.state == .promised,

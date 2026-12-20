@@ -211,6 +211,7 @@ public enum ReminderTriggerKind: String, Codable, Hashable, Sendable {
 public enum ActionEventIdentity: Codable, Hashable, Sendable {
     case trackedOccurrence(OccurrenceIdentity)
     case walletExpiry(entitlementID: String)
+    case rollingBatchExpiry(entitlementID: String, expiresAt: CivilDate)
     case airlineValidity(AirlineEventIdentity)
     case cardAnnualFee(holdingID: String, billingDate: CivilDate)
     case overduePayoutCheck(entitlementID: String)
@@ -224,6 +225,8 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
             return occ.stableID
         case .walletExpiry(let entitlementID):
             return "wallet:\(entitlementID)"
+        case .rollingBatchExpiry(let entitlementID, let expiresAt):
+            return "wallet_batch:\(entitlementID):\(expiresAt.isoString)"
         case .airlineValidity(let airline):
             return airline.stableID
         case .cardAnnualFee(let holdingID, let billingDate):
@@ -244,6 +247,8 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
         case .trackedOccurrence(let occ):
             return occ.offerID
         case .walletExpiry(let entitlementID):
+            return entitlementID
+        case .rollingBatchExpiry(let entitlementID, _):
             return entitlementID
         case .airlineValidity(let airline):
             return airline.entitlementID
@@ -268,7 +273,7 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
             case .timedDrop: .timedDrop
             case .personalReminder: .personalReminder
             }
-        case .walletExpiry: .walletExpiry
+        case .walletExpiry, .rollingBatchExpiry: .walletExpiry
         case .airlineValidity: .airlineValidity
         case .cardAnnualFee: .cardAnnualFee
         case .overduePayoutCheck: .overduePayoutCheck

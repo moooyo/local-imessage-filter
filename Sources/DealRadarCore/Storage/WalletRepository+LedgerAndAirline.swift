@@ -54,7 +54,9 @@ extension WalletRepository {
                 throw WriteConflict.invalidQuantity
             }
             if rec.family == .allowancePool {
-                guard let balance = BalanceCalculator.remainingBalance(from: rec.logs),
+                let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt)
+                    ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+                guard let balance = rec.effectivePoolBalance(asOf: effectiveDay),
                       balance.unit == entry.unit, balance.minorUnits >= -entry.deltaMinorUnits else {
                     throw WriteConflict.invalidQuantity
                 }
@@ -68,10 +70,202 @@ extension WalletRepository {
                 rec.lockedFields.insert("state")
             } else if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
+            } else if rec.usesRollingBatches {
+                let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt)
+                    ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+                Self.syncRollingPoolExpiry(&rec, asOf: effectiveDay)
             }
             try rec.update(db)
             return try Self.resolved(rec, in: db)
         }
+    }
+
+    /// Manually records a new rolling expiry batch on an `.allowancePool` (e.g. bank bonus / monthly grant).
+    @discardableResult
+    public func recordRollingBatchGrant(
+        entitlementId: String,
+        label: String,
+        quantity: ScaledQuantity,
+        availableFrom: CivilDate?,
+        expiresAt: CivilDate,
+        batchID: String? = nil,
+        asOf referenceDay: CivilDate? = nil,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> EntitlementRecord {
+        guard quantity.minorUnits > 0 else { throw WriteConflict.invalidQuantity }
+        return try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId),
+                  rec.deletedAt == nil,
+                  rec.family == .allowancePool else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+            let today = referenceDay ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+            let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalLabel = trimmedLabel.isEmpty ? "新增批次" : trimmedLabel
+            let resolvedBatchID = (batchID?.isEmpty == false ? batchID : nil) ?? "manual:\(UUID().uuidString)"
+
+            var currentBuckets = rec.buckets
+            let newBucket = EntitlementBucket(
+                label: finalLabel,
+                quantity: quantity,
+                availableFrom: availableFrom,
+                expiresAt: expiresAt,
+                kind: .redeemableExpiry,
+                batchID: resolvedBatchID
+            )
+            if let existingIdx = currentBuckets.firstIndex(where: { $0.kind == .redeemableExpiry && $0.batchID == resolvedBatchID }) {
+                currentBuckets[existingIdx] = newBucket
+            } else {
+                currentBuckets.append(newBucket)
+            }
+            rec.buckets = currentBuckets
+
+            let grantDate = availableFrom ?? today
+            let effectiveAt = grantDate.date(in: ISO8601Timestamp.shanghaiTimeZone.identifier, hour: 0, minute: 0)
+                .map { ISO8601Timestamp.string(from: $0) } ?? now
+            let grantEntry = EntitlementLogEntry(
+                originKey: "rolling-grant:\(resolvedBatchID)",
+                kind: .grant,
+                deltaMinorUnits: quantity.minorUnits,
+                unit: quantity.unit,
+                effectiveAt: effectiveAt,
+                origin: .manualMac,
+                sourceBlock: "\(finalLabel) · 有效至 \(expiresAt.isoString)",
+                createdAt: now
+            )
+            rec.ledger = LocalMerge.mergeEntitlementLogs(rec.ledger, [grantEntry])
+            if rec.state == .used || rec.state == .expired {
+                rec.state = .available
+            }
+            Self.syncRollingPoolExpiry(&rec, asOf: today)
+            try rec.update(db)
+            return try Self.resolved(rec, in: db)
+        }
+    }
+
+    /// Idempotently synchronizes a spend-earned rolling batch (keyed by `batchID`, e.g. `"spend:<offerId>:<periodKey>"`)
+    /// whenever the user records or updates monthly spend progress on a linked tracked campaign.
+    /// Enforces `rollingExpiryRule.annualEarnCapMinorUnits` across same-year spend batches when configured.
+    @discardableResult
+    public func syncSpendEarnedRollingBatch(
+        entitlementId: String,
+        batchID: String,
+        label: String,
+        earnedQuantity: ScaledQuantity?,
+        availableFrom: CivilDate,
+        expiresAt: CivilDate,
+        periodYear: Int,
+        asOf referenceDay: CivilDate,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (record: EntitlementRecord, appliedQuantity: ScaledQuantity?) {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId),
+                  rec.deletedAt == nil,
+                  rec.family == .allowancePool else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+
+            var currentBuckets = rec.buckets
+            let existingIdx = currentBuckets.firstIndex { $0.kind == .redeemableExpiry && $0.batchID == batchID }
+
+            // Enforce optional calendar-year earn cap across other spend batches from the same spend year.
+            var cappedQuantity = earnedQuantity
+            if let qty = earnedQuantity,
+               qty.minorUnits > 0,
+               let annualCap = rec.rewardMetadata.rollingExpiryRule?.annualEarnCapMinorUnits,
+               annualCap > 0 {
+                let yearPrefix = ":\(periodYear)-"
+                let otherSameYear = currentBuckets.reduce(Int64(0)) { acc, b in
+                    guard b.kind == .redeemableExpiry,
+                          b.batchID != batchID,
+                          b.quantity.unit == qty.unit,
+                          let bid = b.batchID,
+                          bid.hasPrefix("spend:"),
+                          bid.contains(yearPrefix) else {
+                        return acc
+                    }
+                    return acc + b.quantity.minorUnits
+                }
+                let allowed = max(0, annualCap - otherSameYear)
+                let finalUnits = min(qty.minorUnits, allowed)
+                cappedQuantity = finalUnits > 0 ? ScaledQuantity(minorUnits: finalUnits, unit: qty.unit) : nil
+            }
+
+            let logOriginKey = "rolling-grant:\(batchID)"
+            var logs = rec.ledger
+
+            if let finalQty = cappedQuantity, finalQty.minorUnits > 0 {
+                let updatedBucket = EntitlementBucket(
+                    label: label,
+                    quantity: finalQty,
+                    availableFrom: availableFrom,
+                    expiresAt: expiresAt,
+                    kind: .redeemableExpiry,
+                    batchID: batchID
+                )
+                if let idx = existingIdx {
+                    currentBuckets[idx] = updatedBucket
+                } else {
+                    currentBuckets.append(updatedBucket)
+                }
+
+                let effectiveAt = availableFrom.date(in: ISO8601Timestamp.shanghaiTimeZone.identifier, hour: 0, minute: 0)
+                    .map { ISO8601Timestamp.string(from: $0) } ?? now
+                let sourceBlock = "\(label)（预计 \(availableFrom.month)月\(availableFrom.day)日到账 · \(expiresAt.month)月\(expiresAt.day)日过期）"
+                if let logIdx = logs.firstIndex(where: { $0.originKey == logOriginKey }) {
+                    logs[logIdx] = EntitlementLogEntry(
+                        id: logs[logIdx].id,
+                        originKey: logOriginKey,
+                        kind: .grant,
+                        deltaMinorUnits: finalQty.minorUnits,
+                        unit: finalQty.unit,
+                        effectiveAt: effectiveAt,
+                        origin: .manualMac,
+                        sourceBlock: sourceBlock,
+                        createdAt: logs[logIdx].createdAt,
+                        deletedAt: nil
+                    )
+                } else {
+                    logs.append(
+                        EntitlementLogEntry(
+                            originKey: logOriginKey,
+                            kind: .grant,
+                            deltaMinorUnits: finalQty.minorUnits,
+                            unit: finalQty.unit,
+                            effectiveAt: effectiveAt,
+                            origin: .manualMac,
+                            sourceBlock: sourceBlock,
+                            createdAt: now
+                        )
+                    )
+                }
+                if rec.state == .used || rec.state == .expired {
+                    rec.state = .available
+                }
+            } else {
+                if let idx = existingIdx {
+                    currentBuckets.remove(at: idx)
+                }
+                if let logIdx = logs.firstIndex(where: { $0.originKey == logOriginKey && $0.deletedAt == nil }) {
+                    logs[logIdx].deletedAt = now
+                }
+            }
+
+            rec.buckets = currentBuckets
+            rec.ledger = logs
+            Self.syncRollingPoolExpiry(&rec, asOf: referenceDay)
+            try rec.update(db)
+            let resolved = try Self.resolved(rec, in: db)
+            return (resolved, cappedQuantity)
+        }
+    }
+
+    static func syncRollingPoolExpiry(_ rec: inout EntitlementRecord, asOf today: CivilDate) {
+        guard rec.usesRollingBatches else { return }
+        let resolved = rec.resolvedRollingBatches(asOf: today)
+        let earliestActive = resolved.active.compactMap(\.expiresAt).min()
+        let earliestPending = resolved.pending.compactMap(\.expiresAt).min()
+        rec.expiresAt = (earliestActive ?? earliestPending)?.isoString
     }
 
     /// A missing measurement is not a balance of zero or another observation of the old balance.
@@ -192,6 +386,9 @@ extension WalletRepository {
             }
             if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
+            } else if rec.usesRollingBatches {
+                let today = CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+                Self.syncRollingPoolExpiry(&rec, asOf: today)
             }
             try rec.update(db)
             return try Self.resolved(rec, in: db)

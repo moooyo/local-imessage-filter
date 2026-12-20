@@ -272,7 +272,7 @@ public enum PendingActionPlanner {
 
         // MARK: Section 2A — Expiring Wallet Items, Claim Deadlines & Overdue Official Payouts
         // Shares `CalendarPlanner.projectWalletEvents` with Calendar & Notifications; visibility ignores `muted` (Q1, C10).
-        for walletEvent in CalendarPlanner.projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone) {
+        for walletEvent in CalendarPlanner.projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone, asOf: today) {
             switch walletEvent.kind {
             case .expiry(let isClaimable):
                 let inWindow: Bool

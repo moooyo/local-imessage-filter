@@ -1699,6 +1699,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
+    public func hasLinkedRollingPool(forOfferId offerId: String) -> Bool {
+        entitlements.contains { ent in
+            ent.deletedAt == nil
+                && ent.family == .allowancePool
+                && ent.linkedOfferId == offerId
+                && ent.rewardMetadata.rollingExpiryRule != nil
+        }
+    }
+
     public func walletCardTodoSummary(
         for holdingId: String,
         linkedRows: [WalletEntitlementRow]? = nil
@@ -1719,6 +1728,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let today = referenceDate
         let expiringSoonRows = rows.filter { row in
             guard row.entitlement.state == .available else { return false }
+            if let rolling = row.entitlement.earliestRollingExpiryBatch(asOf: today, timeZoneIdentifier: previewZone.identifier) {
+                return rolling.daysRemaining >= 0 && rolling.daysRemaining <= 14
+            }
             if let bal = row.balance, bal.minorUnits <= 0 { return false }
             guard let rawExp = row.entitlement.expiresAt,
                   let parsed = CalendarPlanner.parseDeadline(rawExp) else {
@@ -1732,7 +1744,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return dist >= 0 && dist <= 14
         }
 
+        let urgentRollingBatch: (quantity: ScaledQuantity, date: CivilDate, daysRemaining: Int)? = rows
+            .compactMap { $0.entitlement.earliestRollingExpiryBatch(asOf: today, timeZoneIdentifier: previewZone.identifier) }
+            .filter { $0.daysRemaining >= 0 && $0.daysRemaining <= 14 }
+            .min { $0.date < $1.date }
+
         var badges: [WalletCardTodoBadge] = []
+        if let urgentRollingBatch {
+            badges.append(
+                WalletCardTodoBadge(
+                    text: "\(urgentRollingBatch.quantity.formattedString)将过期",
+                    tone: .expiring
+                )
+            )
+        }
         if !claimableRows.isEmpty {
             let label = claimableRows.count > 1 ? "待领 \(claimableRows.count)" : "待领取"
             badges.append(WalletCardTodoBadge(text: label, tone: .claim))
@@ -1929,6 +1954,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     private func effectiveWalletEntitlement(_ item: EntitlementRecord) -> EntitlementRecord {
+        if item.usesRollingBatches && item.rewardMetadata.rollingExpiryRule != nil {
+            return item
+        }
         guard item.state == .available || item.state == .claimable || item.state == .promised,
               let rawExpiry = item.expiresAt,
               let parsed = CalendarPlanner.parseDeadline(rawExpiry) else {
@@ -2099,11 +2127,47 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
         var rows: [WalletExpiryRow] = []
 
-        // 1. Strictly dated active/pending non-airline entitlements
+        // 1. Strictly dated active/pending non-airline entitlements (including per-batch rolling expiry pools)
         for rawEnt in entitlements where rawEnt.family != .pointsMilesAccount {
             let ent = effectiveWalletEntitlement(rawEnt)
             guard WalletStatusFilter.current.matches(ent.state) else { continue }
             if let instFilter, !instFilter.isEmpty, !matchesInstitution(ent.issuer, filterKey: instFilter) {
+                continue
+            }
+            if ent.usesRollingBatches {
+                let resolved = ent.resolvedRollingBatches(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier)
+                var byDate: [CivilDate: (minorUnits: Int64, isPendingOnly: Bool)] = [:]
+                for batch in resolved.active {
+                    guard batch.quantity.minorUnits > 0, let exp = batch.expiresAt, exp >= referenceDate else { continue }
+                    let cur = byDate[exp] ?? (0, false)
+                    byDate[exp] = (cur.minorUnits + batch.quantity.minorUnits, false)
+                }
+                for batch in resolved.pending {
+                    guard batch.quantity.minorUnits > 0, let exp = batch.expiresAt, exp >= referenceDate else { continue }
+                    if let cur = byDate[exp] {
+                        byDate[exp] = (cur.minorUnits + batch.quantity.minorUnits, cur.isPendingOnly)
+                    } else {
+                        byDate[exp] = (batch.quantity.minorUnits, true)
+                    }
+                }
+                for expDate in byDate.keys.sorted() {
+                    guard let entry = byDate[expDate], entry.minorUnits > 0 else { continue }
+                    let qty = ScaledQuantity(minorUnits: entry.minorUnits, unit: resolved.unit)
+                    let titleSuffix = entry.isPendingOnly ? "（待到账批次）" : "（滚动批次）"
+                    rows.append(
+                        WalletExpiryRow(
+                            id: "ent-batch:\(ent.id):\(expDate.isoString)",
+                            entitlementID: ent.id,
+                            issuer: ent.issuer,
+                            title: "\(ent.title)\(titleSuffix)",
+                            detail: qty.formattedString,
+                            localDate: expDate,
+                            state: entry.isPendingOnly ? .promised : ent.state,
+                            isMuted: ent.muted,
+                            source: .entitlement(ent)
+                        )
+                    )
+                }
                 continue
             }
             let rawDate = (ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt) ?? ent.expiresAt
@@ -2114,6 +2178,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             case .timed(let dt): civil = CalendarPlanner.civilDate(of: dt, in: previewZone)
             }
             let balance = ent.family == .voucherInstance ? nil : BalanceCalculator.remainingBalance(from: ent.logs)
+            if let balance, balance.minorUnits <= 0 { continue }
             let detail = balance?.formattedString ?? ent.valueDisplay
             rows.append(
                 WalletExpiryRow(
@@ -2618,7 +2683,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             entitlement: item,
             contextHoldingId: contextHoldingId,
             linkedHoldings: linkedIDSet.isEmpty ? [] : holdings.filter { linkedIDSet.contains($0.id) },
-            remainingBalance: item.family == .voucherInstance ? nil : BalanceCalculator.remainingBalance(from: itemLogs),
+            remainingBalance: item.family == .voucherInstance ? nil : item.effectivePoolBalance(asOf: today, timeZoneIdentifier: previewZone.identifier),
             activeLogs: itemLogs.filter { $0.deletedAt == nil }.sorted { EntitlementLogEntry.chronological($1, $0) },
             linkedOfferTitle: item.linkedOfferId.flatMap { offersByIDMap()[$0]?.title }
         )
@@ -2742,13 +2807,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     dueDisplay: dueDisplay,
                     isUrgent: daysRemaining <= 2
                 ))
-            case .walletExpiry:
+            case .walletExpiry, .rollingBatchExpiry:
                 let entId = item.identity.targetRecordID
                 let ent = entitlements.first(where: { $0.id == entId })
                 let issuer = ent?.issuer ?? ""
                 let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let isRollingBatch: Bool = {
+                    if case .rollingBatchExpiry = item.identity { return true }
+                    return false
+                }()
                 let valueDisplay = ent?.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let titleWithValue = (!valueDisplay.isEmpty && !cleanTitle.contains(valueDisplay))
+                let titleWithValue = (!isRollingBatch && !valueDisplay.isEmpty && !cleanTitle.contains(valueDisplay))
                     ? "\(cleanTitle) \(valueDisplay)"
                     : cleanTitle
                 let holdingSubtitle: String = {
@@ -3102,6 +3171,51 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } catch {
             throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
         }
+
+        var syncedPoolSummary: String?
+        if let value,
+           let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }),
+           let rules = offer.planningRules {
+            let linkedRollingPools = entitlements.filter { ent in
+                ent.deletedAt == nil
+                    && ent.family == .allowancePool
+                    && ent.linkedOfferId == offerId
+                    && ent.rewardMetadata.rollingExpiryRule != nil
+            }
+            if !linkedRollingPools.isEmpty {
+                let earned = rules.earnedRewardQuantity(for: value)
+                let periodParts = part.periodKey.split(separator: "-")
+                let periodYear = (periodParts.count == 2 ? Int(periodParts[0]) : nil) ?? cutoff.year
+                let periodMonthLabel = (periodParts.count == 2 ? Int(periodParts[1]).map { "\($0)月达标" } : nil) ?? "消费达标"
+                let batchID = "spend:\(offerId):\(part.periodKey)"
+                for pool in linkedRollingPools {
+                    guard let rule = pool.rewardMetadata.rollingExpiryRule else { continue }
+                    let grantDate = rule.grantDate(forPeriodKey: part.periodKey, fallback: cutoff)
+                    let expDate = rule.expiryDate(fromGrantDate: grantDate)
+                    if let result = try? walletRepo.syncSpendEarnedRollingBatch(
+                        entitlementId: pool.id,
+                        batchID: batchID,
+                        label: periodMonthLabel,
+                        earnedQuantity: earned,
+                        availableFrom: grantDate,
+                        expiresAt: expDate,
+                        periodYear: periodYear,
+                        asOf: referenceDate,
+                        now: now
+                    ) {
+                        applyUpdatedEntitlement(result.record)
+                        if let applied = result.appliedQuantity, applied.minorUnits > 0 {
+                            if grantDate > referenceDate {
+                                syncedPoolSummary = "已自动关联 \(applied.formattedString)（\(grantDate.month)月\(grantDate.day)日到账 · \(expDate.month)月\(expDate.day)日过期）"
+                            } else {
+                                syncedPoolSummary = "已自动入账 \(applied.formattedString)（\(expDate.month)月\(expDate.day)日过期）"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         reloadTrackingMutation(affectedOfferId: offerId)
         let periodShort: String = {
             let parts = part.periodKey.split(separator: "-")
@@ -3110,8 +3224,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }()
         let token = TargetedUndoToken(kind: .manualProgress(participationId: part.id, snapshotId: snapshot.id))
         let valueText = value.map(formattedGroupedQuantity) ?? label
+        let toastText = syncedPoolSummary.map {
+            "已记录 \(periodShort)进度 \(valueText) · \($0)"
+        } ?? "已记录 \(periodShort)进度 \(valueText) · 截至 \(cutoff.month)月\(cutoff.day)日"
         activeToast = WorkspaceToast(
-            message: "已记录 \(periodShort)进度 \(valueText) · 截至 \(cutoff.month)月\(cutoff.day)日",
+            message: toastText,
             undoToken: token
         )
     }
@@ -3218,16 +3335,58 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
             throw WorkspaceWriteError.recordNotFound("未找到对应共享权益。")
         }
-        guard item.family == .allowancePool, let unit = BalanceCalculator.remainingBalance(from: item.logs)?.unit else {
+        guard item.family == .allowancePool,
+              let currentBalance = item.effectivePoolBalance(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier) else {
             throw WorkspaceWriteError.invalidQuantity("仅共享额度支持按数量扣减。")
         }
+        let unit = currentBalance.unit
         let (updated, token) = try recordManualUse(
             entitlementId: entitlementId, deltaMinorUnits: minorUnits > 0 ? -minorUnits : 0,
             unit: unit, errorMessage: "扣减数量无效或超出剩余余额。"
         )
-        let remainder = BalanceCalculator.remainingBalance(from: updated.logs)?.formattedString ?? "0"
+        let remainder = updated.effectivePoolBalance(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier)?.formattedString ?? "0"
         activeToast = WorkspaceToast(message: "共享池已扣减，剩余 \(remainder)", undoToken: token)
         return token
+    }
+
+    @discardableResult
+    public func addRollingBatch(
+        entitlementId: String,
+        amount: Double,
+        availableFrom: CivilDate?,
+        expiresAt: CivilDate,
+        label: String
+    ) throws -> EntitlementRecord {
+        guard amount > 0 else {
+            throw WorkspaceWriteError.invalidQuantity("批次数量必须大于 0。")
+        }
+        guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }),
+              item.family == .allowancePool else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应权益池。")
+        }
+        let unit = item.rewardMetadata.rollingExpiryRule?.unit
+            ?? item.effectivePoolBalance(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier)?.unit
+            ?? .points
+        let qty = ScaledQuantity(double: amount, unit: unit)
+        let now = nextTimestamp()
+        let updated: EntitlementRecord
+        do {
+            updated = try walletRepo.recordRollingBatchGrant(
+                entitlementId: entitlementId,
+                label: label,
+                quantity: qty,
+                availableFrom: availableFrom,
+                expiresAt: expiresAt,
+                asOf: referenceDate,
+                now: now
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "录入新批次失败，请重试。")
+        }
+        applyUpdatedEntitlement(updated)
+        scheduleNotificationReconcile()
+        activeToast = WorkspaceToast(message: "已录入 \(qty.formattedString)（\(expiresAt.month)月\(expiresAt.day)日过期）")
+        return updated
     }
 
     @discardableResult
@@ -5647,7 +5806,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     private func makeWalletRow(for item: EntitlementRecord, contextHoldingId: String?) -> WalletEntitlementRow {
         let decodedLogs = item.logs
-        let balance = item.family == .voucherInstance ? nil : BalanceCalculator.remainingBalance(from: decodedLogs)
+        let balance = item.family == .voucherInstance
+            ? nil
+            : item.effectivePoolBalance(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier)
         let latestLog = decodedLogs.filter { $0.deletedAt == nil }.max(by: EntitlementLogEntry.chronological)
         let latestChangeText: String? = latestLog.map { log in
             let qty = ScaledQuantity(minorUnits: abs(log.deltaMinorUnits), unit: log.unit).formattedString
@@ -5659,6 +5820,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         }
         let expiryDisplay: String? = {
+            if item.usesRollingBatches {
+                if let earliest = item.earliestRollingExpiryBatch(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier) {
+                    let dayHint = earliest.daysRemaining == 0 ? "今天过期" : "\(earliest.date.month)月\(earliest.date.day)日过期"
+                    return "\(earliest.quantity.formattedString) · \(dayHint)"
+                }
+                let resolved = item.resolvedRollingBatches(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier)
+                if let nextPending = resolved.pending.first {
+                    let pendingQty = ScaledQuantity(minorUnits: resolved.pendingTotalMinorUnits, unit: resolved.unit)
+                    if let avail = nextPending.availableFrom {
+                        return "待到账 \(pendingQty.formattedString)（\(avail.month)月\(avail.day)日）"
+                    }
+                    return "待到账 \(pendingQty.formattedString)"
+                }
+                return "滚动过期 · 暂无在途点数"
+            }
             if item.state == .promised, let rawPayout = item.expectedPayoutDeadline,
                let parsed = CalendarPlanner.parseDeadline(rawPayout) {
                 let d: CivilDate = switch parsed {

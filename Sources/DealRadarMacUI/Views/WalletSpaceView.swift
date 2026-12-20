@@ -668,6 +668,7 @@ public struct WalletDetailView: View {
 
     @State private var showDeductionSheet = false
     @State private var showCalibrationSheet = false
+    @State private var showRollingBatchSheet = false
     @State private var showLedgerInline = true
     @State private var showCredentialSheet = false
     @State private var showDeliverySheet = false
@@ -792,6 +793,9 @@ public struct WalletDetailView: View {
                 }
                 .sheet(isPresented: $showCalibrationSheet) {
                     BalanceCalibrationSheet(store: store, detail: detail)
+                }
+                .sheet(isPresented: $showRollingBatchSheet) {
+                    RollingBatchGrantSheet(store: store, detail: detail)
                 }
                 .sheet(isPresented: $showCredentialSheet) {
                     if let code = detail.entitlement.credentialCode {
@@ -982,6 +986,10 @@ public struct WalletDetailView: View {
 
     @ViewBuilder
     private func sharedPoolBody(_ detail: EntitlementDetailProjection, compact: Bool) -> some View {
+        if detail.entitlement.usesRollingBatches {
+            rollingBatchesCard(detail)
+        }
+
         if !detail.linkedHoldings.isEmpty {
             VStack(spacing: 0) {
                 HStack {
@@ -1513,6 +1521,158 @@ public struct WalletDetailView: View {
         return parts.joined(separator: "、") + "不再计入"
     }
 
+    private func rollingBatchesCard(_ detail: EntitlementDetailProjection) -> some View {
+        let ent = detail.entitlement
+        let today = store.referenceDate
+        let resolved = ent.resolvedRollingBatches(asOf: today)
+        let rule = ent.rewardMetadata.rollingExpiryRule
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("滚动到期批次")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                    if let rule {
+                        Text(rule.summaryText)
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button {
+                    showRollingBatchSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("录新批次")
+                            .font(DRFont.captionStrong)
+                    }
+                    .foregroundStyle(DRColor.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DRColor.tint, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            if resolved.active.isEmpty && resolved.pending.isEmpty {
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                Text("当前暂无可用或在途点数。本月在「本月刷卡任务」记录消费达标后会自动关联下月批次，也可点右上角手动录入。")
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+            }
+
+            ForEach(Array(resolved.active.enumerated()), id: \.offset) { idx, batch in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                let expDate = batch.expiresAt
+                let days = expDate.map { DRCalendar.dayDistance(from: today, to: $0) }
+                let isUrgent = (days ?? Int.max) <= 14
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(batch.label)
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                            if idx == 0 && resolved.active.count > 1 {
+                                Text("优先扣减")
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(DRColor.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(DRColor.tint, in: Capsule())
+                            }
+                        }
+                        if let expDate {
+                            let dateText = walletCivilDateDisplay(expDate, referenceYear: today.year)
+                            let remainText: String = {
+                                guard let d = days else { return "" }
+                                return d == 0 ? " · 今天过期" : " · 剩 \(d) 天"
+                            }()
+                            Text(verbatim: "\(dateText) 过期\(remainText)")
+                                .font(DRFont.caption)
+                                .foregroundStyle(isUrgent ? DRColor.gold : DRColor.dim)
+                                .monospacedDigit()
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Text(verbatim: batch.quantity.formattedString)
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(isUrgent ? DRColor.gold : DRColor.ink)
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(isUrgent ? DRColor.sand.opacity(0.28) : Color.clear)
+            }
+
+            ForEach(Array(resolved.pending.enumerated()), id: \.offset) { _, batch in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(batch.label)
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                            Text("待到账")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(DRColor.tint, in: Capsule())
+                        }
+                        let availText = batch.availableFrom.map { "预计 \(walletCivilDateDisplay($0, referenceYear: today.year)) 到账" } ?? "待到账"
+                        let expText = batch.expiresAt.map { " · \(walletCivilDateDisplay($0, referenceYear: today.year)) 过期" } ?? ""
+                        Text(verbatim: "\(availText)\(expText)")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 8)
+                    Text(verbatim: "+\(batch.quantity.formattedString)")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.accent)
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+
+            ForEach(Array(resolved.expired.suffix(3).enumerated()), id: \.offset) { _, batch in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(batch.label) · 已过期")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                        if let exp = batch.expiresAt {
+                            Text(verbatim: "\(walletCivilDateDisplay(exp, referenceYear: today.year)) 失效")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Text(verbatim: batch.quantity.formattedString)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .strikethrough()
+                        .monospacedDigit()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+        }
+        .drElevatedCard(cornerRadius: 14)
+    }
+
     private func performWalletWrite(_ write: () throws -> Void) {
         do {
             try write()
@@ -1705,6 +1865,113 @@ private struct DRElevatedAccentCapsuleButtonStyle: ButtonStyle {
             .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1) : 0.45)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
             .onHover { isHovered = $0 }
+    }
+}
+
+private struct RollingBatchGrantSheet: View {
+    let store: WorkspaceStore
+    let detail: EntitlementDetailProjection
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var label: String = ""
+    @State private var amountText: String = "3"
+    @State private var grantDate: Date
+    @State private var expiryDate: Date
+    @State private var errorMessage: String?
+
+    private var rule: RollingExpiryRule? {
+        detail.entitlement.rewardMetadata.rollingExpiryRule
+    }
+
+    init(store: WorkspaceStore, detail: EntitlementDetailProjection) {
+        self.store = store
+        self.detail = detail
+        let today = store.referenceDate
+        let initialGrant = today.date(in: TimeZone.current.identifier, hour: 9, minute: 0) ?? Date()
+        let initialExpiryCivil = detail.entitlement.rewardMetadata.rollingExpiryRule?.expiryDate(fromGrantDate: today)
+            ?? today.addingDays(30)
+        let initialExpiry = initialExpiryCivil.date(in: TimeZone.current.identifier, hour: 9, minute: 0) ?? initialGrant
+        _grantDate = State(initialValue: initialGrant)
+        _expiryDate = State(initialValue: initialExpiry)
+        _label = State(initialValue: "\(today.month)月到账批次")
+        let defaultAmount = detail.entitlement.rewardMetadata.rollingExpiryRule?.monthlyRedemptionCapMinorUnits
+            .map { String(format: "%g", Double($0) / Double(ScaledQuantity.scaleFactor)) } ?? "3"
+        _amountText = State(initialValue: defaultAmount)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("录入滚动到期批次")
+                .font(DRFont.detailTitle)
+                .foregroundStyle(DRColor.ink)
+
+            Text(detail.entitlement.title)
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.dim)
+
+            Form {
+                TextField("批次说明", text: $label, prompt: Text("如 1月到账 36+1 点数"))
+                TextField("新增数量", text: $amountText, prompt: Text("例如 3"))
+                DatePicker("到账日期", selection: $grantDate, displayedComponents: .date)
+                    .onChange(of: grantDate) { _, newValue in
+                        guard let rule else { return }
+                        let grantCivil = CalendarPlanner.civilDate(of: newValue, in: .current)
+                        let computed = rule.expiryDate(fromGrantDate: grantCivil)
+                        if let computedDate = computed.date(in: TimeZone.current.identifier, hour: 9, minute: 0) {
+                            expiryDate = computedDate
+                        }
+                    }
+                DatePicker("到期日期", selection: $expiryDate, displayedComponents: .date)
+            }
+            .formStyle(.grouped)
+            .frame(height: 195)
+
+            if let rule {
+                Text("已按规则自动推算到期日：\(rule.summaryText)")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.danger)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("保存批次") {
+                    guard let val = Double(amountText.trimmingCharacters(in: .whitespacesAndNewlines)), val > 0 else {
+                        errorMessage = "请输入大于 0 的数量。"
+                        return
+                    }
+                    let grantCivil = CalendarPlanner.civilDate(of: grantDate, in: .current)
+                    let expiryCivil = CalendarPlanner.civilDate(of: expiryDate, in: .current)
+                    guard expiryCivil >= grantCivil else {
+                        errorMessage = "到期日期不能早于到账日期。"
+                        return
+                    }
+                    do {
+                        _ = try store.addRollingBatch(
+                            entitlementId: detail.id,
+                            amount: val,
+                            availableFrom: grantCivil,
+                            expiresAt: expiryCivil,
+                            label: label
+                        )
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
     }
 }
 

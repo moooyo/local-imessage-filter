@@ -100,7 +100,8 @@ extension CalendarPlanner {
 
         // MARK: Trigger 1A & Trigger 4 — Wallet Expiry (7d + 1d) & Bounded Overdue Payout Checks (D+1, D+8)
         do {
-            for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone)
+            let todayCivil = civilDate(of: now, in: localTimeZone)
+            for walletEvent in projectWalletEvents(entitlements: entitlements, localTimeZone: localTimeZone, asOf: todayCivil)
             where !walletEvent.isMuted {
                 switch walletEvent.kind {
                 case .expiry(let isClaimable):

@@ -722,7 +722,7 @@ public struct TrackingCalendarView: View {
             case .enrollmentWindow, .campaignDeadline:
                 return (DRColor.gold, DRColor.sand, false)
             }
-        case .overduePayoutCheck, .walletExpiry, .airlineValidity, .cardAnnualFee:
+        case .overduePayoutCheck, .walletExpiry, .rollingBatchExpiry, .airlineValidity, .cardAnnualFee:
             return (DRColor.gold, DRColor.sand, false)
         default:
             return (DRColor.accent, DRColor.tint, false)
@@ -739,7 +739,7 @@ public struct TrackingCalendarView: View {
         switch event.identity {
         case .trackedOccurrence(let occurrence):
             store.selectTrackingDetail(occurrence.offerID, occurrence: occurrence)
-        case .walletExpiry(let id), .overduePayoutCheck(let id), .estimatedPayout(let id):
+        case .walletExpiry(let id), .rollingBatchExpiry(let id, _), .overduePayoutCheck(let id), .estimatedPayout(let id):
             if let entitlement = store.entitlementDetail(entitlementId: id, contextHoldingId: nil)?.entitlement,
                let offerID = entitlement.linkedOfferId, store.trackedCampaign(offerId: offerID) != nil {
                 store.selectTrackingDetail(offerID, periodKey: entitlement.periodKey)
@@ -1070,7 +1070,7 @@ public struct TrackingCalendarDayAgendaView: View {
         switch ev.identity {
         case .trackedOccurrence(let occ):
             store.openTrackedOffer(id: occ.offerID, fromTitle: "日历", periodKey: occ.periodKey, occurrence: occ)
-        case .walletExpiry, .overduePayoutCheck, .estimatedPayout, .airlineValidity:
+        case .walletExpiry, .rollingBatchExpiry, .overduePayoutCheck, .estimatedPayout, .airlineValidity:
             store.openEntitlement(id: ev.identity.targetRecordID, fromTitle: "日历")
         case .cardAnnualFee(let holdingID, _):
             store.openHolding(id: holdingID, fromTitle: "日历")
@@ -2262,6 +2262,8 @@ private func calendarEventTypeLabel(for ev: CalendarEvent) -> String {
         }
     case .walletExpiry:
         return ev.subtitle.isEmpty ? "权益到期" : ev.subtitle
+    case .rollingBatchExpiry:
+        return "点数滚动过期"
     case .overduePayoutCheck:
         return "最晚发放截止"
     case .airlineValidity:

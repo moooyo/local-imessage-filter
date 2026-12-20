@@ -1259,6 +1259,12 @@ public struct WalletCardDetailView: View {
             || task.offer.title.contains("36+1")
             || (task.offer.userNotes?.contains("次月") == true)
             || task.offer.benefit.contains("次月")
+        let hasAutoRollingPool = store.hasLinkedRollingPool(forOfferId: task.id)
+        let nextTier = task.offer.planningRules?.nextUnachievedTier(for: currentVal)
+        let currentMinorForUnit: Int64 = {
+            guard let target = highestTarget, let cur = currentVal, cur.unit == target.unit else { return 0 }
+            return cur.minorUnits
+        }()
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
@@ -1277,6 +1283,14 @@ public struct WalletCardDetailView: View {
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(DRColor.hover, in: Capsule())
+                        }
+                        if hasAutoRollingPool {
+                            Text("达标自动记点")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.good)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.mint, in: Capsule())
                         }
                     }
 
@@ -1319,7 +1333,16 @@ public struct WalletCardDetailView: View {
                             .foregroundStyle(DRColor.ink)
                             .monospacedDigit()
                         Spacer()
-                        if let rem = remainingMinor {
+                        if let nextTier, nextTier.threshold.minorUnits < target.minorUnits,
+                           nextTier.threshold.unit == target.unit {
+                            let gap = max(0, nextTier.threshold.minorUnits - currentMinorForUnit)
+                            let gapQty = ScaledQuantity(minorUnits: gap, unit: target.unit)
+                            let rewardHint = nextTier.rewardQuantity.map { "→ \($0.formattedString)" } ?? ""
+                            Text(verbatim: "下一档差 \(formatScaledQuantity(gapQty)) \(rewardHint)")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.accent)
+                                .monospacedDigit()
+                        } else if let rem = remainingMinor {
                             if rem == 0 {
                                 Text("已达标 ✓")
                                     .font(DRFont.captionStrong)
@@ -1343,14 +1366,41 @@ public struct WalletCardDetailView: View {
                         }
                     }
                     .frame(height: 6)
+
+                    if tiers.count > 1 {
+                        HStack(spacing: 6) {
+                            ForEach(Array(tiers.enumerated()), id: \.offset) { _, tier in
+                                let reached = isAchieved || (tier.threshold.unit == target.unit && currentMinorForUnit >= tier.threshold.minorUnits)
+                                let isNext = !reached && nextTier?.threshold == tier.threshold
+                                let rewardText = tier.rewardQuantity?.formattedString ?? shortTierRewardLabel(tier.reward)
+                                HStack(spacing: 3) {
+                                    if reached {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                    }
+                                    Text(verbatim: "\(compactTierThreshold(tier.threshold)) · \(rewardText)")
+                                        .font(DRFont.caption)
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(reached ? DRColor.good : (isNext ? DRColor.accent : DRColor.dim))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    reached ? DRColor.mint : (isNext ? DRColor.tint : DRColor.hover),
+                                    in: Capsule()
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            if isCrossMonthUnlock {
+            if isCrossMonthUnlock || hasAutoRollingPool {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.turn.down.right")
                         .font(.system(size: 10, weight: .semibold))
-                    Text("本月消费达标后于次月解锁领取 / 到账")
+                    Text(hasAutoRollingPool ? "记进度达标后自动关联次月点数并计算滚动过期日" : "本月消费达标后于次月解锁领取 / 到账")
                         .font(DRFont.caption)
                 }
                 .foregroundStyle(DRColor.dim)
@@ -1381,7 +1431,14 @@ public struct WalletCardDetailView: View {
                 let ent = row.entitlement
                 let canQuickDeduct = ent.family == .allowancePool
                     && (row.balance?.minorUnits ?? 0) >= ScaledQuantity.scaleFactor
-                let isSoon = isExpiringSoon(ent.expiresAt, today: today)
+                let rollingEarliest = ent.earliestRollingExpiryBatch(asOf: today)
+                let rollingPending = ent.usesRollingBatches ? ent.resolvedRollingBatches(asOf: today).pending : []
+                let isSoon: Bool = {
+                    if ent.usesRollingBatches {
+                        return (rollingEarliest?.daysRemaining ?? Int.max) <= 14
+                    }
+                    return isExpiringSoon(ent.expiresAt, today: today)
+                }()
 
                 HStack(spacing: 11) {
                     Image(systemName: benefitSymbol(for: ent.family))
@@ -1409,7 +1466,16 @@ public struct WalletCardDetailView: View {
                                     .font(DRFont.caption)
                                     .foregroundStyle(DRColor.dim)
                             }
-                            if let change = row.latestChangeText {
+                            if rollingEarliest != nil, let firstPending = rollingPending.first {
+                                let totalPending = rollingPending.reduce(Int64(0)) { $0 + $1.quantity.minorUnits }
+                                let pQty = ScaledQuantity(minorUnits: totalPending, unit: firstPending.quantity.unit)
+                                Text(verbatim: "待到账 \(pQty.formattedString)")
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(DRColor.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(DRColor.tint, in: Capsule())
+                            } else if let change = row.latestChangeText {
                                 Text(change)
                                     .font(DRFont.caption)
                                     .foregroundStyle(DRColor.dim)
@@ -1495,6 +1561,31 @@ public struct WalletCardDetailView: View {
         case .miles: return "\(num) 里程"
         case .percent: return "\(num)%"
         }
+    }
+
+    private func compactTierThreshold(_ qty: ScaledQuantity) -> String {
+        let val = Double(qty.minorUnits) / Double(ScaledQuantity.scaleFactor)
+        switch qty.unit {
+        case .cny:
+            if val >= 10_000, val.truncatingRemainder(dividingBy: 10_000) == 0 {
+                return "¥\(Int(val / 10_000))万"
+            }
+            if val >= 1_000, val.truncatingRemainder(dividingBy: 1_000) == 0 {
+                return "¥\(Int(val / 1_000))k"
+            }
+            return "¥\(Int(val.rounded()))"
+        case .count:
+            return "\(Int(val.rounded()))笔"
+        default:
+            return formatScaledQuantity(qty)
+        }
+    }
+
+    private func shortTierRewardLabel(_ reward: String) -> String {
+        let trimmed = reward.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("年费") { return "免年费" }
+        if trimmed.count <= 8 { return trimmed }
+        return String(trimmed.prefix(8))
     }
 
     private func cardSpecsSubtitle(_ holding: HoldingRecord) -> String {

@@ -87,6 +87,8 @@ public struct EntitlementLogEntry: Codable, Hashable, Sendable {
 public struct EntitlementBucket: Codable, Hashable, Sendable {
     public let label: String
     public let quantity: ScaledQuantity
+    /// Optional civil date when this batch becomes active/usable (e.g., next-month grant from spend progress).
+    public let availableFrom: CivilDate?
     public let expiresAt: CivilDate?
     public let kind: AirlineValidityKind
     /// Optional stable batch identifier to keep distinct same-date redeemable expiry batches separate.
@@ -95,12 +97,14 @@ public struct EntitlementBucket: Codable, Hashable, Sendable {
     public init(
         label: String,
         quantity: ScaledQuantity,
+        availableFrom: CivilDate? = nil,
         expiresAt: CivilDate? = nil,
         kind: AirlineValidityKind = .redeemableExpiry,
         batchID: String? = nil
     ) {
         self.label = label
         self.quantity = quantity
+        self.availableFrom = availableFrom
         self.expiresAt = expiresAt
         self.kind = kind
         self.batchID = batchID
@@ -113,10 +117,158 @@ public struct EntitlementBucket: Codable, Hashable, Sendable {
         EntitlementBucket(
             label: label,
             quantity: ScaledQuantity(minorUnits: 0, unit: .count),
+            availableFrom: nil,
             expiresAt: expiresAt,
             kind: .qualifyingEvaluationCutoff,
             batchID: nil
         )
+    }
+}
+
+/// Defines when earned rolling points/credits are granted after a qualifying spend period.
+public enum RollingGrantSchedule: Codable, Hashable, Sendable {
+    /// Granted immediately on the qualifying date.
+    case immediate
+    /// Granted on day `day` of the month following the `YYYY-MM` spend period
+    /// (e.g., CITIC 36+1: day 1 -> next month 1st; CIB Xingqingnian: day 3 -> next month 3rd).
+    case nextMonthOnDay(Int)
+}
+
+/// Defines how each granted rolling batch expires after its grant date.
+public enum RollingExpirySchedule: Codable, Hashable, Sendable {
+    /// Valid until day `day` (inclusive) of the month following the grant date
+    /// (e.g., CITIC 36+1: granted in month M -> expires on day 5 of month M+1 inclusive).
+    case nextMonthDay(Int)
+    /// Valid for `days` calendar days from the grant date
+    /// (e.g., CIB Xingqingnian: granted Jan 3 -> expires +60 days = Mar 4).
+    case daysAfterGrant(Int)
+    /// Valid until the last day of `months` months after the grant month.
+    case monthsEndAfterGrant(Int)
+}
+
+/// Data-driven rolling issuance & expiry rule attached to an `.allowancePool` via `RewardMetadata`.
+public struct RollingExpiryRule: Codable, Hashable, Sendable {
+    public var grantSchedule: RollingGrantSchedule
+    public var expirySchedule: RollingExpirySchedule
+    /// Optional per-month redemption cap (e.g., CITIC 36+1: 3 points = 300 minor units).
+    public var monthlyRedemptionCapMinorUnits: Int64?
+    /// Optional calendar-year earn cap (e.g., CITIC 36+1: 36 points = 3600 minor units).
+    public var annualEarnCapMinorUnits: Int64?
+    /// Measure unit for batches produced by this rule (default `.points`).
+    public var unit: MeasureUnit
+
+    public init(
+        grantSchedule: RollingGrantSchedule,
+        expirySchedule: RollingExpirySchedule,
+        monthlyRedemptionCapMinorUnits: Int64? = nil,
+        annualEarnCapMinorUnits: Int64? = nil,
+        unit: MeasureUnit = .points
+    ) {
+        self.grantSchedule = grantSchedule
+        self.expirySchedule = expirySchedule
+        self.monthlyRedemptionCapMinorUnits = monthlyRedemptionCapMinorUnits
+        self.annualEarnCapMinorUnits = annualEarnCapMinorUnits
+        self.unit = unit
+    }
+
+    public func grantDate(forPeriodKey periodKey: String, fallback: CivilDate) -> CivilDate {
+        switch grantSchedule {
+        case .immediate:
+            return fallback
+        case .nextMonthOnDay(let rawDay):
+            let parts = periodKey.split(separator: "-")
+            let baseYear: Int
+            let baseMonth: Int
+            if parts.count == 2, let y = Int(parts[0]), let m = Int(parts[1]), (1...12).contains(m) {
+                baseYear = y
+                baseMonth = m
+            } else {
+                baseYear = fallback.year
+                baseMonth = fallback.month
+            }
+            let (nextYear, nextMonth) = Self.shiftMonth(year: baseYear, month: baseMonth, delta: 1)
+            let clampedDay = min(max(1, rawDay), Self.daysInMonth(year: nextYear, month: nextMonth))
+            return CivilDate(year: nextYear, month: nextMonth, day: clampedDay)
+        }
+    }
+
+    public func expiryDate(fromGrantDate grantDate: CivilDate) -> CivilDate {
+        switch expirySchedule {
+        case .nextMonthDay(let rawDay):
+            let (nextYear, nextMonth) = Self.shiftMonth(year: grantDate.year, month: grantDate.month, delta: 1)
+            let clampedDay = min(max(1, rawDay), Self.daysInMonth(year: nextYear, month: nextMonth))
+            return CivilDate(year: nextYear, month: nextMonth, day: clampedDay)
+        case .daysAfterGrant(let days):
+            return grantDate.addingDays(max(1, days))
+        case .monthsEndAfterGrant(let months):
+            let (targetYear, targetMonth) = Self.shiftMonth(year: grantDate.year, month: grantDate.month, delta: max(1, months))
+            return CivilDate(year: targetYear, month: targetMonth, day: Self.daysInMonth(year: targetYear, month: targetMonth))
+        }
+    }
+
+    public var summaryText: String {
+        var parts: [String] = []
+        switch grantSchedule {
+        case .immediate:
+            parts.append("达标即发放")
+        case .nextMonthOnDay(let day):
+            parts.append(day <= 1 ? "次月1日到账" : "次月\(day)日前到账")
+        }
+        switch expirySchedule {
+        case .nextMonthDay(let day):
+            parts.append("到账后至次月\(day)日(含)有效")
+        case .daysAfterGrant(let days):
+            parts.append("自发放日起\(days)天有效")
+        case .monthsEndAfterGrant(let months):
+            parts.append("有效期\(months)个月(至月末)")
+        }
+        if let cap = monthlyRedemptionCapMinorUnits, cap > 0 {
+            let qty = ScaledQuantity(minorUnits: cap, unit: unit).formattedString
+            parts.append("月限用\(qty)")
+        }
+        if let annual = annualEarnCapMinorUnits, annual > 0 {
+            let qty = ScaledQuantity(minorUnits: annual, unit: unit).formattedString
+            parts.append("年上限\(qty)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func shiftMonth(year: Int, month: Int, delta: Int) -> (Int, Int) {
+        let total = year * 12 + (month - 1) + delta
+        let y = Int(floor(Double(total) / 12.0))
+        let m = total - y * 12 + 1
+        return (y, m)
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let comps = DateComponents(year: year, month: month, day: 1)
+        guard let date = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: date) else {
+            return 28
+        }
+        return range.count
+    }
+}
+
+/// Deterministic FIFO-replayed rolling batch snapshot for an `.allowancePool` as of a civil date.
+public struct RollingBatchResolution: Equatable, Hashable, Sendable {
+    public let active: [EntitlementBucket]
+    public let pending: [EntitlementBucket]
+    public let expired: [EntitlementBucket]
+    public let unit: MeasureUnit
+
+    public var activeTotalMinorUnits: Int64 {
+        active.reduce(Int64(0)) { $0 + $1.quantity.minorUnits }
+    }
+
+    public var pendingTotalMinorUnits: Int64 {
+        pending.reduce(Int64(0)) { $0 + $1.quantity.minorUnits }
+    }
+
+    public var activeBalance: ScaledQuantity {
+        ScaledQuantity(minorUnits: activeTotalMinorUnits, unit: unit)
     }
 }
 
@@ -253,6 +405,8 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     public var fulfillsIds: [String]?
     /// Explicit card-eligibility scope for `.allowancePool` entitlements.
     public var allowanceEligibility: AllowancePoolEligibility?
+    /// Optional rolling grant/expiry rule for batch-tracked `.allowancePool` entitlements (e.g., CITIC 36+1, CIB Xingqingnian).
+    public var rollingExpiryRule: RollingExpiryRule?
 
     public init(
         rewardKind: RewardKind? = nil,
@@ -261,7 +415,8 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         estimatedPayoutDate: String? = nil,
         fulfilledByIds: [String]? = nil,
         fulfillsIds: [String]? = nil,
-        allowanceEligibility: AllowancePoolEligibility? = nil
+        allowanceEligibility: AllowancePoolEligibility? = nil,
+        rollingExpiryRule: RollingExpiryRule? = nil
     ) {
         self.rewardKind = rewardKind
         self.amountMinorUnits = amountMinorUnits
@@ -270,6 +425,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         self.fulfilledByIds = fulfilledByIds.flatMap { $0.isEmpty ? nil : Array(Set($0)).sorted() }
         self.fulfillsIds = fulfillsIds.flatMap { $0.isEmpty ? nil : Array(Set($0)).sorted() }
         self.allowanceEligibility = allowanceEligibility
+        self.rollingExpiryRule = rollingExpiryRule
     }
 
     public var isEmpty: Bool {
@@ -281,6 +437,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
             && (fulfilledByIds ?? []).isEmpty
             && (fulfillsIds ?? []).isEmpty
             && allowanceEligibility == nil
+            && rollingExpiryRule == nil
     }
 }
 
@@ -628,6 +785,145 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     /// True when this record is an active, redeemable wallet voucher instance.
     public var isRedeemableVoucher: Bool {
         deletedAt == nil && family == .voucherInstance && state == .available && !isCashCredit
+    }
+
+    // MARK: - Rolling Allowance Pool Batches (Deterministic FIFO Replay)
+
+    /// True when an `.allowancePool` tracks points/credits in per-batch rolling expiry buckets.
+    public var usesRollingBatches: Bool {
+        guard family == .allowancePool else { return false }
+        if rewardMetadata.rollingExpiryRule != nil { return true }
+        return bucketsJSON != "[]" && buckets.contains { $0.kind == .redeemableExpiry }
+    }
+
+    /// Deterministically replays active `.use` ledger entries in chronological FIFO order against
+    /// granted `.redeemableExpiry` batches, separating active, pending (`availableFrom > today`),
+    /// and expired (`expiresAt < today`) remaining balances.
+    public func resolvedRollingBatches(
+        asOf today: CivilDate,
+        timeZoneIdentifier: String = "Asia/Shanghai"
+    ) -> RollingBatchResolution {
+        let ruleUnit = rewardMetadata.rollingExpiryRule?.unit
+        let rawBatches = buckets.filter { $0.kind == .redeemableExpiry && $0.quantity.minorUnits > 0 }
+        let unit = ruleUnit ?? rawBatches.first?.quantity.unit ?? BalanceCalculator.remainingBalance(from: logs)?.unit ?? .points
+
+        struct MutableBatch {
+            let bucket: EntitlementBucket
+            var remaining: Int64
+        }
+
+        var working: [MutableBatch] = rawBatches
+            .sorted { lhs, rhs in
+                switch (lhs.expiresAt, rhs.expiresAt) {
+                case let (l?, r?) where l != r: return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    if lhs.availableFrom != rhs.availableFrom {
+                        return (lhs.availableFrom ?? CivilDate(year: 1970, month: 1, day: 1))
+                            < (rhs.availableFrom ?? CivilDate(year: 1970, month: 1, day: 1))
+                    }
+                    return (lhs.batchID ?? lhs.label) < (rhs.batchID ?? rhs.label)
+                }
+            }
+            .map { MutableBatch(bucket: $0, remaining: $0.quantity.minorUnits) }
+
+        let activeUses = ledger
+            .filter { $0.deletedAt == nil && $0.kind == .use && $0.deltaMinorUnits < 0 && $0.unit == unit }
+            .sorted(by: EntitlementLogEntry.chronological)
+
+        for useEntry in activeUses {
+            var toConsume = -useEntry.deltaMinorUnits
+            let useDay = ISO8601Timestamp.civilDate(from: useEntry.effectiveAt, timeZoneIdentifier: timeZoneIdentifier) ?? today
+
+            // Pass 1: consume FIFO from batches that were active on `useDay`.
+            for idx in working.indices where toConsume > 0 && working[idx].remaining > 0 {
+                let b = working[idx].bucket
+                let isAvailable = b.availableFrom.map { $0 <= useDay } ?? true
+                let isNotExpired = b.expiresAt.map { $0 >= useDay } ?? true
+                guard isAvailable && isNotExpired else { continue }
+                let take = min(working[idx].remaining, toConsume)
+                working[idx].remaining -= take
+                toConsume -= take
+            }
+
+            // Pass 2: fallback to any remaining already-available batch (guards against manual backdated logs).
+            if toConsume > 0 {
+                for idx in working.indices where toConsume > 0 && working[idx].remaining > 0 {
+                    let b = working[idx].bucket
+                    let isAvailable = b.availableFrom.map { $0 <= today } ?? true
+                    guard isAvailable else { continue }
+                    let take = min(working[idx].remaining, toConsume)
+                    working[idx].remaining -= take
+                    toConsume -= take
+                }
+            }
+        }
+
+        var active: [EntitlementBucket] = []
+        var pending: [EntitlementBucket] = []
+        var expired: [EntitlementBucket] = []
+
+        for item in working where item.remaining > 0 {
+            let b = item.bucket
+            let adjusted = EntitlementBucket(
+                label: b.label,
+                quantity: ScaledQuantity(minorUnits: item.remaining, unit: b.quantity.unit),
+                availableFrom: b.availableFrom,
+                expiresAt: b.expiresAt,
+                kind: b.kind,
+                batchID: b.batchID
+            )
+            if let avail = b.availableFrom, avail > today {
+                pending.append(adjusted)
+            } else if let exp = b.expiresAt, exp < today {
+                expired.append(adjusted)
+            } else {
+                active.append(adjusted)
+            }
+        }
+
+        return RollingBatchResolution(active: active, pending: pending, expired: expired, unit: unit)
+    }
+
+    /// Unified remaining balance helper: uses FIFO rolling-batch resolution for rolling pools,
+    /// and standard ledger `BalanceCalculator` for all other entitlements.
+    public func effectivePoolBalance(
+        asOf today: CivilDate,
+        timeZoneIdentifier: String = "Asia/Shanghai"
+    ) -> ScaledQuantity? {
+        if usesRollingBatches {
+            return resolvedRollingBatches(asOf: today, timeZoneIdentifier: timeZoneIdentifier).activeBalance
+        }
+        return BalanceCalculator.remainingBalance(from: logs)
+    }
+
+    /// Returns the earliest expiring active rolling batch (aggregated by date) with days remaining from `today`.
+    public func earliestRollingExpiryBatch(
+        asOf today: CivilDate,
+        timeZoneIdentifier: String = "Asia/Shanghai"
+    ) -> (quantity: ScaledQuantity, date: CivilDate, daysRemaining: Int)? {
+        guard usesRollingBatches else { return nil }
+        let res = resolvedRollingBatches(asOf: today, timeZoneIdentifier: timeZoneIdentifier)
+        let dated = res.active.compactMap { bucket -> (EntitlementBucket, CivilDate)? in
+            guard let exp = bucket.expiresAt, exp >= today, bucket.quantity.minorUnits > 0 else { return nil }
+            return (bucket, exp)
+        }
+        guard let earliestDate = dated.map(\.1).min() else { return nil }
+        let total = dated.filter { $0.1 == earliestDate }.reduce(Int64(0)) { $0 + $1.0.quantity.minorUnits }
+        guard total > 0 else { return nil }
+        let days = Self.civilDayDistance(from: today, to: earliestDate)
+        return (ScaledQuantity(minorUnits: total, unit: res.unit), earliestDate, days)
+    }
+
+    private static func civilDayDistance(from start: CivilDate, to end: CivilDate) -> Int {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let d1 = cal.date(from: DateComponents(year: start.year, month: start.month, day: start.day)),
+              let d2 = cal.date(from: DateComponents(year: end.year, month: end.month, day: end.day)) else {
+            return 0
+        }
+        return cal.dateComponents([.day], from: d1, to: d2).day ?? 0
     }
 
     // Preserve individual action IDs so each undo targets only its own observation;

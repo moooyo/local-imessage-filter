@@ -274,11 +274,49 @@ public struct SpendTier: Codable, Hashable, Sendable {
     public let threshold: ScaledQuantity
     public let reward: String
     public let highestOnly: Bool
+    /// Optional structured reward quantity earned at this tier (e.g., 1/2/3 points for CITIC 36+1 or CIB Xingqingnian).
+    public let rewardQuantity: ScaledQuantity?
 
-    public init(threshold: ScaledQuantity, reward: String, highestOnly: Bool = true) {
+    public init(
+        threshold: ScaledQuantity,
+        reward: String,
+        highestOnly: Bool = true,
+        rewardQuantity: ScaledQuantity? = nil
+    ) {
         self.threshold = threshold
         self.reward = reward
         self.highestOnly = highestOnly
+        self.rewardQuantity = rewardQuantity
+    }
+}
+
+public extension OfferPlanningRules {
+    /// Computes the total structured reward quantity earned for a given spend progress value.
+    /// - If matched reward-bearing tiers all have `highestOnly == false`, sums their quantities (additive tiers).
+    /// - Otherwise returns the highest achieved tier's `rewardQuantity` (cumulative tiers such as ¥2k→1pt, ¥4k→2pt, ¥6k→3pt).
+    func earnedRewardQuantity(for progress: ScaledQuantity) -> ScaledQuantity? {
+        guard let tiers, !tiers.isEmpty else { return nil }
+        let matched = tiers
+            .filter { $0.threshold.unit == progress.unit && progress.minorUnits >= $0.threshold.minorUnits && $0.rewardQuantity != nil }
+            .sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+        guard !matched.isEmpty else { return nil }
+        if matched.allSatisfy({ !$0.highestOnly }) {
+            guard let firstUnit = matched.first?.rewardQuantity?.unit else { return nil }
+            let sum = matched.reduce(Int64(0)) { acc, tier in
+                guard let rq = tier.rewardQuantity, rq.unit == firstUnit else { return acc }
+                return acc + rq.minorUnits
+            }
+            return sum > 0 ? ScaledQuantity(minorUnits: sum, unit: firstUnit) : nil
+        }
+        return matched.last?.rewardQuantity
+    }
+
+    /// Returns the next spend tier not yet reached by `progress`, ordered by ascending threshold.
+    func nextUnachievedTier(for progress: ScaledQuantity?) -> SpendTier? {
+        guard let tiers, !tiers.isEmpty else { return nil }
+        let sorted = tiers.sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+        guard let progress else { return sorted.first }
+        return sorted.first { $0.threshold.unit == progress.unit && progress.minorUnits < $0.threshold.minorUnits }
     }
 }
 
