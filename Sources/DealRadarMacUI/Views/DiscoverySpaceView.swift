@@ -445,25 +445,28 @@ public struct DiscoveryOfferRowView: View, Equatable {
             return diff >= 0 && diff <= 7
         }()
 
-        // 2. Concise deadline ("今天报名截止"/"今天截止" or "M/d 报名截止"/"M/d 截止")
+        // 2. Concise deadline ("今天报名截止"/"今天截止" or "M/d 报名截止"/"YYYY/M/d 截止")
         let suffix = isEnrollment ? "报名截止" : "截止"
         if let d = effectiveCivil {
             if let ref, d == ref {
                 return ("今天\(suffix)", true)
             }
-            return ("\(d.month)/\(d.day) \(suffix)", isSoon)
+            let dateStr = (ref != nil && d.year != ref!.year)
+                ? "\(d.year)/\(d.month)/\(d.day)"
+                : "\(d.month)/\(d.day)"
+            return ("\(dateStr) \(suffix)", isSoon)
         }
-        if let normalized = Self.normalizeShortDeadlineDate(effectiveRaw) {
+        if let normalized = Self.normalizeShortDeadlineDate(effectiveRaw, referenceYear: ref?.year) {
             return ("\(normalized) \(suffix)", isSoon)
         }
         return (effectiveRaw, isSoon)
     }
 
     private static let shortDeadlineDateRegex = try! NSRegularExpression(
-        pattern: #"^(?:20\d{2}[./\-年])?(\d{1,2})[./\-月](\d{1,2})日?$"#
+        pattern: #"^(?:(20\d{2})[./\-年])?(\d{1,2})[./\-月](\d{1,2})日?$"#
     )
 
-    private static func normalizeShortDeadlineDate(_ raw: String) -> String? {
+    private static func normalizeShortDeadlineDate(_ raw: String, referenceYear: Int? = nil) -> String? {
         let trimmed = raw
             .replacingOccurrences(of: "报名截止", with: "")
             .replacingOccurrences(of: "截止", with: "")
@@ -471,9 +474,14 @@ public struct DiscoveryOfferRowView: View, Equatable {
         // Match YYYY.M.D, YYYY/M/D, YYYY-M-D, M.D, M/D, or M月D日
         let ns = trimmed as NSString
         if let match = shortDeadlineDateRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
-           let m = Int(ns.substring(with: match.range(at: 1))),
-           let d = Int(ns.substring(with: match.range(at: 2))),
+           let m = Int(ns.substring(with: match.range(at: 2))),
+           let d = Int(ns.substring(with: match.range(at: 3))),
            (1...12).contains(m), (1...31).contains(d) {
+            if match.range(at: 1).location != NSNotFound,
+               let y = Int(ns.substring(with: match.range(at: 1))),
+               let refYear = referenceYear, y != refYear {
+                return "\(y)/\(m)/\(d)"
+            }
             return "\(m)/\(d)"
         }
         return nil
@@ -1307,7 +1315,7 @@ public struct OfferDetailView: View {
     // MARK: - 4. Adaptive Facts Strip (3-Column Default, 4-Column for Airline Offers with Travel/Cabin Facts)
 
     private func metadataFactsStrip(_ detail: OfferDetailProjection, compact: Bool) -> some View {
-        let timeValue = formatOfferActivityTimeRange(detail) ?? "长期有效"
+        let timeValue = formatOfferActivityTimeRange(detail, referenceYear: store.referenceDate.year) ?? "长期有效"
         let explicitQuota = quotaAndCapSummary(detail)
         let airlineFacts = airlineTravelAndCabinFacts(detail)
         var facts: [(label: String, value: String)] = [
@@ -1998,13 +2006,19 @@ public struct OfferDetailView: View {
     }
 }
 
-private func formatFriendlyChineseDeadline(_ raw: String) -> String {
+private func formatFriendlyChineseDeadline(
+    _ raw: String,
+    referenceYear: Int = CalendarPlanner.civilDate(of: Date(), in: .current).year
+) -> String {
     switch CalendarPlanner.parseDeadline(raw) {
     case .dateOnly(let day):
-        return "\(day.month)月\(day.day)日"
+        let yearPrefix = day.year == referenceYear ? "" : "\(day.year)年"
+        return "\(yearPrefix)\(day.month)月\(day.day)日"
     case .timed(let date):
         let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
-        return String(format: "%d月%d日 %02d:%02d", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
+        let year = c.year ?? referenceYear
+        let yearPrefix = year == referenceYear ? "" : "\(year)年"
+        return String(format: "%@%d月%d日 %02d:%02d", yearPrefix, c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
     case nil:
         return raw
     }
@@ -2052,7 +2066,10 @@ private let activityTimeStripTravelRegex = try! NSRegularExpression(
     pattern: #"(?:乘机|旅行|出行|航班)日期[：:\s]*(?:20\d{2}[年./\-])?\d{1,2}[月./\-]\d{1,2}日?\s*(?:至|到|-|–|—|~)\s*(?:20\d{2}[年./\-])?(?:\d{1,2}[月./\-])?\d{1,2}日?"#
 )
 
-private func formatOfferActivityTimeRange(_ detail: OfferDetailProjection) -> String? {
+private func formatOfferActivityTimeRange(
+    _ detail: OfferDetailProjection,
+    referenceYear: Int = CalendarPlanner.civilDate(of: Date(), in: .current).year
+) -> String? {
     let rawDeadline = detail.offer.deadline?.trimmingCharacters(in: .whitespacesAndNewlines)
 
     // 1. Explicit date range inside deadline string
@@ -2082,9 +2099,10 @@ private func formatOfferActivityTimeRange(_ detail: OfferDetailProjection) -> St
             if let periodMonth = extractPeriodMonth(from: detail.periodDisplay),
                periodMonth == endDay.month,
                endDay.day > 1 {
-                return "\(endDay.month)月1日 – \(endDay.day)日"
+                let yearPrefix = endDay.year == referenceYear ? "" : "\(endDay.year)年"
+                return "\(yearPrefix)\(endDay.month)月1日 – \(endDay.day)日"
             }
-            return "截至 \(formatFriendlyChineseDeadline(rawDeadline))"
+            return "截至 \(formatFriendlyChineseDeadline(rawDeadline, referenceYear: referenceYear))"
         }
         if rawDeadline.hasPrefix("截至") || rawDeadline.contains("长期") || rawDeadline.contains("不限") {
             return rawDeadline

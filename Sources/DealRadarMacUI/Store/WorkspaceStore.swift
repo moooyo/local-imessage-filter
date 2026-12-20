@@ -3027,7 +3027,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
             return item.detail
         }()
-        return (cleanTitle, ratio, "截至 \(deadlineDate.month)/\(deadlineDate.day)", detailText)
+        let deadlineStr = deadlineDate.year == referenceDate.year
+            ? "\(deadlineDate.month)/\(deadlineDate.day)"
+            : "\(deadlineDate.year)/\(deadlineDate.month)/\(deadlineDate.day)"
+        return (cleanTitle, ratio, "截至 \(deadlineStr)", detailText)
     }
 
     public var pendingProgressItems: [PendingActionItem] {
@@ -5977,17 +5980,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             case .calibration: return "手动校准 \(qty)"
             }
         }
+        let refYear = referenceDate.year
         let expiryDisplay: String? = {
             if item.usesRollingBatches {
                 if let earliest = item.earliestRollingExpiryBatch(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier) {
-                    let dayHint = earliest.daysRemaining == 0 ? "今天过期" : "\(earliest.date.month)月\(earliest.date.day)日过期"
+                    let yPrefix = earliest.date.year == refYear ? "" : "\(earliest.date.year)年"
+                    let dayHint = earliest.daysRemaining == 0 ? "今天过期" : "\(yPrefix)\(earliest.date.month)月\(earliest.date.day)日过期"
                     return "\(earliest.quantity.formattedString) · \(dayHint)"
                 }
                 let resolved = item.resolvedRollingBatches(asOf: referenceDate, timeZoneIdentifier: previewZone.identifier)
                 if let nextPending = resolved.pending.first {
                     let pendingQty = ScaledQuantity(minorUnits: resolved.pendingTotalMinorUnits, unit: resolved.unit)
                     if let avail = nextPending.availableFrom {
-                        return "待到账 \(pendingQty.formattedString)（\(avail.month)月\(avail.day)日）"
+                        let yPrefix = avail.year == refYear ? "" : "\(avail.year)年"
+                        return "待到账 \(pendingQty.formattedString)（\(yPrefix)\(avail.month)月\(avail.day)日）"
                     }
                     return "待到账 \(pendingQty.formattedString)"
                 }
@@ -5999,7 +6005,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 case .dateOnly(let civil): civil
                 case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: previewZone)
                 }
-                return "预计 \(d.month)月\(d.day)日前"
+                let yPrefix = d.year == refYear ? "" : "\(d.year)年"
+                return "预计 \(yPrefix)\(d.month)月\(d.day)日前"
             }
             guard let rawExpiry = item.expiresAt, let parsed = CalendarPlanner.parseDeadline(rawExpiry) else {
                 return nil
@@ -6008,7 +6015,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             case .dateOnly(let civil): civil
             case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: previewZone)
             }
-            return "\(d.month)月\(d.day)日 到期"
+            let yPrefix = d.year == refYear ? "" : "\(d.year)年"
+            return "\(yPrefix)\(d.month)月\(d.day)日 到期"
         }()
         return WalletEntitlementRow(
             entitlement: item, contextHoldingId: contextHoldingId, balance: balance,

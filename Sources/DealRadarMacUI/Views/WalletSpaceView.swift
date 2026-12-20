@@ -931,7 +931,7 @@ public struct WalletDetailView: View {
     private func detailHeader(_ detail: EntitlementDetailProjection, isStaleAirline: Bool) -> some View {
         let ent = detail.entitlement
         if ent.family == .allowancePool {
-            let expiryPart = ent.expiresAt.map { "有效至 \(walletDateDisplay($0))" } ?? "无到期日"
+            let expiryPart = ent.expiresAt.map { "有效至 \(walletDateDisplay($0, referenceYear: store.referenceDate.year))" } ?? "无到期日"
             let periodPart = ent.periodKey.flatMap(walletPeriodDisplay)
             let periodSubtitle = [periodPart, expiryPart].compactMap { $0 }.joined(separator: " · ")
             RecordIdentityHeaderView(
@@ -1215,7 +1215,7 @@ public struct WalletDetailView: View {
     private func voucherBody(_ detail: EntitlementDetailProjection) -> some View {
         let ent = detail.entitlement
         let expiryRaw = ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt
-        let expiryFormatted = expiryRaw.map { walletDateDisplay($0) } ?? "无到期日"
+        let expiryFormatted = expiryRaw.map { walletDateDisplay($0, referenceYear: store.referenceDate.year) } ?? "无到期日"
         let remaining = expiryRaw.flatMap { walletRemainingDays($0, today: store.referenceDate) }
 
         // 2x2 Metadata Grid matching WalletExpiry.dc.html
@@ -1249,7 +1249,7 @@ public struct WalletDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     if ent.state == .promised {
                         let payoutRaw = ent.expectedPayoutDeadline ?? ent.rewardMetadata.estimatedPayoutDate
-                        let payoutText = payoutRaw.map { "\(walletDateDisplay($0))（仅供参考）" } ?? "待定（仅供参考）"
+                        let payoutText = payoutRaw.map { "\(walletDateDisplay($0, referenceYear: store.referenceDate.year))（仅供参考）" } ?? "待定（仅供参考）"
                         Text("预计发放")
                             .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
@@ -1472,9 +1472,9 @@ public struct WalletDetailView: View {
         VStack(spacing: 0) {
             EditorialKVRow("当前状态", value: walletStateLabel(ent.state))
             if ent.state == .promised, let payout = ent.expectedPayoutDeadline {
-                EditorialKVRow("最晚发放", value: walletDateDisplay(payout))
+                EditorialKVRow("最晚发放", value: walletDateDisplay(payout, referenceYear: store.referenceDate.year))
             } else if let exp = ent.expiresAt {
-                EditorialKVRow(ent.state == .claimable ? "领取期限" : "到期日", value: walletDateDisplay(exp))
+                EditorialKVRow(ent.state == .claimable ? "领取期限" : "到期日", value: walletDateDisplay(exp, referenceYear: store.referenceDate.year))
             }
             if let offerTitle = detail.linkedOfferTitle {
                 EditorialKVRow("所属活动", value: offerTitle, showBottomDivider: false)
@@ -1773,13 +1773,21 @@ private func walletStateLabel(_ st: EntitlementState) -> String {
     }
 }
 
-private func walletDateDisplay(_ raw: String) -> String {
+private func walletDateDisplay(
+    _ raw: String,
+    referenceYear: Int = CalendarPlanner.civilDate(of: Date(), in: .current).year
+) -> String {
     switch CalendarPlanner.parseDeadline(raw) {
-    case .dateOnly(let day): return "\(day.month)月\(day.day)日"
+    case .dateOnly(let day):
+        let yearPrefix = day.year == referenceYear ? "" : "\(day.year)年"
+        return "\(yearPrefix)\(day.month)月\(day.day)日"
     case .timed(let date):
         let c = DRCalendar.gregorian.dateComponents(in: .current, from: date)
-        return String(format: "%d月%d日 %02d:%02d", c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
-    case nil: return raw
+        let year = c.year ?? referenceYear
+        let yearPrefix = year == referenceYear ? "" : "\(year)年"
+        return String(format: "%@%d月%d日 %02d:%02d", yearPrefix, c.month ?? 1, c.day ?? 1, c.hour ?? 0, c.minute ?? 0)
+    case nil:
+        return raw
     }
 }
 

@@ -261,7 +261,8 @@ public struct GlobalSearchResultsView: View {
         case .dateOnly(let d): d
         case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
         }
-        return "\(day.month)月\(day.day)日 到期"
+        let yPrefix = day.year == store.referenceDate.year ? "" : "\(day.year)年"
+        return "\(yPrefix)\(day.month)月\(day.day)日 到期"
     }
 
     private func sectionHeader(_ title: String, count: Int) -> some View {

@@ -1238,7 +1238,10 @@ public struct WalletCardDetailView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(DRColor.gold)
             VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: "本期账单将于 \(due.month)月\(due.day)日 到期还款（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
+                let dueStr = due.year == store.referenceDate.year
+                    ? "\(due.month)月\(due.day)日"
+                    : "\(due.year)年\(due.month)月\(due.day)日"
+                Text(verbatim: "本期账单将于 \(dueStr) 到期还款（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
                     .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.ink)
                 Text(cycle.autoRepayEnabled ? "已标记自动还款，请提前核对还款卡余额" : cycle.formattedRuleSummary)
