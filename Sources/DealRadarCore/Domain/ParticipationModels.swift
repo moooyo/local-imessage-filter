@@ -245,15 +245,149 @@ public struct CardAnnualFee: Codable, Hashable, Sendable {
     }
 }
 
-public struct HoldingMetadata: Codable, Hashable, Sendable {
-    public var annualFee: CardAnnualFee?
+public enum RepaymentDueRule: Codable, Hashable, Sendable {
+    /// Fixed calendar day each month (clamped to month end, e.g., 10th for CCB, 17th for ICBC).
+    case fixedDay(Int)
+    /// Fixed number of calendar days after the monthly statement day (e.g., +19 days for CITIC, +20 days for CIB).
+    case daysAfterStatement(Int)
+}
 
-    public init(annualFee: CardAnnualFee? = nil) {
-        self.annualFee = annualFee
+/// Structured monthly statement and repayment schedule stored in `HoldingMetadata`.
+public struct CardBillingCycle: Codable, Hashable, Sendable {
+    /// Monthly statement generation day (1...31), optional when only the fixed repayment due day is known.
+    public var statementDay: Int?
+    /// Repayment due date rule (fixed day of month, or N days after statement day).
+    public var dueRule: RepaymentDueRule?
+    /// Whether bank auto-repayment is enabled for this card.
+    public var autoRepayEnabled: Bool
+    /// Optional note (e.g., linked debit account or holiday shift notes).
+    public var note: String?
+    /// Silences monthly repayment notifications when true (defaults to false).
+    public var reminderMuted: Bool
+    /// Concrete due date of the cycle already marked paid by the user; automatically resets when the next month rolls over.
+    public var paidForDueDate: CivilDate?
+
+    public init(
+        statementDay: Int? = nil,
+        dueRule: RepaymentDueRule? = nil,
+        autoRepayEnabled: Bool = false,
+        note: String? = nil,
+        reminderMuted: Bool = false,
+        paidForDueDate: CivilDate? = nil
+    ) {
+        self.statementDay = statementDay.map { min(31, max(1, $0)) }
+        self.dueRule = dueRule
+        self.autoRepayEnabled = autoRepayEnabled
+        let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.note = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.reminderMuted = reminderMuted
+        self.paidForDueDate = paidForDueDate
     }
 
     public var isEmpty: Bool {
-        annualFee == nil
+        statementDay == nil && dueRule == nil && !autoRepayEnabled && (note?.isEmpty ?? true)
+    }
+
+    /// Computes the next statement generation date on or after `today`.
+    public func nextStatementDate(asOf today: CivilDate) -> CivilDate? {
+        guard let day = statementDay else { return nil }
+        let thisMonth = Self.clampedDate(year: today.year, month: today.month, day: day)
+        if thisMonth >= today { return thisMonth }
+        let (ny, nm) = Self.shiftMonth(year: today.year, month: today.month, delta: 1)
+        return Self.clampedDate(year: ny, month: nm, day: day)
+    }
+
+    /// Computes the current upcoming repayment due date on or after `today`.
+    public func currentDueDate(asOf today: CivilDate) -> CivilDate? {
+        guard let dueRule else { return nil }
+        switch dueRule {
+        case .fixedDay(let rawDay):
+            let clamped = min(31, max(1, rawDay))
+            let thisMonth = Self.clampedDate(year: today.year, month: today.month, day: clamped)
+            if thisMonth >= today { return thisMonth }
+            let (ny, nm) = Self.shiftMonth(year: today.year, month: today.month, delta: 1)
+            return Self.clampedDate(year: ny, month: nm, day: clamped)
+
+        case .daysAfterStatement(let rawOffset):
+            guard let stDay = statementDay else { return nil }
+            let offset = max(1, rawOffset)
+            // Check previous month's statement, current month's statement, and next month's statement.
+            for delta in [-1, 0, 1] {
+                let (sy, sm) = Self.shiftMonth(year: today.year, month: today.month, delta: delta)
+                let stDate = Self.clampedDate(year: sy, month: sm, day: stDay)
+                let due = stDate.addingDays(offset)
+                if due >= today {
+                    return due
+                }
+            }
+            return nil
+        }
+    }
+
+    public func isPaidForCurrentCycle(asOf today: CivilDate) -> Bool {
+        guard let due = currentDueDate(asOf: today) else { return false }
+        return paidForDueDate == due
+    }
+
+    public mutating func setPaidForCurrentCycle(_ paid: Bool, asOf today: CivilDate) {
+        if let due = currentDueDate(asOf: today) {
+            paidForDueDate = paid ? due : nil
+        } else {
+            paidForDueDate = nil
+        }
+    }
+
+    public var formattedRuleSummary: String {
+        var parts: [String] = []
+        if let st = statementDay {
+            parts.append("每月\(st)日出账")
+        }
+        if let dueRule {
+            switch dueRule {
+            case .fixedDay(let d):
+                parts.append("每月\(d)日还款")
+            case .daysAfterStatement(let offset):
+                parts.append("账单日后\(offset)天还款")
+            }
+        }
+        if autoRepayEnabled {
+            parts.append("自动还款")
+        }
+        return parts.isEmpty ? "未设置账单/还款日" : parts.joined(separator: " · ")
+    }
+
+    private static func shiftMonth(year: Int, month: Int, delta: Int) -> (Int, Int) {
+        let total = year * 12 + (month - 1) + delta
+        let y = Int(floor(Double(total) / 12.0))
+        let m = total - y * 12 + 1
+        return (y, m)
+    }
+
+    private static func clampedDate(year: Int, month: Int, day: Int) -> CivilDate {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let maxDay: Int
+        if let date = cal.date(from: DateComponents(year: year, month: month, day: 1)),
+           let range = cal.range(of: .day, in: .month, for: date) {
+            maxDay = range.count
+        } else {
+            maxDay = 28
+        }
+        return CivilDate(year: year, month: month, day: min(max(1, day), maxDay))
+    }
+}
+
+public struct HoldingMetadata: Codable, Hashable, Sendable {
+    public var annualFee: CardAnnualFee?
+    public var billingCycle: CardBillingCycle?
+
+    public init(annualFee: CardAnnualFee? = nil, billingCycle: CardBillingCycle? = nil) {
+        self.annualFee = annualFee
+        self.billingCycle = billingCycle
+    }
+
+    public var isEmpty: Bool {
+        annualFee == nil && billingCycle == nil
     }
 }
 
@@ -350,6 +484,15 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         set {
             var meta = holdingMetadata
             meta.annualFee = newValue
+            holdingMetadata = meta
+        }
+    }
+
+    public var billingCycle: CardBillingCycle? {
+        get { holdingMetadata.billingCycle }
+        set {
+            var meta = holdingMetadata
+            meta.billingCycle = (newValue?.isEmpty == true) ? nil : newValue
             holdingMetadata = meta
         }
     }

@@ -528,6 +528,29 @@ public enum CalendarPlanner {
                     )
                 )
             }
+
+            // 7. Unpaid monthly card repayment due dates
+            for item in activeCardRepaymentEvents(holdings: holdings, asOf: startCivil)
+            where item.dueDate >= startCivil && item.dueDate <= endCivil {
+                let cardTitle = "\(item.holding.canonicalInstitution) · \(item.holding.name)\(item.holding.last4.map { " ··\($0)" } ?? "")"
+                let subtitle = item.billingCycle.autoRepayEnabled ? "已设自动还款 · 请核对余额" : item.billingCycle.formattedRuleSummary
+                events.append(
+                    CalendarEvent(
+                        identity: .cardRepayment(holdingID: item.holding.id, dueDate: item.dueDate),
+                        localDate: item.dueDate,
+                        exactTime: nil,
+                        governingTimeZoneID: localTimeZone.identifier,
+                        issuer: item.holding.institution,
+                        title: "\(cardTitle) · 账单还款",
+                        subtitle: subtitle,
+                        periodKey: nil,
+                        occurrenceState: nil,
+                        airlineEvent: nil,
+                        isMuted: item.billingCycle.reminderMuted,
+                        remindersEnabled: !item.billingCycle.reminderMuted
+                    )
+                )
+            }
         }
 
         return events.sorted { lhs, rhs in
@@ -543,6 +566,32 @@ public enum CalendarPlanner {
         public let holding: HoldingRecord
         public let annualFee: CardAnnualFee
         public let billingDate: CivilDate
+    }
+
+    public struct CardRepaymentEvent: Equatable, Hashable, Sendable {
+        public let holding: HoldingRecord
+        public let billingCycle: CardBillingCycle
+        public let dueDate: CivilDate
+    }
+
+    /// Projects active bank cards with a configured repayment due date not yet marked paid for the current cycle.
+    public static func activeCardRepaymentEvents(
+        holdings: [HoldingRecord],
+        asOf today: CivilDate
+    ) -> [CardRepaymentEvent] {
+        var result: [CardRepaymentEvent] = []
+        for holding in holdings where holding.active && holding.kind == .card {
+            guard let cycle = holding.billingCycle,
+                  !cycle.isPaidForCurrentCycle(asOf: today),
+                  let due = cycle.currentDueDate(asOf: today) else {
+                continue
+            }
+            result.append(CardRepaymentEvent(holding: holding, billingCycle: cycle, dueDate: due))
+        }
+        return result.sorted { lhs, rhs in
+            if lhs.dueDate != rhs.dueDate { return lhs.dueDate < rhs.dueDate }
+            return lhs.holding.id < rhs.holding.id
+        }
     }
 
     /// Projects active bank cards with a charged, currently unwaived annual fee and concrete next billing date.

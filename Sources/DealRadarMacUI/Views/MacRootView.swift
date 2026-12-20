@@ -1861,10 +1861,12 @@ public struct MacRootView: View {
                                         let isSelected: Bool = {
                                             if selectedWalletExpiryRowId == row.id { return true }
                                             guard selectedWalletExpiryRowId == nil else { return false }
-                                            if case .cardAnnualFee(let holding, _) = row.source {
+                                            switch row.source {
+                                            case .cardAnnualFee(let holding, _), .cardRepayment(let holding, _):
                                                 return store.selectedBenefitRowId == "card::\(holding.id)"
+                                            case .entitlement, .airlineValidity:
+                                                return store.selectedBenefitRowId?.hasSuffix("::\(row.entitlementID)") == true
                                             }
-                                            return store.selectedBenefitRowId?.hasSuffix("::\(row.entitlementID)") == true
                                         }()
                                         WalletExpiryRowView(
                                             row: row,
@@ -1872,9 +1874,10 @@ public struct MacRootView: View {
                                             isSelected: isSelected,
                                             onSelect: {
                                                 selectedWalletExpiryRowId = row.id
-                                                if case .cardAnnualFee(let holding, _) = row.source {
+                                                switch row.source {
+                                                case .cardAnnualFee(let holding, _), .cardRepayment(let holding, _):
                                                     store.selectedBenefitRowId = "card::\(holding.id)"
-                                                } else {
+                                                case .entitlement, .airlineValidity:
                                                     store.selectedBenefitRowId = "benefit::\(row.entitlementID)"
                                                 }
                                             },
@@ -3329,8 +3332,12 @@ public struct MenuBarCompanionContentView: View {
             let tint = item.isUrgent ? DRColor.gold : DRColor.dim
             let shortTrailing = item.dueDisplay.components(separatedBy: " · ").first ?? item.dueDisplay
             let displayTitle: String = {
-                if case .cardAnnualFee = item.kind { return item.title }
-                return item.title.contains("到期") ? item.title : "\(item.title) · 到期"
+                switch item.kind {
+                case .cardAnnualFee, .cardRepayment:
+                    return item.title
+                default:
+                    return item.title.contains("到期") ? item.title : "\(item.title) · 到期"
+                }
             }()
             entries.append(MenuBarPendingEntry(
                 id: "expiry:\(item.id)",
@@ -3346,7 +3353,7 @@ public struct MenuBarCompanionContentView: View {
                         } else {
                             onSelectEntitlement(air.entitlementID)
                         }
-                    case .cardAnnualFee(let holdingId, _):
+                    case .cardAnnualFee(let holdingId, _), .cardRepayment(let holdingId, _):
                         if let onSelectHolding {
                             onSelectHolding(holdingId)
                         } else {
@@ -3845,8 +3852,8 @@ private struct WalletCardGroupsScrollListView: View {
     }
 
     private var sections: [BankSection] {
-        // When `查年费` filter is active or scoped to one bank, keep flat soonest-first order.
-        if store.walletUnwaivedAnnualFeeOnly || store.selectedInstitutionKey != nil {
+        // When `查年费`, `查还款`, or single-bank filter is active, keep flat soonest-first order.
+        if store.walletUnwaivedAnnualFeeOnly || store.walletRepaymentMode || store.selectedInstitutionKey != nil {
             return [BankSection(id: "flat", title: "", items: groups)]
         }
 
@@ -3882,6 +3889,7 @@ private struct WalletCardGroupsScrollListView: View {
 
     var body: some View {
         let feeMode = store.walletUnwaivedAnnualFeeOnly
+        let repayMode = store.walletRepaymentMode
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(Array(sections.enumerated()), id: \.element.id) { secIdx, section in
@@ -3916,6 +3924,7 @@ private struct WalletCardGroupsScrollListView: View {
                                     store: store,
                                     isSelected: isSelected,
                                     showAnnualFeeMode: feeMode,
+                                    showRepaymentMode: repayMode,
                                     onSelect: {
                                         onClearExpirySelection()
                                         if holding.kind == .card {
@@ -3939,7 +3948,7 @@ private struct WalletCardGroupsScrollListView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
-        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.walletTodoOnly):\(store.walletUnwaivedAnnualFeeOnly)")
+        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.walletTodoOnly):\(store.walletRepaymentMode):\(store.walletUnwaivedAnnualFeeOnly)")
     }
 }
 

@@ -210,6 +210,30 @@ extension CalendarPlanner {
                     localTimeZone: localTimeZone
                 ))
             }
+
+            // MARK: Trigger 1D — Unpaid Monthly Card Repayment Due Dates (3d + 1d)
+            for repayEvent in activeCardRepaymentEvents(holdings: holdings, asOf: today)
+            where !repayEvent.billingCycle.reminderMuted {
+                let holding = repayEvent.holding
+                let cycle = repayEvent.billingCycle
+                let cardLabel = "\(holding.canonicalInstitution) · \(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")"
+                let bodyPrefix = cycle.autoRepayEnabled
+                    ? "信用卡即将自动扣款还款，请核对还款卡余额"
+                    : "信用卡本期账单即将到期还款"
+                reminders.append(contentsOf: makeDateOnlyLeadReminders(
+                    eventIdentity: .cardRepayment(holdingID: holding.id, dueDate: repayEvent.dueDate),
+                    title: "\(cardLabel) · 账单还款",
+                    bodyPrefix: bodyPrefix,
+                    localDate: repayEvent.dueDate,
+                    dayLeads: [("3d", 3), ("1d", 1)],
+                    daytimeHour: daytimeHour,
+                    governingTimeZoneID: localTimeZone.identifier,
+                    profile: profile,
+                    now: now,
+                    horizonEnd: horizonEnd,
+                    localTimeZone: localTimeZone
+                ))
+            }
         }
 
         // MARK: Triggers 2 & 3 — Opt-In Tracked Occurrences (Enrollment Deadlines & Timed Drops)

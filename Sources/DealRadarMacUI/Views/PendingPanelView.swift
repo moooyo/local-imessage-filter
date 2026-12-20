@@ -161,7 +161,7 @@ public struct PendingPanelView: View {
                                             }
                                         case .expiringEntitlement(let entId):
                                             onSelectEntitlement(entId)
-                                        case .cardAnnualFee(let holdingId, _):
+                                        case .cardAnnualFee(let holdingId, _), .cardRepayment(let holdingId, _):
                                             if let onSelectHolding {
                                                 onSelectHolding(holdingId)
                                             } else {
@@ -204,7 +204,7 @@ public struct PendingPanelView: View {
                                             selectTrackedOffer(offerId, event: item.eventIdentity)
                                         case .expiringEntitlement(let entId):
                                             onSelectEntitlement(entId)
-                                        case .cardAnnualFee(let holdingId, _):
+                                        case .cardAnnualFee(let holdingId, _), .cardRepayment(let holdingId, _):
                                             if let onSelectHolding {
                                                 onSelectHolding(holdingId)
                                             } else {

@@ -200,6 +200,7 @@ public enum ReminderTriggerKind: String, Codable, Hashable, Sendable {
     case walletExpiry = "wallet_expiry"
     case airlineValidity = "airline_validity"
     case cardAnnualFee = "card_annual_fee"
+    case cardRepayment = "card_repayment"
     case trackedDeadline = "tracked_deadline"
     case timedDrop = "timed_drop"
     case overduePayoutCheck = "overdue_payout_check"
@@ -214,6 +215,7 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
     case rollingBatchExpiry(entitlementID: String, expiresAt: CivilDate)
     case airlineValidity(AirlineEventIdentity)
     case cardAnnualFee(holdingID: String, billingDate: CivilDate)
+    case cardRepayment(holdingID: String, dueDate: CivilDate)
     case overduePayoutCheck(entitlementID: String)
     case pendingFactConfirmation(sourceID: String, pendingFactID: String)
     case activeProgress(participationID: String)
@@ -231,6 +233,8 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
             return airline.stableID
         case .cardAnnualFee(let holdingID, let billingDate):
             return "annual_fee:\(holdingID):\(billingDate.isoString)"
+        case .cardRepayment(let holdingID, let dueDate):
+            return "repayment:\(holdingID):\(dueDate.isoString)"
         case .overduePayoutCheck(let entitlementID):
             return "payout:\(entitlementID)"
         case .pendingFactConfirmation(let sourceID, let pendingFactID):
@@ -254,6 +258,8 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
             return airline.entitlementID
         case .cardAnnualFee(let holdingID, _):
             return holdingID
+        case .cardRepayment(let holdingID, _):
+            return holdingID
         case .overduePayoutCheck(let entitlementID):
             return entitlementID
         case .pendingFactConfirmation(let sourceID, _):
@@ -276,6 +282,7 @@ public enum ActionEventIdentity: Codable, Hashable, Sendable {
         case .walletExpiry, .rollingBatchExpiry: .walletExpiry
         case .airlineValidity: .airlineValidity
         case .cardAnnualFee: .cardAnnualFee
+        case .cardRepayment: .cardRepayment
         case .overduePayoutCheck: .overduePayoutCheck
         case .pendingFactConfirmation, .activeProgress, .estimatedPayout: nil
         }

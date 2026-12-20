@@ -170,6 +170,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var benefitsDisplayMode: BenefitsDisplayMode = .byStatus
     public var selectedWalletStatus: WalletStatusFilter = .current
     public var walletTodoOnly: Bool = false
+    public var walletRepaymentMode: Bool = false
     public var walletUnwaivedAnnualFeeOnly: Bool = false
 
     // Travel Benefits Lookup State (Lounge & Airport/Station Transfer)
@@ -640,9 +641,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } else if space == .benefits {
             if benefitsDisplayMode == .byExpiry {
                 if selectedBenefitRowId == nil, let firstRow = walletExpiryBuckets().first?.rows.first {
-                    if case .cardAnnualFee(let holding, _) = firstRow.source {
+                    switch firstRow.source {
+                    case .cardAnnualFee(let holding, _), .cardRepayment(let holding, _):
                         selectedBenefitRowId = "card::\(holding.id)"
-                    } else {
+                    case .entitlement, .airlineValidity:
                         selectedBenefitRowId = "benefit::\(firstRow.entitlementID)"
                     }
                 }
@@ -1678,10 +1680,42 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             institutionKey: selectedInstitutionKey,
             unwaivedAnnualFeeOnly: walletUnwaivedAnnualFeeOnly
         )
+        if walletRepaymentMode && !walletUnwaivedAnnualFeeOnly {
+            let today = referenceDate
+            return base
+                .filter { $0.holding?.kind == .card && $0.holding?.billingCycle?.currentDueDate(asOf: today) != nil }
+                .sorted { lhs, rhs in
+                    let lCycle = lhs.holding?.billingCycle
+                    let rCycle = rhs.holding?.billingCycle
+                    let lPaid = lCycle?.isPaidForCurrentCycle(asOf: today) ?? true
+                    let rPaid = rCycle?.isPaidForCurrentCycle(asOf: today) ?? true
+                    if lPaid != rPaid { return !lPaid }
+                    let lDue = lCycle?.currentDueDate(asOf: today)
+                    let rDue = rCycle?.currentDueDate(asOf: today)
+                    switch (lDue, rDue) {
+                    case let (l?, r?) where l != r: return l < r
+                    default: return lhs.id < rhs.id
+                    }
+                }
+        }
         guard walletTodoOnly && !walletUnwaivedAnnualFeeOnly else { return base }
         return base.filter { group in
             guard let holding = group.holding else { return false }
             return walletCardTodoSummary(for: holding.id, linkedRows: group.rows).hasTodo
+        }
+    }
+
+    public func configuredRepaymentCardCount(institutionKey: String? = nil) -> Int {
+        let instFilter = institutionKey ?? selectedInstitutionKey
+        return holdings.reduce(0) { count, holding in
+            guard holding.active, holding.kind == .card,
+                  holding.billingCycle?.currentDueDate(asOf: referenceDate) != nil else {
+                return count
+            }
+            if let instFilter, !instFilter.isEmpty, !matchesInstitution(holding.institution, filterKey: instFilter) {
+                return count
+            }
+            return count + 1
         }
     }
 
@@ -1749,7 +1783,26 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             .filter { $0.daysRemaining >= 0 && $0.daysRemaining <= 14 }
             .min { $0.date < $1.date }
 
+        let urgentRepaymentDays: Int? = {
+            guard let holding = holdings.first(where: { $0.id == holdingId && $0.active }),
+                  let cycle = holding.billingCycle,
+                  !cycle.isPaidForCurrentCycle(asOf: today),
+                  let due = cycle.currentDueDate(asOf: today) else {
+                return nil
+            }
+            let days = DRCalendar.dayDistance(from: today, to: due)
+            return (days >= 0 && days <= 5) ? days : nil
+        }()
+
         var badges: [WalletCardTodoBadge] = []
+        if let repayDays = urgentRepaymentDays {
+            badges.append(
+                WalletCardTodoBadge(
+                    text: repayDays == 0 ? "今天还款" : "剩\(repayDays)天还",
+                    tone: .expiring
+                )
+            )
+        }
         if let urgentRollingBatch {
             badges.append(
                 WalletCardTodoBadge(
@@ -2237,6 +2290,29 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     state: nil,
                     isMuted: feeEvent.annualFee.reminderMuted,
                     source: .cardAnnualFee(holding, feeEvent.billingDate)
+                )
+            )
+        }
+
+        // 4. Unpaid monthly card repayment due dates
+        for repayEvent in CalendarPlanner.activeCardRepaymentEvents(holdings: holdings, asOf: referenceDate) {
+            let holding = repayEvent.holding
+            if let instFilter, !instFilter.isEmpty, !matchesInstitution(holding.institution, filterKey: instFilter) {
+                continue
+            }
+            let cardTitle = "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "") · 账单还款"
+            let detail = repayEvent.billingCycle.autoRepayEnabled ? "自动还款" : "待还"
+            rows.append(
+                WalletExpiryRow(
+                    id: "repayment:\(holding.id):\(repayEvent.dueDate.isoString)",
+                    entitlementID: holding.id,
+                    issuer: holding.institution,
+                    title: cardTitle,
+                    detail: detail,
+                    localDate: repayEvent.dueDate,
+                    state: nil,
+                    isMuted: repayEvent.billingCycle.reminderMuted,
+                    source: .cardRepayment(holding, repayEvent.dueDate)
                 )
             )
         }
@@ -2865,6 +2941,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     dueDisplay: dueDisplay,
                     isUrgent: daysRemaining <= 7
                 ))
+            case .cardRepayment(let holdingID, let dueDate):
+                let holding = holdings.first(where: { $0.id == holdingID })
+                let issuer = holding?.institution ?? ""
+                let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let dueDisplay = daysRemaining >= 0 ? "\(day) · \(daysRemaining) 天" : day
+                expiries.append(PreviewPendingItem(
+                    eventIdentity: item.identity,
+                    kind: .cardRepayment(holdingId: holdingID, dueDate: dueDate),
+                    issuer: issuer,
+                    title: cleanTitle,
+                    subtitle: item.detail,
+                    dueDisplay: dueDisplay,
+                    isUrgent: daysRemaining <= 3
+                ))
             case .pendingFactConfirmation, .overduePayoutCheck, .activeProgress, .estimatedPayout:
                 continue
             }
@@ -3437,7 +3527,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         name: String,
         last4: String?,
         region: String?,
-        annualFee: CardAnnualFee?? = nil
+        annualFee: CardAnnualFee?? = nil,
+        billingCycle: CardBillingCycle?? = nil
     ) throws {
         guard let existing = holdings.first(where: { $0.id == id }) else {
             throw WorkspaceWriteError.recordNotFound("未找到对应卡片或账户。")
@@ -3455,6 +3546,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if let annualFeeUpdate = annualFee {
             draft.annualFee = existing.kind == .card ? annualFeeUpdate : nil
         }
+        if let billingUpdate = billingCycle {
+            draft.billingCycle = existing.kind == .card ? billingUpdate : nil
+        }
         do {
             _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
         } catch {
@@ -3463,6 +3557,70 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         reload()
         scheduleNotificationReconcile()
         activeToast = WorkspaceToast(message: "已更新「\(trimmedName)」资料")
+    }
+
+    public func toggleCardRepaymentPaid(holdingId: String) throws {
+        guard let existing = holdings.first(where: { $0.id == holdingId && $0.active }),
+              existing.kind == .card,
+              var cycle = existing.billingCycle,
+              let due = cycle.currentDueDate(asOf: referenceDate) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应卡片的还款日设置。")
+        }
+        let nextPaid = !cycle.isPaidForCurrentCycle(asOf: referenceDate)
+        cycle.setPaidForCurrentCycle(nextPaid, asOf: referenceDate)
+        var draft = existing
+        draft.billingCycle = cycle
+        do {
+            _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新还款状态失败。")
+        }
+        reload()
+        scheduleNotificationReconcile()
+        let dueLabel = "\(due.month)月\(due.day)日"
+        activeToast = WorkspaceToast(
+            message: nextPaid
+                ? "已标记「\(existing.name)」\(dueLabel)账单已还清"
+                : "已恢复「\(existing.name)」\(dueLabel)账单为待还"
+        )
+    }
+
+    public func toggleCardAutoRepay(holdingId: String) throws {
+        guard let existing = holdings.first(where: { $0.id == holdingId && $0.active }),
+              existing.kind == .card,
+              var cycle = existing.billingCycle else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应卡片的还款日设置。")
+        }
+        cycle.autoRepayEnabled.toggle()
+        var draft = existing
+        draft.billingCycle = cycle
+        do {
+            _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新自动还款状态失败。")
+        }
+        reload()
+        scheduleNotificationReconcile()
+        activeToast = WorkspaceToast(message: cycle.autoRepayEnabled ? "已标记该卡开启自动还款" : "已取消该卡自动还款标记")
+    }
+
+    public func toggleCardRepaymentReminderMute(holdingId: String) throws {
+        guard let existing = holdings.first(where: { $0.id == holdingId && $0.active }),
+              existing.kind == .card,
+              var cycle = existing.billingCycle else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应卡片的还款日设置。")
+        }
+        cycle.reminderMuted.toggle()
+        var draft = existing
+        draft.billingCycle = cycle
+        do {
+            _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新还款提醒失败。")
+        }
+        reload()
+        scheduleNotificationReconcile()
+        activeToast = WorkspaceToast(message: cycle.reminderMuted ? "已关闭该卡还款通知（待办仍保留）" : "已开启该卡还款到期通知")
     }
 
     public func toggleCardAnnualFeeWaived(holdingId: String) throws {

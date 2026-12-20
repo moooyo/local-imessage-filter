@@ -12,14 +12,16 @@ public struct WalletHeaderControlsView: View {
     public var body: some View {
         if store.walletDisplayMode == .byCard && !store.holdings.filter({ $0.active }).isEmpty {
             let todoCount = store.walletTodoCardCount()
+            let repayCount = store.configuredRepaymentCardCount()
             let unwaivedCount = store.unwaivedAnnualFeeCardCount()
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    allCardsPill(isSelected: !store.walletTodoOnly && !store.walletUnwaivedAnnualFeeOnly)
-                    monthlyTodoPill(count: todoCount, isSelected: store.walletTodoOnly && !store.walletUnwaivedAnnualFeeOnly)
+                HStack(spacing: 5) {
+                    allCardsPill(isSelected: !store.walletTodoOnly && !store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly)
+                    monthlyTodoPill(count: todoCount, isSelected: store.walletTodoOnly && !store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly)
+                    repaymentPill(count: repayCount, isSelected: store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly)
                     unwaivedAnnualFeePill(count: unwaivedCount, isSelected: store.walletUnwaivedAnnualFeeOnly)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
             }
             .padding(.top, 6)
             .padding(.bottom, 6)
@@ -29,12 +31,13 @@ public struct WalletHeaderControlsView: View {
     private func allCardsPill(isSelected: Bool) -> some View {
         Button {
             store.walletTodoOnly = false
+            store.walletRepaymentMode = false
             store.walletUnwaivedAnnualFeeOnly = false
         } label: {
-            Text("全部卡片")
+            Text("全部")
                 .font(DRFont.footnoteStrong)
                 .foregroundStyle(isSelected ? Color.white : DRColor.ink)
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
                 .contentShape(Capsule())
@@ -51,10 +54,11 @@ public struct WalletHeaderControlsView: View {
                 store.walletTodoOnly = false
             } else {
                 store.walletTodoOnly = true
+                store.walletRepaymentMode = false
                 store.walletUnwaivedAnnualFeeOnly = false
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text("本月待办")
                 if count > 0 {
                     Text(verbatim: "\(count)")
@@ -64,7 +68,7 @@ public struct WalletHeaderControlsView: View {
             }
             .font(DRFont.footnoteStrong)
             .foregroundStyle(isSelected ? Color.white : (count > 0 ? DRColor.accent : DRColor.ink))
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 9.5)
             .padding(.vertical, 5)
             .background(isSelected ? DRColor.solid : (count > 0 ? DRColor.tint : DRColor.hover), in: Capsule())
             .contentShape(Capsule())
@@ -75,6 +79,37 @@ public struct WalletHeaderControlsView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private func repaymentPill(count: Int, isSelected: Bool) -> some View {
+        Button {
+            if isSelected {
+                store.walletRepaymentMode = false
+            } else {
+                store.walletRepaymentMode = true
+                store.walletTodoOnly = false
+                store.walletUnwaivedAnnualFeeOnly = false
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text("查还款")
+                if count > 0 {
+                    Text(verbatim: "\(count)")
+                        .monospacedDigit()
+                        .opacity(isSelected ? 0.9 : 0.65)
+                }
+            }
+            .font(DRFont.footnoteStrong)
+            .foregroundStyle(isSelected ? Color.white : DRColor.dim)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 5)
+            .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
+            .contentShape(Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.filter.repayment")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     private func unwaivedAnnualFeePill(count: Int, isSelected: Bool) -> some View {
         Button {
             if isSelected {
@@ -82,9 +117,10 @@ public struct WalletHeaderControlsView: View {
             } else {
                 store.walletUnwaivedAnnualFeeOnly = true
                 store.walletTodoOnly = false
+                store.walletRepaymentMode = false
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text("查年费")
                 if count > 0 {
                     Text(verbatim: "\(count)")
@@ -94,7 +130,7 @@ public struct WalletHeaderControlsView: View {
             }
             .font(DRFont.footnoteStrong)
             .foregroundStyle(isSelected ? Color.white : DRColor.dim)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 9.5)
             .padding(.vertical, 5)
             .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
             .contentShape(Capsule())
@@ -522,6 +558,33 @@ public struct WalletExpiryRowView: View {
                             Label("编辑卡片资料…", systemImage: "pencil")
                         }
                     }
+                } else if case .cardRepayment(let holding, _) = row.source {
+                    Button {
+                        do {
+                            try store.toggleCardRepaymentPaid(holdingId: holding.id)
+                        } catch {
+                            store.showToast(error.localizedDescription)
+                        }
+                    } label: {
+                        Label("标记本期账单已还清", systemImage: "checkmark.circle")
+                    }
+                    Button {
+                        do {
+                            try store.toggleCardRepaymentReminderMute(holdingId: holding.id)
+                        } catch {
+                            store.showToast(error.localizedDescription)
+                        }
+                    } label: {
+                        Label(row.isMuted ? "开启还款提醒" : "关闭还款提醒", systemImage: row.isMuted ? "bell" : "bell.slash")
+                    }
+                    if let onEditHolding {
+                        Divider()
+                        Button {
+                            onEditHolding(holding)
+                        } label: {
+                            Label("编辑卡片资料…", systemImage: "pencil")
+                        }
+                    }
                 } else {
                     if case .airlineValidity(let event) = row.source, let onOpenAirlineMember {
                         Button {
@@ -554,6 +617,9 @@ public struct WalletExpiryRowView: View {
         if case .cardAnnualFee = row.source {
             return row.title
         }
+        if case .cardRepayment = row.source {
+            return row.title
+        }
         if row.state == .claimable && !row.title.hasSuffix("领取截止") {
             return "\(row.title) · 领取截止"
         }
@@ -574,6 +640,18 @@ public struct WalletExpiryRowView: View {
                 parts.append(IssuerRegistry.canonicalName(for: holding.institution))
             }
             parts.append("本轮未免")
+            if row.isMuted {
+                parts.append("提醒关")
+            }
+            return parts.joined(separator: " · ")
+        }
+        if case .cardRepayment(let holding, _) = row.source {
+            var parts: [String] = []
+            if let cycle = holding.billingCycle {
+                parts.append(cycle.formattedRuleSummary)
+            } else {
+                parts.append(IssuerRegistry.canonicalName(for: holding.institution))
+            }
             if row.isMuted {
                 parts.append("提醒关")
             }
@@ -2433,6 +2511,7 @@ public struct HoldingProfileEditorSheet: View {
     @State private var last4: String
     @State private var region: String
     @State private var annualFeeForm: CardAnnualFeeFormState
+    @State private var billingCycleForm: CardBillingCycleFormState
     @State private var showImpactAlert = false
     @State private var errorMessage: String?
 
@@ -2443,6 +2522,7 @@ public struct HoldingProfileEditorSheet: View {
         _last4 = State(initialValue: holding.last4 ?? "")
         _region = State(initialValue: holding.region ?? "")
         _annualFeeForm = State(initialValue: CardAnnualFeeFormState(from: holding.annualFee, referenceDate: store.referenceDate))
+        _billingCycleForm = State(initialValue: CardBillingCycleFormState(from: holding.billingCycle))
     }
 
     private var isCard: Bool { holding.kind == .card }
@@ -2461,11 +2541,11 @@ public struct HoldingProfileEditorSheet: View {
                 Spacer()
             }
 
-            if isCard && annualFeeForm.mode == .charged {
+            if isCard {
                 ScrollView {
                     editorFormSections
                 }
-                .frame(maxHeight: 460)
+                .frame(maxHeight: 500)
             } else {
                 editorFormSections
             }
@@ -2498,6 +2578,7 @@ public struct HoldingProfileEditorSheet: View {
                         }
                     }
                     let feeUpdate: CardAnnualFee??
+                    let billingUpdate: CardBillingCycle??
                     if isCard {
                         switch annualFeeForm.build(asOf: store.referenceDate) {
                         case .success(let builtFee):
@@ -2506,8 +2587,16 @@ public struct HoldingProfileEditorSheet: View {
                             errorMessage = error.message
                             return
                         }
+                        switch billingCycleForm.build() {
+                        case .success(let builtCycle):
+                            billingUpdate = .some(builtCycle)
+                        case .failure(let error):
+                            errorMessage = error.message
+                            return
+                        }
                     } else {
                         feeUpdate = .none
+                        billingUpdate = .none
                     }
                     do {
                         try store.updateHolding(
@@ -2515,7 +2604,8 @@ public struct HoldingProfileEditorSheet: View {
                             name: name,
                             last4: suffix,
                             region: region,
-                            annualFee: feeUpdate
+                            annualFee: feeUpdate,
+                            billingCycle: billingUpdate
                         )
                         dismiss()
                     } catch {
@@ -2572,6 +2662,18 @@ public struct HoldingProfileEditorSheet: View {
             }
 
             if isCard {
+                CardBillingCycleFormSection(
+                    state: $billingCycleForm,
+                    labelWidth: 76
+                )
+                .padding(14)
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+
                 CardAnnualFeeFormSection(
                     state: $annualFeeForm,
                     referenceDate: store.referenceDate,

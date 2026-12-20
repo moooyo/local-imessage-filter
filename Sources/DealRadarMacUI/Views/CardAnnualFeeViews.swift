@@ -608,6 +608,7 @@ public struct WalletCardListRowView: View {
     let store: WorkspaceStore
     let isSelected: Bool
     let showAnnualFeeMode: Bool
+    let showRepaymentMode: Bool
     let onSelect: () -> Void
     let onEditHolding: (HoldingRecord) -> Void
 
@@ -618,6 +619,7 @@ public struct WalletCardListRowView: View {
         store: WorkspaceStore,
         isSelected: Bool,
         showAnnualFeeMode: Bool,
+        showRepaymentMode: Bool = false,
         onSelect: @escaping () -> Void,
         onEditHolding: @escaping (HoldingRecord) -> Void
     ) {
@@ -627,6 +629,7 @@ public struct WalletCardListRowView: View {
         self.store = store
         self.isSelected = isSelected
         self.showAnnualFeeMode = showAnnualFeeMode
+        self.showRepaymentMode = showRepaymentMode
         self.onSelect = onSelect
         self.onEditHolding = onEditHolding
     }
@@ -636,6 +639,9 @@ public struct WalletCardListRowView: View {
         let fee = holding.annualFee
         let nextDue = fee?.nextBillingDate(asOf: today)
         let isWaived = fee?.isWaivedForCurrentCycle(asOf: today) ?? false
+        let cycle = holding.billingCycle
+        let repayDue = cycle?.currentDueDate(asOf: today)
+        let isRepayPaid = cycle?.isPaidForCurrentCycle(asOf: today) ?? false
 
         HStack(spacing: 10) {
             IssuerMarkView(issuer: holding.institution, size: 30, cornerRadius: 8)
@@ -677,6 +683,21 @@ public struct WalletCardListRowView: View {
                             .foregroundStyle(DRColor.gold)
                             .monospacedDigit()
                     }
+                } else if showRepaymentMode, let repayDue {
+                    let days = DRCalendar.dayDistance(from: today, to: repayDue)
+                    Text(verbatim: "\(repayDue.month)月\(repayDue.day)日还")
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(isRepayPaid ? DRColor.good : (days <= 5 ? DRColor.gold : DRColor.ink))
+                        .monospacedDigit()
+                    let sub: String = {
+                        if isRepayPaid { return "本期已还 ✓" }
+                        if days == 0 { return "今天到期" }
+                        return cycle?.autoRepayEnabled == true ? "剩\(days)天 · 自动" : "剩\(days)天"
+                    }()
+                    Text(verbatim: sub)
+                        .font(DRFont.caption)
+                        .foregroundStyle(isRepayPaid ? DRColor.good : (days <= 5 ? DRColor.gold : DRColor.dim))
+                        .monospacedDigit()
                 } else if holding.kind != .card, let firstRow = group.rows.first, !firstRow.displayValue.isEmpty {
                     Text(verbatim: firstRow.displayValue)
                         .font(DRFont.footnoteStrong)
@@ -711,6 +732,19 @@ public struct WalletCardListRowView: View {
                 Label("编辑卡片资料…", systemImage: "pencil")
             }
 
+            if holding.kind == .card, repayDue != nil {
+                Divider()
+                Button {
+                    do {
+                        try store.toggleCardRepaymentPaid(holdingId: holding.id)
+                    } catch {
+                        store.showToast(error.localizedDescription)
+                    }
+                } label: {
+                    Label(isRepayPaid ? "恢复本期为待还" : "标记本期账单已还清", systemImage: isRepayPaid ? "arrow.uturn.backward.circle" : "checkmark.circle")
+                }
+            }
+
             if holding.kind == .card, let fee, fee.policy == .charged {
                 Divider()
                 Button {
@@ -729,6 +763,12 @@ public struct WalletCardListRowView: View {
     }
 
     private func compactSubtitle(nextDue: CivilDate?, today: CivilDate) -> String {
+        if showRepaymentMode {
+            if let cycle = holding.billingCycle {
+                return cycle.formattedRuleSummary
+            }
+            return holding.institution
+        }
         if showAnnualFeeMode {
             if let waiver = holding.annualFee?.formattedWaiverSummary, !waiver.isEmpty {
                 return waiver
@@ -807,6 +847,7 @@ public struct WalletCardDetailView: View {
     @Environment(\.isCompactDetail) private var envIsCompact
     @State private var measuredCompact = false
     @State private var showAnnualFeePopover = false
+    @State private var showBillingPopover = false
     @State private var errorMessage: String?
 
     private var isCompact: Bool { envIsCompact || measuredCompact }
@@ -841,7 +882,7 @@ public struct WalletCardDetailView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        // Top Card Identity Header + 3B-P1 Annual Fee Capsule & Native Popover
+                        // Top Card Identity Header + Repayment & Annual Fee Capsules (3B-P1 Native Popovers)
                         HStack(alignment: .center, spacing: 12) {
                             RecordIdentityHeaderView(
                                 issuer: "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")",
@@ -854,7 +895,21 @@ public struct WalletCardDetailView: View {
                                 }
                             )
                             Spacer(minLength: 8)
-                            annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
+                            HStack(spacing: 6) {
+                                repaymentCapsuleButton(holding: holding, cycle: holding.billingCycle, today: today)
+                                annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
+                            }
+                            .fixedSize()
+                        }
+
+                        // Imminent unpaid monthly repayment alert (within 5 days)
+                        if let cycle = holding.billingCycle,
+                           !cycle.isPaidForCurrentCycle(asOf: today),
+                           let repayDue = cycle.currentDueDate(asOf: today) {
+                            let repayDays = DRCalendar.dayDistance(from: today, to: repayDue)
+                            if repayDays >= 0 && repayDays <= 5 {
+                                imminentRepaymentBanner(holding: holding, cycle: cycle, due: repayDue, days: repayDays)
+                            }
                         }
 
                         // Only surface an inline annual-fee alert when charged, unwaived, and due within 30 days.
@@ -900,6 +955,7 @@ public struct WalletCardDetailView: View {
                 .background(DRColor.paper)
                 .onChange(of: holdingId) { _, _ in
                     showAnnualFeePopover = false
+                    showBillingPopover = false
                 }
             } else {
                 Text("未找到对应卡片")
@@ -921,6 +977,288 @@ public struct WalletCardDetailView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+    }
+
+    // MARK: - Monthly Statement & Repayment Capsule + Native Popover
+
+    private func repaymentCapsuleButton(holding: HoldingRecord, cycle: CardBillingCycle?, today: CivilDate) -> some View {
+        let due = cycle?.currentDueDate(asOf: today)
+        let isPaid = cycle?.isPaidForCurrentCycle(asOf: today) ?? false
+        let days = due.map { DRCalendar.dayDistance(from: today, to: $0) }
+        let label: String = {
+            if let due {
+                return "还款 \(due.month)月\(due.day)日"
+            }
+            if let st = cycle?.statementDay {
+                return "账单 \(st)日"
+            }
+            return "设还款日"
+        }()
+        let dotColor: Color? = {
+            guard cycle != nil else { return nil }
+            if isPaid { return DRColor.good }
+            if let d = days, d >= 0 && d <= 5 { return DRColor.gold }
+            return cycle?.autoRepayEnabled == true ? DRColor.good : DRColor.accent
+        }()
+
+        return Button {
+            if cycle == nil {
+                onEditHolding(holding)
+            } else {
+                showBillingPopover.toggle()
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+                }
+                Text(verbatim: label)
+                    .font(DRFont.footnoteStrong)
+                    .monospacedDigit()
+                if cycle != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(DRColor.dim)
+                }
+            }
+            .foregroundStyle(showBillingPopover ? DRColor.accent : DRColor.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                showBillingPopover ? DRColor.tint : DRColor.hover,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(showBillingPopover ? DRColor.accent.opacity(0.4) : DRColor.line, lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.card.repaymentPopoverButton")
+        .popover(isPresented: $showBillingPopover, arrowEdge: .bottom) {
+            if let cycle {
+                billingPopoverContent(holding: holding, cycle: cycle, today: today)
+            }
+        }
+    }
+
+    private func billingPopoverContent(holding: HoldingRecord, cycle: CardBillingCycle, today: CivilDate) -> some View {
+        let due = cycle.currentDueDate(asOf: today)
+        let nextSt = cycle.nextStatementDate(asOf: today)
+        let isPaid = cycle.isPaidForCurrentCycle(asOf: today)
+        let days = due.map { DRCalendar.dayDistance(from: today, to: $0) }
+        let heroText: String = {
+            guard let due else {
+                return cycle.statementDay.map { "每月 \($0) 日出账" } ?? "已设置"
+            }
+            return "\(due.month)月\(due.day)日"
+        }()
+        let countdownText: String = {
+            guard let d = days else { return "每月还款周期" }
+            if isPaid { return "本期已还清" }
+            return d == 0 ? "今天到期" : "距今还有 \(d) 天"
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("下次账单还款日")
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.dim)
+                    Text(verbatim: heroText)
+                        .font(.system(size: 26, weight: .bold))
+                        .tracking(-0.6)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 10)
+                if isPaid {
+                    SemanticTag("本期已还", tone: .positive)
+                } else if let d = days, d <= 5 {
+                    SemanticTag(d == 0 ? "今天到期" : "剩 \(d) 天", tone: .warning)
+                } else if cycle.autoRepayEnabled {
+                    SemanticTag("自动还款", tone: .positive)
+                } else {
+                    SemanticTag(countdownText, tone: .neutral)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text("账单规则")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                    Spacer(minLength: 8)
+                    Text(cycle.formattedRuleSummary)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .multilineTextAlignment(.trailing)
+                }
+                if let nextSt {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("下次出账日")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                        Spacer(minLength: 8)
+                        Text(verbatim: formatChineseBillingDate(nextSt))
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                    }
+                }
+                if let note = cycle.note, !note.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("备注")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                        Spacer(minLength: 8)
+                        Text(note)
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(11)
+            .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(spacing: 0) {
+                if due != nil {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("本期账单已还清")
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                            Text("下个月自动复位为待还")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { isPaid },
+                            set: { _ in
+                                do {
+                                    try store.toggleCardRepaymentPaid(holdingId: holding.id)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 6)
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                }
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("已开启自动还款")
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(DRColor.ink)
+                        Text("到期前提醒核对扣款余额")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { cycle.autoRepayEnabled },
+                        set: { _ in
+                            do {
+                                try store.toggleCardAutoRepay(holdingId: holding.id)
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 6)
+
+                if due != nil {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("还款到期提醒")
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                            Text("提前 3 天与 1 天发送通知")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { !cycle.reminderMuted },
+                            set: { _ in
+                                do {
+                                    try store.toggleCardRepaymentReminderMute(holdingId: holding.id)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+
+            Rectangle().fill(DRColor.line).frame(height: 1)
+
+            HStack {
+                Text("每月自动顺延计算")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                Spacer()
+                Button("编辑账单 / 还款日…") {
+                    showBillingPopover = false
+                    onEditHolding(holding)
+                }
+                .buttonStyle(.plain)
+                .font(DRFont.footnoteStrong)
+                .foregroundStyle(DRColor.accent)
+            }
+        }
+        .padding(16)
+        .frame(width: 316)
+    }
+
+    private func imminentRepaymentBanner(holding: HoldingRecord, cycle: CardBillingCycle, due: CivilDate, days: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "calendar.badge.exclamationmark")
+                .font(.system(size: 14))
+                .foregroundStyle(DRColor.gold)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: "本期账单将于 \(due.month)月\(due.day)日 到期还款（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.ink)
+                Text(cycle.autoRepayEnabled ? "已标记自动还款，请提前核对还款卡余额" : cycle.formattedRuleSummary)
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Button("标为已还") {
+                do {
+                    try store.toggleCardRepaymentPaid(holdingId: holding.id)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+            .buttonStyle(.drFlatChipCompact)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: - 3B-P1 Annual Fee Capsule & Native Popover
@@ -1629,3 +1967,191 @@ public struct WalletCardDetailView: View {
 private func formatChineseBillingDate(_ date: CivilDate) -> String {
     "\(date.year)年\(date.month)月\(date.day)日"
 }
+
+// MARK: - Monthly Statement & Repayment Editor Form State
+
+public struct CardBillingCycleFormState: Equatable {
+    public enum DueMode: String, CaseIterable, Identifiable {
+        case unset
+        case fixedDay
+        case daysAfterStatement
+
+        public var id: String { rawValue }
+        public var title: String {
+            switch self {
+            case .unset: return "未设置"
+            case .fixedDay: return "每月固定日"
+            case .daysAfterStatement: return "账单日后 N 天"
+            }
+        }
+    }
+
+    public var statementDayText: String = ""
+    public var dueMode: DueMode = .unset
+    public var dueValueText: String = ""
+    public var autoRepayEnabled: Bool = false
+    public var reminderMuted: Bool = false
+    public var note: String = ""
+    public var preservedPaidForDueDate: CivilDate?
+
+    public init(from cycle: CardBillingCycle? = nil) {
+        guard let cycle else { return }
+        if let st = cycle.statementDay {
+            self.statementDayText = "\(st)"
+        }
+        switch cycle.dueRule {
+        case .fixedDay(let d):
+            self.dueMode = .fixedDay
+            self.dueValueText = "\(d)"
+        case .daysAfterStatement(let offset):
+            self.dueMode = .daysAfterStatement
+            self.dueValueText = "\(offset)"
+        case nil:
+            self.dueMode = .unset
+            self.dueValueText = ""
+        }
+        self.autoRepayEnabled = cycle.autoRepayEnabled
+        self.reminderMuted = cycle.reminderMuted
+        self.note = cycle.note ?? ""
+        self.preservedPaidForDueDate = cycle.paidForDueDate
+    }
+
+    public struct ValidationError: Error, LocalizedError, Equatable, Sendable {
+        public let message: String
+        public var errorDescription: String? { message }
+    }
+
+    public func build() -> Result<CardBillingCycle?, ValidationError> {
+        let trimmedSt = statementDayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stDay: Int?
+        if trimmedSt.isEmpty {
+            stDay = nil
+        } else if let n = Int(trimmedSt), (1...31).contains(n) {
+            stDay = n
+        } else {
+            return .failure(ValidationError(message: "每月账单日须为 1–31 之间的整数。"))
+        }
+
+        let rule: RepaymentDueRule?
+        let trimmedVal = dueValueText.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch dueMode {
+        case .unset:
+            rule = nil
+        case .fixedDay:
+            guard let n = Int(trimmedVal), (1...31).contains(n) else {
+                return .failure(ValidationError(message: "每月固定还款日须为 1–31 之间的整数。"))
+            }
+            rule = .fixedDay(n)
+        case .daysAfterStatement:
+            guard stDay != nil else {
+                return .failure(ValidationError(message: "选择「账单日后 N 天」时请先填写每月账单日。"))
+            }
+            guard let n = Int(trimmedVal), (1...60).contains(n) else {
+                return .failure(ValidationError(message: "免息间隔天数须为 1–60 之间的整数。"))
+            }
+            rule = .daysAfterStatement(n)
+        }
+
+        let cycle = CardBillingCycle(
+            statementDay: stDay,
+            dueRule: rule,
+            autoRepayEnabled: autoRepayEnabled,
+            note: note,
+            reminderMuted: reminderMuted,
+            paidForDueDate: preservedPaidForDueDate
+        )
+        return .success(cycle.isEmpty ? nil : cycle)
+    }
+}
+
+struct CardBillingCycleFormSection: View {
+    @Binding var state: CardBillingCycleFormState
+    var labelWidth: CGFloat = 76
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("账单与还款日")
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Spacer()
+                Text("每月自动顺延")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+            }
+
+            row("每月账单日") {
+                HStack(spacing: 6) {
+                    TextField("账单日", text: $state.statementDayText, prompt: Text("选填，1–31"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 96)
+                    Text("日")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                }
+            }
+
+            row("还款日规则") {
+                Picker("还款日规则", selection: $state.dueMode) {
+                    ForEach(CardBillingCycleFormState.DueMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+            }
+
+            if state.dueMode != .unset {
+                row(state.dueMode == .fixedDay ? "每月还款日" : "账单日后") {
+                    HStack(spacing: 6) {
+                        TextField(
+                            state.dueMode == .fixedDay ? "还款日" : "天数",
+                            text: $state.dueValueText,
+                            prompt: Text(state.dueMode == .fixedDay ? "1–31" : "如 19 或 20")
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 96)
+                        Text(state.dueMode == .fixedDay ? "日" : "天还款")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                }
+            }
+
+            row("自动还款") {
+                Toggle("已开通银行自动扣款还款", isOn: $state.autoRepayEnabled)
+                    .font(DRFont.footnote)
+            }
+
+            if state.dueMode != .unset {
+                row("到期通知") {
+                    Toggle("还款日前 3 天与 1 天发送提醒", isOn: Binding(
+                        get: { !state.reminderMuted },
+                        set: { state.reminderMuted = !$0 }
+                    ))
+                    .font(DRFont.footnote)
+                }
+            }
+
+            row("还款备注") {
+                TextField("还款备注", text: $state.note, prompt: Text("选填，如绑定招行储蓄卡自动扣款"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
+        }
+    }
+
+    private func row<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(DRFont.callout)
+                .foregroundStyle(DRColor.dim)
+                .frame(width: labelWidth, alignment: .trailing)
+            control()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+

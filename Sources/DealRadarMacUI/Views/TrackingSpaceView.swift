@@ -722,7 +722,7 @@ public struct TrackingCalendarView: View {
             case .enrollmentWindow, .campaignDeadline:
                 return (DRColor.gold, DRColor.sand, false)
             }
-        case .overduePayoutCheck, .walletExpiry, .rollingBatchExpiry, .airlineValidity, .cardAnnualFee:
+        case .overduePayoutCheck, .walletExpiry, .rollingBatchExpiry, .airlineValidity, .cardAnnualFee, .cardRepayment:
             return (DRColor.gold, DRColor.sand, false)
         default:
             return (DRColor.accent, DRColor.tint, false)
@@ -744,7 +744,7 @@ public struct TrackingCalendarView: View {
                let offerID = entitlement.linkedOfferId, store.trackedCampaign(offerId: offerID) != nil {
                 store.selectTrackingDetail(offerID, periodKey: entitlement.periodKey)
             }
-        case .airlineValidity, .cardAnnualFee, .pendingFactConfirmation, .activeProgress:
+        case .airlineValidity, .cardAnnualFee, .cardRepayment, .pendingFactConfirmation, .activeProgress:
             break
         }
     }
@@ -1072,7 +1072,7 @@ public struct TrackingCalendarDayAgendaView: View {
             store.openTrackedOffer(id: occ.offerID, fromTitle: "日历", periodKey: occ.periodKey, occurrence: occ)
         case .walletExpiry, .rollingBatchExpiry, .overduePayoutCheck, .estimatedPayout, .airlineValidity:
             store.openEntitlement(id: ev.identity.targetRecordID, fromTitle: "日历")
-        case .cardAnnualFee(let holdingID, _):
+        case .cardAnnualFee(let holdingID, _), .cardRepayment(let holdingID, _):
             store.openHolding(id: holdingID, fromTitle: "日历")
         case .activeProgress:
             if let part = store.pendingProgressRoute(for: ev.identity) {
@@ -2270,6 +2270,8 @@ private func calendarEventTypeLabel(for ev: CalendarEvent) -> String {
         return "里程到期"
     case .cardAnnualFee:
         return "年费收取"
+    case .cardRepayment:
+        return "账单还款"
     case .estimatedPayout:
         return "预计发放"
     case .pendingFactConfirmation:

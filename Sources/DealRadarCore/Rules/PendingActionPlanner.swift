@@ -365,6 +365,29 @@ public enum PendingActionPlanner {
             )
         }
 
+        // MARK: Section 2D — Upcoming Unpaid Card Repayments (7-day window; mute never hides)
+        for repayEvent in CalendarPlanner.activeCardRepaymentEvents(holdings: holdings, asOf: today)
+        where repayEvent.dueDate >= today && repayEvent.dueDate <= windowEndCivil {
+            let holding = repayEvent.holding
+            let cycle = repayEvent.billingCycle
+            let identity = ActionEventIdentity.cardRepayment(holdingID: holding.id, dueDate: repayEvent.dueDate)
+            let cardLabel = "\(holding.canonicalInstitution) · \(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")"
+            let detail = cycle.autoRepayEnabled ? "已设自动还款 · 请核对扣款余额" : cycle.formattedRuleSummary
+            byIdentity[identity] = PendingActionItem(
+                identity: identity,
+                section: .expiringWallet,
+                title: "\(cardLabel) · 账单还款",
+                detail: detail,
+                localDate: repayEvent.dueDate,
+                exactTime: nil,
+                governingTimeZoneID: localTimeZone.identifier,
+                isMuted: cycle.reminderMuted,
+                remindersEnabled: !cycle.reminderMuted,
+                requiresFitVerification: false,
+                airlineEvent: nil
+            )
+        }
+
         // MARK: Section 3 — Tracked Enrollment Deadlines & Timed Drops Within 7 Days
         // Visibility is strictly independent of `participation.reminderLevel` (C10).
         // Pad expansion end by 1 day so DST transitions never clip a date-only item on `govToday + windowDays`.
