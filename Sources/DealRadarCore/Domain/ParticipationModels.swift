@@ -266,6 +266,8 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
     public var reminderMuted: Bool
     /// Concrete due date of the cycle already marked paid by the user; automatically resets when the next month rolls over.
     public var paidForDueDate: CivilDate?
+    /// Timestamp (`SourceRecord.receivedAt`) of the latest official bank SMS that automatically synced this billing cycle.
+    public var lastSyncedSourceAt: String?
 
     public init(
         statementDay: Int? = nil,
@@ -273,7 +275,8 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
         autoRepayEnabled: Bool = false,
         note: String? = nil,
         reminderMuted: Bool = false,
-        paidForDueDate: CivilDate? = nil
+        paidForDueDate: CivilDate? = nil,
+        lastSyncedSourceAt: String? = nil
     ) {
         self.statementDay = statementDay.map { min(31, max(1, $0)) }
         self.dueRule = dueRule
@@ -282,6 +285,7 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
         self.note = (trimmed?.isEmpty == false) ? trimmed : nil
         self.reminderMuted = reminderMuted
         self.paidForDueDate = paidForDueDate
+        self.lastSyncedSourceAt = lastSyncedSourceAt
     }
 
     public var isEmpty: Bool {

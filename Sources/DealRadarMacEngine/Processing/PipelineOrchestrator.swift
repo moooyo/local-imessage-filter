@@ -14,19 +14,22 @@ public struct SourceProcessingOutcome: Sendable {
     public let mergedIntoOfferIds: [String]
     public let factsApplied: Int
     public let pendingFactsQueued: Int
+    public let billingCycleUpdatedHoldingIds: [String]
 
     public init(
         sourceId: String,
         discoveredOfferIds: [String] = [],
         mergedIntoOfferIds: [String] = [],
         factsApplied: Int = 0,
-        pendingFactsQueued: Int = 0
+        pendingFactsQueued: Int = 0,
+        billingCycleUpdatedHoldingIds: [String] = []
     ) {
         self.sourceId = sourceId
         self.discoveredOfferIds = discoveredOfferIds
         self.mergedIntoOfferIds = mergedIntoOfferIds
         self.factsApplied = factsApplied
         self.pendingFactsQueued = pendingFactsQueued
+        self.billingCycleUpdatedHoldingIds = billingCycleUpdatedHoldingIds
     }
 }
 
@@ -45,6 +48,7 @@ public struct SourceProcessingOutcome: Sendable {
 public final class PipelineOrchestrator: Sendable {
     private let offerRepo: OfferRepository
     private let sourceRepo: SourceRepository
+    private let walletRepo: WalletRepository?
     private let attachmentStore: AttachmentStore
     private let linkAdapter: LinkMetadataAdapter
     private let transport: any AIInferenceTransport
@@ -103,6 +107,7 @@ public final class PipelineOrchestrator: Sendable {
     public init(
         offerRepository: OfferRepository,
         sourceRepository: SourceRepository,
+        walletRepository: WalletRepository? = nil,
         attachmentStore: AttachmentStore,
         linkMetadataAdapter: LinkMetadataAdapter = LinkMetadataAdapter(),
         transport: any AIInferenceTransport,
@@ -113,6 +118,7 @@ public final class PipelineOrchestrator: Sendable {
     ) {
         self.offerRepo = offerRepository
         self.sourceRepo = sourceRepository
+        self.walletRepo = walletRepository
         self.attachmentStore = attachmentStore
         self.linkAdapter = linkMetadataAdapter
         self.transport = transport
@@ -140,6 +146,18 @@ public final class PipelineOrchestrator: Sendable {
     ) async throws -> SourceProcessingOutcome {
         var discoveredIDs: [String] = []
         var mergedIDs: [String] = []
+        var billingUpdatedHoldingIDs: [String] = []
+
+        // Deterministic zero-AI sync of exact credit-card statement & repayment dates from official bank SMS.
+        if source.kind == .messages, let walletRepo {
+            if let synced = try? CardBillingCycleSMSParser.syncHoldings(
+                from: [source],
+                walletRepository: walletRepo,
+                now: ISO8601Timestamp.string(from: now)
+            ), !synced.isEmpty {
+                billingUpdatedHoldingIDs = synced.map(\.holdingId)
+            }
+        }
 
         // Fast zero-AI bypass for trivial WeChat group chit-chat, routine SMS alerts, or official transaction notices.
         if (source.discoverStatus == .pending || source.factStatus == .pending),
@@ -151,7 +169,10 @@ public final class PipelineOrchestrator: Sendable {
                 factStatus: source.factStatus == .pending ? .done : nil,
                 expectedRevision: source.revision
             )
-            return SourceProcessingOutcome(sourceId: source.id)
+            return SourceProcessingOutcome(
+                sourceId: source.id,
+                billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs
+            )
         }
 
         let hasTextMaterial = !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -622,7 +643,8 @@ public final class PipelineOrchestrator: Sendable {
             discoveredOfferIds: discoveredIDs,
             mergedIntoOfferIds: mergedIDs,
             factsApplied: factsApplied,
-            pendingFactsQueued: pendingQueued
+            pendingFactsQueued: pendingQueued,
+            billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs
         )
     }
 

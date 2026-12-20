@@ -1993,6 +1993,7 @@ public struct CardBillingCycleFormState: Equatable {
     public var reminderMuted: Bool = false
     public var note: String = ""
     public var preservedPaidForDueDate: CivilDate?
+    public var preservedLastSyncedSourceAt: String?
 
     public init(from cycle: CardBillingCycle? = nil) {
         guard let cycle else { return }
@@ -2014,6 +2015,7 @@ public struct CardBillingCycleFormState: Equatable {
         self.reminderMuted = cycle.reminderMuted
         self.note = cycle.note ?? ""
         self.preservedPaidForDueDate = cycle.paidForDueDate
+        self.preservedLastSyncedSourceAt = cycle.lastSyncedSourceAt
     }
 
     public struct ValidationError: Error, LocalizedError, Equatable, Sendable {
@@ -2058,7 +2060,8 @@ public struct CardBillingCycleFormState: Equatable {
             autoRepayEnabled: autoRepayEnabled,
             note: note,
             reminderMuted: reminderMuted,
-            paidForDueDate: preservedPaidForDueDate
+            paidForDueDate: preservedPaidForDueDate,
+            lastSyncedSourceAt: preservedLastSyncedSourceAt
         )
         return .success(cycle.isEmpty ? nil : cycle)
     }

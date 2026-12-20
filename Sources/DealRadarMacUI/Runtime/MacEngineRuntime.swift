@@ -260,6 +260,7 @@ public final class MacEngineRuntime {
             self.orchestrator = PipelineOrchestrator(
                 offerRepository: offerRepo,
                 sourceRepository: sourceRepo,
+                walletRepository: walletRepo,
                 attachmentStore: attachmentStore,
                 transport: transport,
                 decisionTransport: decisionTransport,
@@ -272,6 +273,7 @@ public final class MacEngineRuntime {
             self.orchestrator = PipelineOrchestrator(
                 offerRepository: offerRepo,
                 sourceRepository: sourceRepo,
+                walletRepository: walletRepo,
                 attachmentStore: attachmentStore,
                 transport: client,
                 decisionTransportProvider: {
@@ -671,13 +673,24 @@ public final class MacEngineRuntime {
             if userInitiated { isScanningMessages = true }
             defer { if userInitiated { isScanningMessages = false } }
             do {
-                let page = try await Task.detached(priority: .utility) {
-                    try await adapter.pollLive(limit: 100)
+                let wRepo = self.walletRepo
+                let (page, syncedBilling) = try await Task.detached(priority: .utility) {
+                    let polled = try await adapter.pollLive(limit: 100)
+                    let synced = (try? CardBillingCycleSMSParser.syncHoldings(
+                        from: polled.capturedSources,
+                        walletRepository: wRepo
+                    )) ?? []
+                    return (polled, synced)
                 }.value
                 capturedCount = page.capturedSources.count
                 if capturedCount > 0 {
                     queueKnownEmpty = false
-                    lastRuntimeNote = "已捕获 \(capturedCount) 条新短信"
+                    if !syncedBilling.isEmpty {
+                        lastRuntimeNote = "已捕获 \(capturedCount) 条新短信，并自动更新 \(syncedBilling.count) 张卡的账单/还款日"
+                        await reconcileNotifications()
+                    } else {
+                        lastRuntimeNote = "已捕获 \(capturedCount) 条新短信"
+                    }
                     onDataChanged?()
                 } else if userInitiated {
                     lastRuntimeNote = "短信已检查，暂无新消息"
@@ -795,21 +808,38 @@ public final class MacEngineRuntime {
 
                 // Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
                 var trivialTargets: [(id: String, expectedRevision: Int)] = []
+                var trivialSMSSources: [SourceRecord] = []
                 var nonTrivial: [SourceRecord] = []
                 nonTrivial.reserveCapacity(pending.count)
                 for src in pending {
                     if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
                         trivialTargets.append((src.id, src.revision))
+                        if src.kind == .messages {
+                            trivialSMSSources.append(src)
+                        }
                     } else {
                         nonTrivial.append(src)
                     }
                 }
                 if !trivialTargets.isEmpty {
                     let targets = trivialTargets
-                    processedCount += try await Task.detached(priority: .utility) {
-                        try repo.markSourcesDoneBatch(targets)
+                    let smsBatch = trivialSMSSources
+                    let wRepo = self.walletRepo
+                    let (markedCount, syncedBilling) = try await Task.detached(priority: .utility) {
+                        let synced = (try? CardBillingCycleSMSParser.syncHoldings(
+                            from: smsBatch,
+                            walletRepository: wRepo
+                        )) ?? []
+                        let done = try repo.markSourcesDoneBatch(targets)
+                        return (done, synced)
                     }.value
-                    onStatsChanged?()
+                    processedCount += markedCount
+                    if !syncedBilling.isEmpty {
+                        anyContentDeltaAcrossRun = true
+                        onDataChanged?()
+                    } else {
+                        onStatsChanged?()
+                    }
                 }
 
                 var hasAnyContentDelta = false
@@ -830,6 +860,7 @@ public final class MacEngineRuntime {
                                     || !outcome.mergedIntoOfferIds.isEmpty
                                     || outcome.factsApplied > 0
                                     || outcome.pendingFactsQueued > 0
+                                    || !outcome.billingCycleUpdatedHoldingIds.isEmpty
                             }
                         }
                         while let changed = await group.next() {
@@ -860,6 +891,7 @@ public final class MacEngineRuntime {
                                         || !outcome.mergedIntoOfferIds.isEmpty
                                         || outcome.factsApplied > 0
                                         || outcome.pendingFactsQueued > 0
+                                        || !outcome.billingCycleUpdatedHoldingIds.isEmpty
                                 }
                             }
                         }
