@@ -89,6 +89,9 @@ public final class WalletRepository: Sendable {
         public let trashedOffers: [OfferRecord]
         public let trashedEntitlements: [EntitlementRecord]
         public let sourceHealthStats: SourceHealthStats?
+        public let travelPrograms: [TravelProgramRecord]
+        public let travelLounges: [TravelLoungeEntryRecord]
+        public let travelTransfers: [TravelTransferEntryRecord]
 
         public init(
             holdings: [HoldingRecord],
@@ -99,7 +102,10 @@ public final class WalletRepository: Sendable {
             pendingSources: [SourceRecord],
             trashedOffers: [OfferRecord],
             trashedEntitlements: [EntitlementRecord],
-            sourceHealthStats: SourceHealthStats?
+            sourceHealthStats: SourceHealthStats?,
+            travelPrograms: [TravelProgramRecord] = [],
+            travelLounges: [TravelLoungeEntryRecord] = [],
+            travelTransfers: [TravelTransferEntryRecord] = []
         ) {
             self.holdings = holdings
             self.userProfile = userProfile
@@ -110,6 +116,9 @@ public final class WalletRepository: Sendable {
             self.trashedOffers = trashedOffers
             self.trashedEntitlements = trashedEntitlements
             self.sourceHealthStats = sourceHealthStats
+            self.travelPrograms = travelPrograms
+            self.travelLounges = travelLounges
+            self.travelTransfers = travelTransfers
         }
     }
 
@@ -148,6 +157,15 @@ public final class WalletRepository: Sendable {
             let stats: SourceHealthStats? = includeSourceStats
                 ? try SourceRepository.fetchSourceStats(in: db, todayRange: todayRange)
                 : nil
+            let travelPrograms = try TravelProgramRecord
+                .order(Column("canonical_issuer"), Column("program_name"))
+                .fetchAll(db)
+            let travelLounges = try TravelLoungeEntryRecord
+                .order(Column("city"), Column("station_name"), Column("terminal"), Column("lounge_name"))
+                .fetchAll(db)
+            let travelTransfers = try TravelTransferEntryRecord
+                .order(Column("city"), Column("station_name"))
+                .fetchAll(db)
             return WorkspaceReloadSnapshot(
                 holdings: holdings,
                 userProfile: profile,
@@ -157,7 +175,10 @@ public final class WalletRepository: Sendable {
                 pendingSources: pendingSources,
                 trashedOffers: trashedOffers,
                 trashedEntitlements: trashedEntitlements,
-                sourceHealthStats: stats
+                sourceHealthStats: stats,
+                travelPrograms: travelPrograms,
+                travelLounges: travelLounges,
+                travelTransfers: travelTransfers
             )
         }
     }

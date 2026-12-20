@@ -1,0 +1,1153 @@
+import Compression
+import DealRadarAI
+import DealRadarCore
+import Foundation
+import PDFKit
+import Vision
+
+// MARK: - Parse Draft Output
+
+public struct TravelBenefitParseDraft: Sendable {
+    public var kind: TravelBenefitKind
+    public var sourceFilename: String?
+    public var parseMethodSummary: String
+    public var lounges: [TravelLoungeDraft]
+    public var transfers: [TravelTransferDraft]
+    public var rules: TravelProgramRules
+    public var warnings: [String]
+
+    public init(
+        kind: TravelBenefitKind,
+        sourceFilename: String? = nil,
+        parseMethodSummary: String,
+        lounges: [TravelLoungeDraft] = [],
+        transfers: [TravelTransferDraft] = [],
+        rules: TravelProgramRules = TravelProgramRules(),
+        warnings: [String] = []
+    ) {
+        self.kind = kind
+        self.sourceFilename = sourceFilename
+        self.parseMethodSummary = parseMethodSummary
+        self.lounges = lounges
+        self.transfers = transfers
+        self.rules = rules
+        self.warnings = warnings
+    }
+
+    public var entryCount: Int {
+        kind == .lounge ? lounges.count : transfers.count
+    }
+}
+
+// MARK: - Hybrid Deterministic + Local AI Document Parser
+
+public enum TravelBenefitDocumentParser {
+    public enum InputSource: Sendable {
+        case fileURL(URL)
+        case pasted(text: String, imageData: Data?)
+    }
+
+    public static func parse(
+        kind: TravelBenefitKind,
+        source: InputSource,
+        issuerHint: String? = nil,
+        aiTransport: (any AIInferenceTransport)? = nil
+    ) async -> TravelBenefitParseDraft {
+        switch source {
+        case .fileURL(let url):
+            return await parseFile(url: url, kind: kind, issuerHint: issuerHint, aiTransport: aiTransport)
+        case .pasted(let text, let imageData):
+            return await parsePasted(text: text, imageData: imageData, kind: kind, issuerHint: issuerHint, aiTransport: aiTransport)
+        }
+    }
+
+    // MARK: - File Dispatch
+
+    private static func parseFile(
+        url: URL,
+        kind: TravelBenefitKind,
+        issuerHint: String?,
+        aiTransport: (any AIInferenceTransport)?
+    ) async -> TravelBenefitParseDraft {
+        let filename = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+
+        switch ext {
+        case "csv", "tsv":
+            guard let data = try? Data(contentsOf: url), let raw = decodeText(data) else {
+                return TravelBenefitParseDraft(
+                    kind: kind, sourceFilename: filename,
+                    parseMethodSummary: "读取文件失败",
+                    warnings: ["无法读取 \(filename)，请确认文件未损坏且有读取权限。"]
+                )
+            }
+            let delimiter: Character = ext == "tsv" ? "\t" : detectDelimiter(in: raw)
+            let rows = parseDelimitedRows(raw, delimiter: delimiter)
+            var draft = buildDraftFromTable(rows: rows, kind: kind, filename: filename, method: "表格精确解析（\(ext.uppercased())）")
+            draft.rules = draft.rules.merged(with: extractRulesHeuristically(from: raw))
+            return draft
+
+        case "xlsx":
+            do {
+                let sheets = try XLSXSimpleReader.readSheets(from: url)
+                let allRows = sheets.flatMap(\.rows)
+                var draft = buildDraftFromTable(rows: allRows, kind: kind, filename: filename, method: "Excel 表格精确解析（.xlsx）")
+                let combinedText = allRows.map { $0.joined(separator: " ") }.joined(separator: "\n")
+                draft.rules = draft.rules.merged(with: extractRulesHeuristically(from: combinedText))
+                return draft
+            } catch {
+                return TravelBenefitParseDraft(
+                    kind: kind, sourceFilename: filename,
+                    parseMethodSummary: "Excel 解析失败",
+                    warnings: ["解析 \(filename) 失败：\(error.localizedDescription)"]
+                )
+            }
+
+        case "pdf":
+            guard let pdf = PDFDocument(url: url) else {
+                return TravelBenefitParseDraft(
+                    kind: kind, sourceFilename: filename,
+                    parseMethodSummary: "PDF 读取失败",
+                    warnings: ["无法打开 PDF 文件 \(filename)。"]
+                )
+            }
+            var pageTexts: [String] = []
+            for idx in 0..<pdf.pageCount {
+                if let text = pdf.page(at: idx)?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    pageTexts.append(text)
+                }
+            }
+            let fullText = pageTexts.joined(separator: "\n")
+            if fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return TravelBenefitParseDraft(
+                    kind: kind, sourceFilename: filename,
+                    parseMethodSummary: "PDF 无可选中文本",
+                    warnings: ["该 PDF 可能是纯图片扫描件，请截图后粘贴或转换为 Excel/CSV 导入。"]
+                )
+            }
+            return await parseUnstructuredOrTabularText(
+                fullText,
+                imageData: nil,
+                kind: kind,
+                filename: filename,
+                issuerHint: issuerHint,
+                baseMethod: "PDF 文档解析",
+                aiTransport: aiTransport
+            )
+
+        case "png", "jpg", "jpeg", "heic", "webp", "tiff", "bmp":
+            guard let data = try? Data(contentsOf: url) else {
+                return TravelBenefitParseDraft(
+                    kind: kind, sourceFilename: filename,
+                    parseMethodSummary: "图片读取失败",
+                    warnings: ["无法读取图片 \(filename)。"]
+                )
+            }
+            return await parsePasted(text: "", imageData: data, kind: kind, issuerHint: issuerHint, aiTransport: aiTransport, filename: filename)
+
+        default:
+            guard let data = try? Data(contentsOf: url), let raw = decodeText(data) else {
+                return TravelBenefitParseDraft(
+                    kind: kind, sourceFilename: filename,
+                    parseMethodSummary: "不支持的文件格式",
+                    warnings: ["不支持 .\(ext) 格式，请使用 PDF、Excel(.xlsx)、CSV/TSV、文本或截图。"]
+                )
+            }
+            return await parseUnstructuredOrTabularText(
+                raw,
+                imageData: nil,
+                kind: kind,
+                filename: filename,
+                issuerHint: issuerHint,
+                baseMethod: "文本规则解析",
+                aiTransport: aiTransport
+            )
+        }
+    }
+
+    // MARK: - Pasted Text / Screenshot Dispatch
+
+    private static func parsePasted(
+        text: String,
+        imageData: Data?,
+        kind: TravelBenefitKind,
+        issuerHint: String?,
+        aiTransport: (any AIInferenceTransport)?,
+        filename: String? = nil
+    ) async -> TravelBenefitParseDraft {
+        var combinedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var usedOCR = false
+
+        if let imageData {
+            let ocrLines = recognizeTextLines(from: imageData)
+            if !ocrLines.isEmpty {
+                usedOCR = true
+                let ocrText = ocrLines.joined(separator: "\n")
+                combinedText = combinedText.isEmpty ? ocrText : "\(combinedText)\n\n\(ocrText)"
+            }
+        }
+
+        if combinedText.isEmpty && imageData == nil {
+            return TravelBenefitParseDraft(
+                kind: kind, sourceFilename: filename,
+                parseMethodSummary: "无输入内容",
+                warnings: ["请上传文件、粘贴规则文本或粘贴截图。"]
+            )
+        }
+
+        let baseMethod = imageData != nil ? (usedOCR ? "截图识别 + 规则解析" : "截图识别") : "粘贴内容解析"
+        return await parseUnstructuredOrTabularText(
+            combinedText,
+            imageData: imageData,
+            kind: kind,
+            filename: filename,
+            issuerHint: issuerHint,
+            baseMethod: baseMethod,
+            aiTransport: aiTransport
+        )
+    }
+
+    // MARK: - Unified Text + Optional AI Pipeline
+
+    private static func parseUnstructuredOrTabularText(
+        _ rawText: String,
+        imageData: Data?,
+        kind: TravelBenefitKind,
+        filename: String?,
+        issuerHint: String?,
+        baseMethod: String,
+        aiTransport: (any AIInferenceTransport)?
+    ) async -> TravelBenefitParseDraft {
+        let heuristicRules = extractRulesHeuristically(from: rawText)
+
+        // 1. Check if the text is clearly tabular (tabs / CSV / pipe-delimited / aligned columns)
+        let delimiter = detectDelimiter(in: rawText)
+        let tableRows = parseDelimitedRows(rawText, delimiter: delimiter)
+        if tableRows.count >= 2, tableRows.contains(where: { $0.count >= 3 }) {
+            var draft = buildDraftFromTable(rows: tableRows, kind: kind, filename: filename, method: "\(baseMethod)（表格精确解析）")
+            draft.rules = draft.rules.merged(with: heuristicRules)
+            if draft.entryCount > 0 {
+                // For large structured tables, deterministic extraction avoids 4B LLM row drops.
+                return draft
+            }
+        }
+
+        // 2. Try deterministic line-pattern parsing (common Chinese bank prose / list format)
+        var deterministicLounges: [TravelLoungeDraft] = []
+        var deterministicTransfers: [TravelTransferDraft] = []
+        if kind == .transfer {
+            deterministicTransfers = parseTransferProseLines(rawText)
+        } else {
+            deterministicLounges = parseLoungeProseLines(rawText)
+        }
+
+        // 3. When local oMLX AI transport is available, run AI structured extraction for prose / screenshots
+        if let aiTransport {
+            do {
+                let aiResult = try await TravelBenefitRuleCodec.extract(
+                    kind: kind,
+                    text: rawText,
+                    imageData: imageData,
+                    issuerHint: issuerHint,
+                    transport: aiTransport
+                )
+                let mergedRules = heuristicRules.merged(with: aiResult.rules)
+                let lounges = aiResult.lounges.isEmpty ? deterministicLounges : aiResult.lounges
+                let transfers = aiResult.transfers.isEmpty ? deterministicTransfers : aiResult.transfers
+                let warnings: [String] = (kind == .lounge ? lounges.isEmpty : transfers.isEmpty)
+                    ? ["已提取通用规则，但未识别出明确的城市/站点条目，可在下方手动核对或补充。"]
+                    : []
+                return TravelBenefitParseDraft(
+                    kind: kind,
+                    sourceFilename: filename,
+                    parseMethodSummary: "\(baseMethod) + 本机 AI 整理",
+                    lounges: lounges,
+                    transfers: transfers,
+                    rules: mergedRules,
+                    warnings: warnings
+                )
+            } catch {
+                // Fall back cleanly to deterministic extraction if local oMLX is offline or busy
+                var warnings = ["本机 AI 暂不可用，已自动切换为离线规则解析（\(error.localizedDescription)）。"]
+                if (kind == .lounge ? deterministicLounges.isEmpty : deterministicTransfers.isEmpty) {
+                    warnings.append("未能从非结构化文本中自动拆分出站点行，建议粘贴表格/CSV/Excel 或待本机 AI 就绪后重试。")
+                }
+                return TravelBenefitParseDraft(
+                    kind: kind,
+                    sourceFilename: filename,
+                    parseMethodSummary: "\(baseMethod)（离线回退）",
+                    lounges: deterministicLounges,
+                    transfers: deterministicTransfers,
+                    rules: heuristicRules,
+                    warnings: warnings
+                )
+            }
+        }
+
+        // 4. Pure offline deterministic result
+        var warnings: [String] = []
+        if (kind == .lounge ? deterministicLounges.isEmpty : deterministicTransfers.isEmpty) && heuristicRules.isEmpty {
+            warnings.append("未识别到结构化列头或常见城市/机场条目。建议上传 Excel/CSV 表格，或按「城市 | 机场 | 支持区域」格式粘贴。")
+        }
+        return TravelBenefitParseDraft(
+            kind: kind,
+            sourceFilename: filename,
+            parseMethodSummary: "\(baseMethod)（确定性解析）",
+            lounges: deterministicLounges,
+            transfers: deterministicTransfers,
+            rules: heuristicRules,
+            warnings: warnings
+        )
+    }
+
+    // MARK: - Deterministic Table Column Mapping
+
+    static func buildDraftFromTable(
+        rows: [[String]],
+        kind: TravelBenefitKind,
+        filename: String?,
+        method: String
+    ) -> TravelBenefitParseDraft {
+        let nonEmptyRows = rows
+            .map { $0.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } }
+            .filter { $0.contains(where: { !$0.isEmpty }) }
+        guard !nonEmptyRows.isEmpty else {
+            return TravelBenefitParseDraft(kind: kind, sourceFilename: filename, parseMethodSummary: method, warnings: ["表格内容为空。"])
+        }
+
+        // Locate header row within first 8 rows
+        let headerScanLimit = min(8, nonEmptyRows.count)
+        var headerIndex = 0
+        var bestScore = -1
+        for i in 0..<headerScanLimit {
+            let score = scoreHeaderRow(nonEmptyRows[i], kind: kind)
+            if score > bestScore {
+                bestScore = score
+                headerIndex = i
+            }
+        }
+
+        let headers = nonEmptyRows[headerIndex]
+        let dataRows = bestScore >= 2 ? Array(nonEmptyRows.dropFirst(headerIndex + 1)) : nonEmptyRows
+        let colMap = resolveColumnMap(headers: bestScore >= 2 ? headers : [], kind: kind)
+
+        var warnings: [String] = []
+        if bestScore < 2 {
+            warnings.append("未检测到明确表头，已按默认列顺序尝试映射，请在入库前核对。")
+        }
+
+        switch kind {
+        case .lounge:
+            var lounges: [TravelLoungeDraft] = []
+            var lastCity = ""
+            var lastStation = ""
+            var lastCountry = "中国内地"
+            for row in dataRows {
+                let country = cell(row, colMap["country"]) ?? lastCountry
+                let rawCity = cell(row, colMap["city"]) ?? ""
+                let rawStation = cell(row, colMap["station"]) ?? ""
+                let terminal = cell(row, colMap["terminal"])
+                let rawLounge = cell(row, colMap["lounge"]) ?? ""
+                let location = cell(row, colMap["location"])
+                let code = cell(row, colMap["code"])
+                let secRaw = cell(row, colMap["security"]) ?? location ?? rawLounge
+                let domIntl = cell(row, colMap["domestic"])
+                let hours = cell(row, colMap["hours"])
+                let guestRule = cell(row, colMap["guest"])
+                let featuresRaw = cell(row, colMap["features"])
+                let notes = cell(row, colMap["notes"])
+
+                // Carry forward merged Excel cells for city/station when lounge name is present
+                let city = rawCity.isEmpty ? (rawLounge.isEmpty ? "" : lastCity) : rawCity
+                let station = rawStation.isEmpty ? (rawLounge.isEmpty ? "" : lastStation) : rawStation
+                if !rawCity.isEmpty { lastCity = rawCity }
+                if !rawStation.isEmpty { lastStation = rawStation }
+                if let c = cell(row, colMap["country"]), !c.isEmpty { lastCountry = c }
+
+                let resolvedCity = TravelLocationCatalog.normalizeCity(city, stationName: station)
+                let resolvedStation = station.isEmpty ? (resolvedCity.isEmpty ? "" : "\(resolvedCity)机场") : station
+                let resolvedLounge = rawLounge.isEmpty ? (location ?? "") : rawLounge
+                guard !resolvedStation.isEmpty && !resolvedLounge.isEmpty else { continue }
+
+                lounges.append(TravelLoungeDraft(
+                    countryRegion: country,
+                    city: resolvedCity.isEmpty ? resolvedStation : resolvedCity,
+                    stationName: resolvedStation,
+                    stationCode: code,
+                    terminal: terminal,
+                    loungeName: resolvedLounge,
+                    locationDetail: location,
+                    securityArea: parseSecurityArea(secRaw),
+                    domesticOrInternational: domIntl ?? inferDomesticIntl(from: "\(terminal ?? "") \(resolvedLounge) \(location ?? "")"),
+                    openHours: hours,
+                    features: splitTokens(featuresRaw),
+                    guestRule: guestRule,
+                    notes: notes
+                ))
+            }
+            return TravelBenefitParseDraft(
+                kind: .lounge,
+                sourceFilename: filename,
+                parseMethodSummary: "\(method) · 识别 \(lounges.count) 个贵宾厅",
+                lounges: lounges,
+                warnings: warnings
+            )
+
+        case .transfer:
+            var transfers: [TravelTransferDraft] = []
+            var lastCity = ""
+            var lastCountry = "中国内地"
+            for row in dataRows {
+                let country = cell(row, colMap["country"]) ?? lastCountry
+                let rawCity = cell(row, colMap["city"]) ?? ""
+                let rawStation = cell(row, colMap["station"]) ?? ""
+                let code = cell(row, colMap["code"])
+                let supportedRaw = cell(row, colMap["supported"])
+                let excludedRaw = cell(row, colMap["excluded"])
+                let distanceRaw = cell(row, colMap["distance"])
+                let vehiclesRaw = cell(row, colMap["vehicles"])
+                let leadRaw = cell(row, colMap["lead"])
+                let surcharge = cell(row, colMap["surcharge"])
+                let notes = cell(row, colMap["notes"])
+
+                let city = rawCity.isEmpty ? (rawStation.isEmpty ? "" : lastCity) : rawCity
+                if !rawCity.isEmpty { lastCity = rawCity }
+                if let c = cell(row, colMap["country"]), !c.isEmpty { lastCountry = c }
+
+                // Split multiple airports in a single cell like "浦东机场、虹桥机场"
+                let stations = splitStations(rawStation)
+                let resolvedCity = TravelLocationCatalog.normalizeCity(city, stationName: stations.first ?? "")
+                guard !resolvedCity.isEmpty || !stations.isEmpty else { continue }
+                let targetStations = stations.isEmpty ? ["\(resolvedCity)机场"] : stations
+
+                let (parsedSupported, inlineExcluded) = parseAreasWithInlineExclusion(supportedRaw)
+                let explicitExcluded = splitAreaTokens(excludedRaw)
+                let km = extractFirstInt(from: distanceRaw) ?? extractDistanceKm(from: "\(supportedRaw ?? "") \(notes ?? "")")
+
+                for st in targetStations {
+                    transfers.append(TravelTransferDraft(
+                        countryRegion: country,
+                        city: resolvedCity.isEmpty ? st : resolvedCity,
+                        stationName: st,
+                        stationCode: targetStations.count == 1 ? code : nil,
+                        supportedAreas: parsedSupported,
+                        excludedAreas: explicitExcluded + inlineExcluded,
+                        distanceLimitKm: km,
+                        vehicleTypes: splitTokens(vehiclesRaw),
+                        bookingLeadTime: leadRaw,
+                        surchargeNote: surcharge,
+                        notes: notes
+                    ))
+                }
+            }
+            return TravelBenefitParseDraft(
+                kind: .transfer,
+                sourceFilename: filename,
+                parseMethodSummary: "\(method) · 识别 \(transfers.count) 条接送机线路",
+                transfers: transfers,
+                warnings: warnings
+            )
+        }
+    }
+
+    // MARK: - Prose Line Extractors (Offline Fallback)
+
+    private static func parseTransferProseLines(_ text: String) -> [TravelTransferDraft] {
+        var results: [TravelTransferDraft] = []
+        let lines = text.components(separatedBy: .newlines)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.count >= 4 else { continue }
+
+            // Pattern: "上海：浦东机场、虹桥机场（支持徐汇、静安、浦东新区，不含崇明、金山，限65公里）"
+            // or "上海 | 浦东国际机场 | 徐汇、静安 | 不含崇明"
+            let parts = line
+                .replacingOccurrences(of: "：", with: ":")
+                .split(separator: ":", maxSplits: 1)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+
+            let cityCandidate: String
+            let body: String
+            if parts.count == 2, parts[0].count <= 10 {
+                cityCandidate = parts[0].replacingOccurrences(of: #"^[\d\.\-\•\*\s]+"#, with: "", options: .regularExpression)
+                body = parts[1]
+            } else {
+                // Check if line begins with a known airport city
+                if let matchedAirport = TravelLocationCatalog.airports.first(where: { line.hasPrefix($0.city) }) {
+                    cityCandidate = matchedAirport.city
+                    body = String(line.dropFirst(matchedAirport.city.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ：:|-，,"))
+                } else {
+                    continue
+                }
+            }
+
+            let stations = extractStationsFromProse(body, city: cityCandidate)
+            guard !stations.isEmpty else { continue }
+            let (supported, excluded) = extractAreasFromProse(body)
+            let km = extractDistanceKm(from: body)
+            for station in stations {
+                results.append(TravelTransferDraft(
+                    city: cityCandidate,
+                    stationName: station,
+                    supportedAreas: supported,
+                    excludedAreas: excluded,
+                    distanceLimitKm: km,
+                    notes: supported.isEmpty ? body : nil
+                ))
+            }
+        }
+        return results
+    }
+
+    private static func parseLoungeProseLines(_ text: String) -> [TravelLoungeDraft] {
+        var results: [TravelLoungeDraft] = []
+        let lines = text.components(separatedBy: .newlines)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.count >= 6 else { continue }
+            guard line.contains("贵宾") || line.contains("休息室") || line.contains("头等舱") || line.contains("VIP") || line.contains("Lounge") else {
+                continue
+            }
+            let matchedAirport = TravelLocationCatalog.airports.first(where: { airport in
+                line.contains(airport.city) || airport.aliases.contains(where: { line.localizedCaseInsensitiveContains($0) }) || line.contains(airport.code)
+            })
+            guard let airport = matchedAirport else { continue }
+            let terminal = extractTerminal(from: line)
+            let stationName = airport.aliases.first(where: { line.contains($0) }) ?? "\(airport.city)机场"
+            results.append(TravelLoungeDraft(
+                countryRegion: airport.countryRegion,
+                city: airport.city,
+                stationName: stationName,
+                stationCode: airport.code,
+                terminal: terminal,
+                loungeName: line,
+                securityArea: parseSecurityArea(line),
+                domesticOrInternational: inferDomesticIntl(from: line)
+            ))
+        }
+        return results
+    }
+
+    // MARK: - Heuristic General Rule Extraction
+
+    static func extractRulesHeuristically(from text: String) -> TravelProgramRules {
+        var bookingLeadTime: String?
+        if let m = firstMatch(in: text, pattern: #"提前\s*(\d+(?:\.\d+)?)\s*(小时|天|h|H)(?:预约|预订)?"#) {
+            bookingLeadTime = m
+        }
+
+        var cancellationPolicy: String?
+        if let m = firstMatch(in: text, pattern: #"(?:用车前|提前)\s*\d+\s*(?:小时|分钟)[^。\n；;]*取消[^。\n；;]*"#) {
+            cancellationPolicy = m
+        }
+
+        var guestPolicy: String?
+        if let m = firstMatch(in: text, pattern: #"(?:可免费(?:携伴|带人)|免费携伴|携伴)[^。\n；;]{1,24}"#) {
+            guestPolicy = m
+        }
+
+        var vehicleTypes: [String] = []
+        for vt in ["舒适型", "商务型", "豪华型", "七座商务", "7座商务", "经济型", "尊享型"] {
+            if text.contains(vt) { vehicleTypes.append(vt) }
+        }
+
+        let distanceKm = extractDistanceKm(from: text)
+
+        var freeWaitMinutes: Int?
+        if let m = firstCapture(in: text, pattern: #"免费等候\s*(\d+)\s*分钟"#), let mins = Int(m) {
+            freeWaitMinutes = mins
+        }
+
+        var overageFee: String?
+        if let m = firstMatch(in: text, pattern: #"超(?:里程|公里|出)[^。\n；;]{0,20}(?:\d+\s*元|¥\s*\d+)[^。\n；;]{0,10}"#) {
+            overageFee = m
+        }
+
+        var pointsCost: String?
+        if let m = firstMatch(in: text, pattern: #"(?:每次|每趟|单次)[^。\n；;]{0,10}(?:扣|消耗)[^。\n；;]{1,16}"#) {
+            pointsCost = m
+        }
+
+        return TravelProgramRules(
+            bookingLeadTime: bookingLeadTime,
+            cancellationPolicy: cancellationPolicy,
+            guestPolicy: guestPolicy,
+            vehicleTypes: vehicleTypes,
+            defaultDistanceLimitKm: distanceKm,
+            freeWaitMinutes: freeWaitMinutes,
+            overageFee: overageFee,
+            pointsCostNote: pointsCost
+        )
+    }
+
+    // MARK: - Column Scoring & Header Matching
+
+    private static func scoreHeaderRow(_ row: [String], kind: TravelBenefitKind) -> Int {
+        let keywords: [String] = kind == .lounge
+            ? ["城市", "机场", "高铁", "站点", "航站楼", "贵宾", "休息室", "安检", "营业", "位置", "city", "airport", "lounge", "terminal"]
+            : ["城市", "机场", "站点", "支持区域", "覆盖", "服务范围", "不含", "公里", "里程", "车型", "预约", "city", "airport", "area"]
+        var hits = 0
+        for cell in row {
+            let lower = cell.lowercased()
+            if keywords.contains(where: { lower.contains($0) }) {
+                hits += 1
+            }
+        }
+        return hits
+    }
+
+    private static func resolveColumnMap(headers: [String], kind: TravelBenefitKind) -> [String: Int] {
+        var map: [String: Int] = [:]
+        guard !headers.isEmpty else {
+            if kind == .lounge {
+                return ["city": 0, "station": 1, "terminal": 2, "lounge": 3, "location": 4, "hours": 5]
+            } else {
+                return ["city": 0, "station": 1, "supported": 2, "excluded": 3, "distance": 4, "notes": 5]
+            }
+        }
+
+        for (idx, raw) in headers.enumerated() {
+            let h = raw.lowercased().replacingOccurrences(of: " ", with: "")
+            if map["country"] == nil && (h.contains("国家") || h.contains("境内") || h.contains("country")) {
+                map["country"] = idx
+            } else if map["city"] == nil && (h == "城市" || h.contains("所在城市") || h == "地区" || h == "city") {
+                map["city"] = idx
+            } else if map["code"] == nil && (h.contains("三字码") || h.contains("iata") || h.contains("机场代码")) {
+                map["code"] = idx
+            } else if map["station"] == nil && (h.contains("机场") || h.contains("高铁") || h.contains("车站") || h.contains("站点") || h.contains("airport") || h.contains("station")) {
+                map["station"] = idx
+            } else if kind == .lounge {
+                if map["terminal"] == nil && (h.contains("航站楼") || h.contains("楼宇") || h.contains("terminal")) {
+                    map["terminal"] = idx
+                } else if map["lounge"] == nil && (h.contains("贵宾厅") || h.contains("贵宾室") || h.contains("休息室") || h.contains("厅名") || h.contains("lounge")) {
+                    map["lounge"] = idx
+                } else if map["security"] == nil && (h.contains("安检")) {
+                    map["security"] = idx
+                } else if map["domestic"] == nil && (h.contains("国内") || h.contains("国际") || h.contains("航班类型")) {
+                    map["domestic"] = idx
+                } else if map["location"] == nil && (h.contains("位置") || h.contains("地址") || h.contains("指引") || h.contains("location")) {
+                    map["location"] = idx
+                } else if map["hours"] == nil && (h.contains("营业") || h.contains("开放") || h.contains("服务时间") || h.contains("hours")) {
+                    map["hours"] = idx
+                } else if map["guest"] == nil && (h.contains("携伴") || h.contains("带人")) {
+                    map["guest"] = idx
+                } else if map["features"] == nil && (h.contains("设施") || h.contains("服务内容") || h.contains("特色")) {
+                    map["features"] = idx
+                } else if map["notes"] == nil && (h.contains("备注") || h.contains("说明") || h.contains("规则")) {
+                    map["notes"] = idx
+                }
+            } else {
+                if map["excluded"] == nil && (h.contains("不含") || h.contains("不支持") || h.contains("除外") || h.contains("不覆盖") || h.contains("exclud")) {
+                    map["excluded"] = idx
+                } else if map["supported"] == nil && (h.contains("支持区域") || h.contains("服务范围") || h.contains("覆盖") || h.contains("接送范围") || h.contains("服务区域") || h.contains("行政区") || h.contains("区域") || h.contains("范围") || h.contains("area")) {
+                    map["supported"] = idx
+                } else if map["distance"] == nil && (h.contains("公里") || h.contains("里程") || h.contains("距离") || h.contains("km")) {
+                    map["distance"] = idx
+                } else if map["vehicles"] == nil && (h.contains("车型") || h.contains("车辆") || h.contains("vehicle")) {
+                    map["vehicles"] = idx
+                } else if map["lead"] == nil && (h.contains("预约") || h.contains("提前")) {
+                    map["lead"] = idx
+                } else if map["surcharge"] == nil && (h.contains("加价") || h.contains("超距") || h.contains("收费")) {
+                    map["surcharge"] = idx
+                } else if map["notes"] == nil && (h.contains("备注") || h.contains("说明") || h.contains("规则")) {
+                    map["notes"] = idx
+                }
+            }
+        }
+        return map
+    }
+
+    // MARK: - Delimited Text (CSV / TSV) & Encoding Helpers
+
+    private static func decodeText(_ data: Data) -> String? {
+        if let s = String(data: data, encoding: .utf8) {
+            return s.hasPrefix("\u{FEFF}") ? String(s.dropFirst()) : s
+        }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        if let s = String(data: data, encoding: gb18030) {
+            return s
+        }
+        return String(data: data, encoding: .utf16)
+    }
+
+    private static func detectDelimiter(in text: String) -> Character {
+        let sampleLines = text.components(separatedBy: .newlines).prefix(8).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let tabCount = sampleLines.reduce(0) { $0 + $1.filter { $0 == "\t" }.count }
+        let pipeCount = sampleLines.reduce(0) { $0 + $1.filter { $0 == "|" }.count }
+        let commaCount = sampleLines.reduce(0) { $0 + $1.filter { $0 == "," }.count }
+        if tabCount >= sampleLines.count { return "\t" }
+        if pipeCount >= sampleLines.count * 2 && pipeCount > commaCount { return "|" }
+        return ","
+    }
+
+    static func parseDelimitedRows(_ text: String, delimiter: Character) -> [[String]] {
+        var rows: [[String]] = []
+        var currentRow: [String] = []
+        var currentField = ""
+        var inQuotes = false
+        var iterator = text.makeIterator()
+        var pendingChar: Character?
+
+        func nextChar() -> Character? {
+            if let p = pendingChar {
+                pendingChar = nil
+                return p
+            }
+            return iterator.next()
+        }
+
+        while let ch = nextChar() {
+            if inQuotes {
+                if ch == "\"" {
+                    if let next = nextChar() {
+                        if next == "\"" {
+                            currentField.append("\"")
+                        } else {
+                            inQuotes = false
+                            pendingChar = next
+                        }
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    currentField.append(ch)
+                }
+            } else {
+                if ch == "\"" && currentField.isEmpty {
+                    inQuotes = true
+                } else if ch == delimiter {
+                    currentRow.append(currentField)
+                    currentField = ""
+                } else if ch == "\n" || ch == "\r\n" {
+                    currentRow.append(currentField)
+                    rows.append(currentRow)
+                    currentRow = []
+                    currentField = ""
+                } else if ch == "\r" {
+                    currentRow.append(currentField)
+                    rows.append(currentRow)
+                    currentRow = []
+                    currentField = ""
+                } else {
+                    currentField.append(ch)
+                }
+            }
+        }
+        if !currentField.isEmpty || !currentRow.isEmpty {
+            currentRow.append(currentField)
+            rows.append(currentRow)
+        }
+        if delimiter == "|" {
+            return rows.map { row in
+                var trimmed = row
+                if trimmed.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { trimmed.removeFirst() }
+                if trimmed.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { trimmed.removeLast() }
+                return trimmed
+            }.filter { row in
+                !row.allSatisfy { $0.trimmingCharacters(in: CharacterSet(charactersIn: "-: ")).isEmpty }
+            }
+        }
+        return rows
+    }
+
+    // MARK: - Vision OCR (Native Offline macOS)
+
+    private static func recognizeTextLines(from imageData: Data) -> [String] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        request.usesLanguageCorrection = true
+        let handler = VNImageRequestHandler(data: imageData, options: [:])
+        do {
+            try handler.perform([request])
+            return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        } catch {
+            return []
+        }
+    }
+
+    // MARK: - Field Parsing Helpers
+
+    private static func cell(_ row: [String], _ index: Int?) -> String? {
+        guard let index, index >= 0, index < row.count else { return nil }
+        let v = row[index].trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    private static func parseSecurityArea(_ text: String) -> TravelLoungeArea {
+        if text.contains("安检后") || text.contains("隔离区内") || text.contains("禁区内") || text.lowercased().contains("airside") {
+            return .airside
+        }
+        if text.contains("安检前") || text.contains("隔离区外") || text.contains("安检外") || text.lowercased().contains("landside") {
+            return .landside
+        }
+        return .unknown
+    }
+
+    private static func inferDomesticIntl(from text: String) -> String? {
+        let hasDom = text.contains("国内")
+        let hasIntl = text.contains("国际") || text.contains("港澳台")
+        if hasDom && hasIntl { return "国内/国际" }
+        if hasIntl { return "国际/港澳台" }
+        if hasDom { return "国内" }
+        return nil
+    }
+
+    private static func extractTerminal(from text: String) -> String? {
+        firstMatch(in: text, pattern: #"(?:T[1-5](?:-[A-Z])?|[1-5]号航站楼|卫星厅|S[12])"#)
+    }
+
+    private static func splitTokens(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw
+            .components(separatedBy: CharacterSet(charactersIn: "、，,/;；|"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func splitStations(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return trimmed
+            .components(separatedBy: CharacterSet(charactersIn: "、，,/;；"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func splitAreaTokens(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        let cleaned = raw
+            .replacingOccurrences(of: "不含：", with: "")
+            .replacingOccurrences(of: "不含:", with: "")
+            .replacingOccurrences(of: "不含", with: "")
+            .replacingOccurrences(of: "不支持：", with: "")
+            .replacingOccurrences(of: "不支持", with: "")
+            .replacingOccurrences(of: "除外", with: "")
+        return cleaned
+            .components(separatedBy: CharacterSet(charactersIn: "、，,/;；"))
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t（）()。")) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func parseAreasWithInlineExclusion(_ raw: String?) -> (supported: [String], excluded: [String]) {
+        guard let raw, !raw.isEmpty else { return ([], []) }
+        let markers = ["不含：", "不含:", "不含", "不支持：", "不支持:", "不支持", "除外：", "除外:"]
+        for marker in markers {
+            if let range = raw.range(of: marker) {
+                let left = String(raw[..<range.lowerBound])
+                let right = String(raw[range.upperBound...])
+                return (splitAreaTokens(left), splitAreaTokens(right))
+            }
+        }
+        return (splitAreaTokens(raw), [])
+    }
+
+    private static func extractStationsFromProse(_ body: String, city: String) -> [String] {
+        var found: [String] = []
+        let pattern = #"[\p{Han}A-Za-z0-9]{1,12}(?:国际机场|机场|高铁站|火车站|南站|东站|西站|北站|虹桥站)"#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let matches = regex.matches(in: body, range: NSRange(body.startIndex..., in: body))
+            for m in matches {
+                if let range = Range(m.range, in: body) {
+                    let s = String(body[range])
+                    if !found.contains(s) { found.append(s) }
+                }
+            }
+        }
+        if found.isEmpty {
+            for airport in TravelLocationCatalog.airports where airport.city == city {
+                if body.contains(airport.code) || airport.aliases.contains(where: { body.contains($0) }) {
+                    found.append(airport.aliases.first ?? "\(city)机场")
+                }
+            }
+        }
+        return found
+    }
+
+    private static func extractAreasFromProse(_ body: String) -> (supported: [String], excluded: [String]) {
+        if let match = firstCapture(in: body, pattern: #"(?:支持(?:区域|范围)?|覆盖(?:区域|范围)?|服务范围)[：:]?\s*([^。\n]+)"#) {
+            return parseAreasWithInlineExclusion(match)
+        }
+        if let paren = firstCapture(in: body, pattern: #"[（(]([^）)]+)[）)]"#) {
+            return parseAreasWithInlineExclusion(paren)
+        }
+        return ([], [])
+    }
+
+    private static func extractDistanceKm(from text: String) -> Int? {
+        if let numStr = firstCapture(in: text, pattern: #"(?:上限|限|≤|<=|不超过|以内|免费)?\s*(\d{2,3})\s*(?:公里|km|KM|千米)"#),
+           let v = Int(numStr), v >= 10, v <= 500 {
+            return v
+        }
+        return nil
+    }
+
+    private static func extractFirstInt(from text: String?) -> Int? {
+        guard let text, let s = firstCapture(in: text, pattern: #"(\d+)"#) else { return nil }
+        return Int(s)
+    }
+
+    private static func firstMatch(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range, in: text) else { return nil }
+        return String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func firstCapture(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+// MARK: - Pure-Swift Zero-Dependency XLSX Reader (ZIP + Compression + XMLParser)
+
+enum XLSXSimpleReader {
+    struct Sheet {
+        let name: String
+        let rows: [[String]]
+    }
+
+    enum ReaderError: LocalizedError {
+        case invalidArchive
+        case decompressionFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidArchive: return "不是有效的 .xlsx 文件"
+            case .decompressionFailed: return "解压工作表数据失败"
+            }
+        }
+    }
+
+    static func readSheets(from url: URL) throws -> [Sheet] {
+        let data = try Data(contentsOf: url)
+        let entries = try unzipEntries(from: data)
+        let sharedStrings = entries["xl/sharedStrings.xml"].map(parseSharedStrings) ?? []
+        let sheetPaths = entries.keys
+            .filter { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }
+            .sorted()
+        guard !sheetPaths.isEmpty else { throw ReaderError.invalidArchive }
+        return sheetPaths.compactMap { path in
+            guard let xmlData = entries[path] else { return nil }
+            let rows = parseWorksheet(xmlData, sharedStrings: sharedStrings)
+            return Sheet(name: URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent, rows: rows)
+        }
+    }
+
+    private static func unzipEntries(from data: Data) throws -> [String: Data] {
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        guard count >= 22 else { throw ReaderError.invalidArchive }
+
+        // Locate End of Central Directory (EOCD) signature 0x06054b50
+        let minOffset = max(0, count - 65_557)
+        var eocdOffset: Int?
+        var pos = count - 22
+        while pos >= minOffset {
+            if bytes[pos] == 0x50 && bytes[pos + 1] == 0x4B && bytes[pos + 2] == 0x05 && bytes[pos + 3] == 0x06 {
+                eocdOffset = pos
+                break
+            }
+            pos -= 1
+        }
+        guard let eocd = eocdOffset else { throw ReaderError.invalidArchive }
+
+        let totalEntries = Int(readUInt16(bytes, eocd + 10))
+        let cdOffset = Int(readUInt32(bytes, eocd + 16))
+        guard cdOffset >= 0, cdOffset < count else { throw ReaderError.invalidArchive }
+
+        var result: [String: Data] = [:]
+        var cursor = cdOffset
+        for _ in 0..<totalEntries {
+            guard cursor + 46 <= count,
+                  bytes[cursor] == 0x50 && bytes[cursor + 1] == 0x4B && bytes[cursor + 2] == 0x01 && bytes[cursor + 3] == 0x02 else {
+                break
+            }
+            let compressionMethod = readUInt16(bytes, cursor + 10)
+            let compressedSize = Int(readUInt32(bytes, cursor + 20))
+            let uncompressedSize = Int(readUInt32(bytes, cursor + 24))
+            let nameLen = Int(readUInt16(bytes, cursor + 28))
+            let extraLen = Int(readUInt16(bytes, cursor + 30))
+            let commentLen = Int(readUInt16(bytes, cursor + 32))
+            let localHeaderOffset = Int(readUInt32(bytes, cursor + 42))
+
+            let nameStart = cursor + 46
+            guard nameStart + nameLen <= count else { break }
+            let name = String(bytes: bytes[nameStart..<(nameStart + nameLen)], encoding: .utf8) ?? ""
+            cursor = nameStart + nameLen + extraLen + commentLen
+
+            guard name == "xl/sharedStrings.xml" || (name.hasPrefix("xl/worksheets/sheet") && name.hasSuffix(".xml")) else {
+                continue
+            }
+            guard localHeaderOffset + 30 <= count,
+                  bytes[localHeaderOffset] == 0x50 && bytes[localHeaderOffset + 1] == 0x4B && bytes[localHeaderOffset + 2] == 0x03 && bytes[localHeaderOffset + 3] == 0x04 else {
+                continue
+            }
+            let localNameLen = Int(readUInt16(bytes, localHeaderOffset + 26))
+            let localExtraLen = Int(readUInt16(bytes, localHeaderOffset + 28))
+            let dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen
+            let dataEnd = dataStart + compressedSize
+            guard dataEnd <= count else { continue }
+
+            let payload = Data(bytes[dataStart..<dataEnd])
+            if compressionMethod == 0 {
+                result[name] = payload
+            } else if compressionMethod == 8 {
+                result[name] = try inflateRawDeflate(payload, expectedSize: max(uncompressedSize, 4096))
+            }
+        }
+        return result
+    }
+
+    private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
+        var capacity = max(expectedSize + 1024, compressed.count * 4)
+        for _ in 0..<5 {
+            var dst = [UInt8](repeating: 0, count: capacity)
+            let decodedSize: Int = compressed.withUnsafeBytes { srcBuf in
+                guard let srcPtr = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                return compression_decode_buffer(&dst, capacity, srcPtr, compressed.count, nil, COMPRESSION_ZLIB)
+            }
+            if decodedSize > 0 && decodedSize < capacity {
+                return Data(dst.prefix(decodedSize))
+            }
+            capacity *= 2
+        }
+        throw ReaderError.decompressionFailed
+    }
+
+    private static func readUInt16(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+        UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+    }
+
+    private static func readUInt32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    private static func parseSharedStrings(_ data: Data) -> [String] {
+        final class Delegate: NSObject, XMLParserDelegate {
+            var strings: [String] = []
+            var inSI = false
+            var inT = false
+            var current = ""
+
+            func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+                if elementName == "si" {
+                    inSI = true
+                    current = ""
+                } else if inSI && elementName == "t" {
+                    inT = true
+                }
+            }
+
+            func parser(_ parser: XMLParser, foundCharacters string: String) {
+                if inT { current.append(string) }
+            }
+
+            func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                if elementName == "t" {
+                    inT = false
+                } else if elementName == "si" {
+                    inSI = false
+                    strings.append(current)
+                }
+            }
+        }
+        let delegate = Delegate()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.strings
+    }
+
+    private static func parseWorksheet(_ data: Data, sharedStrings: [String]) -> [[String]] {
+        final class Delegate: NSObject, XMLParserDelegate {
+            let sharedStrings: [String]
+            var rows: [[String]] = []
+            var currentCells: [Int: String] = [:]
+            var currentColIndex = 0
+            var currentCellType = ""
+            var inV = false
+            var inInlineT = false
+            var buffer = ""
+
+            init(sharedStrings: [String]) {
+                self.sharedStrings = sharedStrings
+            }
+
+            func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+                if elementName == "row" {
+                    currentCells = [:]
+                    currentColIndex = 0
+                } else if elementName == "c" {
+                    currentCellType = attributeDict["t"] ?? ""
+                    if let ref = attributeDict["r"], let col = columnIndex(from: ref) {
+                        currentColIndex = col
+                    }
+                    buffer = ""
+                } else if elementName == "v" {
+                    inV = true
+                    buffer = ""
+                } else if elementName == "t" {
+                    inInlineT = true
+                }
+            }
+
+            func parser(_ parser: XMLParser, foundCharacters string: String) {
+                if inV || inInlineT { buffer.append(string) }
+            }
+
+            func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+                if elementName == "v" {
+                    inV = false
+                } else if elementName == "t" {
+                    inInlineT = false
+                } else if elementName == "c" {
+                    let value: String
+                    if currentCellType == "s", let idx = Int(buffer.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       idx >= 0, idx < sharedStrings.count {
+                        value = sharedStrings[idx]
+                    } else {
+                        value = buffer
+                    }
+                    currentCells[currentColIndex] = value
+                    currentColIndex += 1
+                } else if elementName == "row" {
+                    if let maxCol = currentCells.keys.max() {
+                        var line = [String](repeating: "", count: maxCol + 1)
+                        for (col, val) in currentCells { line[col] = val }
+                        rows.append(line)
+                    }
+                }
+            }
+
+            private func columnIndex(from cellRef: String) -> Int? {
+                var value = 0
+                var hasLetter = false
+                for scalar in cellRef.unicodeScalars {
+                    if scalar.value >= 65 && scalar.value <= 90 {
+                        value = value * 26 + Int(scalar.value - 64)
+                        hasLetter = true
+                    } else if scalar.value >= 97 && scalar.value <= 122 {
+                        value = value * 26 + Int(scalar.value - 96)
+                        hasLetter = true
+                    } else {
+                        break
+                    }
+                }
+                return hasLetter ? value - 1 : nil
+            }
+        }
+        let delegate = Delegate(sharedStrings: sharedStrings)
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.rows
+    }
+}

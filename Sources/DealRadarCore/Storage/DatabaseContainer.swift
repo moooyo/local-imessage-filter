@@ -429,6 +429,72 @@ public final class DatabaseContainer: Sendable {
                 DROP INDEX IF EXISTS idx_offers_active_published;
             """)
         }
+
+        migrator.registerMigration("v7_travel_benefits_lookup") { db in
+            try db.execute(sql: """
+                CREATE TABLE travel_programs (
+                    id                          TEXT PRIMARY KEY,
+                    kind                        TEXT NOT NULL CHECK(kind IN ('transfer', 'lounge')),
+                    issuer                      TEXT NOT NULL,
+                    canonical_issuer            TEXT NOT NULL,
+                    program_name                TEXT NOT NULL,
+                    provider                    TEXT,
+                    linked_holding_ids_json     TEXT NOT NULL DEFAULT '[]',
+                    linked_entitlement_ids_json TEXT NOT NULL DEFAULT '[]',
+                    rules_json                  TEXT NOT NULL DEFAULT '{}',
+                    source_filename             TEXT,
+                    source_notes                TEXT,
+                    created_at                  TEXT NOT NULL,
+                    updated_at                  TEXT NOT NULL
+                );
+                CREATE INDEX idx_travel_programs_kind_issuer
+                    ON travel_programs(kind, canonical_issuer);
+
+                CREATE TABLE travel_lounge_entries (
+                    id                        TEXT PRIMARY KEY,
+                    program_id                TEXT NOT NULL REFERENCES travel_programs(id) ON DELETE CASCADE,
+                    country_region            TEXT NOT NULL DEFAULT '中国内地',
+                    city                      TEXT NOT NULL,
+                    station_name              TEXT NOT NULL,
+                    station_code              TEXT,
+                    station_kind              TEXT NOT NULL DEFAULT 'airport',
+                    terminal                  TEXT,
+                    lounge_name               TEXT NOT NULL,
+                    location_detail           TEXT,
+                    security_area             TEXT NOT NULL DEFAULT 'unknown',
+                    domestic_or_international TEXT,
+                    open_hours                TEXT,
+                    features_json             TEXT NOT NULL DEFAULT '[]',
+                    guest_rule                TEXT,
+                    notes                     TEXT,
+                    dedup_key                 TEXT NOT NULL,
+                    updated_at                TEXT NOT NULL
+                );
+                CREATE INDEX idx_travel_lounges_program ON travel_lounge_entries(program_id);
+                CREATE INDEX idx_travel_lounges_city ON travel_lounge_entries(city, station_code);
+
+                CREATE TABLE travel_transfer_entries (
+                    id                   TEXT PRIMARY KEY,
+                    program_id           TEXT NOT NULL REFERENCES travel_programs(id) ON DELETE CASCADE,
+                    country_region       TEXT NOT NULL DEFAULT '中国内地',
+                    city                 TEXT NOT NULL,
+                    station_name         TEXT NOT NULL,
+                    station_code         TEXT,
+                    station_kind         TEXT NOT NULL DEFAULT 'airport',
+                    supported_areas_json TEXT NOT NULL DEFAULT '[]',
+                    excluded_areas_json  TEXT NOT NULL DEFAULT '[]',
+                    distance_limit_km    INTEGER,
+                    vehicle_types_json   TEXT NOT NULL DEFAULT '[]',
+                    booking_lead_time    TEXT,
+                    surcharge_note       TEXT,
+                    notes                TEXT,
+                    dedup_key            TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL
+                );
+                CREATE INDEX idx_travel_transfers_program ON travel_transfer_entries(program_id);
+                CREATE INDEX idx_travel_transfers_city ON travel_transfer_entries(city, station_code);
+            """)
+        }
         return migrator
     }
 }

@@ -87,6 +87,7 @@ public struct MacRootView: View {
     @State private var airlinePopoverFocus: AirlineEventIdentity?
     @State private var expandedGroups: Set<String> = ["banks", "payments", "airlines"]
     @State private var editingHolding: IdentifiableHolding?
+    @State private var travelImportRequest: TravelImportSheetRequest?
     @State private var reminderOfferId: IdentifiableID?
     @State private var progressOfferId: IdentifiableID?
     @State private var editOfferId: IdentifiableID?
@@ -272,6 +273,9 @@ public struct MacRootView: View {
         }
         .sheet(item: $editingHolding) { item in
             HoldingProfileEditorSheet(store: store, holding: item.holding)
+        }
+        .sheet(item: $travelImportRequest) { req in
+            TravelBenefitImportSheet(store: store, initialKind: req.kind, existingProgram: req.existingProgram)
         }
         .sheet(item: $reminderOfferId) { item in
             TrackingReminderSheet(store: store, offerId: item.id)
@@ -815,7 +819,18 @@ public struct MacRootView: View {
                 }
 
             case .wallet:
-                if let rowId = store.selectedWalletRowId,
+                if store.walletDisplayMode == .travelLookup {
+                    Button {
+                        travelImportRequest = TravelImportSheetRequest(kind: store.travelLookupKind, existingProgram: nil)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text("导入规则")
+                        }
+                    }
+                    .buttonStyle(DRProminentToolbarButtonStyle())
+                } else if let rowId = store.selectedWalletRowId,
                    let selection = parseWalletSelection(rowId) {
                     switch selection {
                     case .card(let holdingId):
@@ -1761,7 +1776,15 @@ public struct MacRootView: View {
         return VStack(spacing: 0) {
             WalletHeaderControlsView(store: store)
 
-            if store.walletDisplayMode == .byExpiry {
+            if store.walletDisplayMode == .travelLookup {
+                TravelLookupListColumnView(
+                    store: store,
+                    scrollbarGutter: Self.listScrollbarGutter,
+                    onOpenImport: { kind, existing in
+                        travelImportRequest = TravelImportSheetRequest(kind: kind, existingProgram: existing)
+                    }
+                )
+            } else if store.walletDisplayMode == .byExpiry {
                 let buckets = store.walletExpiryBuckets()
                 if buckets.isEmpty {
                     walletEmptyState(hasFilter: hasFilter)
@@ -2041,7 +2064,27 @@ public struct MacRootView: View {
             }
 
         case .wallet:
-            if let rowId = store.selectedWalletRowId,
+            if store.walletDisplayMode == .travelLookup {
+                if let entryId = store.selectedTravelEntryId {
+                    TravelLookupDetailView(
+                        store: store,
+                        entryId: entryId,
+                        onOpenImport: { kind, existing in
+                            travelImportRequest = TravelImportSheetRequest(kind: kind, existingProgram: existing)
+                        },
+                        onSelectEntry: { nextId in
+                            store.selectedTravelEntryId = nextId
+                        }
+                    )
+                } else if store.filteredTravelLookupGroups().isEmpty {
+                    DRColor.paper
+                } else {
+                    Text("未选择项目")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if let rowId = store.selectedWalletRowId,
                let selection = parseWalletSelection(rowId) {
                 switch selection {
                 case .card(let holdingId):
@@ -2100,6 +2143,12 @@ public struct MacRootView: View {
 private struct IdentifiableHolding: Identifiable {
     let holding: HoldingRecord
     var id: String { holding.id }
+}
+
+private struct TravelImportSheetRequest: Identifiable {
+    let id = UUID()
+    let kind: TravelBenefitKind
+    let existingProgram: TravelProgramRecord?
 }
 
 private struct IdentifiableID: Identifiable {

@@ -169,6 +169,16 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var selectedWalletStatus: WalletStatusFilter = .current
     public var walletUnwaivedAnnualFeeOnly: Bool = false
 
+    // Travel Benefits Lookup State (Lounge & Airport/Station Transfer)
+    public private(set) var travelPrograms: [TravelProgramRecord] = []
+    public private(set) var travelLounges: [TravelLoungeEntryRecord] = []
+    public private(set) var travelTransfers: [TravelTransferEntryRecord] = []
+    public var travelLookupKind: TravelBenefitKind = .transfer
+    public var travelLookupQuery: String = ""
+    public var travelLookupIssuerKey: String? = nil
+    public var travelLookupStationKind: TravelStationKind? = nil
+    public var selectedTravelEntryId: String? = nil
+
     // Operations & Consumed Messages State
     public var isRecognitionPaused: Bool = false
     public private(set) var isInitialLoading: Bool = false
@@ -189,6 +199,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var offerRepo: OfferRepository
     @ObservationIgnored private var walletRepo: WalletRepository
     @ObservationIgnored private var sourceRepo: SourceRepository
+    @ObservationIgnored private var travelRepo: TravelBenefitRepository
     @ObservationIgnored private let searchEngine = LocalSearchEngine()
     @ObservationIgnored private let catalog: WorkspaceDisplayCatalog
     @ObservationIgnored private var consumedUndoIds: Set<String> = []
@@ -358,6 +369,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         self.offerRepo = OfferRepository(container: container)
         self.walletRepo = WalletRepository(container: container)
         self.sourceRepo = SourceRepository(container: container)
+        self.travelRepo = TravelBenefitRepository(container: container)
 
         if deferInitialLoad {
             self.isInitialLoading = true
@@ -1928,6 +1940,338 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
             return lhs.id < rhs.id
         }
+    }
+
+    // MARK: - Travel Benefits Lookup (Lounge & Transfer)
+
+    public func travelLookupIssuers(kind: TravelBenefitKind? = nil) -> [(key: String, name: String)] {
+        let targetKind = kind ?? travelLookupKind
+        var seen = Set<String>()
+        var result: [(key: String, name: String)] = []
+        for program in travelPrograms where program.kind == targetKind {
+            let key = IssuerRegistry.canonicalKey(for: program.issuer)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            result.append((key: key, name: IssuerRegistry.canonicalName(for: program.issuer)))
+        }
+        return result.sorted { $0.name < $1.name }
+    }
+
+    public func travelBalanceBadges(for program: TravelProgramRecord) -> [String] {
+        let linked = travelLinkedEntitlements(for: program)
+        var badges: [String] = []
+        for ent in linked {
+            let effective = effectiveWalletEntitlement(ent)
+            guard WalletStatusFilter.current.matches(effective.state) else { continue }
+            if effective.family == .allowancePool, let rem = BalanceCalculator.remainingBalance(from: effective.logs) {
+                badges.append("剩 \(rem.formattedString)")
+            } else {
+                let val = effective.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty {
+                    let prefix = effective.state == .claimable ? "待领 " : (effective.state == .promised ? "待发 " : "可用 ")
+                    badges.append("\(prefix)\(val)")
+                }
+            }
+        }
+        return Array(badges.prefix(2))
+    }
+
+    public func travelLinkedHoldings(for program: TravelProgramRecord) -> [HoldingRecord] {
+        let ids = Set(program.linkedHoldingIds)
+        guard !ids.isEmpty else { return [] }
+        return holdings.filter { $0.active && ids.contains($0.id) }
+    }
+
+    public func travelLinkedEntitlements(for program: TravelProgramRecord) -> [EntitlementRecord] {
+        let ids = Set(program.linkedEntitlementIds)
+        guard !ids.isEmpty else { return [] }
+        return entitlements.filter { $0.deletedAt == nil && ids.contains($0.id) }
+    }
+
+    public func candidateEntitlementsForTravelProgram(issuer: String) -> [EntitlementRecord] {
+        let targetKey = IssuerRegistry.canonicalKey(for: issuer)
+        return entitlements
+            .map(effectiveWalletEntitlement)
+            .filter { ent in
+                guard ent.deletedAt == nil, WalletStatusFilter.current.matches(ent.state) else { return false }
+                guard ent.family != .pointsMilesAccount else { return false }
+                return targetKey.isEmpty || IssuerRegistry.canonicalKey(for: ent.issuer) == targetKey
+            }
+    }
+
+    public func candidateHoldingsForTravelProgram(issuer: String) -> [HoldingRecord] {
+        let targetKey = IssuerRegistry.canonicalKey(for: issuer)
+        return holdings.filter { holding in
+            guard holding.active, holding.kind == .card else { return false }
+            return targetKey.isEmpty || IssuerRegistry.canonicalKey(for: holding.institution) == targetKey
+        }
+    }
+
+    public func filteredTravelLookupGroups(
+        kind: TravelBenefitKind? = nil,
+        query: String? = nil,
+        issuerKey: String? = nil,
+        stationKind: TravelStationKind? = nil
+    ) -> [TravelStationLookupGroup] {
+        let activeKind = kind ?? travelLookupKind
+        let rawQuery = (query ?? travelLookupQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeIssuer = issuerKey ?? travelLookupIssuerKey ?? selectedInstitutionKey
+        let activeStationKind = stationKind ?? travelLookupStationKind
+
+        let programsById = Dictionary(
+            uniqueKeysWithValues: travelPrograms
+                .filter { $0.kind == activeKind }
+                .map { ($0.id, $0) }
+        )
+        let queryTokens = rawQuery
+            .lowercased()
+            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·,，、/|")))
+            .filter { !$0.isEmpty }
+
+        var matchedRows: [TravelLookupMatchRow] = []
+
+        switch activeKind {
+        case .transfer:
+            for entry in travelTransfers {
+                guard let program = programsById[entry.programId] else { continue }
+                if let activeIssuer, !activeIssuer.isEmpty, !matchesInstitution(program.issuer, filterKey: activeIssuer) {
+                    continue
+                }
+                if let activeStationKind, entry.stationKind != activeStationKind {
+                    continue
+                }
+                if !queryTokens.isEmpty {
+                    let haystack = [
+                        entry.countryRegion,
+                        entry.city,
+                        entry.stationName,
+                        entry.stationCode ?? "",
+                        entry.stationKind.title,
+                        entry.supportedAreas.joined(separator: " "),
+                        entry.excludedAreas.joined(separator: " "),
+                        entry.notes ?? "",
+                        entry.surchargeNote ?? "",
+                        program.issuer,
+                        program.canonicalIssuer,
+                        program.programName,
+                        program.provider ?? "",
+                    ].joined(separator: " ").lowercased()
+                    guard queryTokens.allSatisfy({ haystack.contains($0) }) else { continue }
+                }
+                matchedRows.append(TravelLookupMatchRow(
+                    id: "transfer::\(entry.id)",
+                    program: program,
+                    payload: .transfer(entry),
+                    balanceBadges: travelBalanceBadges(for: program)
+                ))
+            }
+
+        case .lounge:
+            for entry in travelLounges {
+                guard let program = programsById[entry.programId] else { continue }
+                if let activeIssuer, !activeIssuer.isEmpty, !matchesInstitution(program.issuer, filterKey: activeIssuer) {
+                    continue
+                }
+                if let activeStationKind, entry.stationKind != activeStationKind {
+                    continue
+                }
+                if !queryTokens.isEmpty {
+                    let haystack = [
+                        entry.countryRegion,
+                        entry.city,
+                        entry.stationName,
+                        entry.stationCode ?? "",
+                        entry.stationKind.title,
+                        entry.terminal ?? "",
+                        entry.loungeName,
+                        entry.locationDetail ?? "",
+                        entry.securityArea.title,
+                        entry.domesticOrInternational ?? "",
+                        entry.features.joined(separator: " "),
+                        entry.guestRule ?? "",
+                        entry.notes ?? "",
+                        program.issuer,
+                        program.canonicalIssuer,
+                        program.programName,
+                        program.provider ?? "",
+                    ].joined(separator: " ").lowercased()
+                    guard queryTokens.allSatisfy({ haystack.contains($0) }) else { continue }
+                }
+                matchedRows.append(TravelLookupMatchRow(
+                    id: "lounge::\(entry.id)",
+                    program: program,
+                    payload: .lounge(entry),
+                    balanceBadges: travelBalanceBadges(for: program)
+                ))
+            }
+        }
+
+        // Group reverse-lookup results by (city, stationName, stationKind)
+        var groupOrder: [String] = []
+        var byKey: [String: (country: String, city: String, station: String, code: String?, kind: TravelStationKind, rows: [TravelLookupMatchRow])] = [:]
+
+        for row in matchedRows {
+            let groupKey = "\(row.city.lowercased())|\(row.stationName.lowercased())|\(row.stationKind.rawValue)"
+            if byKey[groupKey] == nil {
+                groupOrder.append(groupKey)
+                byKey[groupKey] = (row.countryRegion, row.city, row.stationName, row.stationCode, row.stationKind, [row])
+            } else {
+                byKey[groupKey]?.rows.append(row)
+                if byKey[groupKey]?.code == nil, let c = row.stationCode {
+                    byKey[groupKey]?.code = c
+                }
+            }
+        }
+
+        return groupOrder.compactMap { key in
+            guard let item = byKey[key] else { return nil }
+            let sortedRows = item.rows.sorted { lhs, rhs in
+                // Prioritize rows with available wallet balance, then issuer/name
+                if lhs.balanceBadges.isEmpty != rhs.balanceBadges.isEmpty {
+                    return !lhs.balanceBadges.isEmpty
+                }
+                if lhs.program.canonicalIssuer != rhs.program.canonicalIssuer {
+                    return lhs.program.canonicalIssuer < rhs.program.canonicalIssuer
+                }
+                return lhs.id < rhs.id
+            }
+            return TravelStationLookupGroup(
+                id: key,
+                countryRegion: item.country,
+                city: item.city,
+                stationName: item.station,
+                stationCode: item.code,
+                stationKind: item.kind,
+                rows: sortedRows
+            )
+        }
+    }
+
+    public func travelLookupRow(id: String) -> TravelLookupMatchRow? {
+        if id.hasPrefix("transfer::") {
+            let rawId = String(id.dropFirst("transfer::".count))
+            guard let entry = travelTransfers.first(where: { $0.id == rawId }),
+                  let program = travelPrograms.first(where: { $0.id == entry.programId }) else { return nil }
+            return TravelLookupMatchRow(
+                id: id,
+                program: program,
+                payload: .transfer(entry),
+                balanceBadges: travelBalanceBadges(for: program)
+            )
+        }
+        if id.hasPrefix("lounge::") {
+            let rawId = String(id.dropFirst("lounge::".count))
+            guard let entry = travelLounges.first(where: { $0.id == rawId }),
+                  let program = travelPrograms.first(where: { $0.id == entry.programId }) else { return nil }
+            return TravelLookupMatchRow(
+                id: id,
+                program: program,
+                payload: .lounge(entry),
+                balanceBadges: travelBalanceBadges(for: program)
+            )
+        }
+        return nil
+    }
+
+    public func findMatchingTravelProgram(
+        kind: TravelBenefitKind,
+        issuer: String,
+        programName: String
+    ) -> TravelProgramRecord? {
+        try? travelRepo.findMatchingProgram(kind: kind, issuer: issuer, programName: programName)
+    }
+
+    public func parseTravelBenefit(
+        kind: TravelBenefitKind,
+        source: TravelBenefitDocumentParser.InputSource,
+        issuerHint: String?
+    ) async -> TravelBenefitParseDraft {
+        let transport = runtime?.activeAITransport
+        return await Task.detached(priority: .userInitiated) {
+            await TravelBenefitDocumentParser.parse(
+                kind: kind,
+                source: source,
+                issuerHint: issuerHint,
+                aiTransport: transport
+            )
+        }.value
+    }
+
+    @discardableResult
+    public func importTravelBenefit(
+        kind: TravelBenefitKind,
+        issuer: String,
+        programName: String,
+        provider: String?,
+        linkedHoldingIds: [String],
+        linkedEntitlementIds: [String],
+        rules: TravelProgramRules,
+        sourceFilename: String?,
+        lounges: [TravelLoungeDraft],
+        transfers: [TravelTransferDraft],
+        mode: TravelImportMode
+    ) throws -> TravelImportOutcome {
+        let trimmedIssuer = issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedIssuer.isEmpty, !trimmedName.isEmpty else {
+            throw WorkspaceWriteError.invalidQuantity("请填写银行/机构与权益渠道名称。")
+        }
+        let now = nextTimestamp()
+        let program = TravelProgramRecord(
+            kind: kind,
+            issuer: trimmedIssuer,
+            programName: trimmedName,
+            provider: provider,
+            linkedHoldingIds: linkedHoldingIds,
+            linkedEntitlementIds: linkedEntitlementIds,
+            rules: rules,
+            sourceFilename: sourceFilename,
+            createdAt: now,
+            updatedAt: now
+        )
+        let loungeRecords = lounges.map { $0.toRecord(programId: program.id, now: now) }
+        let transferRecords = transfers.map { $0.toRecord(programId: program.id, now: now) }
+        let outcome = try travelRepo.importProgram(
+            program: program,
+            loungeEntries: loungeRecords,
+            transferEntries: transferRecords,
+            mode: mode,
+            now: now
+        )
+        reload()
+        travelLookupKind = kind
+        walletDisplayMode = .travelLookup
+        if let firstRow = filteredTravelLookupGroups(kind: kind).first?.rows.first {
+            selectedTravelEntryId = firstRow.id
+        }
+        activeToast = WorkspaceToast(
+            message: "已导入「\(outcome.program.canonicalIssuer) · \(outcome.program.programName)」共 \(outcome.totalCount) 条\(kind.title)记录"
+        )
+        return outcome
+    }
+
+    public func updateTravelProgramLinks(
+        programId: String,
+        holdingIds: [String],
+        entitlementIds: [String]
+    ) throws {
+        _ = try travelRepo.updateProgramLinks(
+            programId: programId,
+            holdingIds: holdingIds,
+            entitlementIds: entitlementIds,
+            now: nextTimestamp()
+        )
+        reload()
+        activeToast = WorkspaceToast(message: "已更新卡片与权益关联")
+    }
+
+    public func deleteTravelProgram(id: String) throws {
+        let name = travelPrograms.first(where: { $0.id == id })?.programName ?? "规则渠道"
+        try travelRepo.deleteProgram(id: id)
+        if let selected = selectedTravelEntryId, travelLookupRow(id: selected)?.program.id == id {
+            selectedTravelEntryId = nil
+        }
+        reload()
+        activeToast = WorkspaceToast(message: "已删除「\(name)」")
     }
 
     public func airlineAccounts(forInstitutionKey key: String? = nil) -> [AirlineAccountProjection] {
@@ -4572,6 +4916,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func resetSyntheticLibrary() {
         guard let resetHandler else { return }
         (container, offerRepo, walletRepo, sourceRepo) = resetHandler()
+        travelRepo = TravelBenefitRepository(container: container)
         consumedUndoIds = []
         mutationSequence = 0
         newArrivalSequence = 0
@@ -4588,6 +4933,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedTrackingPhases = []
         selectedWalletStatus = .current
         walletUnwaivedAnnualFeeOnly = false
+        travelLookupQuery = ""
+        travelLookupIssuerKey = nil
+        travelLookupStationKind = nil
+        selectedTravelEntryId = nil
         selectedOfferId = defaultSelection.offerId
         selectTrackingDetail(defaultSelection.trackedOfferId)
         selectedWalletRowId = defaultSelection.walletRowId
@@ -4798,6 +5147,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if pendingSources != snap.pendingSources { pendingSources = snap.pendingSources; anyDataChanged = true }
         if trashedOffers != snap.trashedOffers { trashedOffers = snap.trashedOffers; anyDataChanged = true }
         if trashedEntitlements != snap.trashedEntitlements { trashedEntitlements = snap.trashedEntitlements; anyDataChanged = true }
+        if travelPrograms != snap.travelPrograms { travelPrograms = snap.travelPrograms; anyDataChanged = true }
+        if travelLounges != snap.travelLounges { travelLounges = snap.travelLounges; anyDataChanged = true }
+        if travelTransfers != snap.travelTransfers { travelTransfers = snap.travelTransfers; anyDataChanged = true }
         // `sourceHealthStats` is observed directly by SidebarHealthFooterView and SettingsSplitView;
         // updating it must never bump global `revision` or flush discovery/tracking/wallet caches.
         if let stats = snap.sourceHealthStats, sourceHealthStats != stats {

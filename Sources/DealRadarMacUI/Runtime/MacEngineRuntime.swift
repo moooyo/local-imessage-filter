@@ -163,6 +163,11 @@ public final class MacEngineRuntime {
     @ObservationIgnored private let messagesAdapter: MessagesAdapter
     @ObservationIgnored private let wxDBAdapter: WxDBAdapter
     @ObservationIgnored private let omlxClient: OMLXClient?
+    /// Exposes the local oMLX transport for on-demand tasks (e.g. Travel Benefits rule parsing) only when ready.
+    public var activeAITransport: (any AIInferenceTransport)? {
+        guard aiHealth.isReady else { return nil }
+        return omlxClient
+    }
     @ObservationIgnored private let localDecisionAvailable = OSAllocatedUnfairLock(initialState: false)
     @ObservationIgnored private let orchestrator: PipelineOrchestrator
     @ObservationIgnored private let reconciler: NotificationReconciler

@@ -127,10 +127,11 @@ public enum TrackingDisplayMode: String, CaseIterable, Identifiable, Hashable, S
     }
 }
 
-/// Display mode for Unified Wallet (`按卡片 / 账户` / `按到期`).
+/// Display mode for Unified Wallet (`按卡片 / 账户` / `按到期` / `出行速查`).
 public enum WalletDisplayMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     case byCard
     case byExpiry
+    case travelLookup
 
     public var id: String { rawValue }
 
@@ -138,6 +139,7 @@ public enum WalletDisplayMode: String, CaseIterable, Identifiable, Hashable, Sen
         switch self {
         case .byCard: return "按卡片 / 账户"
         case .byExpiry: return "按到期"
+        case .travelLookup: return "出行速查"
         }
     }
 }
@@ -880,6 +882,72 @@ public struct EntitlementDetailProjection: Identifiable, Hashable, Sendable {
     public let linkedOfferTitle: String?
 
     public var id: String { entitlement.id }
+}
+
+/// Reverse-lookup result item for Wallet `出行速查` (transfer or lounge).
+public struct TravelLookupMatchRow: Identifiable, Hashable, Sendable {
+    public enum Payload: Hashable, Sendable {
+        case transfer(TravelTransferEntryRecord)
+        case lounge(TravelLoungeEntryRecord)
+    }
+
+    public let id: String
+    public let program: TravelProgramRecord
+    public let payload: Payload
+    public let balanceBadges: [String]
+
+    public var city: String {
+        switch payload {
+        case .transfer(let t): return t.city
+        case .lounge(let l): return l.city
+        }
+    }
+
+    public var countryRegion: String {
+        switch payload {
+        case .transfer(let t): return t.countryRegion
+        case .lounge(let l): return l.countryRegion
+        }
+    }
+
+    public var stationName: String {
+        switch payload {
+        case .transfer(let t): return t.stationName
+        case .lounge(let l): return l.stationName
+        }
+    }
+
+    public var stationCode: String? {
+        switch payload {
+        case .transfer(let t): return t.stationCode
+        case .lounge(let l): return l.stationCode
+        }
+    }
+
+    public var stationKind: TravelStationKind {
+        switch payload {
+        case .transfer(let t): return t.stationKind
+        case .lounge(let l): return l.stationKind
+        }
+    }
+}
+
+public struct TravelStationLookupGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let countryRegion: String
+    public let city: String
+    public let stationName: String
+    public let stationCode: String?
+    public let stationKind: TravelStationKind
+    public let rows: [TravelLookupMatchRow]
+
+    public var headerTitle: String {
+        let codePart = stationCode.map { " (\($0))" } ?? ""
+        if stationName.contains(city) {
+            return "\(stationName)\(codePart)"
+        }
+        return "\(city) · \(stationName)\(codePart)"
+    }
 }
 
 public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
