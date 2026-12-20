@@ -12,8 +12,8 @@ struct DiscoveryTransactionTests {
         func send(_ request: AIChatRequest) async throws -> AIChatResponse {
             switch request.schemaName {
             case "discover_offers": return AIChatResponse(content: """
-                [{"issuer":"Sample","title":"Offer A","benefit":"10","category":"direct_discount","audience":"all","cadence":null,"deadline":null,"path":null},
-                 {"issuer":"Sample","title":"Offer B","benefit":"20","category":"direct_discount","audience":"all","cadence":null,"deadline":null,"path":null}]
+                [{"issuer":"Sample Bank","title":"Offer A","benefit":"10","category":"direct_discount","audience":"all","cadence":null,"deadline":null,"path":null},
+                 {"issuer":"Sample Bank","title":"Offer B","benefit":"20","category":"direct_discount","audience":"all","cadence":null,"deadline":null,"path":null}]
                 """)
             case "fit_predicate": return AIChatResponse(content: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
             case "match_enum": return AIChatResponse(content: #"{"match":"NONE"}"#)

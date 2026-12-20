@@ -758,6 +758,75 @@ struct OfferDeduplicationRegressionTests {
             path: nil
         )) == nil)
 
+        // 1b. Unattributed e-commerce product SKU screenshots, personal checkout receipts, owned vouchers,
+        //     generic add-card checkout prompts, and unknown non-financial issuers drop cleanly
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "五粮液",
+            title: "信用卡分期满减优惠",
+            benefit: "信用卡专享用户专属福利，指导价¥3960，到手价¥3000（满3960减1000）；信用卡分期0手续费，积分抵现50%",
+            category: .pointsBonus,
+            audience: .all,
+            deadline: "2026-12-31",
+            path: "信用卡支付购买"
+        )) == nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "抖音",
+            title: "添加银行卡支付优惠",
+            benefit: "使用银行卡支付，最高减16.88元",
+            category: .directDiscount,
+            audience: .all,
+            path: "在抖音支付页面添加银行卡支付"
+        )) == nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国建设银行",
+            title: "满100减100立减金",
+            benefit: "满¥100.01可用¥100银行立减金",
+            category: .directDiscount,
+            audience: .all,
+            deadline: "2026-12-13",
+            path: "点击使用"
+        )) == nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "深圳前海入境消费立减活动",
+            title: "前海入境消费立减",
+            benefit: "消费立减，本单立减¥435.30（原价¥1,451.00，实付¥965.70）",
+            category: .directDiscount,
+            audience: .all
+        )) == nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "财富节",
+            title: "受邀客户享50元立减金券包",
+            benefit: "受邀客户专享50元立减金券包",
+            category: .directDiscount,
+            audience: .invited,
+            path: "点击链接领取"
+        )) == nil)
+
+        // 1c. Merchant-labeled offers that clearly name a single sponsoring bank in path/benefit re-home to that bank
+        let abcTea = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "霸王茶姬",
+            title: "香芋糯糯买一送一",
+            benefit: "消费满¥18可用赠品兑换券，享晴山香芋糯糯买一送一",
+            category: .directDiscount,
+            audience: .all,
+            path: "在农业银行信用卡权益页面领取赠品兑换券，消费满¥18时使用"
+        ))
+        #expect(abcTea?.issuer == "中国农业银行")
+
+        let bocomLadyM = DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "和平（LADY M）",
+            title: "和平50元代金券",
+            benefit: "50元代金券售价25元（5折，原价50元）",
+            category: .timedDrop,
+            audience: .all,
+            path: "最红星期五活动页面抢购"
+        ))
+        #expect(bocomLadyM?.issuer == "交通银行")
+
         // 2. Legitimate direct_discount offers with thresholds, first-bind rules, scenes, or concrete paths survive
         #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
             issuer: "招商银行",

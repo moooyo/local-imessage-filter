@@ -28,6 +28,7 @@ public enum DiscoverCodec {
        - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/入账/账单/扣款截屏、群友“领取成功 / 已存入微信账号”等个人晒单截图、提问与闲聊，本身绝不是新优惠。
        - 仅展示“已发放/已到手”奖励的余额或核销使用规则（例如“我的刷卡金 / 总刷卡金 / 可用余额 / 刷卡金规则 / 立减金使用说明 / 消费满X元可抵扣已得刷卡金”）的截图或文本，**除非上下文明确说明了当前可参与获取该奖励的具体活动规则与入口**，否则一律返回 {"offers": []}。
        - 微信/支付宝收银台付款选卡页、添加银行卡页，或个人定向/已领立减金提示中，**仅显示“XX银行立减X元”而没有任何具体活动规则、消费门槛、适用场景或明确参与方式**的碎片信息（很可能是个人立减金或特定账号特异提示），一律返回 {"offers": []}。
+       - 电商平台或分期商城的单品商品详情页截图（例如白酒、数码、日用品标注“指导价/到手价/信用卡分期0手续费/积分抵现”等），若**未明确写明具体主办银行名称及完整活动规则/入口**，一律返回 {"offers": []}，绝不要拿商品品牌（如“五粮液”“华为”“爱奇艺”）或活动口号充当 `issuer`。
        - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
        - 若附带海报图片模糊、分辨率过低或无法清晰辨认具体机构与金额规则，严禁猜测或编造活动内容，必须直接返回 {"offers": []}。
     6. 群聊多发言人隔离：
@@ -318,7 +319,50 @@ public enum DiscoverCodec {
             .map { ($0.key, $0) }
     )
 
-    private static func resolveSponsoringBankIssuer(rawIssuer: String, title: String, benefit: String) -> String {
+    private static let hospitalityAndTravelLoyaltyIssuers: [String] = [
+        "希尔顿", "万豪", "洲际", "ihg", "华住", "锦江", "凯悦", "雅高", "香格里拉", "亚朵",
+        "gha", "如意荟", "飞猪", "携程", "国航系",
+    ]
+    private static let recognizedFinancialIssuerSubstrings: [String] = [
+        "银行", "农商", "农信", "信用社", "证券", "金融", "航空", "航司", "支付", "闪付", "钱包",
+        "银联", "运通", "万事达", "visa", "mastercard", "amex", "jcb",
+        "数字人民币", "八达通", "八達通", "信銀", "建亚", "星展", "万里通", "62vip",
+    ]
+
+    private static func isRecognizedFinancialOrLoyaltyIssuer(_ rawIssuer: String) -> Bool {
+        let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let domain = IssuerRegistry.inferDomain(for: trimmed),
+           [.bank, .cardNetwork, .payment, .airline].contains(domain) {
+            return true
+        }
+        let lower = trimmed.lowercased()
+        if recognizedFinancialIssuerSubstrings.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if hospitalityAndTravelLoyaltyIssuers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // Composite co-brand labels (e.g. "Mastercard × GHA DISCOVERY", "中国银行 × 海南航空",
+        // "工商银行/农业银行/邮储银行") are valid when at least one component is a recognized issuer.
+        if trimmed.contains("/") || trimmed.contains("×") || trimmed.contains("+") || trimmed.contains("、") {
+            let parts = trimmed
+                .split(whereSeparator: { ["/", "×", "+", "、"].contains(String($0)) })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return parts.contains { part in
+                let pLower = part.lowercased()
+                if let d = IssuerRegistry.inferDomain(for: part), [.bank, .cardNetwork, .payment, .airline].contains(d) {
+                    return true
+                }
+                return recognizedFinancialIssuerSubstrings.contains(where: { pLower.contains($0) })
+                    || hospitalityAndTravelLoyaltyIssuers.contains(where: { pLower.contains($0) })
+            }
+        }
+        return false
+    }
+
+    private static func resolveSponsoringBankIssuer(rawIssuer: String, title: String, benefit: String, path: String?) -> String {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         var normalized = trimmed == "微信" ? "微信支付" : trimmed
 
@@ -354,17 +398,19 @@ public enum DiscoverCodec {
         }
 
         let domain = IssuerRegistry.inferDomain(for: normalized)
-        let isChannelOrNetworkIssuer = (domain == .payment || domain == .cardNetwork)
-            || normalized == "京东金融"
-            || normalized == "中国银联"
-        guard isChannelOrNetworkIssuer else { return normalized }
+        let lowerNorm = normalized.lowercased()
+        let isLoyaltyBrand = hospitalityAndTravelLoyaltyIssuers.contains(where: { lowerNorm.contains($0) })
+        let isChannelOrMerchantIssuer = (domain == .payment || domain == .cardNetwork || domain == .merchant || domain == nil)
+            && !isLoyaltyBrand
+            && !recognizedFinancialIssuerSubstrings.contains(where: { lowerNorm.contains($0) && domain != .payment && domain != .cardNetwork })
+        guard isChannelOrMerchantIssuer else { return normalized }
 
-        let text = "\(title) \(benefit)"
+        let text = "\(title) \(benefit) \(path ?? "")"
         if multiBankGenericMarkers.contains(where: { text.contains($0) }) {
             return normalized
         }
         let bankKeys = Set(
-            IssuerRegistry.extractEntityKeys(issuer: "", title: title, text: benefit)
+            IssuerRegistry.extractEntityKeys(issuer: "", title: title, text: "\(benefit) \(path ?? "")")
                 .filter { bankIssuersByKey[$0] != nil }
         )
         guard bankKeys.count == 1, let onlyKey = bankKeys.first, let bank = bankIssuersByKey[onlyKey] else {
@@ -383,6 +429,7 @@ public enum DiscoverCodec {
             "贵阳", "南宁", "海口", "沈阳", "长春", "太原", "石家庄", "兰州", "银川", "西宁",
             "呼和浩特", "拉萨", "珠海", "佛山", "东莞", "无锡", "常州", "南通", "温州", "嘉兴",
             "泉州", "烟台", "潍坊", "洛阳", "宜昌", "襄阳", "岳阳", "株洲", "宿迁", "深圳前海",
+            "长沙", "青岛", "宁波", "厦门", "大连", "苏州", "杭州", "南京", "成都", "重庆", "武汉", "天津",
         ]
     )
     private static func isBareCityOrRegionIssuer(_ issuer: String) -> Bool {
@@ -516,17 +563,37 @@ public enum DiscoverCodec {
         normalizedDeadline: String?,
         path: String?
     ) -> Bool {
+        let titleBenefit = "\(title) \(benefit)"
+        // Personal checkout receipt screenshot ("本单立减¥435.30，原价...实付...") is never a discoverable campaign.
+        if titleBenefit.contains("本单立减") && (titleBenefit.contains("实付") || titleBenefit.contains("原价")) {
+            return true
+        }
         guard category == .directDiscount else { return false }
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // Already-owned personal wallet voucher screenshot showing only "点击使用" with no acquisition/campaign context.
+        if trimmedPath == "点击使用"
+            && titleBenefit.contains("立减金")
+            && !["领", "报名", "抢", "活动", "首绑", "新户", "达标", "消费满"].contains(where: { titleBenefit.contains($0) }) {
+            return true
+        }
+
         let trimmedCadence = cadence?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard trimmedCadence.isEmpty else { return false }
         if let dl = normalizedDeadline, !dl.isEmpty, dl != "长期" {
             return false
         }
-        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Generic checkout "add bank card to save up to ¥X" prompt without first-bind/threshold/campaign context
+        // (e.g. "抖音 添加银行卡支付优惠 | 使用银行卡支付，最高减16.88元 | path=在抖音支付页面添加银行卡支付").
+        let isGenericAddCardCheckoutPrompt = (trimmedPath.contains("添加银行卡") || title.contains("添加银行卡"))
+            && !["首绑", "首次绑定", "新户", "新客", "满", "报名", "领券"].contains(where: { titleBenefit.contains($0) })
+        if isGenericAddCardCheckoutPrompt {
+            return true
+        }
+
         let pathIsNonActionable = trimmedPath.isEmpty || nonActionableCheckoutPaths.contains(trimmedPath)
         guard pathIsNonActionable else { return false }
 
-        let titleBenefit = "\(title) \(benefit)"
         let tbRange = NSRange(titleBenefit.startIndex..<titleBenefit.endIndex, in: titleBenefit)
         guard bareDiscountAmountRegex.firstMatch(in: titleBenefit, range: tbRange) != nil else {
             return false
@@ -558,7 +625,7 @@ public enum DiscoverCodec {
         let rawIssuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let benefit = card.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
-        let issuer = resolveSponsoringBankIssuer(rawIssuer: rawIssuer, title: title, benefit: benefit)
+        let issuer = resolveSponsoringBankIssuer(rawIssuer: rawIssuer, title: title, benefit: benefit, path: card.path)
         let combined = "\(issuer) \(title) \(benefit) \(card.path ?? "")"
 
         // 1. Vague / unknown issuer, orphan bank branch without parent bank, or blurry unverified benefit
@@ -703,28 +770,33 @@ public enum DiscoverCodec {
     }
 
     private static func isPureNonFinancialMerchantAd(issuer: String, text: String) -> Bool {
-        // Core financial/loyalty issuers (banks, card networks, payment platforms, airlines) are always allowed.
-        if let domain = IssuerRegistry.inferDomain(for: issuer),
-           [.bank, .cardNetwork, .payment, .airline].contains(domain) {
+        // Core financial & travel-loyalty issuers (banks, card networks, payment platforms, airlines, major hotel groups) are allowed.
+        if isRecognizedFinancialOrLoyaltyIssuer(issuer) {
             return false
         }
-        let lowerIssuer = issuer.lowercased()
-        let isKnownNonFinancialIssuer = nonFinancialMerchantIssuerMarkers.contains(where: { lowerIssuer.contains($0) })
-            || issuer.hasSuffix("广场") || issuer.hasSuffix("天地") || issuer.hasSuffix("商城") || issuer.hasSuffix("超市")
-        guard isKnownNonFinancialIssuer else {
-            return false
-        }
-        // Keep co-branded offers when a real bank / card network / payment platform sponsors the subsidy.
+        // Keep offers whose issuer is a merchant/campaign name ONLY when the text explicitly names a concrete
+        // sponsoring bank, card network, payment platform, or airline (NOT vague words like "信用卡" / "立减金" / "里程" alone).
         let extractedKeys = IssuerRegistry.extractEntityKeys(issuer: issuer, title: "", text: text)
-        let hasCoreSponsor = extractedKeys.contains { key in
+        let hasConcreteFinancialSponsor = extractedKeys.contains { key in
             guard let known = IssuerRegistry.allIssuers.first(where: { $0.key == key }) else { return false }
             return [.bank, .cardNetwork, .payment, .airline].contains(known.domain)
         }
-        if hasCoreSponsor {
+        if hasConcreteFinancialSponsor {
+            // Even when a payment app name appears, still drop pure e-commerce single-SKU product price screenshots
+            // (e.g. "指导价¥3960 到手价¥3000 信用卡分期") that lack a sponsoring bank.
+            let hasConcreteBank = extractedKeys.contains { key in bankIssuersByKey[key] != nil }
+            let isEcommerceProductListing = (text.contains("指导价") || text.contains("到手价"))
+                && !hasConcreteBank
+            return isEcommerceProductListing
+        }
+        // Also allow open-world regional bank names explicitly mentioned in text (e.g. "江苏太仓农商行").
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        if regionalBankNameRegex.firstMatch(in: text, range: range) != nil {
             return false
         }
-        return !["银行", "信用卡", "借记卡", "储蓄卡", "银联", "云闪付", "刷卡金", "微信立减金", "支付宝立减金"]
-            .contains(where: { text.contains($0) })
+        // Otherwise, neither the issuer nor the content identifies any concrete bank, card network, payment platform,
+        // or airline/hotel loyalty program (e.g. "五粮液" product SKU page, "华为", "菜鸟", "财富节", "通天马牌").
+        return true
     }
 
     public static func normalizeDeadline(_ raw: String?, receivedAt: String?) -> String? {
