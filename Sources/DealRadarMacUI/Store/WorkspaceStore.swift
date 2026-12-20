@@ -1569,7 +1569,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 appendRow(row, key: "state:\(st.rawValue)", title: label)
             } else {
                 let wd = chineseWeekdayLabel(row.localDate)
-                let title = "\(row.localDate.month)月\(row.localDate.day)日\(wd.isEmpty ? "" : " \(wd)")"
+                let yearPrefix = row.localDate.year == referenceDate.year ? "" : "\(row.localDate.year)年"
+                let title = "\(yearPrefix)\(row.localDate.month)月\(row.localDate.day)日\(wd.isEmpty ? "" : " \(wd)")"
                 appendRow(row, key: "date:\(row.localDate.isoString)", title: title)
             }
         }

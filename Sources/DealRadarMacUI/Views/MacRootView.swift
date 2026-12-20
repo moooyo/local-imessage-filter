@@ -1770,16 +1770,16 @@ public struct MacRootView: View {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(buckets) { bucket in
                                 let firstDate = bucket.rows.first?.localDate
-                                let dateHeading = firstDate.map(formatExpiryDateHeading) ?? bucket.title
+                                let dateHeading = firstDate.map { formatExpiryDateHeading($0, referenceYear: store.referenceDate.year) } ?? bucket.title
                                 let remaining = firstDate.map { expiryBucketRemaining($0, today: store.referenceDate) }
 
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(dateHeading)
+                                    Text(verbatim: dateHeading)
                                         .font(DRFont.footnoteStrong)
                                         .foregroundStyle(DRColor.ink)
                                         .monospacedDigit()
                                     if let remaining {
-                                        Text(remaining.text)
+                                        Text(verbatim: remaining.text)
                                             .font(DRFont.captionStrong)
                                             .foregroundStyle(remaining.isSoon ? DRColor.gold : DRColor.dim)
                                             .monospacedDigit()
@@ -1854,14 +1854,15 @@ public struct MacRootView: View {
         }
     }
 
-    private func formatExpiryDateHeading(_ day: CivilDate) -> String {
+    private func formatExpiryDateHeading(_ day: CivilDate, referenceYear: Int) -> String {
         let cal = DRCalendar.gmt
         let weekdays = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let yearPrefix = day.year == referenceYear ? "" : "\(day.year)年"
         if let date = cal.date(from: DateComponents(year: day.year, month: day.month, day: day.day)) {
             let wd = cal.component(.weekday, from: date)
-            return "\(day.month)月\(day.day)日 \(weekdays[wd])"
+            return "\(yearPrefix)\(day.month)月\(day.day)日 \(weekdays[wd])"
         }
-        return "\(day.month)月\(day.day)日"
+        return "\(yearPrefix)\(day.month)月\(day.day)日"
     }
 
     private func expiryBucketRemaining(_ target: CivilDate, today: CivilDate) -> (text: String, isSoon: Bool) {

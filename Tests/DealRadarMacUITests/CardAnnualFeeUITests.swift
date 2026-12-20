@@ -108,6 +108,18 @@ final class CardAnnualFeeUITests: XCTestCase {
         } else {
             XCTFail("Expected rolled .cardAnnualFee expiry row on Dec 26")
         }
+        // Cross-year expiry bucket heading includes explicit year (`2027年12月25日 ...`)
+        let rolledBucket = try XCTUnwrap(dec26Store.walletExpiryBuckets().first)
+        XCTAssertTrue(rolledBucket.title.hasPrefix("2027年12月25日"))
+        // Same-year expiry bucket heading omits year prefix
+        _ = try dec26Store.createManualEntitlement(
+            issuer: "招商银行", title: "当年立减券", valueDisplay: "¥10",
+            family: .voucherInstance, holdingId: nil, expiresAt: "2026-12-30",
+            credentialCode: nil, initialPoints: nil
+        )
+        let sameYearBucket = try XCTUnwrap(dec26Store.walletExpiryBuckets().first)
+        XCTAssertTrue(sameYearBucket.title.hasPrefix("12月30日"))
+        XCTAssertFalse(sameYearBucket.title.contains("2026年"))
         let reloadedCard = try XCTUnwrap(dec26Store.holdings.first(where: { $0.id == created.id }))
         XCTAssertFalse(reloadedCard.annualFee?.isWaivedForCurrentCycle(asOf: CivilDate(year: 2026, month: 12, day: 26)) ?? true)
     }
