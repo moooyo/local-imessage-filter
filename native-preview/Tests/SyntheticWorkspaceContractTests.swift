@@ -128,13 +128,14 @@ final class SyntheticWorkspaceContractTests: XCTestCase {
         let classicGroup = groups.first(where: { $0.id == SyntheticWorkspaceFixtures.HoldingID.cmbClassic })
         let airlineGroup = groups.first(where: { $0.id == SyntheticWorkspaceFixtures.HoldingID.cmbAirline })
         let emptyCardGroup = groups.first(where: { $0.id == SyntheticWorkspaceFixtures.HoldingID.icbcGold })
-        let independentGroup = groups.first(where: { $0.id == "independent" })
+        let benefitRows = store.benefitGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows)
 
+        XCTAssertTrue(groups.allSatisfy { $0.holding != nil }, "Wallet card groups must stay pure (actual holdings only).")
         XCTAssertEqual(classicGroup?.rows.first?.entitlement.id, SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)
         XCTAssertEqual(airlineGroup?.rows.first?.entitlement.id, SyntheticWorkspaceFixtures.EntitlementID.sharedLoungePool)
         XCTAssertEqual(classicGroup?.rows.first?.sharedCardCount, 2)
         XCTAssertEqual(emptyCardGroup?.rows.count, 0, "Empty cards should remain visible inline.")
-        XCTAssertEqual(independentGroup?.rows.first?.entitlement.id, SyntheticWorkspaceFixtures.EntitlementID.independentCinema)
+        XCTAssertTrue(benefitRows.contains(where: { $0.entitlement.id == SyntheticWorkspaceFixtures.EntitlementID.independentCinema }))
 
         // Shared pool holds 3.50 points (350 minorUnits) counted ONCE across both cards,
         // plus classic-only lounge pool (2.00 points = 200 minorUnits) -> 550 total deduplicated points.

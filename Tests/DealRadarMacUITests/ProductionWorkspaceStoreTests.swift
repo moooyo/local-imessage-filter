@@ -317,23 +317,35 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let airlineItems = groups.first(where: { $0.id == "airlines" })?.items ?? []
         XCTAssertTrue(airlineItems.contains(where: { $0.key == "airchina" && $0.name == "中国国航" }))
 
-        // Unlinked entitlements in Wallet also auto-group by canonical bank / payment platform instead of dumping into one bucket.
-        _ = try store.createManualEntitlement(issuer: "微信支付", title: "商超立减金", valueDisplay: "10元", family: .voucherInstance, holdingId: nil, expiresAt: nil, credentialCode: nil, initialPoints: nil)
-        _ = try store.createManualEntitlement(issuer: "中国民生银行", title: "还款金券包", valueDisplay: "6元", family: .voucherInstance, holdingId: nil, expiresAt: nil, credentialCode: nil, initialPoints: nil)
+        // Under 1A+2A: Wallet (`walletCardGroups`) stays 100% pure (actual holdings only),
+        // while unlinked entitlements live in the dedicated `权益券` (`benefitGroups`) grouped by canonical issuer.
+        let wechatEnt = try store.createManualEntitlement(issuer: "微信支付", title: "商超立减金", valueDisplay: "10元", family: .voucherInstance, holdingId: nil, expiresAt: nil, credentialCode: nil, initialPoints: nil)
+        let cmbcEnt = try store.createManualEntitlement(issuer: "中国民生银行", title: "还款金券包", valueDisplay: "6元", family: .voucherInstance, holdingId: nil, expiresAt: nil, credentialCode: nil, initialPoints: nil)
 
         let walletGroups = store.walletCardGroups()
-        XCTAssertTrue(walletGroups.contains(where: { $0.id == "auto:wechatpay" && $0.title == "微信支付" && $0.rows.count == 1 }))
-        XCTAssertTrue(walletGroups.contains(where: { $0.id == "auto:cmbc" && $0.title == "中国民生银行" && $0.rows.count == 1 }))
+        XCTAssertTrue(walletGroups.allSatisfy { $0.holding != nil }, "Wallet card groups must contain only actual holdings.")
+        XCTAssertFalse(walletGroups.flatMap(\.rows).contains(where: { $0.entitlement.id == wechatEnt.id || $0.entitlement.id == cmbcEnt.id }))
+
+        let benefitGroups = store.benefitGroups(statusFilter: .current, institutionKey: nil)
+        XCTAssertTrue(benefitGroups.contains(where: { $0.id == "benefit:wechatpay" && $0.title == "微信支付" && $0.rows.count == 1 }))
+        XCTAssertTrue(benefitGroups.contains(where: { $0.id == "benefit:cmbc" && $0.title == "中国民生银行" && $0.rows.count == 1 }))
+        XCTAssertEqual(store.sidebarBadgeCount(for: .benefits), 2)
+
+        // Unlinked entitlement opens into the dedicated `.benefits` space.
+        store.openEntitlement(id: wechatEnt.id)
+        XCTAssertEqual(store.selectedSpace, .benefits)
+        XCTAssertEqual(store.selectedBenefitRowId, "benefit::\(wechatEnt.id)")
 
         // Past-expiry entitlements automatically project as `.expired` (hidden from `.current`, shown in `.expired`).
         let expiredEnt = try store.createManualEntitlement(
             issuer: "中国农业银行", title: "10月待领2倍积分", valueDisplay: "完整活动规则说明超长文本不应撑爆右侧数值列",
             family: .recurringClaimRight, holdingId: nil, expiresAt: "2026-10-31", credentialCode: nil, initialPoints: nil
         )
-        let currentRows = store.walletCardGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows)
+        let currentRows = store.benefitGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows)
         XCTAssertFalse(currentRows.contains(where: { $0.entitlement.id == expiredEnt.id }))
-        let expiredRows = store.walletCardGroups(statusFilter: .expired, institutionKey: nil).flatMap(\.rows)
+        let expiredRows = store.benefitGroups(statusFilter: .expired, institutionKey: nil).flatMap(\.rows)
         XCTAssertEqual(expiredRows.first(where: { $0.entitlement.id == expiredEnt.id })?.entitlement.state, .expired)
+        XCTAssertEqual(store.benefitStatusCount(.expired), 1)
     }
 
     func testSidebarFoldsLowCountBanksIntoOtherBankUnlessAddedToWallet() throws {

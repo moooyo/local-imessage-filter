@@ -5,7 +5,7 @@ import Vision
 import AppKit
 #endif
 
-/// Institution sub-space switcher (`活动 | 跟踪 | 卡片权益`, or `活动 | 跟踪` for airlines).
+/// Institution sub-space switcher (`活动 | 跟踪 | 卡片 | 权益券`, or `活动 | 跟踪` for airlines).
 public struct InstitutionSpaceSwitcherView: View {
     @Bindable var store: WorkspaceStore
 
@@ -16,7 +16,7 @@ public struct InstitutionSpaceSwitcherView: View {
     public var body: some View {
         let spaces: [PrimarySpace] = store.isSelectedInstitutionAirline
             ? [.discovery, .tracking]
-            : [.discovery, .tracking, .wallet]
+            : [.discovery, .tracking, .wallet, .benefits]
 
         HStack(spacing: 2) {
             ForEach(spaces, id: \.self) { space in

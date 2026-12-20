@@ -1,40 +1,45 @@
 import DealRadarCore
 import SwiftUI
 
-/// Wallet status filter bar (`当前 / 待领取 / 待发放 / 已使用 / 已过期`) matching `Wallet.dc.html`.
+/// Card-focused filter bar for `卡包 → 我的卡片` (`全部卡片` / `未免年费 N`).
 public struct WalletHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
-
-    private static let primaryFilters: [WalletStatusFilter] = [
-        .current, .claimable, .promised, .used, .expired
-    ]
 
     public init(store: WorkspaceStore) {
         self.store = store
     }
 
     public var body: some View {
-        let filters: [WalletStatusFilter] = Self.primaryFilters.contains(store.selectedWalletStatus)
-            ? Self.primaryFilters
-            : Self.primaryFilters + [store.selectedWalletStatus]
-
-        if store.walletDisplayMode == .byCard {
+        if store.walletDisplayMode == .byCard && !store.holdings.filter({ $0.active }).isEmpty {
             let unwaivedCount = store.unwaivedAnnualFeeCardCount()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(filters) { filter in
-                        let on = store.selectedWalletStatus == filter
-                        walletFilterPill(filter: filter, isSelected: on)
-                        if filter == .current {
-                            unwaivedAnnualFeePill(count: unwaivedCount, isSelected: store.walletUnwaivedAnnualFeeOnly)
-                        }
-                    }
+                    allCardsPill(isSelected: !store.walletUnwaivedAnnualFeeOnly)
+                    unwaivedAnnualFeePill(count: unwaivedCount, isSelected: store.walletUnwaivedAnnualFeeOnly)
                 }
                 .padding(.horizontal, 16)
             }
             .padding(.top, 6)
             .padding(.bottom, 6)
         }
+    }
+
+    private func allCardsPill(isSelected: Bool) -> some View {
+        Button {
+            store.walletUnwaivedAnnualFeeOnly = false
+        } label: {
+            Text("全部卡片")
+                .font(DRFont.footnoteStrong)
+                .foregroundStyle(isSelected ? Color.white : DRColor.ink)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
+                .contentShape(Capsule())
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.filter.allCards")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func unwaivedAnnualFeePill(count: Int, isSelected: Bool) -> some View {
@@ -61,21 +66,64 @@ public struct WalletHeaderControlsView: View {
         .accessibilityIdentifier("wallet.filter.unwaivedAnnualFee")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
+}
 
-    private func walletFilterPill(filter: WalletStatusFilter, isSelected: Bool) -> some View {
+/// Status filter bar for `权益券 → 按状态` (`当前 / 待领取 / 可用 / 待发放 / 已使用 / 已过期`).
+public struct BenefitsHeaderControlsView: View {
+    @Bindable var store: WorkspaceStore
+
+    private static let primaryFilters: [WalletStatusFilter] = [
+        .current, .claimable, .available, .promised, .used, .expired
+    ]
+
+    public init(store: WorkspaceStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        let filters: [WalletStatusFilter] = Self.primaryFilters.contains(store.selectedWalletStatus)
+            ? Self.primaryFilters
+            : Self.primaryFilters + [store.selectedWalletStatus]
+
+        if store.benefitsDisplayMode == .byStatus {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(filters) { filter in
+                        let on = store.selectedWalletStatus == filter
+                        let showBadge = filter == .claimable || filter == .available || filter == .promised
+                        let count = showBadge ? store.benefitStatusCount(filter) : 0
+                        benefitFilterPill(filter: filter, count: count, isSelected: on)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 6)
+        }
+    }
+
+    private func benefitFilterPill(filter: WalletStatusFilter, count: Int, isSelected: Bool) -> some View {
         Button {
             store.selectedWalletStatus = filter
         } label: {
-            Text(filter.title)
-                .font(DRFont.footnoteStrong)
-                .foregroundStyle(isSelected ? Color.white : DRColor.ink)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
-                .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
-                .contentShape(Capsule())
-                .fixedSize()
+            HStack(spacing: 3) {
+                Text(filter.title)
+                if count > 0 {
+                    Text(verbatim: "\(count)")
+                        .monospacedDigit()
+                        .opacity(isSelected ? 0.9 : 0.72)
+                }
+            }
+            .font(DRFont.footnoteStrong)
+            .foregroundStyle(isSelected ? Color.white : DRColor.ink)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 5)
+            .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
+            .contentShape(Capsule())
+            .fixedSize()
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("benefits.filter.\(filter.rawValue)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -783,34 +831,66 @@ public struct WalletDetailView: View {
     private func heroValueBlock(_ detail: EntitlementDetailProjection, isStaleAirline: Bool) -> some View {
         let ent = detail.entitlement
         let parts = heroNumberAndUnit(detail)
+        let trimmedTitle = ent.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasStructuredBalance = (ent.family == .allowancePool || ent.family == .pointsMilesAccount) && detail.remainingBalance != nil
+        let isShortDistinctMetric = !parts.number.isEmpty
+            && parts.number.count <= 14
+            && !parts.number.contains("\n")
+            && parts.number != trimmedTitle
+        let showBigMetric = hasStructuredBalance || isShortDistinctMetric
 
-        return VStack(alignment: .leading, spacing: 4) {
-            Text(ent.title)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(DRColor.ink)
-
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(parts.number)
-                    .accessibilityIdentifier("wallet.detail.balance")
-                    .font(DRFont.heroMetric)
-                    .tracking(-1)
+        return VStack(alignment: .leading, spacing: showBigMetric ? 4 : 8) {
+            if showBigMetric {
+                Text(ent.title)
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(DRColor.ink)
-                    .monospacedDigit()
 
-                if let unit = parts.unit {
-                    Text(unit)
-                        .font(.system(size: 17, weight: .semibold))
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(parts.number)
+                        .accessibilityIdentifier("wallet.detail.balance")
+                        .font(DRFont.heroMetric)
+                        .tracking(-1)
                         .foregroundStyle(DRColor.ink)
-                }
+                        .monospacedDigit()
 
-                Group {
+                    if let unit = parts.unit {
+                        Text(unit)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(DRColor.ink)
+                    }
+
+                    Group {
+                        if isStaleAirline {
+                            SemanticTag("需重新登录", tone: .warning)
+                        } else {
+                            EntitlementStateBadge(state: ent.state)
+                        }
+                    }
+                    .padding(.leading, 4)
+                }
+            } else {
+                Text(trimmedTitle.isEmpty ? parts.number : trimmedTitle)
+                    .accessibilityIdentifier("wallet.detail.balance")
+                    .font(DRFont.detailTitle)
+                    .foregroundStyle(DRColor.ink)
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
                     if isStaleAirline {
                         SemanticTag("需重新登录", tone: .warning)
                     } else {
                         EntitlementStateBadge(state: ent.state)
                     }
                 }
-                .padding(.leading, 4)
+
+                if !parts.number.isEmpty && parts.number != trimmedTitle && !trimmedTitle.contains(parts.number) {
+                    Text(parts.number)
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.dim)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }

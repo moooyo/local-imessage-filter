@@ -108,8 +108,8 @@ extension OffscreenSnapshotTests {
         let walletStore = fixtures.makeStore()
         walletStore.openSpace(.wallet)
         let expiryStore = fixtures.makeStore()
-        expiryStore.openSpace(.wallet)
-        expiryStore.walletDisplayMode = .byExpiry
+        expiryStore.openSpace(.benefits)
+        expiryStore.benefitsDisplayMode = .byExpiry
         let search = fixtures.makeStore()
         search.globalSearchQuery = "招商银行"
         let results = search.globalSearchResults
@@ -223,9 +223,10 @@ extension OffscreenSnapshotTests {
                 $0.trackingDisplayMode = .calendar
             },
             workspaceSnapshot("workspace-wallet", store: fixtures.makeStore()) { $0.openSpace(.wallet) },
+            workspaceSnapshot("workspace-benefits", store: fixtures.makeStore()) { $0.openSpace(.benefits) },
             workspaceSnapshot("workspace-wallet-expiry", store: fixtures.makeStore()) {
-                $0.openSpace(.wallet)
-                $0.walletDisplayMode = .byExpiry
+                $0.openSpace(.benefits)
+                $0.benefitsDisplayMode = .byExpiry
             },
             workspaceSnapshot("workspace-onboarding", store: emptyStore),
             workspaceSnapshot("workspace-tracking-empty", store: emptyWorkspace()) { $0.openSpace(.tracking) },
@@ -254,7 +255,7 @@ extension OffscreenSnapshotTests {
                     .background(DRColor.listBackground)
             },
             Snapshot("wallet-expiry-scroll-gutter", width: 330, height: 300) {
-                MacRootView(store: expiryStore, ui: PreviewUIActions()).walletListColumn
+                MacRootView(store: expiryStore, ui: PreviewUIActions()).benefitsListColumn
                     .background(DRColor.listBackground)
             },
             Snapshot("discovery-warning", width: 470, height: 64) {

@@ -85,6 +85,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private(set) var trackingPeriodKey: String?
     private(set) var trackingOccurrence: OccurrenceIdentity?
     public var selectedWalletRowId: String? = nil
+    public var selectedBenefitRowId: String? = nil
 
     public private(set) var navigationBackStack: [NavigationSnapshot] = []
 
@@ -164,8 +165,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var calendarMonth: Int
     public var selectedCalendarDay: CivilDate
 
-    // M6 Wallet State
+    // M6 Wallet & Benefits State
     public var walletDisplayMode: WalletDisplayMode = .byCard
+    public var benefitsDisplayMode: BenefitsDisplayMode = .byStatus
     public var selectedWalletStatus: WalletStatusFilter = .current
     public var walletUnwaivedAnnualFeeOnly: Bool = false
 
@@ -232,6 +234,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let institutionKey: String?
         let unwaivedAnnualFeeOnly: Bool
     }
+    private struct BenefitGroupsCacheKey: Equatable {
+        let revision: Int
+        let refDay: CivilDate
+        let statusFilter: WalletStatusFilter?
+        let institutionKey: String?
+    }
     private struct WalletExpiryCacheKey: Equatable {
         let revision: Int
         let refDay: CivilDate
@@ -258,6 +266,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedFlatDiscoveryRows: [DiscoveryProjectionCacheKey: [Bool: [DiscoveryListRowItem]]] = [:]
     private static let maxDiscoveryCacheEntries = 24
     @ObservationIgnored private var cachedWalletCardGroups: (key: WalletGroupsCacheKey, value: [WalletHoldingGroup])?
+    @ObservationIgnored private var cachedBenefitIssuerGroups: (key: BenefitGroupsCacheKey, value: [BenefitIssuerGroup])?
     @ObservationIgnored private var cachedWalletExpiryBuckets: (key: WalletExpiryCacheKey, value: [WalletExpiryBucket])?
     @ObservationIgnored private var cachedAirlineAccounts: (revision: Int, refDay: CivilDate, key: String?, value: [AirlineAccountProjection])?
     @ObservationIgnored private var cachedDedupCandidates: (
@@ -393,8 +402,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if selectedTrackedOfferId == nil {
             selectedTrackedOfferId = filteredTrackedCampaigns().first?.id
         }
-        if selectedWalletRowId == nil, let firstGroup = filteredWalletCardGroups().first, let firstRow = firstGroup.rows.first {
-            selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
+        if selectedWalletRowId == nil, let firstGroup = filteredWalletCardGroups().first {
+            if let firstRow = firstGroup.rows.first {
+                selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
+            } else if let holding = firstGroup.holding, holding.kind == .card {
+                selectedWalletRowId = "card::\(holding.id)"
+            }
+        }
+        if selectedBenefitRowId == nil, let firstBenefit = filteredBenefitGroups().first?.rows.first {
+            selectedBenefitRowId = "benefit::\(firstBenefit.entitlement.id)"
         }
     }
 
@@ -554,6 +570,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
         case .wallet: return "卡包"
+        case .benefits: return "权益券"
         }
     }
 
@@ -566,6 +583,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedOfferId: selectedOfferId,
             selectedTrackedOfferId: selectedTrackedOfferId,
             selectedWalletRowId: selectedWalletRowId,
+            selectedBenefitRowId: selectedBenefitRowId,
             trackingPeriodKey: trackingPeriodKey,
             trackingOccurrence: trackingOccurrence,
             globalSearchQuery: globalSearchQuery,
@@ -588,6 +606,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedOfferId = snap.selectedOfferId
             selectTrackingDetail(snap.selectedTrackedOfferId, periodKey: snap.trackingPeriodKey, occurrence: snap.trackingOccurrence)
             selectedWalletRowId = snap.selectedWalletRowId
+            selectedBenefitRowId = snap.selectedBenefitRowId
             globalSearchQuery = snap.globalSearchQuery
         } else if selectedInstitutionKey != nil {
             selectedInstitutionKey = nil
@@ -607,6 +626,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 // keep current selection
             } else {
                 selectedOfferId = visible.first?.id
+            }
+        } else if space == .wallet {
+            let groups = filteredWalletCardGroups()
+            if selectedWalletRowId == nil, let firstGroup = groups.first {
+                if let firstRow = firstGroup.rows.first {
+                    selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
+                } else if let holding = firstGroup.holding, holding.kind == .card {
+                    selectedWalletRowId = "card::\(holding.id)"
+                }
+            }
+        } else if space == .benefits {
+            if benefitsDisplayMode == .byExpiry {
+                if selectedBenefitRowId == nil, let firstRow = walletExpiryBuckets().first?.rows.first {
+                    if case .cardAnnualFee(let holding, _) = firstRow.source {
+                        selectedBenefitRowId = "card::\(holding.id)"
+                    } else {
+                        selectedBenefitRowId = "benefit::\(firstRow.entitlementID)"
+                    }
+                }
+            } else if selectedBenefitRowId == nil, let firstBenefit = filteredBenefitGroups().first?.rows.first {
+                selectedBenefitRowId = "benefit::\(firstBenefit.entitlement.id)"
             }
         }
     }
@@ -662,18 +702,30 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         pushNavigationSnapshot(title: fromTitle)
         endGlobalSearch()
         selectedInstitutionKey = nil
-        selectedSpace = .wallet
-        if let holdingId {
+        if let holdingId,
+           holdings.contains(where: { $0.id == holdingId && $0.active }) {
+            selectedSpace = .wallet
+            walletDisplayMode = .byCard
             selectedWalletRowId = "\(holdingId)::\(id)"
             return
         }
-        for group in walletCardGroups(statusFilter: nil, institutionKey: nil) {
-            if let match = group.rows.first(where: { $0.entitlement.id == id }) {
-                selectedWalletRowId = match.id
-                return
+        if let ent = entitlements.first(where: { $0.id == id && $0.deletedAt == nil }) {
+            let effective = effectiveWalletEntitlement(ent)
+            if !selectedWalletStatus.matches(effective.state) {
+                selectedWalletStatus = switch effective.state {
+                case .claimable: .claimable
+                case .available: .available
+                case .promised: .promised
+                case .used: .used
+                case .expired: .expired
+                case .fulfilled: .fulfilled
+                case .credited: .credited
+                }
             }
         }
-        selectedWalletRowId = "independent::\(id)"
+        selectedSpace = .benefits
+        benefitsDisplayMode = .byStatus
+        selectedBenefitRowId = "benefit::\(id)"
     }
 
     public func openHolding(id: String, fromTitle: String? = nil) {
@@ -1621,10 +1673,136 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func filteredWalletCardGroups() -> [WalletHoldingGroup] {
         walletCardGroups(
-            statusFilter: selectedWalletStatus,
+            statusFilter: .current,
             institutionKey: selectedInstitutionKey,
             unwaivedAnnualFeeOnly: walletUnwaivedAnnualFeeOnly
         )
+    }
+
+    public func filteredBenefitGroups() -> [BenefitIssuerGroup] {
+        benefitGroups(
+            statusFilter: selectedWalletStatus,
+            institutionKey: selectedInstitutionKey
+        )
+    }
+
+    public func benefitStatusCount(_ status: WalletStatusFilter, institutionKey: String? = nil) -> Int {
+        let resolvedInst = institutionKey ?? selectedInstitutionKey
+        return entitlements.reduce(into: 0) { count, raw in
+            let ent = effectiveWalletEntitlement(raw)
+            guard status.matches(ent.state) else { return }
+            if let resolvedInst, !resolvedInst.isEmpty,
+               !matchesInstitution(ent.issuer, filterKey: resolvedInst) {
+                return
+            }
+            count += 1
+        }
+    }
+
+    public func benefitGroups(
+        statusFilter: WalletStatusFilter?,
+        institutionKey: String?
+    ) -> [BenefitIssuerGroup] {
+        let cacheKey = BenefitGroupsCacheKey(
+            revision: revision,
+            refDay: referenceDate,
+            statusFilter: statusFilter,
+            institutionKey: institutionKey
+        )
+        if let cached = cachedBenefitIssuerGroups, cached.key == cacheKey {
+            return cached.value
+        }
+        let filteredEntitlements = entitlements.map(effectiveWalletEntitlement).filter { ent in
+            if let statusFilter, !statusFilter.matches(ent.state) { return false }
+            if let instKey = institutionKey, !instKey.isEmpty,
+               !matchesInstitution(ent.issuer, filterKey: instKey) {
+                return false
+            }
+            return true
+        }
+
+        func stateRank(_ state: EntitlementState) -> Int {
+            switch state {
+            case .claimable: 0
+            case .available: 1
+            case .promised: 2
+            case .used: 3
+            case .expired: 4
+            case .fulfilled: 5
+            case .credited: 6
+            }
+        }
+
+        var buckets: [String: (issuerKey: String?, title: String, subtitle: String, items: [EntitlementRecord])] = [:]
+        for ent in filteredEntitlements {
+            let trimmed = ent.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bucketId: String
+            let issuerKey: String?
+            let title: String
+            let subtitle: String
+            if trimmed.isEmpty {
+                bucketId = "benefit:other"
+                issuerKey = nil
+                title = "其他权益"
+                subtitle = "未归属特定机构"
+            } else {
+                let key = IssuerRegistry.canonicalKey(for: trimmed)
+                bucketId = "benefit:\(key)"
+                issuerKey = key
+                title = IssuerRegistry.canonicalName(for: trimmed)
+                subtitle = switch IssuerRegistry.inferDomain(for: trimmed) {
+                case .bank: "银行"
+                case .payment: "支付平台"
+                case .airline: "航司"
+                case .cardNetwork: "卡组织"
+                case .merchant, .none: "商户 / 机构"
+                }
+            }
+            if var existing = buckets[bucketId] {
+                existing.items.append(ent)
+                buckets[bucketId] = existing
+            } else {
+                buckets[bucketId] = (issuerKey, title, subtitle, [ent])
+            }
+        }
+
+        let unsortedGroups: [BenefitIssuerGroup] = buckets.map { element in
+            let bucketId = element.key
+            let bucket = element.value
+            let sortedItems = bucket.items.sorted { (lhs: EntitlementRecord, rhs: EntitlementRecord) -> Bool in
+                let lr = stateRank(lhs.state)
+                let rr = stateRank(rhs.state)
+                if lr != rr { return lr < rr }
+                switch (lhs.expiresAt, rhs.expiresAt) {
+                case let (l?, r?) where l != r: return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+                    return lhs.id < rhs.id
+                }
+            }
+            let rows = sortedItems.map { ent in
+                makeWalletRow(for: ent, contextHoldingId: ent.linkedHoldingIds.first)
+            }
+            return BenefitIssuerGroup(
+                id: bucketId,
+                issuerKey: bucket.issuerKey,
+                title: bucket.title,
+                subtitle: bucket.subtitle,
+                rows: rows
+            )
+        }
+        let groups = unsortedGroups.sorted { lhs, rhs in
+            let lhsOther = lhs.issuerKey == nil
+            let rhsOther = rhs.issuerKey == nil
+            if lhsOther != rhsOther { return !lhsOther }
+            if lhs.rows.count != rhs.rows.count { return lhs.rows.count > rhs.rows.count }
+            return lhs.title.localizedCompare(rhs.title) == .orderedAscending
+        }
+
+        cachedBenefitIssuerGroups = (cacheKey, groups)
+        return groups
     }
 
     public func unwaivedAnnualFeeCardCount(institutionKey: String? = nil) -> Int {
@@ -1724,22 +1902,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 + visibleHoldings.filter { $0.kind != .card }
         }
 
-        // Pre-bucket entitlements by linkedHoldingId once (decoding linkedHoldingIdsJSON once per entitlement
-        // instead of 2 * holdings.count times inside the loop).
+        // Pre-bucket explicitly linked entitlements by linkedHoldingId.
+        // Wallet card list stays 100% pure (actual holdings & their linked perks only);
+        // unlinked vouchers / claimable rights live in the dedicated `权益券` (`.benefits`) space.
         var entitlementsByHoldingID: [String: [EntitlementRecord]] = [:]
-        var independent: [EntitlementRecord] = []
         for ent in filteredEntitlements {
             let linkedIDs = ent.linkedHoldingIds
-            if linkedIDs.isEmpty {
-                independent.append(ent)
-            } else {
-                for hid in linkedIDs {
-                    entitlementsByHoldingID[hid, default: []].append(ent)
-                }
+            guard !linkedIDs.isEmpty else { continue }
+            for hid in linkedIDs {
+                entitlementsByHoldingID[hid, default: []].append(ent)
             }
         }
 
-        var groups = orderedHoldings.map { holding in
+        let groups = orderedHoldings.map { holding in
             let linked = entitlementsByHoldingID[holding.id] ?? []
             let holdingRows = linked.map { makeWalletRow(for: $0, contextHoldingId: holding.id) }
             return WalletHoldingGroup(
@@ -1749,61 +1924,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 subtitle: walletHoldingSubtitle(holding, linkedEntitlements: linked),
                 rows: holdingRows
             )
-        }
-        if !unwaivedAnnualFeeOnly && !independent.isEmpty {
-            if isSyntheticPreview {
-                groups.append(WalletHoldingGroup(
-                    id: "independent",
-                    holding: nil,
-                    title: "独立权益",
-                    subtitle: "未绑定特定卡片或账户",
-                    rows: independent.map { makeWalletRow(for: $0, contextHoldingId: nil) }
-                ))
-            } else {
-                var autoOrder: [String] = []
-                var autoBuckets: [String: [EntitlementRecord]] = [:]
-                var unattributed: [EntitlementRecord] = []
-
-                for ent in independent {
-                    let trimmed = ent.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        unattributed.append(ent)
-                        continue
-                    }
-                    let key = IssuerRegistry.canonicalKey(for: trimmed)
-                    if autoBuckets[key] == nil { autoOrder.append(key) }
-                    autoBuckets[key, default: []].append(ent)
-                }
-
-                for key in autoOrder {
-                    guard let items = autoBuckets[key], let sample = items.first else { continue }
-                    let displayName = IssuerRegistry.canonicalName(for: sample.issuer)
-                    let domainLabel: String = switch IssuerRegistry.inferDomain(for: sample.issuer) {
-                    case .bank: "自动识别 · 银行"
-                    case .payment: "自动识别 · 支付平台"
-                    case .airline: "自动识别 · 航司"
-                    case .cardNetwork: "自动识别 · 卡组织"
-                    case .merchant, .none: "自动识别 · 机构"
-                    }
-                    groups.append(WalletHoldingGroup(
-                        id: "auto:\(key)",
-                        holding: nil,
-                        title: displayName,
-                        subtitle: domainLabel,
-                        rows: items.map { makeWalletRow(for: $0, contextHoldingId: nil) }
-                    ))
-                }
-
-                if !unattributed.isEmpty {
-                    groups.append(WalletHoldingGroup(
-                        id: "independent",
-                        holding: nil,
-                        title: "独立权益",
-                        subtitle: "未绑定特定卡片或账户",
-                        rows: unattributed.map { makeWalletRow(for: $0, contextHoldingId: nil) }
-                    ))
-                }
-            }
         }
         cachedWalletCardGroups = (cacheKey, groups)
         return groups
@@ -4168,6 +4288,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             computed = cachedAllTrackedRowsSnapshot().rows.filter { !$0.isStopped }.count
         case .wallet:
             computed = 0
+        case .benefits:
+            computed = entitlements.reduce(into: 0) { count, raw in
+                if WalletStatusFilter.current.matches(effectiveWalletEntitlement(raw).state) {
+                    count += 1
+                }
+            }
         }
         counts[space] = computed
         cachedSidebarBadgeCounts = (rev, today, counts)
@@ -4939,6 +5065,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedTrackingPhases = []
         selectedWalletStatus = .current
         walletUnwaivedAnnualFeeOnly = false
+        benefitsDisplayMode = .byStatus
         travelLookupQuery = ""
         travelLookupIssuerKey = nil
         travelLookupStationKind = nil
@@ -4946,7 +5073,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedOfferId = defaultSelection.offerId
         selectTrackingDetail(defaultSelection.trackedOfferId)
         selectedWalletRowId = defaultSelection.walletRowId
+        selectedBenefitRowId = nil
         reload()
+        populateInitialSelectionsIfNeeded()
         activeToast = WorkspaceToast(message: "已重置为初始合成示例数据")
     }
 
@@ -4994,6 +5123,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         cachedGroupedDiscovery.removeAll(keepingCapacity: true)
         cachedFlatDiscoveryRows.removeAll(keepingCapacity: true)
         cachedWalletCardGroups = nil
+        cachedBenefitIssuerGroups = nil
         cachedWalletExpiryBuckets = nil
         cachedAirlineAccounts = nil
         cachedDedupCandidates = nil

@@ -53,6 +53,8 @@ public struct WorkspaceCommands: Commands {
                 case .tracking:
                     ui.manualCreateKind = .tracking
                 case .wallet:
+                    ui.manualCreateKind = .card
+                case .benefits:
                     ui.manualCreateKind = .entitlement
                 }
             }
@@ -112,6 +114,12 @@ public struct WorkspaceCommands: Commands {
                 store.openSpace(.wallet)
             }
             .keyboardShortcut("4", modifiers: .command)
+
+            Button("权益券") {
+                ui.closeAllModals()
+                store.openSpace(.benefits)
+            }
+            .keyboardShortcut("5", modifiers: .command)
 
             Divider()
 

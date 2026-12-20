@@ -9,6 +9,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
     case cardApply
     case tracking
     case wallet
+    case benefits
 
     public var id: String { rawValue }
 
@@ -18,6 +19,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
         case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
         case .wallet: return "卡包"
+        case .benefits: return "权益券"
         }
     }
 
@@ -26,7 +28,8 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
         case .discovery: return "活动"
         case .cardApply: return "开卡礼"
         case .tracking: return "跟踪"
-        case .wallet: return "卡片权益"
+        case .wallet: return "卡片"
+        case .benefits: return "权益券"
         }
     }
 
@@ -36,6 +39,7 @@ public enum PrimarySpace: String, CaseIterable, Identifiable, Hashable, Sendable
         case .cardApply: return "gift"
         case .tracking: return "checklist"
         case .wallet: return "creditcard"
+        case .benefits: return "ticket"
         }
     }
 }
@@ -127,19 +131,32 @@ public enum TrackingDisplayMode: String, CaseIterable, Identifiable, Hashable, S
     }
 }
 
-/// Display mode for Unified Wallet (`按卡片 / 账户` / `按到期` / `出行速查`).
+/// Display mode for Wallet (`我的卡片` / `出行速查`).
 public enum WalletDisplayMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     case byCard
-    case byExpiry
     case travelLookup
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .byCard: return "按卡片 / 账户"
-        case .byExpiry: return "按到期"
+        case .byCard: return "我的卡片"
         case .travelLookup: return "出行速查"
+        }
+    }
+}
+
+/// Display mode for Benefits space (`按状态` / `按到期`).
+public enum BenefitsDisplayMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case byStatus
+    case byExpiry
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .byStatus: return "按状态"
+        case .byExpiry: return "按到期"
         }
     }
 }
@@ -245,6 +262,7 @@ public struct NavigationSnapshot: Hashable, Sendable {
     let trackingPeriodKey: String?
     let trackingOccurrence: OccurrenceIdentity?
     public let selectedWalletRowId: String?
+    public let selectedBenefitRowId: String?
     public let globalSearchQuery: String?
     public let title: String
 
@@ -256,6 +274,7 @@ public struct NavigationSnapshot: Hashable, Sendable {
         selectedOfferId: String?,
         selectedTrackedOfferId: String?,
         selectedWalletRowId: String?,
+        selectedBenefitRowId: String? = nil,
         trackingPeriodKey: String? = nil,
         trackingOccurrence: OccurrenceIdentity? = nil,
         globalSearchQuery: String?,
@@ -270,6 +289,7 @@ public struct NavigationSnapshot: Hashable, Sendable {
         self.trackingPeriodKey = trackingPeriodKey
         self.trackingOccurrence = trackingOccurrence
         self.selectedWalletRowId = selectedWalletRowId
+        self.selectedBenefitRowId = selectedBenefitRowId
         self.globalSearchQuery = globalSearchQuery
         self.title = title
     }
@@ -811,6 +831,15 @@ public struct WalletEntitlementRow: Identifiable, Hashable, Sendable {
 public struct WalletHoldingGroup: Identifiable, Hashable, Sendable {
     public let id: String
     public let holding: HoldingRecord?
+    public let title: String
+    public let subtitle: String
+    public let rows: [WalletEntitlementRow]
+}
+
+/// Issuer-grouped entitlements for the dedicated `权益券` (`PrimarySpace.benefits`) list.
+public struct BenefitIssuerGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let issuerKey: String?
     public let title: String
     public let subtitle: String
     public let rows: [WalletEntitlementRow]
