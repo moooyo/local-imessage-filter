@@ -203,6 +203,18 @@ public enum CalendarPlanner {
                 guard options.contains(.trackedOccurrences),
                       occ.localDate >= startCivil && occ.localDate <= endCivil,
                       occ.effectiveState != .skipped else { continue }
+                // Do not place recurring timed drops on the calendar when the offer has no known end time
+                // (neither an explicit deadline nor an explicit "长期" marker), while keeping explicit one-time
+                // drops and explicit enrollment deadlines visible.
+                if occ.identity.kind == .timedDrop,
+                   let offer = activeOffersByID[occ.offerID] {
+                    let hasKnownEndOrLongTerm = (offer.deadline.flatMap(parseDeadline) != nil)
+                        || isLongTermDeadline(offer.deadline)
+                    let isOneTimeDrop = offer.planningRules?.dropSchedule?.cadence == .oneTime
+                    if !hasKnownEndOrLongTerm && !isOneTimeDrop {
+                        continue
+                    }
+                }
                 events.append(
                     CalendarEvent(
                         identity: .trackedOccurrence(occ.identity),

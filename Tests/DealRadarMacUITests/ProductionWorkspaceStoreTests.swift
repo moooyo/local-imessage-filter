@@ -727,8 +727,9 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(tieredOffer.id, "dedup-active-tiered")
         store.reload()
 
-        // Same campaign in a renewed period consolidates into the existing card, while hard exclusions still
-        // protect distinct card type, region, or disjoint numbers.
+        // Distinct explicit deadline periods stay separate cards (Plan A: each round floats to Discovery
+        // independently and renders its own calendar cutoff), and hard exclusions protect distinct card type,
+        // region, or disjoint numbers.
         XCTAssertEqual(
             store.detectOfferDedupStatus(
                 issuer: "招商银行",
@@ -737,7 +738,7 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
                 category: .taskCampaign,
                 deadline: "2027-01-31"
             ),
-            .merge(existingOfferId: "dedup-active-1", title: "信用卡满10000返百")
+            .new
         )
         XCTAssertEqual(
             store.detectOfferDedupStatus(

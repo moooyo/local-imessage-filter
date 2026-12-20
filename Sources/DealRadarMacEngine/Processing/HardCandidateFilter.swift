@@ -144,6 +144,7 @@ public enum HardCandidateFilter {
         public let offer: OfferRecord
         let canonicalIssuerKey: String
         let primaryIssuerDomain: IssuerDomain?
+        let sourceIds: Set<String>
         let splitFromSourceIds: Set<String>
         let splitFromIds: Set<String>
         let providers: Set<String>
@@ -170,6 +171,7 @@ public enum HardCandidateFilter {
             let matchedIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: offer.issuer)
             self.canonicalIssuerKey = matchedIssuer?.key ?? IssuerRegistry.canonicalKey(for: offer.issuer)
             self.primaryIssuerDomain = matchedIssuer?.domain
+            self.sourceIds = Set(offer.sourceIds)
             self.splitFromSourceIds = Set(offer.splitFromSourceIds)
             self.splitFromIds = Set(offer.splitFromIds)
             let currentKeys = IssuerRegistry.extractEntityKeys(
@@ -248,8 +250,7 @@ public enum HardCandidateFilter {
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
         let targetIsUndated = (target.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let targetHasExplicitDate = !targetIsUndated && !CalendarPlanner.isLongTermDeadline(target.deadline)
-        let targetNormTitleForWindow = (mode == .offerDedup)
+        let targetNormTitleForWindow = (mode == .offerDedup && targetIsUndated)
             ? normalizeTitleForComparison(target.title, issuer: target.issuer)
             : ""
         let targetTitleGramsForWindow = targetNormTitleForWindow.isEmpty
@@ -303,39 +304,36 @@ public enum HardCandidateFilter {
                 return false
             }
 
+            // Distinct explicit campaign deadlines represent separate campaign rounds (e.g. Oct vs Dec,
+            // or Wave 1 vs Wave 2 within the same month) and stay separate cards so each round floats
+            // to Discovery on arrival and renders its own calendar cutoff.
+            // Same-source revisions (e.g. delayed .icloud poster correcting an earlier text-only deadline)
+            // remain eligible to update the offer produced by the same source.
+            let isSameSourceRevision = target.sourceId.map { entry.sourceIds.contains($0) } ?? false
+            if mode == .offerDedup, !isSameSourceRevision, !deadlinesCompatibleForDedup(target.deadline, cand.deadline) {
+                return false
+            }
+
             // Time window check (known long-term validity, overlapping deadline, recent 60d / 120d,
-            // cross-period dated renewals of the same campaign, or title-gated evergreen recall for
-            // undated standing/recurring offers without loosening 60d pruning for ordinary undated campaigns).
+            // or title-gated evergreen recall for undated standing/recurring offers without loosening
+            // 60d pruning for ordinary undated campaigns).
             if entry.isLongTerm { return true }
             if let candPub = entry.publishedDate {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
                 if deltaDays <= windowDays { return true }
-                if mode == .offerDedup && !targetNormTitleForWindow.isEmpty {
-                    let candIsUndated = cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-                    if targetIsUndated && candIsUndated && Self.isStandingUndatedOffer(cand) {
-                        let candNormTitle = entry.normTitle()
-                        if candNormTitle == targetNormTitleForWindow {
+                if mode == .offerDedup,
+                   targetIsUndated,
+                   !targetNormTitleForWindow.isEmpty,
+                   (cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   Self.isStandingUndatedOffer(cand) {
+                    let candNormTitle = entry.normTitle()
+                    if candNormTitle == targetNormTitleForWindow {
+                        return true
+                    }
+                    if deltaDays <= 180.0 && !candNormTitle.isEmpty {
+                        let candGrams = entry.titleGrams()
+                        if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.55 {
                             return true
-                        }
-                        if deltaDays <= 180.0 && !candNormTitle.isEmpty {
-                            let candGrams = entry.titleGrams()
-                            if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.55 {
-                                return true
-                            }
-                        }
-                    } else if targetHasExplicitDate && entry.deadlineEndDate != nil
-                        && entry.canonicalIssuerKey == targetPrimaryKey {
-                        // Recall prior dated periods of the same recurring campaign (e.g. monthly/quarterly renewals
-                        // like "天天返现活动" or "京东农行日双倍积分") so they consolidate into one card with history.
-                        let candNormTitle = entry.normTitle()
-                        if candNormTitle == targetNormTitleForWindow {
-                            return true
-                        }
-                        if deltaDays <= 400.0 && !candNormTitle.isEmpty {
-                            let candGrams = entry.titleGrams()
-                            if blendedSimilarity(targetTitleGramsForWindow, candGrams) >= 0.70 {
-                                return true
-                            }
                         }
                     }
                 }
@@ -508,6 +506,8 @@ public enum HardCandidateFilter {
 
         let matching = candidates.filter { cand in
             guard IssuerRegistry.canonicalKey(for: cand.issuer) == targetIssuerKey else { return false }
+            let isSameSourceRevision = target.sourceId.map { cand.sourceIds.contains($0) } ?? false
+            guard isSameSourceRevision || deadlinesCompatibleForDedup(target.deadline, cand.deadline) else { return false }
 
             let candRegion = inferExplicitRegion(from: "\(cand.title) \(cand.benefit) \(cand.path ?? "")")
             if let tReg = targetRegion, let cReg = candRegion, tReg != cReg {
@@ -621,6 +621,7 @@ public enum HardCandidateFilter {
         prepared: PreparedCandidate,
         targetPrepared: PreparedCandidate? = nil
     ) -> Bool {
+        guard deadlinesCompatibleForDedup(target.deadline, prepared.offer.deadline) else { return false }
         if !prepared.specificCampaignURLs.isEmpty {
             let targetURLs: Set<String>
             if let tp = targetPrepared {

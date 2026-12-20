@@ -661,43 +661,32 @@ struct OfferDeduplicationRegressionTests {
         )) == nil)
     }
 
-    @Test("Cross-period recurring renewals consolidate into one offer, roll deadline forward, and preserve chronological evidence")
-    func crossPeriodRenewalsConsolidateAndRollDeadlineForward() throws {
-        let db = try DatabaseContainer(inMemory: true)
-        let offerRepo = OfferRepository(container: db)
-
-        // Older period (Oct) and newer period (Dec) of the same recurring campaign
-        let octOffer = try offerRepo.insertOffer(OfferRecord(
+    @Test("Distinct dated campaign rounds stay separate cards for Discovery float-up and calendar separation, while same-round reposts still merge")
+    func distinctDatedCampaignRoundsStaySeparateCards() throws {
+        // 1. Oct and Dec rounds of the same campaign have distinct explicit deadlines -> HardCandidateFilter keeps them separate
+        let octOffer = OfferRecord(
             id: "abc-daily-oct",
             issuer: "中国农业银行",
             title: "天天返现活动",
             benefit: "报名后每日首笔满18元线上消费可享随机金额返现",
             category: .taskCampaign,
             deadline: "2026-10-31",
-            evidence: [OfferEvidence(sourceId: "s-oct", kind: .community, note: "10月天天返现活动报名入口", observedAt: "2026-10-05T08:00:00Z")],
             sourceIds: ["s-oct"],
             publishedAt: "2026-10-05T08:00:00Z"
-        ))
-        let decOffer = try offerRepo.insertOffer(OfferRecord(
-            id: "abc-daily-dec",
+        )
+        let decTarget = CandidateTarget(
             issuer: "中国农业银行",
             title: "天天返现活动",
-            benefit: "报名后每日首笔满18元线上消费可享随机金额返现，名额有限",
+            text: "报名后每日首笔满18元线上消费可享随机金额返现",
             category: .taskCampaign,
             deadline: "2026-12-31",
-            evidence: [OfferEvidence(sourceId: "s-dec", kind: .community, note: "12月天天返现活动已开启", observedAt: "2026-12-02T08:00:00Z")],
-            sourceIds: ["s-dec"],
-            publishedAt: "2026-12-02T08:00:00Z"
-        ))
+            receivedAt: "2026-12-02T08:00:00Z"
+        )
+        #expect(HardCandidateFilter.selectCandidates(for: decTarget, from: [octOffer], mode: .offerDedup).isEmpty)
+        #expect(HardCandidateFilter.deterministicOfferMatch(for: decTarget, benefit: "报名后每日首笔满18元线上消费可享随机金额返现", from: [octOffer]) == nil)
+        #expect(!HardCandidateFilter.isPlausibleAIDedupCandidate(target: decTarget, benefit: "报名后每日首笔满18元线上消费可享随机金额返现", candidate: octOffer))
 
-        // 1. Direct merge in old -> new direction rolls deadline forward even for community-only evidence
-        let directMerged = try offerRepo.mergeOffers(sourceOfferId: decOffer.id, into: octOffer.id)
-        #expect(directMerged.deadline == "2026-12-31")
-        #expect(Set(directMerged.sourceIds) == ["s-oct", "s-dec"])
-        #expect(directMerged.evidence.count == 2)
-        #expect(directMerged.changeHistory.contains { $0.field == "deadline" && $0.previous == "2026-10-31" && $0.current == "2026-12-31" })
-
-        // 2. LibraryMaintenanceService consolidates multi-month renewals into the latest-deadline master
+        // 2. LibraryMaintenanceService keeps distinct dated waves separate while merging exact same-wave duplicates
         let db2 = try DatabaseContainer(inMemory: true)
         let repo2 = OfferRepository(container: db2)
         _ = try repo2.insertOffer(OfferRecord(
@@ -706,7 +695,11 @@ struct OfferDeduplicationRegressionTests {
         ))
         _ = try repo2.insertOffer(OfferRecord(
             id: "citic-w2", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
-            category: .timedDrop, deadline: "2026-10-25", sourceIds: ["w2", "w2b"], publishedAt: "2026-10-20T00:00:00Z"
+            category: .timedDrop, deadline: "2026-10-25", sourceIds: ["w2"], publishedAt: "2026-10-20T00:00:00Z"
+        ))
+        _ = try repo2.insertOffer(OfferRecord(
+            id: "citic-w2-dup", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
+            category: .timedDrop, deadline: "2026-10-25", sourceIds: ["w2b"], publishedAt: "2026-10-21T00:00:00Z"
         ))
         _ = try repo2.insertOffer(OfferRecord(
             id: "citic-w3", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
@@ -714,12 +707,39 @@ struct OfferDeduplicationRegressionTests {
         ))
 
         let report = try LibraryMaintenanceService.cleanupExistingLibrary(container: db2)
-        #expect(report.mergedDuplicateOffers == 2)
-        #expect(report.finalActiveOffers == 1)
-        let master = try #require(try repo2.fetchActiveOffers().first)
-        #expect(master.id == "citic-w3")
-        #expect(master.deadline == "2026-11-01")
-        #expect(Set(master.sourceIds) == ["w1", "w2", "w2b", "w3"])
+        #expect(report.mergedDuplicateOffers == 1)
+        #expect(report.finalActiveOffers == 3)
+        let remaining = try repo2.fetchActiveOffers()
+        #expect(Set(remaining.compactMap(\.deadline)) == ["2026-10-11", "2026-10-25", "2026-11-01"])
+
+        // 3. Offers without a known deadline do not project recurring drops or deadlines onto the calendar
+        let undatedOffer = OfferRecord(
+            id: "abc-undated-drop",
+            issuer: "中国农业银行",
+            title: "支付宝消费满5000返20",
+            benefit: "单笔满5000元返20元刷卡金",
+            category: .timedDrop,
+            deadline: nil,
+            planningRules: OfferPlanningRules(
+                dropSchedule: DropSchedule(cadence: .weekly, hour: 10, minute: 0, timezone: "Asia/Shanghai", weekdays: [5])
+            ),
+            trackingState: .explicitTracked,
+            publishedAt: "2026-12-05T00:00:00Z"
+        )
+        let part = ParticipationRecord(
+            offerId: undatedOffer.id,
+            periodKey: "2026-12",
+            trackingEnabled: true
+        )
+        let calEvents = CalendarPlanner.planCalendarEvents(
+            offers: [undatedOffer],
+            participations: [part],
+            entitlements: [],
+            year: 2026,
+            month: 12,
+            options: .trackingWorkspace
+        )
+        #expect(calEvents.isEmpty)
     }
 
     @Test("Bare instant-discount fragments without campaign rules or actionable participation path are filtered and cleaned up")
