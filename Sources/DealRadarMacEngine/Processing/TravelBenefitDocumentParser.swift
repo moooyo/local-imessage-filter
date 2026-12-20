@@ -220,7 +220,17 @@ public enum TravelBenefitDocumentParser {
     ) async -> TravelBenefitParseDraft {
         let heuristicRules = extractRulesHeuristically(from: rawText)
 
-        // 1. Check if the text is clearly tabular (tabs / CSV / pipe-delimited / aligned columns)
+        // 1. Check for numbered multi-page bank lounge/transfer handbooks (e.g. `1.北京首都国际机场` ... `52．湛江吴川国际机场`)
+        if kind == .lounge {
+            let handbook = parseNumberedLoungeHandbook(rawText, filename: filename, baseMethod: baseMethod)
+            if handbook.lounges.count >= 3 {
+                var merged = handbook
+                merged.rules = merged.rules.merged(with: heuristicRules)
+                return merged
+            }
+        }
+
+        // 2. Check if the text is clearly tabular (tabs / CSV / pipe-delimited / aligned columns)
         let delimiter = detectDelimiter(in: rawText)
         let tableRows = parseDelimitedRows(rawText, delimiter: delimiter)
         if tableRows.count >= 2, tableRows.contains(where: { $0.count >= 3 }) {
@@ -448,6 +458,528 @@ public enum TravelBenefitDocumentParser {
                 warnings: warnings
             )
         }
+    }
+
+    // MARK: - Numbered Bank Handbook Parser (Multi-Page PDF / Text Directory)
+
+    private struct HandbookSection {
+        let number: Int
+        let rawHeading: String
+        let bodyLines: [String]
+    }
+
+    private struct ParsedLocationUnit {
+        let categoryPrefix: String?
+        let rawText: String
+        let localOpenHours: String?
+    }
+
+    private static let provinceNames: Set<String> = [
+        "内蒙古", "云南", "四川", "甘肃", "福建", "广西", "贵州", "浙江", "山东", "安徽",
+        "江西", "辽宁", "山西", "湖北", "湖南", "新疆", "青海", "西藏", "河南", "黑龙江",
+        "河北", "吉林", "陕西", "广东", "宁夏", "海南", "江苏", "北京", "上海", "天津", "重庆",
+    ]
+
+    static func parseNumberedLoungeHandbook(
+        _ rawText: String,
+        filename: String?,
+        baseMethod: String
+    ) -> TravelBenefitParseDraft {
+        let rawLines = rawText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { line in
+                guard !line.isEmpty else { return false }
+                // Strip bare PDF page numbers ("1", "2", ..., "46")
+                if line.count <= 3, line.allSatisfy(\.isNumber) { return false }
+                return true
+            }
+
+        guard let headingRegex = try? NSRegularExpression(pattern: #"^(\d{1,3})\s*[\.．、]\s*(.+)$"#) else {
+            return TravelBenefitParseDraft(kind: .lounge, sourceFilename: filename, parseMethodSummary: baseMethod)
+        }
+
+        // First pass: identify strictly increasing top-level numbered airport/station sections
+        var preambleLines: [String] = []
+        var sections: [HandbookSection] = []
+        var currentNum: Int?
+        var currentHeading = ""
+        var currentLines: [String] = []
+        var lastTopNum = 0
+        var awaitingClosingParen = false
+
+        for line in rawLines {
+            if awaitingClosingParen {
+                currentHeading += line
+                if line.contains("）") || line.contains(")") {
+                    awaitingClosingParen = false
+                }
+                continue
+            }
+
+            if let match = headingRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+               match.numberOfRanges >= 3,
+               let numRange = Range(match.range(at: 1), in: line),
+               let titleRange = Range(match.range(at: 2), in: line),
+               let num = Int(line[numRange]) {
+                let candidateTitle = String(line[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let isStationLike = candidateTitle.contains("机场") || candidateTitle.contains("高铁") || candidateTitle.hasSuffix("站")
+                let hasColon = candidateTitle.contains("：") || candidateTitle.contains(":")
+                let isMonotonicNext = num > lastTopNum && num <= lastTopNum + 5
+
+                if isMonotonicNext && isStationLike && !hasColon {
+                    if let prevNum = currentNum {
+                        sections.append(HandbookSection(number: prevNum, rawHeading: currentHeading, bodyLines: currentLines))
+                    }
+                    lastTopNum = num
+                    currentNum = num
+                    currentHeading = candidateTitle
+                    currentLines = []
+                    let openParens = candidateTitle.filter { $0 == "（" || $0 == "(" }.count
+                    let closeParens = candidateTitle.filter { $0 == "）" || $0 == ")" }.count
+                    awaitingClosingParen = openParens > closeParens
+                    continue
+                }
+            }
+
+            if currentNum == nil {
+                preambleLines.append(line)
+            } else {
+                currentLines.append(line)
+            }
+        }
+        if let prevNum = currentNum {
+            sections.append(HandbookSection(number: prevNum, rawHeading: currentHeading, bodyLines: currentLines))
+        }
+
+        // Need at least 2 numbered sections to treat as a structured handbook
+        guard sections.count >= 2 else {
+            return TravelBenefitParseDraft(kind: .lounge, sourceFilename: filename, parseMethodSummary: baseMethod)
+        }
+
+        var lounges: [TravelLoungeDraft] = []
+        for section in sections {
+            lounges.append(contentsOf: parseHandbookSection(section))
+        }
+
+        var extraNotes: [String] = []
+        let preambleText = joinCJKLines(preambleLines)
+        if !preambleText.isEmpty {
+            let trimmedPreamble = preambleText.count > 220 ? String(preambleText.prefix(220)) + "…" : preambleText
+            extraNotes.append(trimmedPreamble)
+        }
+        let rules = TravelProgramRules(extraNotes: extraNotes)
+
+        return TravelBenefitParseDraft(
+            kind: .lounge,
+            sourceFilename: filename,
+            parseMethodSummary: "\(baseMethod)（手册结构化解析 · \(sections.count) 个站点 / \(lounges.count) 个贵宾厅）",
+            lounges: lounges,
+            rules: rules
+        )
+    }
+
+    private static func parseHandbookSection(_ section: HandbookSection) -> [TravelLoungeDraft] {
+        // Parse heading: "湛江吴川国际机场（广东）" or "大连周水子机场（仅限大连分行...）"
+        var stationName = section.rawHeading
+        var headingNote: String?
+        if let openIdx = section.rawHeading.firstIndex(where: { $0 == "（" || $0 == "(" }),
+           let closeIdx = section.rawHeading.lastIndex(where: { $0 == "）" || $0 == ")" }),
+           closeIdx > openIdx {
+            stationName = String(section.rawHeading[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let inside = String(section.rawHeading[section.rawHeading.index(after: openIdx)..<closeIdx])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inside.isEmpty && !provinceNames.contains(inside) {
+                headingNote = inside
+            }
+        }
+
+        let inferredCity = inferCityFromStationName(stationName)
+        let stationCode = TravelLocationCatalog.inferStationCode(city: inferredCity, stationName: stationName)
+        let countryRegion = TravelLocationCatalog.inferCountryRegion(city: inferredCity, stationName: stationName)
+        let stationKind = TravelLocationCatalog.inferStationKind(stationName: stationName)
+
+        // Split section body into labeled blocks: 贵宾室位置 / 服务时间 / 使用方式 / 服务内容 / 携带宾客礼遇 / 备注
+        enum FieldKey { case location, hours, usage, service, guest, remark }
+        var locationLines: [String] = []
+        var hoursLines: [String] = []
+        var usageLines: [String] = []
+        var serviceLines: [String] = []
+        var guestLines: [String] = []
+        var remarkLines: [String] = []
+
+        var activeField: FieldKey = .location
+        var inLocationBlock = false
+
+        for line in section.bodyLines {
+            if let rest = stripPrefixLabel(line, labels: ["贵宾室位置", "贵宾厅位置", "休息室位置", "位置"]) {
+                activeField = .location
+                inLocationBlock = true
+                if !rest.isEmpty { locationLines.append(rest) }
+            } else if let rest = stripPrefixLabel(line, labels: ["服务时间", "营业时间", "开放时间"]) {
+                if inLocationBlock && !locationLines.isEmpty {
+                    // Keep inline per-category 服务时间 inside locationLines so multi-group airports (Shenzhen/Xi'an) preserve it
+                    locationLines.append("__HOURS__:\(rest)")
+                    if hoursLines.isEmpty && !rest.isEmpty { hoursLines.append(rest) }
+                } else {
+                    activeField = .hours
+                    if !rest.isEmpty { hoursLines.append(rest) }
+                }
+            } else if let rest = stripPrefixLabel(line, labels: ["使用方式", "预约方式", "使用规则"]) {
+                inLocationBlock = false
+                activeField = .usage
+                if !rest.isEmpty { usageLines.append(rest) }
+            } else if let rest = stripPrefixLabel(line, labels: ["服务内容", "服务设施", "权益内容"]) {
+                inLocationBlock = false
+                activeField = .service
+                if !rest.isEmpty { serviceLines.append(rest) }
+            } else if let rest = stripPrefixLabel(line, labels: ["携带宾客礼遇", "携伴规则", "携伴礼遇", "随行人员"]) {
+                inLocationBlock = false
+                activeField = .guest
+                if !rest.isEmpty { guestLines.append(rest) }
+            } else if let rest = stripPrefixLabel(line, labels: ["备注", "注意事项", "温馨提示"]) {
+                inLocationBlock = false
+                activeField = .remark
+                if !rest.isEmpty { remarkLines.append(rest) }
+            } else {
+                // If line starts with a new ◆ bullet while previously on inline hours, stay in location block
+                if inLocationBlock && isBulletStart(line) {
+                    locationLines.append(line)
+                    continue
+                }
+                switch activeField {
+                case .location: locationLines.append(line)
+                case .hours: hoursLines.append(line)
+                case .usage: usageLines.append(line)
+                case .service: serviceLines.append(line)
+                case .guest: guestLines.append(line)
+                case .remark: remarkLines.append(line)
+                }
+            }
+        }
+
+        let sectionHours = normalizeOpenHours(joinCJKLines(hoursLines))
+        let usageText = joinCJKLines(usageLines)
+        let serviceText = joinCJKLines(serviceLines)
+        let guestText = cleanPunctuation(joinCJKLines(guestLines))
+        let remarkText = cleanPunctuation(joinCJKLines(remarkLines))
+
+        let units = extractLocationUnits(from: locationLines)
+        let extractedFeatures = extractLoungeFeatures(serviceText: serviceText, usageText: usageText)
+        let conciseUsage = summarizeUsageRule(usageText)
+        let hasSeparateNamedHallBooking = usageText.contains("冠名厅") && usageText.contains("预约")
+
+        var baseNotesParts: [String] = []
+        if let headingNote { baseNotesParts.append(headingNote) }
+        if let conciseUsage { baseNotesParts.append(conciseUsage) }
+        if !remarkText.isEmpty { baseNotesParts.append(remarkText) }
+        let combinedNotes = baseNotesParts.isEmpty ? nil : baseNotesParts.joined(separator: "；")
+
+        if units.isEmpty {
+            return [
+                TravelLoungeDraft(
+                    countryRegion: countryRegion,
+                    city: inferredCity,
+                    stationName: stationName,
+                    stationCode: stationCode,
+                    stationKind: stationKind,
+                    loungeName: "\(stationName)贵宾厅",
+                    openHours: sectionHours,
+                    features: extractedFeatures,
+                    guestRule: guestText.isEmpty ? nil : guestText,
+                    notes: combinedNotes
+                )
+            ]
+        }
+
+        return units.map { unit in
+            let fullText = unit.rawText
+            let terminal = extractTerminal(from: fullText)
+            let secArea = parseSecurityArea(unit.categoryPrefix.map { "\($0) \(fullText)" } ?? fullText)
+            var domIntl = inferDomesticIntl(from: fullText)
+            if domIntl == nil && remarkText.contains("国际航班未开通") {
+                domIntl = "国内"
+            }
+            let title = deriveConciseLoungeTitle(from: fullText, categoryPrefix: unit.categoryPrefix, stationName: stationName, terminal: terminal)
+            let hours = unit.localOpenHours ?? sectionHours
+            var unitFeatures = extractedFeatures
+            if let cat = unit.categoryPrefix, cat.contains("冠名") {
+                if !unitFeatures.contains("冠名贵宾厅") {
+                    unitFeatures.insert("冠名贵宾厅", at: 0)
+                }
+                if hasSeparateNamedHallBooking {
+                    unitFeatures.removeAll { $0 == "无需预约" }
+                    if !unitFeatures.contains(where: { $0.contains("预约") }) {
+                        unitFeatures.insert("需电话预约", at: 1)
+                    }
+                }
+            }
+            return TravelLoungeDraft(
+                countryRegion: countryRegion,
+                city: inferredCity,
+                stationName: stationName,
+                stationCode: stationCode,
+                stationKind: stationKind,
+                terminal: terminal,
+                loungeName: title,
+                locationDetail: fullText,
+                securityArea: secArea,
+                domesticOrInternational: domIntl,
+                openHours: hours,
+                features: unitFeatures,
+                guestRule: guestText.isEmpty ? nil : guestText,
+                notes: combinedNotes
+            )
+        }
+    }
+
+    private static func extractLocationUnits(from lines: [String]) -> [ParsedLocationUnit] {
+        // First group lines by top-level bullet (◆ / • / ● / ▪)
+        struct BulletBlock {
+            var lines: [String] = []
+            var hours: String?
+        }
+        var blocks: [BulletBlock] = []
+        var current = BulletBlock()
+
+        for line in lines {
+            if line.hasPrefix("__HOURS__:") {
+                let h = normalizeOpenHours(String(line.dropFirst("__HOURS__:".count)))
+                if !current.lines.isEmpty {
+                    current.hours = h
+                } else if !blocks.isEmpty {
+                    blocks[blocks.count - 1].hours = h
+                }
+                continue
+            }
+            if isBulletStart(line) {
+                if !current.lines.isEmpty {
+                    blocks.append(current)
+                }
+                current = BulletBlock(lines: [stripBulletPrefix(line)], hours: nil)
+            } else {
+                current.lines.append(line)
+            }
+        }
+        if !current.lines.isEmpty {
+            blocks.append(current)
+        }
+
+        // Expand each bullet block: if it contains sub-numbered items (1. / 2. / 3.), split cleanly!
+        var units: [ParsedLocationUnit] = []
+        let subItemRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})\s*[\.．、]\s*(.+)$"#)
+
+        for block in blocks {
+            var categoryPrefix: String?
+            var subItems: [String] = []
+            var activeSubLines: [String] = []
+            var foundSubNumbering = false
+
+            for (idx, line) in block.lines.enumerated() {
+                // Check if first line is a category prefix like "冠名厅：" or "安检后贵宾厅：1.深圳机场..."
+                if idx == 0,
+                   let colonIdx = line.firstIndex(where: { $0 == "：" || $0 == ":" }) {
+                    let prefix = String(line[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let remainder = String(line[line.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isCategory = ["冠名厅", "安检后贵宾厅", "安检后休息室", "安检前贵宾厅", "休息室", "国内贵宾厅", "国际贵宾厅"].contains(where: { prefix.contains($0) })
+                    if isCategory {
+                        categoryPrefix = prefix
+                        if remainder.isEmpty {
+                            continue
+                        }
+                        // Check if remainder starts with "1.xxx"
+                        if let subItemRegex,
+                           let m = subItemRegex.firstMatch(in: remainder, range: NSRange(remainder.startIndex..., in: remainder)),
+                           let r = Range(m.range(at: 2), in: remainder) {
+                            foundSubNumbering = true
+                            activeSubLines = [String(remainder[r])]
+                            continue
+                        } else if block.lines.count == 1 {
+                            activeSubLines = [remainder]
+                            continue
+                        }
+                    }
+                }
+
+                if let subItemRegex,
+                   let m = subItemRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                   let r = Range(m.range(at: 2), in: line) {
+                    foundSubNumbering = true
+                    if !activeSubLines.isEmpty {
+                        subItems.append(joinCJKLines(activeSubLines))
+                    }
+                    activeSubLines = [String(line[r])]
+                } else {
+                    // Handle unlabeled sibling lounge line after numbered items (e.g. Shenzhen 4th lounge)
+                    if foundSubNumbering && (line.contains("休息室（") || line.contains("贵宾室（")) && line.contains("：") {
+                        if !activeSubLines.isEmpty {
+                            subItems.append(joinCJKLines(activeSubLines))
+                        }
+                        activeSubLines = [line]
+                    } else {
+                        activeSubLines.append(line)
+                    }
+                }
+            }
+            if !activeSubLines.isEmpty {
+                subItems.append(joinCJKLines(activeSubLines))
+            }
+
+            for item in subItems {
+                let cleaned = cleanPunctuation(item)
+                guard !cleaned.isEmpty else { continue }
+                units.append(ParsedLocationUnit(
+                    categoryPrefix: categoryPrefix,
+                    rawText: cleaned,
+                    localOpenHours: block.hours
+                ))
+            }
+        }
+        return units
+    }
+
+    private static func deriveConciseLoungeTitle(
+        from rawLocation: String,
+        categoryPrefix: String?,
+        stationName: String,
+        terminal: String?
+    ) -> String {
+        // 1. Named lounge inside quotes or explicit lounge suffix (e.g. CHUM 嘉宾国内休息室 / 迅邦达 V22 头等舱休息室 / CIP 国际休息室)
+        if let colonIdx = rawLocation.firstIndex(where: { $0 == "：" || $0 == ":" }) {
+            let head = String(rawLocation[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(rawLocation[rawLocation.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.contains("休息室") || head.contains("贵宾室") || head.contains("贵宾厅") {
+                return categoryPrefix.map { head.contains($0) ? head : "\($0) · \(head)" } ?? head
+            }
+            if !tail.isEmpty {
+                let shortTail = tail.count > 28 ? String(tail.prefix(28)) + "…" : tail
+                if let cat = categoryPrefix {
+                    return "\(cat) · \(head) · \(shortTail)"
+                }
+                return "\(head) · \(shortTail)"
+            }
+        }
+        if let cat = categoryPrefix {
+            let short = rawLocation.count > 28 ? String(rawLocation.prefix(28)) + "…" : rawLocation
+            return "\(cat) · \(short)"
+        }
+        if let terminal {
+            let short = rawLocation.count > 30 ? String(rawLocation.prefix(30)) + "…" : rawLocation
+            return short.contains(terminal) ? short : "\(terminal) · \(short)"
+        }
+        return rawLocation.count > 34 ? String(rawLocation.prefix(34)) + "…" : rawLocation
+    }
+
+    private static func inferCityFromStationName(_ stationName: String) -> String {
+        let lower = stationName.lowercased()
+        for airport in TravelLocationCatalog.airports {
+            if airport.aliases.contains(where: { lower.contains($0.lowercased()) }) || lower.contains(airport.city) {
+                return airport.city
+            }
+        }
+        // Strip common airport/station suffixes to get city name (e.g. "湛江吴川国际机场" -> "湛江")
+        var stripped = stationName
+        for suffix in ["国际机场", "机场", "高铁站", "火车站"] {
+            if stripped.hasSuffix(suffix) {
+                stripped = String(stripped.dropLast(suffix.count))
+                break
+            }
+        }
+        return stripped.count >= 4 ? String(stripped.prefix(2)) : stripped
+    }
+
+    private static func stripPrefixLabel(_ line: String, labels: [String]) -> String? {
+        for label in labels {
+            for sep in ["：", ":"] {
+                let prefix = label + sep
+                if line.hasPrefix(prefix) {
+                    return String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isBulletStart(_ line: String) -> Bool {
+        line.hasPrefix("◆") || line.hasPrefix("•") || line.hasPrefix("●") || line.hasPrefix("▪") || line.hasPrefix("■")
+    }
+
+    private static func stripBulletPrefix(_ line: String) -> String {
+        line.trimmingCharacters(in: CharacterSet(charactersIn: "◆•●▪■ \t"))
+    }
+
+    private static func joinCJKLines(_ lines: [String]) -> String {
+        var result = ""
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if result.isEmpty {
+                result = line
+            } else if line == "-" || result.hasSuffix("-") {
+                result += line
+            } else if let last = result.last, let first = line.first, last.isASCII && first.isASCII && last.isLetter && first.isLetter {
+                result += " " + line
+            } else {
+                result += line
+            }
+        }
+        return result
+    }
+
+    private static func normalizeOpenHours(_ raw: String) -> String? {
+        let cleaned = cleanPunctuation(raw)
+            .replacingOccurrences(of: "：", with: ":")
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func cleanPunctuation(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("。。") { s.removeLast() }
+        while s.hasSuffix("；。") { s = String(s.dropLast(2)) }
+        if s.hasSuffix("。") || s.hasSuffix("；") { s.removeLast() }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func extractLoungeFeatures(serviceText: String, usageText: String) -> [String] {
+        var feats: [String] = []
+        if usageText.contains("无需预约") {
+            feats.append("无需预约")
+        } else if let lead = firstMatch(in: usageText, pattern: #"提前\s*\d+(?:-\d+)?\s*(?:小时|日|天)"#) {
+            feats.append("需\(lead)预约")
+        } else if usageText.contains("预约") {
+            feats.append("需预约")
+        }
+        if serviceText.contains("热食") || serviceText.contains("正餐") { feats.append("热食") }
+        if serviceText.contains("茶点") || serviceText.contains("点心") || serviceText.contains("小食") || serviceText.contains("饮料") {
+            feats.append("茶点饮料")
+        }
+        if serviceText.contains("安检通道") || serviceText.contains("快速安检") { feats.append("贵宾安检通道") }
+        if serviceText.contains("登机牌") || serviceText.contains("托运") || serviceText.contains("值机") { feats.append("代办值机托运") }
+        if serviceText.contains("摆渡") || serviceText.contains("机坪") { feats.append("专车摆渡") }
+        if serviceText.contains("导乘") || serviceText.contains("引导登机") { feats.append("专人导乘") }
+        if serviceText.contains("免费停车") || serviceText.contains("专用停车场") { feats.append("贵宾停车") }
+        if serviceText.contains("淋浴") { feats.append("淋浴") }
+        if let limit = firstMatch(in: serviceText, pattern: #"(?:不超过|免费使用|时限为|提供)\s*(\d+)\s*(?:个)?小时"#),
+           let h = firstCapture(in: limit, pattern: #"(\d+)"#) {
+            feats.append("限时 \(h) 小时")
+        }
+        return feats
+    }
+
+    private static func summarizeUsageRule(_ usageText: String) -> String? {
+        guard !usageText.isEmpty else { return nil }
+        var parts: [String] = []
+        if usageText.contains("无需预约") {
+            parts.append("无需预约")
+        } else if let lead = firstMatch(in: usageText, pattern: #"提前\s*\d+(?:-\d+)?\s*(?:小时|日|天)[^。；，,]*(?:预约|致电)[^。；，,]*"#) {
+            parts.append(lead)
+        } else if let phone = firstMatch(in: usageText, pattern: #"400\d{7}"#) {
+            parts.append("需致电 \(phone) 预约")
+        }
+        if usageText.contains("券码") || usageText.contains("二维码") || usageText.contains("礼券") {
+            parts.append("小程序/掌银礼券核验")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "，")
     }
 
     // MARK: - Prose Line Extractors (Offline Fallback)
@@ -775,18 +1307,22 @@ public enum TravelBenefitDocumentParser {
     }
 
     private static func parseSecurityArea(_ text: String) -> TravelLoungeArea {
-        if text.contains("安检后") || text.contains("隔离区内") || text.contains("禁区内") || text.lowercased().contains("airside") {
+        if text.contains("安检后") || text.contains("安检内") || text.contains("隔离区内") || text.contains("禁区内") || text.contains("边检后") || text.lowercased().contains("airside") {
             return .airside
         }
-        if text.contains("安检前") || text.contains("隔离区外") || text.contains("安检外") || text.lowercased().contains("landside") {
+        if text.contains("安检前") || text.contains("安检外") || text.contains("隔离区外") || text.lowercased().contains("landside") {
             return .landside
         }
         return .unknown
     }
 
     private static func inferDomesticIntl(from text: String) -> String? {
-        let hasDom = text.contains("国内")
-        let hasIntl = text.contains("国际") || text.contains("港澳台")
+        // Strip "国际机场" / "国际航站楼" so an airport's proper name never falsely marks a domestic lounge as international.
+        let cleaned = text
+            .replacingOccurrences(of: "国际机场", with: "机场")
+            .replacingOccurrences(of: "国际航空", with: "航空")
+        let hasDom = cleaned.contains("国内")
+        let hasIntl = cleaned.contains("国际") || cleaned.contains("港澳台") || cleaned.contains("边检") || cleaned.contains("边防")
         if hasDom && hasIntl { return "国内/国际" }
         if hasIntl { return "国际/港澳台" }
         if hasDom { return "国内" }

@@ -175,6 +175,64 @@ struct TravelBenefitDocumentParserTests {
         #expect(draft.rules.overageFee == "超里程 ¥8/公里")
     }
 
+    @Test("Numbered bank lounge handbook parser extracts multi-lounge sections, security areas, hours, guests & notes")
+    func numberedLoungeHandbookParsing() async throws {
+        let sampleHandbook = """
+        温馨提示：如各地机场的贵宾室具体位置、服务时间发生变动，以机场实际情况为准。
+        1.北京首都国际机场
+        贵宾室位置：
+        ◆T2 航站楼：安检内，5 号安检口正对面专属直梯处上三层。
+        ◆T2 航站楼：安检内，12 号登机口旁 CIP 国际休息室。
+        服务时间：6：30-22：30（以机场实际运营时间为准）
+        使用方式：无需预约，出示机场贵宾权益券码核验。
+        服务内容：会员休息室服务（免费茶点、书刊、音像），使用休息室不超过 3 小时。
+        携带宾客礼遇：不可携带随行人员（可携带 2 岁以下儿童）。
+        1
+        2.上海浦东国际机场
+        贵宾室位置：
+        ◆T1 航站楼：安检前，三层出发大厅 11 号门内上海机场贵宾服务有限公司。
+        ◆T2 航站楼：安检前，出发层 22 号门对面 D 岛值机柜台正后方“上海机场”。
+        服务时间：6:00-23:00
+        使用方式：无需预约，小程序礼券核验。
+        服务内容：专用休息室、免费点心、免费饮料、协助办理换出登机牌、托运行李、引导通过安检通道。
+        携带宾客礼遇：不可携带随行人员。
+        3．大连周水子机场（仅限大连分行发行的绿钻卡、昀钻卡客户预约使用）
+        贵宾室位置：
+        ◆贵宾 B 区（出港）。
+        服务时间：06:00-最晚航班。
+        使用方式：提前 4 小时拨打白金贵宾客服热线 4006195599 预约。
+        服务内容：茶水、点心、贵宾专用安检通道、远机位摆渡、专用停车场。
+        携带宾客礼遇：仅限本人使用，全年携伴不超过 5 人次。
+        备注：国际航班未开通贵宾厅服务。
+        """
+
+        let draft = await TravelBenefitDocumentParser.parse(
+            kind: .lounge,
+            source: .pasted(text: sampleHandbook, imageData: nil),
+            issuerHint: "中国农业银行"
+        )
+
+        #expect(draft.lounges.count == 5)
+        let pekIntl = try #require(draft.lounges.first(where: { $0.stationCode == "PEK" && ($0.locationDetail?.contains("CIP") == true) }))
+        #expect(pekIntl.terminal == "T2")
+        #expect(pekIntl.securityArea == .airside)
+        #expect(pekIntl.domesticOrInternational == "国际/港澳台")
+        #expect(pekIntl.openHours?.hasPrefix("6:30-22:30") == true)
+        #expect(pekIntl.features.contains("无需预约"))
+        #expect(pekIntl.features.contains("限时 3 小时"))
+
+        let pvgT1 = try #require(draft.lounges.first(where: { $0.stationCode == "PVG" && $0.terminal == "T1" }))
+        #expect(pvgT1.securityArea == .landside)
+        #expect(pvgT1.features.contains("代办值机托运"))
+        #expect(pvgT1.features.contains("贵宾安检通道"))
+
+        let dlc = try #require(draft.lounges.first(where: { $0.stationCode == "DLC" }))
+        #expect(dlc.city == "大连")
+        #expect(dlc.domesticOrInternational == "国内")
+        #expect(dlc.notes?.contains("仅限大连分行") == true)
+        #expect(dlc.features.contains("需提前 4 小时预约"))
+    }
+
     // Minimal ZIP builder (method 0 = stored) for XLSX unit testing
     private func buildStoredZip(entries: [(String, Data)], to url: URL) throws {
         var out = Data()
