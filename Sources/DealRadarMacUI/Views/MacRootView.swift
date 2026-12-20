@@ -1756,7 +1756,7 @@ public struct MacRootView: View {
     }
 
     var walletListColumn: some View {
-        let hasFilter = store.selectedWalletStatus != .current
+        let hasFilter = store.selectedWalletStatus != .current || store.walletUnwaivedAnnualFeeOnly
 
         return VStack(spacing: 0) {
             WalletHeaderControlsView(store: store)
@@ -1874,7 +1874,18 @@ public struct MacRootView: View {
 
     @ViewBuilder
     private func walletEmptyState(hasFilter: Bool) -> some View {
-        if hasFilter {
+        if store.walletUnwaivedAnnualFeeOnly {
+            WorkspaceEmptyStateView(
+                title: "暂无未免年费卡片",
+                message: "当前轮次所有已设年费的卡片均已免除，或尚未设置年费。",
+                systemImage: "checkmark.seal",
+                actionTitle: "显示全部卡片",
+                action: {
+                    store.walletUnwaivedAnnualFeeOnly = false
+                    store.selectedWalletStatus = .current
+                }
+            )
+        } else if hasFilter {
             WorkspaceEmptyStateView(
                 title: "没有匹配结果",
                 message: "试试切换状态筛选。",
@@ -3788,7 +3799,7 @@ private struct WalletCardGroupsScrollListView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
-        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.selectedWalletStatus.rawValue)")
+        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.selectedWalletStatus.rawValue):\(store.walletUnwaivedAnnualFeeOnly)")
     }
 }
 

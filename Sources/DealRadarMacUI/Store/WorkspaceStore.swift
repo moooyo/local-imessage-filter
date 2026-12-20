@@ -167,6 +167,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     // M6 Wallet State
     public var walletDisplayMode: WalletDisplayMode = .byCard
     public var selectedWalletStatus: WalletStatusFilter = .current
+    public var walletUnwaivedAnnualFeeOnly: Bool = false
 
     // Operations & Consumed Messages State
     public var isRecognitionPaused: Bool = false
@@ -218,6 +219,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let refDay: CivilDate
         let statusFilter: WalletStatusFilter?
         let institutionKey: String?
+        let unwaivedAnnualFeeOnly: Bool
     }
     private struct WalletExpiryCacheKey: Equatable {
         let revision: Int
@@ -1601,14 +1603,31 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     // MARK: - Wallet Projections (M6)
 
     public func walletCardGroups() -> [WalletHoldingGroup] {
-        walletCardGroups(statusFilter: nil, institutionKey: nil)
+        walletCardGroups(statusFilter: nil, institutionKey: nil, unwaivedAnnualFeeOnly: false)
     }
 
     public func filteredWalletCardGroups() -> [WalletHoldingGroup] {
         walletCardGroups(
             statusFilter: selectedWalletStatus,
-            institutionKey: selectedInstitutionKey
+            institutionKey: selectedInstitutionKey,
+            unwaivedAnnualFeeOnly: walletUnwaivedAnnualFeeOnly
         )
+    }
+
+    public func unwaivedAnnualFeeCardCount(institutionKey: String? = nil) -> Int {
+        let instFilter = institutionKey ?? selectedInstitutionKey
+        return holdings.reduce(0) { count, holding in
+            guard holding.active, holding.kind == .card,
+                  let fee = holding.annualFee,
+                  fee.policy == .charged,
+                  !fee.isWaivedForCurrentCycle(asOf: referenceDate) else {
+                return count
+            }
+            if let instFilter, !instFilter.isEmpty, !matchesInstitution(holding.institution, filterKey: instFilter) {
+                return count
+            }
+            return count + 1
+        }
     }
 
     private func effectiveWalletEntitlement(_ item: EntitlementRecord) -> EntitlementRecord {
@@ -1630,13 +1649,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func walletCardGroups(
         statusFilter: WalletStatusFilter?,
-        institutionKey: String?
+        institutionKey: String?,
+        unwaivedAnnualFeeOnly: Bool = false
     ) -> [WalletHoldingGroup] {
         let cacheKey = WalletGroupsCacheKey(
             revision: revision,
             refDay: referenceDate,
             statusFilter: statusFilter,
-            institutionKey: institutionKey
+            institutionKey: institutionKey,
+            unwaivedAnnualFeeOnly: unwaivedAnnualFeeOnly
         )
         if let cached = cachedWalletCardGroups, cached.key == cacheKey {
             return cached.value
@@ -1656,11 +1677,39 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                !matchesInstitution(holding.institution, filterKey: instKey) {
                 return false
             }
+            if unwaivedAnnualFeeOnly {
+                guard holding.kind == .card,
+                      let fee = holding.annualFee,
+                      fee.policy == .charged,
+                      !fee.isWaivedForCurrentCycle(asOf: referenceDate) else {
+                    return false
+                }
+            }
             return true
         }
-        // Prioritize held cards before accounts/memberships so primary bank cards lead the Wallet list.
-        let orderedHoldings = visibleHoldings.filter { $0.kind == .card }
-            + visibleHoldings.filter { $0.kind != .card }
+        // When filtering by unwaived annual fee, sort by soonest upcoming billing date first (undated after).
+        // Otherwise prioritize held cards before accounts/memberships so primary bank cards lead the Wallet list.
+        let orderedHoldings: [HoldingRecord]
+        if unwaivedAnnualFeeOnly {
+            let today = referenceDate
+            orderedHoldings = visibleHoldings.sorted { lhs, rhs in
+                let lhsDue = lhs.annualFee?.nextBillingDate(asOf: today)
+                let rhsDue = rhs.annualFee?.nextBillingDate(asOf: today)
+                switch (lhsDue, rhsDue) {
+                case let (l?, r?) where l != r: return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    if lhs.canonicalInstitution != rhs.canonicalInstitution {
+                        return lhs.canonicalInstitution < rhs.canonicalInstitution
+                    }
+                    return lhs.name < rhs.name
+                }
+            }
+        } else {
+            orderedHoldings = visibleHoldings.filter { $0.kind == .card }
+                + visibleHoldings.filter { $0.kind != .card }
+        }
 
         // Pre-bucket entitlements by linkedHoldingId once (decoding linkedHoldingIdsJSON once per entitlement
         // instead of 2 * holdings.count times inside the loop).
@@ -1688,7 +1737,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 rows: holdingRows
             )
         }
-        if !independent.isEmpty {
+        if !unwaivedAnnualFeeOnly && !independent.isEmpty {
             if isSyntheticPreview {
                 groups.append(WalletHoldingGroup(
                     id: "independent",
@@ -4537,6 +4586,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         resetDiscoveryFilters()
         selectedTrackingPhases = []
         selectedWalletStatus = .current
+        walletUnwaivedAnnualFeeOnly = false
         selectedOfferId = defaultSelection.offerId
         selectTrackingDetail(defaultSelection.trackedOfferId)
         selectedWalletRowId = defaultSelection.walletRowId

@@ -19,11 +19,15 @@ public struct WalletHeaderControlsView: View {
             : Self.primaryFilters + [store.selectedWalletStatus]
 
         if store.walletDisplayMode == .byCard {
+            let unwaivedCount = store.unwaivedAnnualFeeCardCount()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(filters) { filter in
                         let on = store.selectedWalletStatus == filter
                         walletFilterPill(filter: filter, isSelected: on)
+                        if filter == .current {
+                            unwaivedAnnualFeePill(count: unwaivedCount, isSelected: store.walletUnwaivedAnnualFeeOnly)
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -31,6 +35,31 @@ public struct WalletHeaderControlsView: View {
             .padding(.top, 6)
             .padding(.bottom, 6)
         }
+    }
+
+    private func unwaivedAnnualFeePill(count: Int, isSelected: Bool) -> some View {
+        Button {
+            store.walletUnwaivedAnnualFeeOnly.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Text("未免年费")
+                if count > 0 {
+                    Text(verbatim: "\(count)")
+                        .monospacedDigit()
+                        .opacity(isSelected ? 0.9 : 0.72)
+                }
+            }
+            .font(DRFont.footnoteStrong)
+            .foregroundStyle(isSelected ? Color.white : (count > 0 ? DRColor.gold : DRColor.ink))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(isSelected ? DRColor.solid : (count > 0 ? DRColor.sand : DRColor.hover), in: Capsule())
+            .contentShape(Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.filter.unwaivedAnnualFee")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func walletFilterPill(filter: WalletStatusFilter, isSelected: Bool) -> some View {

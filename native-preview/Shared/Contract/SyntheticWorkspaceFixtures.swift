@@ -132,7 +132,16 @@ public enum SyntheticWorkspaceFixtures {
     // MARK: - Holdings
 
     private static func makeHoldings() -> [HoldingRecord] {
-        [
+        var ccbFee = CardAnnualFee(
+            policy: .charged,
+            amountMinorUnits: 180_000,
+            currency: .cny,
+            waiver: AnnualFeeWaiverRule(kind: .spendAmount, targetMinorUnits: 18_000_000, currency: .cny),
+            billingDate: CivilDate(year: 2027, month: 5, day: 1)
+        )
+        ccbFee.setWaivedForCurrentCycle(true, asOf: referenceDate)
+
+        return [
             HoldingRecord(
                 id: HoldingID.cmbClassic,
                 kind: .card,
@@ -142,7 +151,14 @@ public enum SyntheticWorkspaceFixtures {
                 tier: .platinum,
                 cardType: .credit,
                 last4: "6031",
-                region: "上海"
+                region: "上海",
+                annualFee: CardAnnualFee(
+                    policy: .charged,
+                    amountMinorUnits: 360_000,
+                    currency: .cny,
+                    waiver: AnnualFeeWaiverRule(kind: .points, targetMinorUnits: 10_000_000, note: "永久积分"),
+                    billingDate: CivilDate(year: 2027, month: 1, day: 12)
+                )
             ),
             HoldingRecord(
                 id: HoldingID.cmbAirline,
@@ -164,7 +180,14 @@ public enum SyntheticWorkspaceFixtures {
                 tier: .platinum,
                 cardType: .credit,
                 last4: "5208",
-                region: "上海"
+                region: "上海",
+                annualFee: CardAnnualFee(
+                    policy: .charged,
+                    amountMinorUnits: 100_000,
+                    currency: .cny,
+                    waiver: AnnualFeeWaiverRule(kind: .points, targetMinorUnits: 25_000_000),
+                    billingDate: CivilDate(year: 2027, month: 3, day: 18)
+                )
             ),
             HoldingRecord(
                 id: HoldingID.ccbDragon,
@@ -175,7 +198,8 @@ public enum SyntheticWorkspaceFixtures {
                 tier: .platinum,
                 cardType: .credit,
                 last4: "7286",
-                region: "北京"
+                region: "北京",
+                annualFee: ccbFee
             ),
             // Empty card intentionally retained inline in Wallet.
             HoldingRecord(
@@ -186,7 +210,8 @@ public enum SyntheticWorkspaceFixtures {
                 network: .unionpay,
                 tier: .gold,
                 cardType: .credit,
-                last4: "5392"
+                last4: "5392",
+                annualFee: CardAnnualFee(policy: .free)
             ),
             HoldingRecord(
                 id: HoldingID.cathayAccount,

@@ -111,4 +111,65 @@ final class CardAnnualFeeUITests: XCTestCase {
         let reloadedCard = try XCTUnwrap(dec26Store.holdings.first(where: { $0.id == created.id }))
         XCTAssertFalse(reloadedCard.annualFee?.isWaivedForCurrentCycle(asOf: CivilDate(year: 2026, month: 12, day: 26)) ?? true)
     }
+
+    func testUnwaivedAnnualFeeCardFilterOrderingCountsAndLiveToggle() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let refDay = CivilDate(year: 2026, month: 12, day: 20)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: refDay)
+
+        let laterCard = try store.createManualHolding(
+            kind: .card, institution: "交通银行", name: "白麒麟", network: .unionpay, tier: .platinum, cardType: .credit, last4: "1111", region: nil,
+            annualFee: CardAnnualFee(
+                policy: .charged, amountMinorUnits: 100_000, currency: .cny,
+                waiver: AnnualFeeWaiverRule(kind: .points, targetMinorUnits: 25_000_000),
+                billingDate: CivilDate(year: 2027, month: 4, day: 10)
+            )
+        )
+        let soonerCard = try store.createManualHolding(
+            kind: .card, institution: "招商银行", name: "经典白金卡", network: .unionpay, tier: .platinum, cardType: .credit, last4: "2222", region: nil,
+            annualFee: CardAnnualFee(
+                policy: .charged, amountMinorUnits: 360_000, currency: .cny,
+                waiver: AnnualFeeWaiverRule(kind: .points, targetMinorUnits: 10_000_000),
+                billingDate: CivilDate(year: 2027, month: 1, day: 15)
+            )
+        )
+        let undatedCard = try store.createManualHolding(
+            kind: .card, institution: "中国银行", name: "长城白金卡", network: .unionpay, tier: .platinum, cardType: .credit, last4: "3333", region: nil,
+            annualFee: CardAnnualFee(policy: .charged, amountMinorUnits: 80_000, currency: .cny)
+        )
+        var waivedFee = CardAnnualFee(
+            policy: .charged, amountMinorUnits: 180_000, currency: .cny,
+            billingDate: CivilDate(year: 2027, month: 2, day: 1)
+        )
+        waivedFee.setWaivedForCurrentCycle(true, asOf: refDay)
+        _ = try store.createManualHolding(
+            kind: .card, institution: "中国建设银行", name: "龙卡白金", network: .unionpay, tier: .platinum, cardType: .credit, last4: "4444", region: nil,
+            annualFee: waivedFee
+        )
+        _ = try store.createManualHolding(
+            kind: .card, institution: "中国工商银行", name: "免年费卡", network: .unionpay, tier: .gold, cardType: .credit, last4: "5555", region: nil,
+            annualFee: CardAnnualFee(policy: .free)
+        )
+        _ = try store.createManualHolding(
+            kind: .account, institution: "中国国航", name: "凤凰知音", network: nil, tier: nil, cardType: nil, last4: "8888", region: nil
+        )
+        _ = try store.createManualEntitlement(
+            issuer: "星巴克", title: "独立咖啡券", valueDisplay: "¥30",
+            family: .voucherInstance, holdingId: nil, expiresAt: "2026-12-31",
+            credentialCode: nil, initialPoints: nil
+        )
+
+        XCTAssertEqual(store.unwaivedAnnualFeeCardCount(), 3)
+        XCTAssertEqual(store.unwaivedAnnualFeeCardCount(institutionKey: IssuerRegistry.canonicalKey(for: "招商银行")), 1)
+
+        // Filter ON: strictly unwaived charged cards, ordered by soonest billing date first, undated last, no accounts/independent
+        store.walletUnwaivedAnnualFeeOnly = true
+        let filtered = store.filteredWalletCardGroups()
+        XCTAssertEqual(filtered.map(\.id), [soonerCard.id, laterCard.id, undatedCard.id])
+
+        // Toggling soonerCard to waived immediately removes it from filtered list and updates live count
+        try store.toggleCardAnnualFeeWaived(holdingId: soonerCard.id)
+        XCTAssertEqual(store.unwaivedAnnualFeeCardCount(), 2)
+        XCTAssertEqual(store.filteredWalletCardGroups().map(\.id), [laterCard.id, undatedCard.id])
+    }
 }
