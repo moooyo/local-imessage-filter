@@ -860,18 +860,6 @@ public struct MacRootView: View {
                     editingHolding = IdentifiableHolding(holding: holding)
                 }
                 .buttonStyle(DRGlassToolbarButtonStyle(horizontalPadding: 14))
-
-                if let fee = holding.annualFee, fee.policy == .charged {
-                    let isWaived = fee.isWaivedForCurrentCycle(asOf: store.referenceDate)
-                    Button(isWaived ? "标为本轮未免" : "标记本轮已免") {
-                        do {
-                            try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
-                        } catch {
-                            store.showToast(error.localizedDescription)
-                        }
-                    }
-                    .buttonStyle(DRProminentToolbarButtonStyle())
-                }
             }
 
         case .entitlement(let contextHoldingId, let entitlementId):
@@ -1959,11 +1947,21 @@ public struct MacRootView: View {
                     store.walletUnwaivedAnnualFeeOnly = false
                 }
             )
+        } else if store.walletTodoOnly {
+            WorkspaceEmptyStateView(
+                title: "本月暂无待办卡片",
+                message: "当前所有卡片本月都没有待领取权益、月刷任务或即将清零额度。",
+                systemImage: "checkmark.circle",
+                actionTitle: "显示全部卡片",
+                action: {
+                    store.walletTodoOnly = false
+                }
+            )
         } else {
             let prefix = store.selectedInstitutionName.map { "\($0) · " } ?? ""
             WorkspaceEmptyStateView(
                 title: "\(prefix)尚未添加卡片",
-                message: "添加你持有的银行卡或会员账户，即可集中管理年费减免、绑定卡面权益与出行速查。",
+                message: "添加你持有的银行卡或会员账户，即可集中管理月度刷卡任务、卡面权益与出行速查。",
                 systemImage: "creditcard",
                 actionTitle: "添加卡片",
                 action: { ui.manualCreateKind = .card }
@@ -2163,6 +2161,12 @@ public struct MacRootView: View {
                         onSelectEntitlement: { holdingId, entitlementId in
                             selectedWalletExpiryRowId = nil
                             store.selectedWalletRowId = "\(holdingId)::\(entitlementId)"
+                        },
+                        onOpenProgress: { offerId in
+                            progressOfferId = IdentifiableID(id: offerId)
+                        },
+                        onOpenTrackedOffer: { offerId in
+                            store.openTrackedOffer(id: offerId, fromTitle: "卡包")
                         }
                     )
                 case .entitlement(let contextHoldingId, let entitlementId):
@@ -2174,6 +2178,13 @@ public struct MacRootView: View {
                             editingHolding = IdentifiableHolding(holding: holding)
                         },
                         onOpenAirlineMember: { openAirlineAccount($0) },
+                        onReturnToCard: contextHoldingId.flatMap { cid in
+                            guard store.holdings.contains(where: { $0.id == cid && $0.kind == .card }) else { return nil }
+                            return {
+                                selectedWalletExpiryRowId = nil
+                                store.selectedWalletRowId = "card::\(cid)"
+                            }
+                        },
                         ui: ui
                     )
                 }
@@ -2200,6 +2211,12 @@ public struct MacRootView: View {
                         onSelectEntitlement: { _, entitlementId in
                             selectedWalletExpiryRowId = nil
                             store.selectedBenefitRowId = "benefit::\(entitlementId)"
+                        },
+                        onOpenProgress: { offerId in
+                            progressOfferId = IdentifiableID(id: offerId)
+                        },
+                        onOpenTrackedOffer: { offerId in
+                            store.openTrackedOffer(id: offerId, fromTitle: "权益券")
                         }
                     )
                 case .entitlement(let contextHoldingId, let entitlementId):
@@ -3810,8 +3827,8 @@ private final class SearchDebounceController {
     }
 }
 
-/// Isolated Wallet card-group scroll list owning its own fold `@State` so toggling card collapse
-/// never invalidates `MacRootView.body`, sidebar, or detail views.
+/// Master card-only list (`1B`) for `卡包 → 我的卡片`: grouped by bank with 1 compact row per card,
+/// showing monthly todo badges only and opening full card details in the right pane on tap.
 private struct WalletCardGroupsScrollListView: View {
     let groups: [WalletHoldingGroup]
     let store: WorkspaceStore
@@ -3821,128 +3838,98 @@ private struct WalletCardGroupsScrollListView: View {
     let onEditHolding: (HoldingRecord) -> Void
     let onOpenAirlineMember: (String) -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var collapsedCardIds: Set<String> = []
+    private struct BankSection: Identifiable {
+        let id: String
+        let title: String
+        let items: [WalletHoldingGroup]
+    }
+
+    private var sections: [BankSection] {
+        // When `查年费` filter is active or scoped to one bank, keep flat soonest-first order.
+        if store.walletUnwaivedAnnualFeeOnly || store.selectedInstitutionKey != nil {
+            return [BankSection(id: "flat", title: "", items: groups)]
+        }
+
+        var bankOrder: [String] = []
+        var bankMap: [String: (title: String, items: [WalletHoldingGroup])] = [:]
+        var accounts: [WalletHoldingGroup] = []
+
+        for group in groups {
+            guard let holding = group.holding else { continue }
+            if holding.kind != .card {
+                accounts.append(group)
+                continue
+            }
+            let key = IssuerRegistry.canonicalKey(for: holding.institution)
+            let name = IssuerRegistry.canonicalName(for: holding.institution)
+            if bankMap[key] == nil {
+                bankOrder.append(key)
+                bankMap[key] = (name, [group])
+            } else {
+                bankMap[key]?.items.append(group)
+            }
+        }
+
+        var result = bankOrder.compactMap { key -> BankSection? in
+            guard let entry = bankMap[key] else { return nil }
+            return BankSection(id: "bank:\(key)", title: entry.title, items: entry.items)
+        }
+        if !accounts.isEmpty {
+            result.append(BankSection(id: "accounts", title: "会员与账户", items: accounts))
+        }
+        return result
+    }
 
     var body: some View {
+        let feeMode = store.walletUnwaivedAnnualFeeOnly
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(groups.enumerated()), id: \.element.id) { idx, group in
-                    let isCollapsed = collapsedCardIds.contains(group.id)
-                    let topGap: CGFloat = idx == 0 ? 10 : 18
-                    if let holding = group.holding {
-                        let chargedAnnualFee: CardAnnualFee? = (holding.kind == .card && holding.annualFee?.policy == .charged)
-                            ? holding.annualFee
-                            : nil
-                        let hasFoldableChildren = !group.rows.isEmpty || chargedAnnualFee != nil
-                        WalletCardGroupHeaderBar(
-                            holding: holding,
-                            title: group.title,
-                            subtitle: group.subtitle,
-                            freeFeeBadge: holding.kind == .card && holding.annualFee?.policy == .free,
-                            actionLabel: holding.kind == .card ? "资料" : "账户",
-                            isFoldable: hasFoldableChildren,
-                            isCollapsed: isCollapsed,
-                            onToggleFold: {
-                                if !hasFoldableChildren {
-                                    if holding.kind == .card {
-                                        onClearExpirySelection()
-                                        store.selectedWalletRowId = "card::\(holding.id)"
-                                    } else {
-                                        onEditHolding(holding)
-                                    }
-                                } else {
-                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                                        if isCollapsed {
-                                            collapsedCardIds.remove(group.id)
-                                        } else {
-                                            collapsedCardIds.insert(group.id)
-                                        }
-                                    }
-                                }
-                            },
-                            onAction: {
-                                onEditHolding(holding)
-                            }
-                        )
-                        .padding(.horizontal, 20)
-                        .padding(.top, topGap)
-                        .padding(.bottom, 6)
-                    } else {
+                ForEach(Array(sections.enumerated()), id: \.element.id) { secIdx, section in
+                    if !section.title.isEmpty {
                         HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(group.title)
-                                    .font(DRFont.bodyStrong)
-                                    .foregroundStyle(DRColor.ink)
-                                Text(group.subtitle.isEmpty ? "不属于任何卡片" : group.subtitle)
-                                    .font(DRFont.caption)
-                                    .foregroundStyle(DRColor.dim)
-                            }
+                            Text(section.title)
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.dim)
                             Spacer()
-                            Button("添加") {
-                                ui.manualCreateKind = .entitlement
-                            }
-                            .buttonStyle(.drFlatChipCompact)
+                            Text(verbatim: section.id == "accounts" ? "\(section.items.count) 项" : "\(section.items.count) 张")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                                .monospacedDigit()
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.top, topGap)
-                        .padding(.bottom, 6)
+                        .padding(.horizontal, 18)
+                        .padding(.top, secIdx == 0 ? 8 : 16)
+                        .padding(.bottom, 4)
                     }
 
-                    if !isCollapsed {
-                        if let holding = group.holding,
-                           holding.kind == .card,
-                           let fee = holding.annualFee,
-                           fee.policy == .charged {
+                    ForEach(section.items) { group in
+                        if let holding = group.holding {
                             MacIsolatedView {
-                                let cardKey = "card::\(holding.id)"
-                                CardAnnualFeeStripView(
+                                let todo = store.walletCardTodoSummary(for: holding.id, linkedRows: group.rows)
+                                let isSelected: Bool = {
+                                    guard let sel = store.selectedWalletRowId else { return false }
+                                    return sel == "card::\(holding.id)" || sel.hasPrefix("\(holding.id)::")
+                                }()
+                                WalletCardListRowView(
+                                    group: group,
                                     holding: holding,
-                                    fee: fee,
+                                    todo: todo,
                                     store: store,
-                                    isSelected: store.selectedWalletRowId == cardKey,
+                                    isSelected: isSelected,
+                                    showAnnualFeeMode: feeMode,
                                     onSelect: {
                                         onClearExpirySelection()
-                                        store.selectedWalletRowId = cardKey
+                                        if holding.kind == .card {
+                                            store.selectedWalletRowId = "card::\(holding.id)"
+                                        } else if let firstRow = group.rows.first {
+                                            store.selectedWalletRowId = "\(holding.id)::\(firstRow.entitlement.id)"
+                                        } else {
+                                            onEditHolding(holding)
+                                        }
                                     },
                                     onEditHolding: onEditHolding
                                 )
                             }
                             .padding(.horizontal, 8)
-                        }
-
-                        if group.rows.isEmpty {
-                            let hasChargedFee = group.holding?.kind == .card && group.holding?.annualFee?.policy == .charged
-                            if !hasChargedFee {
-                                Text("暂无权益")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .drOutlinedCard(cornerRadius: 12)
-                                    .padding(.horizontal, 20)
-                                    .padding(.bottom, 4)
-                            }
-                        } else {
-                            ForEach(group.rows) { row in
-                                MacIsolatedView {
-                                    let rowKey = "\(group.id)::\(row.entitlement.id)"
-                                    let isSelected = store.selectedWalletRowId == rowKey
-                                    WalletEntitlementRowView(
-                                        row: row,
-                                        store: store,
-                                        isSelected: isSelected,
-                                        onSelect: {
-                                            onClearExpirySelection()
-                                            store.selectedWalletRowId = rowKey
-                                        },
-                                        onOpenAirlineMember: onOpenAirlineMember,
-                                        primaryCardLast4: nil
-                                    )
-                                }
-                                .padding(.horizontal, 8)
-                            }
                         }
                     }
                 }
@@ -3952,7 +3939,7 @@ private struct WalletCardGroupsScrollListView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
-        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.walletUnwaivedAnnualFeeOnly)")
+        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.walletTodoOnly):\(store.walletUnwaivedAnnualFeeOnly)")
     }
 }
 

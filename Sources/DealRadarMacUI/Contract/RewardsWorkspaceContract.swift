@@ -836,6 +836,30 @@ public struct WalletHoldingGroup: Identifiable, Hashable, Sendable {
     public let rows: [WalletEntitlementRow]
 }
 
+/// Compact monthly action badge rendered on a card row in `卡包 → 我的卡片`.
+public struct WalletCardTodoBadge: Hashable, Sendable {
+    public enum Tone: Hashable, Sendable {
+        case claim
+        case spend
+        case expiring
+        case done
+    }
+    public let text: String
+    public let tone: Tone
+}
+
+/// Current-month action summary for a held card (`本月可领` + `本月刷卡任务` + `14天内即将清零`).
+public struct WalletCardTodoSummary: Hashable, Sendable {
+    public let claimableRows: [WalletEntitlementRow]
+    public let monthlyTasks: [TrackedCampaignRow]
+    public let expiringSoonRows: [WalletEntitlementRow]
+    public let badges: [WalletCardTodoBadge]
+
+    public var hasTodo: Bool {
+        !claimableRows.isEmpty || !monthlyTasks.isEmpty || !expiringSoonRows.isEmpty
+    }
+}
+
 /// Issuer-grouped entitlements for the dedicated `权益券` (`PrimarySpace.benefits`) list.
 public struct BenefitIssuerGroup: Identifiable, Hashable, Sendable {
     public let id: String

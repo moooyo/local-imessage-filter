@@ -169,6 +169,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var walletDisplayMode: WalletDisplayMode = .byCard
     public var benefitsDisplayMode: BenefitsDisplayMode = .byStatus
     public var selectedWalletStatus: WalletStatusFilter = .current
+    public var walletTodoOnly: Bool = false
     public var walletUnwaivedAnnualFeeOnly: Bool = false
 
     // Travel Benefits Lookup State (Lounge & Airport/Station Transfer)
@@ -403,10 +404,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedTrackedOfferId = filteredTrackedCampaigns().first?.id
         }
         if selectedWalletRowId == nil, let firstGroup = filteredWalletCardGroups().first {
-            if let firstRow = firstGroup.rows.first {
-                selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
-            } else if let holding = firstGroup.holding, holding.kind == .card {
+            if let holding = firstGroup.holding, holding.kind == .card {
                 selectedWalletRowId = "card::\(holding.id)"
+            } else if let firstRow = firstGroup.rows.first {
+                selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
             }
         }
         if selectedBenefitRowId == nil, let firstBenefit = filteredBenefitGroups().first?.rows.first {
@@ -630,10 +631,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         } else if space == .wallet {
             let groups = filteredWalletCardGroups()
             if selectedWalletRowId == nil, let firstGroup = groups.first {
-                if let firstRow = firstGroup.rows.first {
-                    selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
-                } else if let holding = firstGroup.holding, holding.kind == .card {
+                if let holding = firstGroup.holding, holding.kind == .card {
                     selectedWalletRowId = "card::\(holding.id)"
+                } else if let firstRow = firstGroup.rows.first {
+                    selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
                 }
             }
         } else if space == .benefits {
@@ -1672,11 +1673,117 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func filteredWalletCardGroups() -> [WalletHoldingGroup] {
-        walletCardGroups(
+        let base = walletCardGroups(
             statusFilter: .current,
             institutionKey: selectedInstitutionKey,
             unwaivedAnnualFeeOnly: walletUnwaivedAnnualFeeOnly
         )
+        guard walletTodoOnly && !walletUnwaivedAnnualFeeOnly else { return base }
+        return base.filter { group in
+            guard let holding = group.holding else { return false }
+            return walletCardTodoSummary(for: holding.id, linkedRows: group.rows).hasTodo
+        }
+    }
+
+    public func walletTodoCardCount(institutionKey: String? = nil) -> Int {
+        let groups = walletCardGroups(
+            statusFilter: .current,
+            institutionKey: institutionKey ?? selectedInstitutionKey,
+            unwaivedAnnualFeeOnly: false
+        )
+        return groups.reduce(into: 0) { count, group in
+            guard let holding = group.holding else { return }
+            if walletCardTodoSummary(for: holding.id, linkedRows: group.rows).hasTodo {
+                count += 1
+            }
+        }
+    }
+
+    public func walletCardTodoSummary(
+        for holdingId: String,
+        linkedRows: [WalletEntitlementRow]? = nil
+    ) -> WalletCardTodoSummary {
+        let rows: [WalletEntitlementRow]
+        if let linkedRows {
+            rows = linkedRows
+        } else {
+            rows = walletCardGroups(statusFilter: .current, institutionKey: nil, unwaivedAnnualFeeOnly: false)
+                .first(where: { $0.holding?.id == holdingId })?.rows ?? []
+        }
+
+        let claimableRows = rows.filter { $0.entitlement.state == .claimable }
+        let monthlyTasks = cachedAllTrackedRowsSnapshot().rows.filter { row in
+            !row.isStopped && row.currentParticipation.subjectHoldingId == holdingId
+        }
+
+        let today = referenceDate
+        let expiringSoonRows = rows.filter { row in
+            guard row.entitlement.state == .available else { return false }
+            if let bal = row.balance, bal.minorUnits <= 0 { return false }
+            guard let rawExp = row.entitlement.expiresAt,
+                  let parsed = CalendarPlanner.parseDeadline(rawExp) else {
+                return false
+            }
+            let day: CivilDate = switch parsed {
+            case .dateOnly(let d): d
+            case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: previewZone)
+            }
+            let dist = DRCalendar.dayDistance(from: today, to: day)
+            return dist >= 0 && dist <= 14
+        }
+
+        var badges: [WalletCardTodoBadge] = []
+        if !claimableRows.isEmpty {
+            let label = claimableRows.count > 1 ? "待领 \(claimableRows.count)" : "待领取"
+            badges.append(WalletCardTodoBadge(text: label, tone: .claim))
+        }
+        if let firstTask = monthlyTasks.first {
+            let tiers = firstTask.offer.planningRules?.tiers ?? []
+            let highestTarget = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits })
+            let currentVal = firstTask.headlineProgress?.value
+            if firstTask.headlineProgress?.isAchieved == true {
+                badges.append(WalletCardTodoBadge(text: "本月达标", tone: .done))
+            } else if let target = highestTarget, target.minorUnits > 0,
+                      let cur = currentVal, cur.unit == target.unit {
+                let pct = Int(min(100, (Double(cur.minorUnits) / Double(target.minorUnits)) * 100.0).rounded())
+                if pct >= 100 {
+                    badges.append(WalletCardTodoBadge(text: "本月达标", tone: .done))
+                } else if pct > 0 {
+                    badges.append(WalletCardTodoBadge(text: "刷 \(pct)%", tone: .spend))
+                } else {
+                    badges.append(WalletCardTodoBadge(text: "月刷 \(Self.compactSpendTarget(target))", tone: .spend))
+                }
+            } else if let target = highestTarget, target.minorUnits > 0 {
+                badges.append(WalletCardTodoBadge(text: "月刷 \(Self.compactSpendTarget(target))", tone: .spend))
+            } else {
+                badges.append(WalletCardTodoBadge(text: "月刷任务", tone: .spend))
+            }
+        } else if !expiringSoonRows.isEmpty && badges.isEmpty {
+            let label = expiringSoonRows.count > 1 ? "\(expiringSoonRows.count)项将清零" : "即将清零"
+            badges.append(WalletCardTodoBadge(text: label, tone: .expiring))
+        }
+
+        return WalletCardTodoSummary(
+            claimableRows: claimableRows,
+            monthlyTasks: monthlyTasks,
+            expiringSoonRows: expiringSoonRows,
+            badges: badges
+        )
+    }
+
+    private static func compactSpendTarget(_ qty: ScaledQuantity) -> String {
+        let val = Double(qty.minorUnits) / Double(ScaledQuantity.scaleFactor)
+        switch qty.unit {
+        case .cny:
+            if val >= 10_000, val.truncatingRemainder(dividingBy: 10_000) == 0 {
+                return "¥\(Int(val / 10_000))万"
+            }
+            return "¥\(Int(val.rounded()).formatted(.number.grouping(.automatic)))"
+        case .count:
+            return "\(Int(val.rounded()))笔"
+        default:
+            return "\(Int(val.rounded()))"
+        }
     }
 
     public func filteredBenefitGroups() -> [BenefitIssuerGroup] {
@@ -1966,7 +2073,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             case .jcb: return "JCB"
             }
         }
-        return [canonicalIssuer, networkDisplay, holding.region]
+        let regionDisplay: String? = holding.region.flatMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.lowercased() != "cn" else { return nil }
+            return trimmed
+        }
+        let tierDisplay: String? = holding.tier.map { tier in
+            switch tier {
+            case .classic: return "普卡"
+            case .gold: return "金卡"
+            case .platinum: return "白金卡"
+            case .infinite: return "无限 / 钻石"
+            }
+        }
+        return [canonicalIssuer, networkDisplay, tierDisplay, regionDisplay]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
@@ -5064,6 +5184,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         resetDiscoveryFilters()
         selectedTrackingPhases = []
         selectedWalletStatus = .current
+        walletTodoOnly = false
         walletUnwaivedAnnualFeeOnly = false
         benefitsDisplayMode = .byStatus
         travelLookupQuery = ""

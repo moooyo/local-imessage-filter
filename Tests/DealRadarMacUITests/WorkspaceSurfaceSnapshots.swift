@@ -82,7 +82,7 @@ struct WorkspaceSnapshotFixtures {
 
     private static func makeStore(_ db: DatabaseContainer, day: CivilDate, offerId: String) -> WorkspaceStore {
         WorkspaceStore(container: db, fixedReferenceDate: day,
-                       initialSelection: (offerId, offerId, "snapshot-workspace-card::snapshot-workspace-voucher"))
+                       initialSelection: (offerId, offerId, "card::snapshot-workspace-card"))
     }
 }
 

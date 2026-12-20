@@ -1,7 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// Card-focused filter bar for `卡包 → 我的卡片` (`全部卡片` / `未免年费 N`).
+/// Card-focused filter bar for `卡包 → 我的卡片` (`全部卡片` / `本月待办 N` / `查年费 N`).
 public struct WalletHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
 
@@ -11,10 +11,12 @@ public struct WalletHeaderControlsView: View {
 
     public var body: some View {
         if store.walletDisplayMode == .byCard && !store.holdings.filter({ $0.active }).isEmpty {
+            let todoCount = store.walletTodoCardCount()
             let unwaivedCount = store.unwaivedAnnualFeeCardCount()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    allCardsPill(isSelected: !store.walletUnwaivedAnnualFeeOnly)
+                    allCardsPill(isSelected: !store.walletTodoOnly && !store.walletUnwaivedAnnualFeeOnly)
+                    monthlyTodoPill(count: todoCount, isSelected: store.walletTodoOnly && !store.walletUnwaivedAnnualFeeOnly)
                     unwaivedAnnualFeePill(count: unwaivedCount, isSelected: store.walletUnwaivedAnnualFeeOnly)
                 }
                 .padding(.horizontal, 16)
@@ -26,6 +28,7 @@ public struct WalletHeaderControlsView: View {
 
     private func allCardsPill(isSelected: Bool) -> some View {
         Button {
+            store.walletTodoOnly = false
             store.walletUnwaivedAnnualFeeOnly = false
         } label: {
             Text("全部卡片")
@@ -42,23 +45,58 @@ public struct WalletHeaderControlsView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func unwaivedAnnualFeePill(count: Int, isSelected: Bool) -> some View {
+    private func monthlyTodoPill(count: Int, isSelected: Bool) -> some View {
         Button {
-            store.walletUnwaivedAnnualFeeOnly.toggle()
+            if isSelected {
+                store.walletTodoOnly = false
+            } else {
+                store.walletTodoOnly = true
+                store.walletUnwaivedAnnualFeeOnly = false
+            }
         } label: {
             HStack(spacing: 4) {
-                Text("未免年费")
+                Text("本月待办")
                 if count > 0 {
                     Text(verbatim: "\(count)")
                         .monospacedDigit()
-                        .opacity(isSelected ? 0.9 : 0.72)
+                        .opacity(isSelected ? 0.9 : 0.78)
                 }
             }
             .font(DRFont.footnoteStrong)
-            .foregroundStyle(isSelected ? Color.white : (count > 0 ? DRColor.gold : DRColor.ink))
+            .foregroundStyle(isSelected ? Color.white : (count > 0 ? DRColor.accent : DRColor.ink))
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
-            .background(isSelected ? DRColor.solid : (count > 0 ? DRColor.sand : DRColor.hover), in: Capsule())
+            .background(isSelected ? DRColor.solid : (count > 0 ? DRColor.tint : DRColor.hover), in: Capsule())
+            .contentShape(Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.filter.monthlyTodo")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func unwaivedAnnualFeePill(count: Int, isSelected: Bool) -> some View {
+        Button {
+            if isSelected {
+                store.walletUnwaivedAnnualFeeOnly = false
+            } else {
+                store.walletUnwaivedAnnualFeeOnly = true
+                store.walletTodoOnly = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("查年费")
+                if count > 0 {
+                    Text(verbatim: "\(count)")
+                        .monospacedDigit()
+                        .opacity(isSelected ? 0.9 : 0.65)
+                }
+            }
+            .font(DRFont.footnoteStrong)
+            .foregroundStyle(isSelected ? Color.white : DRColor.dim)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(isSelected ? DRColor.solid : DRColor.hover, in: Capsule())
             .contentShape(Capsule())
             .fixedSize()
         }
@@ -620,6 +658,7 @@ public struct WalletDetailView: View {
     let contextHoldingId: String?
     let onEditHolding: ((HoldingRecord) -> Void)?
     let onOpenAirlineMember: ((String) -> Void)?
+    let onReturnToCard: (() -> Void)?
     let ui: PreviewUIActions?
     @Environment(\.isCompactDetail) private var envIsCompact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -644,6 +683,7 @@ public struct WalletDetailView: View {
         contextHoldingId: String?,
         onEditHolding: ((HoldingRecord) -> Void)? = nil,
         onOpenAirlineMember: ((String) -> Void)? = nil,
+        onReturnToCard: (() -> Void)? = nil,
         ui: PreviewUIActions? = nil
     ) {
         self.store = store
@@ -651,6 +691,7 @@ public struct WalletDetailView: View {
         self.contextHoldingId = contextHoldingId
         self.onEditHolding = onEditHolding
         self.onOpenAirlineMember = onOpenAirlineMember
+        self.onReturnToCard = onReturnToCard
         self.ui = ui
     }
 
@@ -664,6 +705,27 @@ public struct WalletDetailView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
+                            if let onReturnToCard,
+                               let cid = contextHoldingId,
+                               let card = store.holdings.first(where: { $0.id == cid }) {
+                                Button {
+                                    onReturnToCard()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "chevron.left")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("返回 \(card.name)\(card.last4.map { " ··\($0)" } ?? "")")
+                                            .font(DRFont.footnoteStrong)
+                                    }
+                                    .foregroundStyle(DRColor.ink)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
+                                    .background(DRColor.hover, in: Capsule())
+                                    .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
                             detailHeader(detail, isStaleAirline: isStaleAirline)
                                 .id("wallet-detail-top")
 

@@ -596,18 +596,217 @@ public struct CardAnnualFeeStripView: View {
     }
 }
 
-// MARK: - Wallet Card Annual Fee Detail View (Right Editorial Pane)
+// MARK: - Compact Card Master List Row (`1B`: 1 row per card, monthly todos only)
 
-/// Editorial Card Detail surface showing structured annual fee, next auto-rolled billing date,
-/// waiver rule, current-cycle toggle, reminder switch, and linked entitlements.
+/// Compact master-list row for a single card/account in `卡包 → 我的卡片`.
+/// Displays monthly action badges (`待领`, `刷 72%`, `即将清零`, `本月达标`) and suppresses
+/// annual-fee noise unless `showAnnualFeeMode` (`查年费`) is active.
+public struct WalletCardListRowView: View {
+    let group: WalletHoldingGroup
+    let holding: HoldingRecord
+    let todo: WalletCardTodoSummary
+    let store: WorkspaceStore
+    let isSelected: Bool
+    let showAnnualFeeMode: Bool
+    let onSelect: () -> Void
+    let onEditHolding: (HoldingRecord) -> Void
+
+    public init(
+        group: WalletHoldingGroup,
+        holding: HoldingRecord,
+        todo: WalletCardTodoSummary,
+        store: WorkspaceStore,
+        isSelected: Bool,
+        showAnnualFeeMode: Bool,
+        onSelect: @escaping () -> Void,
+        onEditHolding: @escaping (HoldingRecord) -> Void
+    ) {
+        self.group = group
+        self.holding = holding
+        self.todo = todo
+        self.store = store
+        self.isSelected = isSelected
+        self.showAnnualFeeMode = showAnnualFeeMode
+        self.onSelect = onSelect
+        self.onEditHolding = onEditHolding
+    }
+
+    public var body: some View {
+        let today = store.referenceDate
+        let fee = holding.annualFee
+        let nextDue = fee?.nextBillingDate(asOf: today)
+        let isWaived = fee?.isWaivedForCurrentCycle(asOf: today) ?? false
+
+        HStack(spacing: 10) {
+            IssuerMarkView(issuer: holding.institution, size: 30, cornerRadius: 8)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(holding.name)
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                    if let last4 = holding.last4, !last4.isEmpty {
+                        Text(verbatim: "··\(last4)")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                }
+
+                Text(verbatim: compactSubtitle(nextDue: nextDue, today: today))
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                if showAnnualFeeMode, let fee {
+                    Text(verbatim: fee.formattedAmount)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                    if let due = nextDue {
+                        let dateStr = due.year == today.year
+                            ? "\(due.month)月\(due.day)日"
+                            : "\(due.year)年\(due.month)月\(due.day)日"
+                        Text(verbatim: "\(dateStr)收")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.gold)
+                            .monospacedDigit()
+                    }
+                } else if holding.kind != .card, let firstRow = group.rows.first, !firstRow.displayValue.isEmpty {
+                    Text(verbatim: firstRow.displayValue)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                } else if let firstBadge = todo.badges.first {
+                    todoPill(firstBadge)
+                    if todo.badges.count > 1 {
+                        todoPill(todo.badges[1])
+                    }
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .modifier(
+            DRRowHoverBackground(
+                isSelected: isSelected,
+                selectedFill: DRColor.tint,
+                hoverFill: DRColor.hover,
+                cornerRadius: 12,
+                highContrastBorderColor: DRColor.accent.opacity(0.6)
+            )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onTapGesture { onSelect() }
+        .contextMenu {
+            Button {
+                onEditHolding(holding)
+            } label: {
+                Label("编辑卡片资料…", systemImage: "pencil")
+            }
+
+            if holding.kind == .card, let fee, fee.policy == .charged {
+                Divider()
+                Button {
+                    do {
+                        try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
+                    } catch {
+                        store.showToast(error.localizedDescription)
+                    }
+                } label: {
+                    Label(isWaived ? "标为本轮未免年费" : "标记本轮已免年费", systemImage: isWaived ? "arrow.uturn.backward.circle" : "checkmark.circle")
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("wallet.cardRow.\(holding.id)")
+    }
+
+    private func compactSubtitle(nextDue: CivilDate?, today: CivilDate) -> String {
+        if showAnnualFeeMode {
+            if let waiver = holding.annualFee?.formattedWaiverSummary, !waiver.isEmpty {
+                return waiver
+            }
+            return holding.institution
+        }
+        if holding.kind != .card {
+            return group.subtitle
+        }
+        var parts: [String] = []
+        if let net = holding.network {
+            let label: String = switch net {
+            case .unionpay: "银联"
+            case .visa: "Visa"
+            case .mastercard: "Mastercard"
+            case .amex: "Amex"
+            case .jcb: "JCB"
+            }
+            parts.append(label)
+        }
+        if let tier = holding.tier {
+            let label: String = switch tier {
+            case .classic: "普卡"
+            case .gold: "金卡"
+            case .platinum: "白金卡"
+            case .infinite: "无限 / 钻石"
+            }
+            parts.append(label)
+        }
+        if !group.rows.isEmpty {
+            parts.append("\(group.rows.count) 项权益")
+        }
+        return parts.isEmpty ? IssuerRegistry.canonicalName(for: holding.institution) : parts.joined(separator: " · ")
+    }
+
+    private func todoPill(_ badge: WalletCardTodoBadge) -> some View {
+        let fg: Color
+        let bg: Color
+        switch badge.tone {
+        case .claim:
+            fg = DRColor.gold
+            bg = DRColor.sand
+        case .spend:
+            fg = DRColor.accent
+            bg = DRColor.tint
+        case .expiring:
+            fg = DRColor.gold
+            bg = DRColor.sand
+        case .done:
+            fg = DRColor.good
+            bg = DRColor.mint
+        }
+        return Text(verbatim: badge.text)
+            .font(DRFont.captionStrong)
+            .foregroundStyle(fg)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(bg, in: Capsule())
+            .monospacedDigit()
+    }
+}
+
+// MARK: - Wallet Card Detail View (Right Editorial Pane — 2A + 3B-P1)
+
+/// Editorial Card Detail surface focused on current-month actions (dual-track `本月可领` +
+/// `本月刷卡 → 下月解锁`) and card benefits, with annual fee tucked into a clean native
+/// anchored popover (`3B-P1`) beside the card title.
 public struct WalletCardDetailView: View {
     let store: WorkspaceStore
     let holdingId: String
     let onEditHolding: (HoldingRecord) -> Void
     let onSelectEntitlement: (String, String) -> Void
+    let onOpenProgress: ((String) -> Void)?
+    let onOpenTrackedOffer: ((String) -> Void)?
 
     @Environment(\.isCompactDetail) private var envIsCompact
     @State private var measuredCompact = false
+    @State private var showAnnualFeePopover = false
     @State private var errorMessage: String?
 
     private var isCompact: Bool { envIsCompact || measuredCompact }
@@ -616,12 +815,16 @@ public struct WalletCardDetailView: View {
         store: WorkspaceStore,
         holdingId: String,
         onEditHolding: @escaping (HoldingRecord) -> Void,
-        onSelectEntitlement: @escaping (String, String) -> Void
+        onSelectEntitlement: @escaping (String, String) -> Void,
+        onOpenProgress: ((String) -> Void)? = nil,
+        onOpenTrackedOffer: ((String) -> Void)? = nil
     ) {
         self.store = store
         self.holdingId = holdingId
         self.onEditHolding = onEditHolding
         self.onSelectEntitlement = onSelectEntitlement
+        self.onOpenProgress = onOpenProgress
+        self.onOpenTrackedOffer = onOpenTrackedOffer
     }
 
     public var body: some View {
@@ -632,48 +835,58 @@ public struct WalletCardDetailView: View {
                 let fee = holding.annualFee
                 let linkedGroup = store.walletCardGroups(statusFilter: .current, institutionKey: nil)
                     .first(where: { $0.holding?.id == holding.id })
+                let allRows = linkedGroup?.rows ?? []
+                let todo = store.walletCardTodoSummary(for: holding.id, linkedRows: allRows)
+                let regularRows = allRows.filter { $0.entitlement.state != .claimable }
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        RecordIdentityHeaderView(
-                            issuer: "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")",
-                            subtitle: cardSpecsSubtitle(holding),
-                            onTapIssuer: {
-                                store.openInstitution(IssuerRegistry.canonicalKey(for: holding.institution))
-                            },
-                            leading: {
-                                IssuerMarkView(issuer: holding.institution, size: 40, cornerRadius: 10)
+                        // Top Card Identity Header + 3B-P1 Annual Fee Capsule & Native Popover
+                        HStack(alignment: .center, spacing: 12) {
+                            RecordIdentityHeaderView(
+                                issuer: "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")",
+                                subtitle: cardSpecsSubtitle(holding),
+                                onTapIssuer: {
+                                    store.openInstitution(IssuerRegistry.canonicalKey(for: holding.institution))
+                                },
+                                leading: {
+                                    IssuerMarkView(issuer: holding.institution, size: 40, cornerRadius: 10)
+                                }
+                            )
+                            Spacer(minLength: 8)
+                            annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
+                        }
+
+                        // Only surface an inline annual-fee alert when charged, unwaived, and due within 30 days.
+                        if let fee, fee.policy == .charged,
+                           !fee.isWaivedForCurrentCycle(asOf: today),
+                           let due = fee.nextBillingDate(asOf: today) {
+                            let days = DRCalendar.dayDistance(from: today, to: due)
+                            if days >= 0 && days <= 30 {
+                                imminentAnnualFeeBanner(holding: holding, fee: fee, due: due, days: days)
                             }
-                        )
+                        }
 
-                        heroBlock(holding: holding, fee: fee, today: today)
+                        // 2A Dual-Track Monthly Todo Card (`① 本月可领` + `② 本月刷卡任务 → 下月解锁`)
+                        if !todo.claimableRows.isEmpty || !todo.monthlyTasks.isEmpty {
+                            monthlyTodoDualTrackCard(holding: holding, todo: todo)
+                        }
 
-                        if let fee {
-                            annualFeeMetadataGrid(holding: holding, fee: fee, today: today)
-
-                            if fee.policy == .charged {
-                                annualFeeControlCard(holding: holding, fee: fee, today: today)
-                            }
-                        } else {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("尚未设置年费信息")
+                        // Card Benefits & Allowance Pools
+                        if !regularRows.isEmpty {
+                            linkedEntitlementsCard(holding: holding, rows: regularRows, today: today)
+                        } else if todo.claimableRows.isEmpty && todo.monthlyTasks.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("暂无绑定权益")
                                     .font(DRFont.bodyStrong)
                                     .foregroundStyle(DRColor.ink)
-                                Text("记录年费金额、减免条件与下次收取日后，系统会自动按年翻篇并重置本轮免年费状态。")
+                                Text("可点击工具栏「+」为此卡片补充贵宾厅、接送机、返现或消费达标规则。")
                                     .font(DRFont.footnote)
                                     .foregroundStyle(DRColor.dim)
-                                Button("设置年费信息") {
-                                    onEditHolding(holding)
-                                }
-                                .buttonStyle(.drCompactNeutral)
                             }
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .drElevatedCard(cornerRadius: 14)
-                        }
-
-                        if let rows = linkedGroup?.rows, !rows.isEmpty {
-                            linkedEntitlementsCard(holding: holding, rows: rows)
                         }
                     }
                     .padding(.horizontal, compact ? 16 : 36)
@@ -685,6 +898,9 @@ public struct WalletCardDetailView: View {
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .clipped()
                 .background(DRColor.paper)
+                .onChange(of: holdingId) { _, _ in
+                    showAnnualFeePopover = false
+                }
             } else {
                 Text("未找到对应卡片")
                     .font(DRFont.body)
@@ -707,193 +923,538 @@ public struct WalletCardDetailView: View {
         }
     }
 
-    private func heroBlock(holding: HoldingRecord, fee: CardAnnualFee?, today: CivilDate) -> some View {
+    // MARK: - 3B-P1 Annual Fee Capsule & Native Popover
+
+    private func annualFeeCapsuleButton(holding: HoldingRecord, fee: CardAnnualFee?, today: CivilDate) -> some View {
         let isWaived = fee?.isWaivedForCurrentCycle(asOf: today) ?? false
-        return VStack(alignment: .leading, spacing: 4) {
-            Text("卡片年费")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(DRColor.ink)
+        let label: String = {
+            guard let fee else { return "设置年费" }
+            if fee.policy == .free { return "免年费" }
+            return "年费 \(fee.formattedAmount)"
+        }()
+        let dotColor: Color? = {
+            guard let fee else { return nil }
+            if fee.policy == .free || isWaived { return DRColor.good }
+            return DRColor.gold
+        }()
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(fee?.formattedAmount ?? "未设置")
-                    .font(DRFont.heroMetric)
-                    .tracking(-1)
-                    .foregroundStyle(fee == nil ? DRColor.dim : DRColor.ink)
-                    .monospacedDigit()
-
-                if let fee {
-                    switch fee.policy {
-                    case .free:
-                        SemanticTag("免年费", tone: .positive)
-                    case .charged:
-                        SemanticTag(isWaived ? "本轮已免" : "本轮未免", tone: isWaived ? .positive : .warning)
-                    }
+        return Button {
+            if fee == nil {
+                onEditHolding(holding)
+            } else {
+                showAnnualFeePopover.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
                 }
+                Text(verbatim: label)
+                    .font(DRFont.footnoteStrong)
+                    .monospacedDigit()
+                if fee != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(DRColor.dim)
+                }
+            }
+            .foregroundStyle(showAnnualFeePopover ? DRColor.accent : DRColor.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                showAnnualFeePopover ? DRColor.tint : DRColor.hover,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(showAnnualFeePopover ? DRColor.accent.opacity(0.4) : DRColor.line, lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.card.annualFeePopoverButton")
+        .popover(isPresented: $showAnnualFeePopover, arrowEdge: .bottom) {
+            if let fee {
+                annualFeePopoverContent(holding: holding, fee: fee, today: today)
             }
         }
     }
 
-    private func annualFeeMetadataGrid(holding: HoldingRecord, fee: CardAnnualFee, today: CivilDate) -> some View {
+    private func annualFeePopoverContent(holding: HoldingRecord, fee: CardAnnualFee, today: CivilDate) -> some View {
         let nextDue = fee.nextBillingDate(asOf: today)
         let isWaived = fee.isWaivedForCurrentCycle(asOf: today)
         let remaining = nextDue.flatMap { DRCalendar.dayDistance(from: today, to: $0) }
-        let dueDisplay = nextDue.map(formatChineseBillingDate) ?? (fee.policy == .free ? "无需收取" : "未设置")
-        let remainingDisplay: (text: String, urgent: Bool)? = {
-            guard fee.policy == .charged, let days = remaining, days >= 0 else { return nil }
-            let text = days == 0 ? "今天收取" : "还剩 \(days) 天"
-            return (text, !isWaived && days <= 30)
+        let dueText: String = {
+            guard let due = nextDue else { return fee.policy == .free ? "无需收取" : "未设置" }
+            let base = formatChineseBillingDate(due)
+            if fee.policy == .charged, let d = remaining, d >= 0 {
+                return d == 0 ? "\(base)（今天）" : "\(base)（剩 \(d) 天）"
+            }
+            return base
         }()
+        let cycleLabel = nextDue.map { "\($0.year) 年度轮次" } ?? "当前轮次"
+        let waiverText = fee.policy == .free ? "终身 / 有效期内免年费" : (fee.formattedWaiverSummary ?? "未填写减免条件")
 
-        let cycleDisplay: String = {
-            if fee.policy == .free { return "免年费" }
-            let prefix = nextDue.map { "\($0.year) 年度轮次" } ?? "当前轮次"
-            return "\(prefix) · \(isWaived ? "已免年费" : "未免年费")"
-        }()
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: "卡片年费 · \(cycleLabel)")
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.dim)
+                    Text(verbatim: fee.formattedAmount)
+                        .font(.system(size: 26, weight: .bold))
+                        .tracking(-0.6)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 10)
+                if fee.policy == .free {
+                    SemanticTag("免年费", tone: .positive)
+                } else {
+                    SemanticTag(isWaived ? "本轮已免" : "本轮未免", tone: isWaived ? .positive : .warning)
+                }
+            }
 
-        let waiverDisplay: String = {
-            if fee.policy == .free { return "终身 / 有效期内免年费" }
-            return fee.formattedWaiverSummary ?? "未填写减免条件"
-        }()
-
-        return VStack(spacing: 0) {
-            let row1 = isCompact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-            row1 {
-                VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Text("下次收取日")
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
-                    HStack(spacing: 4) {
-                        Text(verbatim: dueDisplay)
-                            .foregroundStyle(DRColor.ink)
-                        if let rem = remainingDisplay {
-                            Text("·")
-                                .foregroundStyle(DRColor.dim)
-                            Text(verbatim: rem.text)
-                                .foregroundStyle(rem.urgent ? DRColor.gold : DRColor.dim)
-                        }
-                    }
-                    .font(DRFont.subheadlineStrong)
-                    .monospacedDigit()
+                    Spacer(minLength: 8)
+                    Text(verbatim: dueText)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                        .multilineTextAlignment(.trailing)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-
-                if !isCompact { Rectangle().fill(DRColor.line).frame(width: 1) }
-                else { Rectangle().fill(DRColor.line).frame(height: 1) }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("当前轮次状态")
+                HStack(alignment: .top, spacing: 8) {
+                    Text("减免条件")
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
-                    Text(verbatim: cycleDisplay)
-                        .font(DRFont.subheadlineStrong)
-                        .foregroundStyle(isWaived ? DRColor.good : DRColor.ink)
-                        .monospacedDigit()
+                    Spacer(minLength: 8)
+                    Text(waiverText)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+            }
+            .padding(11)
+            .background(DRColor.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            if fee.policy == .charged {
+                VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("当前轮次已免年费")
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                            Text("过收取日自动翻年并重置")
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { isWaived },
+                            set: { _ in
+                                do {
+                                    try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.drGreenSwitch)
+                        .accessibilityLabel("当前轮次已免年费")
+                    }
+                    .padding(.vertical, 6)
+
+                    if nextDue != nil {
+                        Rectangle().fill(DRColor.line).frame(height: 1)
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("年费提醒")
+                                    .font(DRFont.footnoteStrong)
+                                    .foregroundStyle(DRColor.ink)
+                                Text("收取日前 7 天、1 天提醒")
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { !fee.reminderMuted },
+                                set: { _ in
+                                    do {
+                                        try store.toggleCardAnnualFeeReminderMute(holdingId: holding.id)
+                                    } catch {
+                                        errorMessage = error.localizedDescription
+                                    }
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.drGreenSwitch)
+                            .accessibilityLabel("年费提醒")
+                        }
+                        .padding(.vertical, 6)
+                    }
+                }
             }
 
             Rectangle().fill(DRColor.line).frame(height: 1)
 
-            let row2 = isCompact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-            row2 {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("年费减免条件")
+            HStack {
+                Text("每年仅需核对一次")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                Spacer()
+                Button("编辑年费规则…") {
+                    showAnnualFeePopover = false
+                    onEditHolding(holding)
+                }
+                .buttonStyle(.plain)
+                .font(DRFont.footnoteStrong)
+                .foregroundStyle(DRColor.accent)
+            }
+        }
+        .padding(16)
+        .frame(width: 316)
+    }
+
+    private func imminentAnnualFeeBanner(holding: HoldingRecord, fee: CardAnnualFee, due: CivilDate, days: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(DRColor.gold)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: "年费 \(fee.formattedAmount) 将于 \(formatChineseBillingDate(due)) 收取（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.ink)
+                if let waiver = fee.formattedWaiverSummary {
+                    Text(waiver)
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
-                    Text(waiverDisplay)
-                        .font(DRFont.subheadlineStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Spacer(minLength: 6)
+            Button("标为已免") {
+                do {
+                    try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+            .buttonStyle(.drFlatChipCompact)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - 2A Dual-Track Monthly Todo Card (`① 本月可领` + `② 本月刷卡 → 下月解锁`)
+
+    private func monthlyTodoDualTrackCard(holding: HoldingRecord, todo: WalletCardTodoSummary) -> some View {
+        let hasBoth = !todo.claimableRows.isEmpty && !todo.monthlyTasks.isEmpty
+        return VStack(spacing: 0) {
+            HStack {
+                Text(hasBoth ? "本月待办 · 跨月刷领" : "本月待办")
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Spacer()
+                Text(hasBoth ? "先领上月，再刷下月" : "\(store.referenceDate.year)年\(store.referenceDate.month)月")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            // Track ①: Claimable items this month (including previous-month earned rewards)
+            ForEach(todo.claimableRows) { row in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                let isCrossMonthClaim = row.entitlement.title.contains("上月")
+                    || row.displayValue.contains("次月")
+                    || row.entitlement.title.contains("月月兑")
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(isCrossMonthClaim ? "① 本月可领 · 上月达标" : "① 本月可领")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.gold)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.sand, in: Capsule())
+                            if let exp = row.expiryDisplay {
+                                Text(verbatim: exp)
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                        }
+                        Text(row.entitlement.title)
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !row.displayValue.isEmpty {
+                            Text(row.displayValue)
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onSelectEntitlement(holding.id, row.entitlement.id)
+                    }
+
+                    Button("我已领取") {
+                        do {
+                            try store.recordManualClaim(entitlementId: row.entitlement.id, expectedPayoutDeadline: nil)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.gold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DRColor.sand, in: Capsule())
+                    .buttonStyle(.plain)
+                }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+                .background(DRColor.sand.opacity(0.28))
+            }
 
-                if !isCompact { Rectangle().fill(DRColor.line).frame(width: 1) }
-                else { Rectangle().fill(DRColor.line).frame(height: 1) }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("卡片规格")
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                    Text(cardSpecsBody(holding))
-                        .font(DRFont.subheadlineStrong)
-                        .foregroundStyle(DRColor.ink)
-                        .lineLimit(2)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+            // Track ②: Current-month spend tasks (unlocking current or next month rewards)
+            ForEach(todo.monthlyTasks) { task in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                monthlySpendTaskRow(task: task, hasClaimTrack: !todo.claimableRows.isEmpty)
             }
         }
         .drElevatedCard(cornerRadius: 14)
     }
 
-    private func annualFeeControlCard(holding: HoldingRecord, fee: CardAnnualFee, today: CivilDate) -> some View {
-        let isWaived = fee.isWaivedForCurrentCycle(asOf: today)
-        let nextDue = fee.nextBillingDate(asOf: today)
+    private func monthlySpendTaskRow(task: TrackedCampaignRow, hasClaimTrack: Bool) -> some View {
+        let tiers = (task.offer.planningRules?.tiers ?? []).sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+        let highestTarget = tiers.last?.threshold
+        let currentVal = task.headlineProgress?.value
+        let isAchieved = task.headlineProgress?.isAchieved == true
+        let progressRatio: Double = {
+            if isAchieved { return 1.0 }
+            guard let target = highestTarget, target.minorUnits > 0,
+                  let cur = currentVal, cur.unit == target.unit else { return 0 }
+            return min(1.0, max(0.0, Double(cur.minorUnits) / Double(target.minorUnits)))
+        }()
+        let remainingMinor: Int64? = {
+            guard let target = highestTarget, target.minorUnits > 0 else { return nil }
+            if isAchieved { return 0 }
+            let cur = (currentVal?.unit == target.unit ? currentVal?.minorUnits : 0) ?? 0
+            return max(0, target.minorUnits - cur)
+        }()
+        let isCrossMonthUnlock = task.offer.title.contains("月月兑")
+            || task.offer.title.contains("36+1")
+            || (task.offer.userNotes?.contains("次月") == true)
+            || task.offer.benefit.contains("次月")
 
-        return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                let cycleSubtext: String = nextDue.map {
-                    "\(formatChineseBillingDate($0))轮次 · 过收取日自动翻年并重置"
-                } ?? "已手动标记当前轮次免年费状态"
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("当前轮次已免年费")
-                        .font(DRFont.body)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(hasClaimTrack ? "② 本月刷卡任务" : "本月刷卡任务")
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(DRColor.tint, in: Capsule())
+                        if isCrossMonthUnlock {
+                            Text("次月解锁")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.dim)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.hover, in: Capsule())
+                        }
+                    }
+
+                    Text(task.offer.title)
+                        .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.ink)
-                    Text(verbatim: cycleSubtext)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(task.offer.benefit)
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { isWaived },
-                    set: { _ in
-                        do {
-                            try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onOpenTrackedOffer?(task.id)
+                }
+
+                if let onOpenProgress {
+                    Button("记进度") {
+                        onOpenProgress(task.id)
                     }
-                ))
-                .labelsHidden()
-                .toggleStyle(.drGreenSwitch)
-                .accessibilityLabel("当前轮次已免年费")
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DRColor.tint, in: Capsule())
+                    .buttonStyle(.plain)
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
 
-            if nextDue != nil {
-                Rectangle().fill(DRColor.line).frame(height: 1)
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("年费提醒 · 提前 7 天、1 天")
-                            .font(DRFont.body)
-                            .foregroundStyle(DRColor.ink)
-                        Text(isWaived ? "本轮已免年费，下个轮次将自动恢复提醒" : "本轮未免时将在收取日前发送提醒")
+            if let target = highestTarget, target.minorUnits > 0 {
+                let curDisplay = currentVal.map(formatScaledQuantity) ?? "¥0"
+                let targetDisplay = formatScaledQuantity(target)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(verbatim: "本月已刷 \(curDisplay) / \(targetDisplay)")
                             .font(DRFont.caption)
-                            .foregroundStyle(DRColor.dim)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { !fee.reminderMuted },
-                        set: { _ in
-                            do {
-                                try store.toggleCardAnnualFeeReminderMute(holdingId: holding.id)
-                            } catch {
-                                errorMessage = error.localizedDescription
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                        Spacer()
+                        if let rem = remainingMinor {
+                            if rem == 0 {
+                                Text("已达标 ✓")
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(DRColor.good)
+                            } else {
+                                let remQty = ScaledQuantity(minorUnits: rem, unit: target.unit)
+                                Text(verbatim: "还差 \(formatScaledQuantity(remQty))")
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(DRColor.accent)
+                                    .monospacedDigit()
                             }
                         }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.drGreenSwitch)
-                    .accessibilityLabel("年费提醒")
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(DRColor.hover)
+                            Capsule()
+                                .fill(progressRatio >= 1.0 ? DRColor.good : DRColor.accent)
+                                .frame(width: max(progressRatio > 0 ? 6 : 0, geo.size.width * progressRatio))
+                        }
+                    }
+                    .frame(height: 6)
+                }
+            }
+
+            if isCrossMonthUnlock {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("本月消费达标后于次月解锁领取 / 到账")
+                        .font(DRFont.caption)
+                }
+                .foregroundStyle(DRColor.dim)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    // MARK: - Rich Linked Benefits List
+
+    private func linkedEntitlementsCard(holding: HoldingRecord, rows: [WalletEntitlementRow], today: CivilDate) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("卡面权益 · \(rows.count)")
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Spacer()
+                Text("点击查看台账")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            ForEach(rows) { row in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                let ent = row.entitlement
+                let canQuickDeduct = ent.family == .allowancePool
+                    && (row.balance?.minorUnits ?? 0) >= ScaledQuantity.scaleFactor
+                let isSoon = isExpiringSoon(ent.expiresAt, today: today)
+
+                HStack(spacing: 11) {
+                    Image(systemName: benefitSymbol(for: ent.family))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(DRColor.accent)
+                        .frame(width: 28, height: 28)
+                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ent.title)
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                            .lineLimit(2)
+
+                        HStack(spacing: 6) {
+                            if let exp = row.expiryDisplay {
+                                Text(verbatim: exp)
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(isSoon ? DRColor.gold : DRColor.dim)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(isSoon ? DRColor.sand : DRColor.hover, in: Capsule())
+                            } else {
+                                Text("常驻权益")
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                            if let change = row.latestChangeText {
+                                Text(change)
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onSelectEntitlement(holding.id, ent.id)
+                    }
+
+                    HStack(spacing: 8) {
+                        if !row.displayValue.isEmpty {
+                            Text(verbatim: row.displayValue)
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                        if canQuickDeduct {
+                            Button("-1") {
+                                do {
+                                    _ = try store.deductSharedPool(
+                                        entitlementId: ent.id,
+                                        minorUnits: ScaledQuantity.scaleFactor
+                                    )
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(DRColor.tint, in: Capsule())
+                            .buttonStyle(.plain)
+                            .help("记录使用 1 次 / 1 点")
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    .fixedSize()
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
@@ -902,56 +1463,43 @@ public struct WalletCardDetailView: View {
         .drElevatedCard(cornerRadius: 14)
     }
 
-    private func linkedEntitlementsCard(holding: HoldingRecord, rows: [WalletEntitlementRow]) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("绑定权益 · \(rows.count)")
-                    .font(DRFont.bodyStrong)
-                    .foregroundStyle(DRColor.ink)
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-            ForEach(rows) { row in
-                Rectangle().fill(DRColor.line).frame(height: 1)
-                Button {
-                    onSelectEntitlement(holding.id, row.entitlement.id)
-                } label: {
-                    HStack(spacing: 10) {
-                        Text(row.entitlement.title)
-                            .font(DRFont.body)
-                            .foregroundStyle(DRColor.ink)
-                            .lineLimit(1)
-                        Spacer(minLength: 6)
-                        if !row.displayValue.isEmpty {
-                            Text(row.displayValue)
-                                .font(DRFont.footnoteStrong)
-                                .foregroundStyle(DRColor.dim)
-                                .monospacedDigit()
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(DRColor.dim)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+    private func benefitSymbol(for family: WalletFamily) -> String {
+        switch family {
+        case .allowancePool: return "square.stack.3d.up"
+        case .voucherInstance: return "ticket"
+        case .pointsMilesAccount: return "airplane"
+        case .membershipStatus: return "crown"
+        case .standingPrivilege: return "sparkles"
+        case .recurringClaimRight: return "gift"
         }
-        .drElevatedCard(cornerRadius: 14)
+    }
+
+    private func isExpiringSoon(_ rawExpiry: String?, today: CivilDate) -> Bool {
+        guard let rawExpiry, let parsed = CalendarPlanner.parseDeadline(rawExpiry) else { return false }
+        let day: CivilDate = switch parsed {
+        case .dateOnly(let d): d
+        case .timed(let dt): CalendarPlanner.civilDate(of: dt, in: .current)
+        }
+        let dist = DRCalendar.dayDistance(from: today, to: day)
+        return dist >= 0 && dist <= 14
+    }
+
+    private func formatScaledQuantity(_ qty: ScaledQuantity) -> String {
+        let num = qty.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+        switch qty.unit {
+        case .cny: return "¥\(num)"
+        case .usd: return "$\(num)"
+        case .hkd: return "HK$\(num)"
+        case .count: return "\(num) 笔"
+        case .points: return "\(num) 点"
+        case .miles: return "\(num) 里程"
+        case .percent: return "\(num)%"
+        }
     }
 
     private func cardSpecsSubtitle(_ holding: HoldingRecord) -> String {
         let issuer = IssuerRegistry.canonicalName(for: holding.institution)
         return ([issuer] + cardSpecTokens(holding)).joined(separator: " · ")
-    }
-
-    private func cardSpecsBody(_ holding: HoldingRecord) -> String {
-        let tokens = cardSpecTokens(holding)
-        return tokens.isEmpty ? "银行卡" : tokens.joined(separator: " · ")
     }
 
     private func cardSpecTokens(_ holding: HoldingRecord) -> [String] {
@@ -978,7 +1526,9 @@ public struct WalletCardDetailView: View {
             }
             parts.append(label)
         }
-        if let region = holding.region, !region.isEmpty {
+        if let region = holding.region?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !region.isEmpty,
+           region.lowercased() != "cn" {
             parts.append(region)
         }
         return parts
