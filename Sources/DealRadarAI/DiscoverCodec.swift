@@ -27,6 +27,7 @@ public enum DiscoverCodec {
     5. 回执、晒单、已得奖励规则与模糊图片硬隔离：
        - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/入账/账单/扣款截屏、群友“领取成功 / 已存入微信账号”等个人晒单截图、提问与闲聊，本身绝不是新优惠。
        - 仅展示“已发放/已到手”奖励的余额或核销使用规则（例如“我的刷卡金 / 总刷卡金 / 可用余额 / 刷卡金规则 / 立减金使用说明 / 消费满X元可抵扣已得刷卡金”）的截图或文本，**除非上下文明确说明了当前可参与获取该奖励的具体活动规则与入口**，否则一律返回 {"offers": []}。
+       - 微信/支付宝收银台付款选卡页、添加银行卡页，或个人定向/已领立减金提示中，**仅显示“XX银行立减X元”而没有任何具体活动规则、消费门槛、适用场景或明确参与方式**的碎片信息（很可能是个人立减金或特定账号特异提示），一律返回 {"offers": []}。
        - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
        - 若附带海报图片模糊、分辨率过低或无法清晰辨认具体机构与金额规则，严禁猜测或编造活动内容，必须直接返回 {"offers": []}。
     6. 群聊多发言人隔离：
@@ -455,6 +456,90 @@ public enum DiscoverCodec {
     private static let activeCampaignFallbackMarkers = [
         "报名", "奖池有限", "注册入会",
     ]
+    private static let nonActionableCheckoutPaths: Set<String> = [
+        "添加银行卡", "选择银行卡", "切换银行卡", "更换银行卡", "绑定银行卡", "使用新卡支付",
+        "使用银行卡支付", "银行卡支付", "直接支付", "付款时立减", "支付时立减", "付款立减", "支付立减",
+        "微信支付", "支付宝", "微信付款", "支付宝付款", "立即支付", "确认支付", "收银台", "立减",
+    ]
+    private static let bareDiscountAmountRegex = try! NSRegularExpression(
+        pattern: #"(?:微信|支付宝|云闪付)?(?:立减金|立返金|刷卡金|立减|立返|红包|减)\s*\d+(?:\.\d+)?\s*(?:元|块|rmb|¥)?"#,
+        options: .caseInsensitive
+    )
+    private static let regionalBankNameRegex = try! NSRegularExpression(
+        pattern: #"[\p{Han}]{2,4}(?:农村商业银行|商业银行|农商银行|农商行|农商|农信社|农信银行|农信|银行)"#
+    )
+    private static let bareDiscountThresholdOrRuleMarkers = [
+        "满", "消费", "单笔", "折", "%", "返现", "首刷", "首绑", "首次", "新户", "新客", "达标", "累计",
+        "报名", "领券", "领取", "抢", "兑换", "任务", "活动", "专享", "特惠", "礼遇", "优惠券",
+        "代金券", "券包", "周三", "周五", "周末", "每天", "每日", "每周", "每月", "扫码", "打卡",
+        "随机", "最高", "至高", "保底", "笔笔",
+    ]
+    private static let genericIssuerCardWords = [
+        "信用卡", "借记卡", "储蓄卡", "银行卡", "微信支付", "支付宝", "云闪付", "微信", "银联", "支付", "付款", "立减金", "立减", "银行",
+    ]
+
+    /// Strips issuer names/aliases, generic bank/payment nouns, and bare discount amounts ("立减6.6元")
+    /// to test whether any concrete campaign name, threshold, or spending scene remains.
+    private static func remainingSubstantiveTextAfterStrippingBareDiscount(_ text: String, issuer: String) -> String {
+        var s = text
+        var issuerTerms: [String] = [issuer]
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer) {
+            issuerTerms.append(known.canonicalName)
+            issuerTerms.append(contentsOf: known.aliases)
+        }
+        let sortedTerms = Set(issuerTerms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { $0.count >= 2 })
+            .sorted { $0.count > $1.count }
+        for term in sortedTerms {
+            s = s.replacingOccurrences(of: term, with: "", options: .caseInsensitive)
+        }
+        let regionalRange = NSRange(s.startIndex..<s.endIndex, in: s)
+        s = regionalBankNameRegex.stringByReplacingMatches(in: s, range: regionalRange, withTemplate: "")
+        let discountRange = NSRange(s.startIndex..<s.endIndex, in: s)
+        s = bareDiscountAmountRegex.stringByReplacingMatches(in: s, range: discountRange, withTemplate: "")
+        for word in genericIssuerCardWords {
+            s = s.replacingOccurrences(of: word, with: "", options: .caseInsensitive)
+        }
+        let cleaned = s.unicodeScalars.filter { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && !CharacterSet.punctuationCharacters.contains(scalar)
+                && !CharacterSet.symbols.contains(scalar)
+        }
+        return String(String.UnicodeScalarView(cleaned))
+    }
+
+    private static func isBareInstantDiscountWithoutCampaignOrPath(
+        issuer: String,
+        category: OfferCategory,
+        title: String,
+        benefit: String,
+        cadence: String?,
+        normalizedDeadline: String?,
+        path: String?
+    ) -> Bool {
+        guard category == .directDiscount else { return false }
+        let trimmedCadence = cadence?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard trimmedCadence.isEmpty else { return false }
+        if let dl = normalizedDeadline, !dl.isEmpty, dl != "长期" {
+            return false
+        }
+        let trimmedPath = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pathIsNonActionable = trimmedPath.isEmpty || nonActionableCheckoutPaths.contains(trimmedPath)
+        guard pathIsNonActionable else { return false }
+
+        let titleBenefit = "\(title) \(benefit)"
+        let tbRange = NSRange(titleBenefit.startIndex..<titleBenefit.endIndex, in: titleBenefit)
+        guard bareDiscountAmountRegex.firstMatch(in: titleBenefit, range: tbRange) != nil else {
+            return false
+        }
+        if bareDiscountThresholdOrRuleMarkers.contains(where: { titleBenefit.contains($0) }) {
+            return false
+        }
+
+        let titleRemainder = remainingSubstantiveTextAfterStrippingBareDiscount(title, issuer: issuer)
+        let benefitRemainder = remainingSubstantiveTextAfterStrippingBareDiscount(benefit, issuer: issuer)
+        return titleRemainder.count <= 2 && benefitRemainder.count <= 2
+    }
+
     private static let yearMonthDeadlineRegex = try! NSRegularExpression(
         pattern: #"^(\d{4})[-/.年](\d{1,2})月?$"#
     )
@@ -570,6 +655,21 @@ public enum DiscoverCodec {
 
         // 9. Normalize deadline strictly to YYYY-MM-DD, "长期", or nil
         let normalizedDeadline = normalizeDeadline(card.deadline, receivedAt: receivedAt)
+
+        // 10. Drop bare checkout / personal instant-discount fragments that have only an isolated
+        //     discount amount (e.g. "中山农商立减6.6元" with path "添加银行卡" or nil) and no campaign,
+        //     threshold, concrete spending scene, schedule, or actionable participation path.
+        if isBareInstantDiscountWithoutCampaignOrPath(
+            issuer: issuer,
+            category: resolvedCategory,
+            title: title,
+            benefit: benefit,
+            cadence: card.cadence,
+            normalizedDeadline: normalizedDeadline,
+            path: card.path
+        ) {
+            return nil
+        }
 
         return DiscoverCard(
             issuer: issuer,

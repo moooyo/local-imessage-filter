@@ -721,4 +721,105 @@ struct OfferDeduplicationRegressionTests {
         #expect(master.deadline == "2026-11-01")
         #expect(Set(master.sourceIds) == ["w1", "w2", "w2b", "w3"])
     }
+
+    @Test("Bare instant-discount fragments without campaign rules or actionable participation path are filtered and cleaned up")
+    func bareInstantDiscountFragmentsAreFiltered() throws {
+        // 1. Bare checkout / personal instant-discount fragments drop cleanly
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "广东农信银行",
+            title: "中山农商立减6.6元",
+            benefit: "中山农商立减6.6元",
+            category: .directDiscount,
+            audience: .all,
+            cadence: nil,
+            deadline: "长期",
+            path: "添加银行卡"
+        )) == nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国邮政储蓄银行",
+            title: "邮储立减5元",
+            benefit: "立减5元",
+            category: .directDiscount,
+            audience: .all,
+            cadence: nil,
+            deadline: nil,
+            path: "选择银行卡"
+        )) == nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行",
+            title: "农行微信立减金8.8元",
+            benefit: "立减8.8元",
+            category: .directDiscount,
+            audience: .all,
+            cadence: nil,
+            deadline: nil,
+            path: nil
+        )) == nil)
+
+        // 2. Legitimate direct_discount offers with thresholds, first-bind rules, scenes, or concrete paths survive
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "招商银行",
+            title: "招行满100减20",
+            benefit: "单笔满100元立减20元",
+            category: .directDiscount,
+            audience: .all
+        )) != nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "广发银行",
+            title: "微信首绑立减10元",
+            benefit: "首次绑定微信支付立减10元",
+            category: .directDiscount,
+            audience: .all,
+            path: "添加银行卡"
+        )) != nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国工商银行",
+            title: "瑞幸咖啡立减8元",
+            benefit: "瑞幸咖啡立减8元",
+            category: .directDiscount,
+            audience: .all
+        )) != nil)
+
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国建设银行",
+            title: "建行立减6.6元",
+            benefit: "立减6.6元",
+            category: .directDiscount,
+            audience: .all,
+            path: "建行生活App领券中心领取后付款"
+        )) != nil)
+
+        // 3. Existing bare instant-discount noise in library is soft-deleted by LibraryMaintenanceService
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = OfferRepository(container: db)
+        _ = try repo.insertOffer(OfferRecord(
+            id: "bare-gdrcb-66",
+            issuer: "广东农信银行",
+            title: "中山农商立减6.6元",
+            benefit: "中山农商立减6.6元",
+            category: .directDiscount,
+            deadline: "长期",
+            path: "添加银行卡",
+            publishedAt: "2026-12-20T08:00:00Z"
+        ))
+        _ = try repo.insertOffer(OfferRecord(
+            id: "valid-cmb-100-20",
+            issuer: "招商银行",
+            title: "周末餐饮满100减20",
+            benefit: "指定餐饮商户满100元立减20元",
+            category: .directDiscount,
+            deadline: "2026-12-31",
+            path: "掌上生活App领券",
+            publishedAt: "2026-12-20T08:00:00Z"
+        ))
+
+        let report = try LibraryMaintenanceService.cleanupExistingLibrary(container: db)
+        #expect(report.softDeletedNoiseOffers == 1)
+        #expect(report.finalActiveOffers == 1)
+        #expect(try repo.fetchActiveOffers().map(\.id) == ["valid-cmb-100-20"])
+    }
 }
