@@ -41,24 +41,315 @@ public struct TravelBenefitParseDraft: Sendable {
 
 // MARK: - Hybrid Deterministic + Local AI Document Parser
 
+public struct TravelRemoteDownload: Sendable {
+    public let data: Data
+    public let mimeType: String?
+    public let suggestedFilename: String?
+
+    public init(data: Data, mimeType: String? = nil, suggestedFilename: String? = nil) {
+        self.data = data
+        self.mimeType = mimeType
+        self.suggestedFilename = suggestedFilename
+    }
+}
+
 public enum TravelBenefitDocumentParser {
+    public typealias RemoteFetcher = @Sendable (URL) async throws -> TravelRemoteDownload
+
     public enum InputSource: Sendable {
         case fileURL(URL)
+        case remoteURL(URL)
         case pasted(text: String, imageData: Data?)
     }
+
+    public static let maxRemoteDownloadBytes = 30 * 1024 * 1024
 
     public static func parse(
         kind: TravelBenefitKind,
         source: InputSource,
         issuerHint: String? = nil,
-        aiTransport: (any AIInferenceTransport)? = nil
+        aiTransport: (any AIInferenceTransport)? = nil,
+        remoteFetcher: RemoteFetcher? = nil
     ) async -> TravelBenefitParseDraft {
         switch source {
         case .fileURL(let url):
             return await parseFile(url: url, kind: kind, issuerHint: issuerHint, aiTransport: aiTransport)
+        case .remoteURL(let url):
+            return await parseRemoteURL(
+                url: url,
+                kind: kind,
+                issuerHint: issuerHint,
+                aiTransport: aiTransport,
+                remoteFetcher: remoteFetcher ?? defaultFetchRemoteDocument
+            )
         case .pasted(let text, let imageData):
             return await parsePasted(text: text, imageData: imageData, kind: kind, issuerHint: issuerHint, aiTransport: aiTransport)
         }
+    }
+
+    /// Infers canonical bank/issuer name from official bank website domains when pasting a remote PDF/doc URL.
+    public static func inferIssuerFromURL(_ url: URL) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        let domainMap: [(suffix: String, issuer: String)] = [
+            ("abchina.com", "中国农业银行"),
+            ("cmbchina.com", "招商银行"),
+            ("icbc.com.cn", "中国工商银行"),
+            ("ccb.com", "中国建设银行"),
+            ("bankcomm.com", "交通银行"),
+            ("boc.cn", "中国银行"),
+            ("ecitic.com", "中信银行"),
+            ("cgbchina.com.cn", "广发银行"),
+            ("pingan.com", "平安银行"),
+            ("spdb.com.cn", "浦发银行"),
+            ("cmbc.com.cn", "民生银行"),
+            ("cebbank.com", "光大银行"),
+            ("cib.com.cn", "兴业银行"),
+            ("hsbc.com.cn", "汇丰银行"),
+            ("hxb.com.cn", "华夏银行"),
+            ("psbc.com", "邮储银行"),
+            ("bosc.cn", "上海银行"),
+            ("bankofbeijing.com.cn", "北京银行"),
+            ("nbcb.com.cn", "宁波银行"),
+            ("unionpay.com", "中国银联"),
+        ]
+        for entry in domainMap {
+            if host == entry.suffix || host.hasSuffix(".\(entry.suffix)") {
+                return entry.issuer
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Remote URL Download & Safe Isolated Parsing
+
+    static func validateRemoteURL(_ url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            return "仅支持 http 或 https 链接。"
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            return "链接缺少有效域名。"
+        }
+        if host == "localhost"
+            || host == "::1"
+            || host.hasSuffix(".local")
+            || host.hasPrefix("127.")
+            || host.hasPrefix("10.")
+            || host.hasPrefix("192.168.")
+            || host.hasPrefix("169.254.")
+            || host.hasPrefix("0.") {
+            return "出于安全限制，不支持下载本机或局域网地址。"
+        }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
+                return "出于安全限制，不支持下载本机或局域网地址。"
+            }
+        }
+        return nil
+    }
+
+    private static func defaultFetchRemoteDocument(_ url: URL) async throws -> TravelRemoteDownload {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 45
+        config.httpAdditionalHeaders = [
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/605.1.15"
+        ]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw NSError(
+                domain: "TravelBenefitDocumentParser",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(http.statusCode)"]
+            )
+        }
+        guard data.count <= maxRemoteDownloadBytes else {
+            throw NSError(
+                domain: "TravelBenefitDocumentParser",
+                code: 413,
+                userInfo: [NSLocalizedDescriptionKey: "文件超过 30 MB 限制。"]
+            )
+        }
+        return TravelRemoteDownload(
+            data: data,
+            mimeType: http.mimeType,
+            suggestedFilename: http.suggestedFilename
+        )
+    }
+
+    private static func parseRemoteURL(
+        url: URL,
+        kind: TravelBenefitKind,
+        issuerHint: String?,
+        aiTransport: (any AIInferenceTransport)?,
+        remoteFetcher: RemoteFetcher
+    ) async -> TravelBenefitParseDraft {
+        if let rejection = validateRemoteURL(url) {
+            return TravelBenefitParseDraft(
+                kind: kind,
+                sourceFilename: url.lastPathComponent.isEmpty ? url.absoluteString : url.lastPathComponent,
+                parseMethodSummary: "链接校验未通过",
+                warnings: [rejection]
+            )
+        }
+
+        let download: TravelRemoteDownload
+        do {
+            download = try await remoteFetcher(url)
+        } catch {
+            return TravelBenefitParseDraft(
+                kind: kind,
+                sourceFilename: url.lastPathComponent.isEmpty ? url.absoluteString : url.lastPathComponent,
+                parseMethodSummary: "链接下载失败",
+                warnings: ["下载链接失败：\(error.localizedDescription)"]
+            )
+        }
+
+        guard !download.data.isEmpty else {
+            return TravelBenefitParseDraft(
+                kind: kind,
+                sourceFilename: url.lastPathComponent,
+                parseMethodSummary: "下载内容为空",
+                warnings: ["该链接返回了空内容。"]
+            )
+        }
+
+        guard download.data.count <= maxRemoteDownloadBytes else {
+            return TravelBenefitParseDraft(
+                kind: kind,
+                sourceFilename: url.lastPathComponent,
+                parseMethodSummary: "文件过大",
+                warnings: ["下载内容超过 30 MB 上限。"]
+            )
+        }
+
+        let resolvedExt = resolveDownloadedExtension(url: url, download: download)
+        let displayFilename = resolveDisplayFilename(url: url, download: download, ext: resolvedExt)
+
+        // HTML webpage: strip scripts/styles/tags and run text/table/handbook parser cleanly
+        if resolvedExt == "html" || resolvedExt == "htm" {
+            let htmlString = decodeText(download.data) ?? ""
+            let plain = stripHTMLToPlainText(htmlString)
+            var draft = await parseUnstructuredOrTabularText(
+                plain,
+                imageData: nil,
+                kind: kind,
+                filename: displayFilename,
+                issuerHint: issuerHint,
+                baseMethod: "网页链接解析",
+                aiTransport: aiTransport
+            )
+            draft.sourceFilename = displayFilename
+            return draft
+        }
+
+        // Write untrusted remote file into its own fresh isolated temporary directory and always clean up
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dealradar-travel-dl-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            return TravelBenefitParseDraft(
+                kind: kind,
+                sourceFilename: displayFilename,
+                parseMethodSummary: "临时目录创建失败",
+                warnings: ["无法创建临时解析目录：\(error.localizedDescription)"]
+            )
+        }
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let safeBaseName = "remote-document.\(resolvedExt)"
+        let localFileURL = tempDir.appendingPathComponent(safeBaseName)
+        do {
+            try download.data.write(to: localFileURL, options: .atomic)
+        } catch {
+            return TravelBenefitParseDraft(
+                kind: kind,
+                sourceFilename: displayFilename,
+                parseMethodSummary: "保存临时文件失败",
+                warnings: ["写入临时文件失败：\(error.localizedDescription)"]
+            )
+        }
+
+        var draft = await parseFile(url: localFileURL, kind: kind, issuerHint: issuerHint, aiTransport: aiTransport)
+        draft.sourceFilename = displayFilename
+        return draft
+    }
+
+    private static func resolveDownloadedExtension(url: URL, download: TravelRemoteDownload) -> String {
+        // Check magic bytes first for PDF / ZIP(XLSX) / PNG / JPEG
+        let head = download.data.prefix(8)
+        if head.starts(with: [0x25, 0x50, 0x44, 0x46]) { // %PDF
+            return "pdf"
+        }
+        if head.starts(with: [0x50, 0x4B, 0x03, 0x04]) { // PK.. (xlsx)
+            return "xlsx"
+        }
+        if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+            return "png"
+        }
+        if head.starts(with: [0xFF, 0xD8, 0xFF]) {
+            return "jpg"
+        }
+        if let mime = download.mimeType?.lowercased() {
+            if mime.contains("pdf") { return "pdf" }
+            if mime.contains("spreadsheetml") || mime.contains("excel") { return "xlsx" }
+            if mime.contains("csv") { return "csv" }
+            if mime.contains("tab-separated") { return "tsv" }
+            if mime.contains("html") { return "html" }
+            if mime.contains("png") { return "png" }
+            if mime.contains("jpeg") || mime.contains("jpg") { return "jpg" }
+        }
+        let suggestedExt = download.suggestedFilename.map { URL(fileURLWithPath: $0).pathExtension.lowercased() } ?? ""
+        if !suggestedExt.isEmpty { return suggestedExt }
+        let urlExt = url.pathExtension.lowercased()
+        if !urlExt.isEmpty { return urlExt }
+        return "txt"
+    }
+
+    private static func resolveDisplayFilename(url: URL, download: TravelRemoteDownload, ext: String) -> String {
+        if let suggested = download.suggestedFilename?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !suggested.isEmpty,
+           suggested.lowercased() != "unknown" {
+            return suggested
+        }
+        let last = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !last.isEmpty && last != "/" {
+            return last
+        }
+        return "\(url.host ?? "remote").\(ext)"
+    }
+
+    private static func stripHTMLToPlainText(_ html: String) -> String {
+        var s = html
+        for blockTag in ["script", "style", "noscript"] {
+            if let regex = try? NSRegularExpression(pattern: "(?is)<\(blockTag)\\b[^>]*>.*?</\(blockTag)>") {
+                s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
+            }
+        }
+        if let cellRegex = try? NSRegularExpression(pattern: #"(?i)</t[dh]>\s*<t[dh][^>]*>"#) {
+            s = cellRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\t")
+        }
+        if let brRegex = try? NSRegularExpression(pattern: #"(?i)<(?:br|/p|/div|/tr|/li|/h[1-6])[^>]*>"#) {
+            s = brRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "\n")
+        }
+        if let tagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#) {
+            s = tagRegex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        return s
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
     }
 
     // MARK: - File Dispatch

@@ -233,6 +233,71 @@ struct TravelBenefitDocumentParserTests {
         #expect(dlc.features.contains("需提前 4 小时预约"))
     }
 
+    @Test("Remote URL parser downloads CSV/HTML safely, infers bank domain, and blocks SSRF/local hosts")
+    func remoteURLParsingAndSecurityGuards() async throws {
+        // 1. Bank domain inference
+        #expect(TravelBenefitDocumentParser.inferIssuerFromURL(URL(string: "https://www.abchina.com/cn/CreditCard/W02026.pdf")!) == "中国农业银行")
+        #expect(TravelBenefitDocumentParser.inferIssuerFromURL(URL(string: "https://market.cmbchina.com/vip.xlsx")!) == "招商银行")
+        #expect(TravelBenefitDocumentParser.inferIssuerFromURL(URL(string: "https://creditcard.ccb.com/transfer.csv")!) == "中国建设银行")
+
+        // 2. Rejects local/private/file URLs (SSRF guard)
+        let localReject = await TravelBenefitDocumentParser.parse(
+            kind: .lounge,
+            source: .remoteURL(URL(string: "http://127.0.0.1:8080/secret.pdf")!)
+        )
+        #expect(localReject.lounges.isEmpty)
+        #expect(localReject.warnings.first?.contains("安全限制") == true)
+
+        let lanReject = await TravelBenefitDocumentParser.parse(
+            kind: .lounge,
+            source: .remoteURL(URL(string: "http://192.168.1.10/list.pdf")!)
+        )
+        #expect(lanReject.warnings.first?.contains("安全限制") == true)
+
+        let fileReject = await TravelBenefitDocumentParser.parse(
+            kind: .lounge,
+            source: .remoteURL(URL(string: "file:///etc/passwd")!)
+        )
+        #expect(fileReject.warnings.first?.contains("http") == true)
+
+        // 3. Remote CSV download parses cleanly via isolated temp file and preserves filename
+        let csvBytes = Data("""
+        城市,机场,支持区域,不含区域,公里数
+        上海,上海浦东国际机场,徐汇区、静安区,崇明区,65
+        """.utf8)
+        let csvDraft = await TravelBenefitDocumentParser.parse(
+            kind: .transfer,
+            source: .remoteURL(URL(string: "https://www.abchina.com/files/transfer.csv")!),
+            remoteFetcher: { _ in
+                TravelRemoteDownload(data: csvBytes, mimeType: "text/csv", suggestedFilename: "农行接送机.csv")
+            }
+        )
+        #expect(csvDraft.sourceFilename == "农行接送机.csv")
+        #expect(csvDraft.transfers.count == 1)
+        #expect(csvDraft.transfers.first?.stationCode == "PVG")
+
+        // 4. Remote HTML table page strips scripts/tags and parses tabular cells
+        let htmlBytes = Data("""
+        <html><head><script>alert(1)</script></head><body>
+        <table>
+          <tr><th>城市</th><th>机场</th><th>支持区域</th></tr>
+          <tr><td>广州</td><td>广州白云国际机场</td><td>天河区、越秀区、海珠区</td></tr>
+        </table>
+        </body></html>
+        """.utf8)
+        let htmlDraft = await TravelBenefitDocumentParser.parse(
+            kind: .transfer,
+            source: .remoteURL(URL(string: "https://www.abchina.com/cn/transfer.html")!),
+            remoteFetcher: { _ in
+                TravelRemoteDownload(data: htmlBytes, mimeType: "text/html", suggestedFilename: "transfer.html")
+            }
+        )
+        #expect(htmlDraft.transfers.count == 1)
+        #expect(htmlDraft.transfers.first?.city == "广州")
+        #expect(htmlDraft.transfers.first?.stationCode == "CAN")
+        #expect(htmlDraft.transfers.first?.supportedAreas == ["天河区", "越秀区", "海珠区"])
+    }
+
     // Minimal ZIP builder (method 0 = stored) for XLSX unit testing
     private func buildStoredZip(entries: [(String, Data)], to url: URL) throws {
         var out = Data()

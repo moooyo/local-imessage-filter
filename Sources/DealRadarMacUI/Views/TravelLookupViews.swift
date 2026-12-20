@@ -892,6 +892,7 @@ public struct TravelBenefitImportSheet: View {
     @State private var selectedHoldingIds: Set<String>
     @State private var selectedEntitlementIds: Set<String>
     @State private var selectedFileURL: URL?
+    @State private var remoteURLText: String = ""
     @State private var pastedText: String = ""
     @State private var pastedImageData: Data?
     @State private var pastedImageName: String?
@@ -988,10 +989,10 @@ public struct TravelBenefitImportSheet: View {
                         if isParsing {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
-                                Text("正在解析…")
+                                Text(resolvedRemoteURL != nil ? "正在下载并解析…" : "正在解析…")
                             }
                         } else {
-                            Text("解析并预览")
+                            Text(resolvedRemoteURL != nil ? "下载并解析预览" : "解析并预览")
                         }
                     }
                     .buttonStyle(.drPrimary)
@@ -999,7 +1000,7 @@ public struct TravelBenefitImportSheet: View {
                     .disabled(
                         isParsing
                             || programName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || (selectedFileURL == nil && pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pastedImageData == nil)
+                            || (selectedFileURL == nil && resolvedRemoteURL == nil && pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pastedImageData == nil)
                     )
                 }
             }
@@ -1069,14 +1070,14 @@ public struct TravelBenefitImportSheet: View {
                         .allowsHitTesting(false)
                 }
 
-                // File Picker + Paste Box
+                // File Picker + Remote PDF/Doc URL + Paste Box
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("上传清单文件或粘贴规则")
+                            Text("贴入文档链接、上传文件或粘贴规则")
                                 .font(DRFont.bodyStrong)
                                 .foregroundStyle(DRColor.ink)
-                            Text("支持 PDF、Excel (.xlsx)、CSV / TSV 表格（精准不漏行），以及粘贴文案或 ⌘V 截图")
+                            Text("支持银行官网 PDF / Excel / CSV 直链自动下载解析，以及本地文件、文案或 ⌘V 截图")
                                 .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
                         }
@@ -1087,6 +1088,33 @@ public struct TravelBenefitImportSheet: View {
                             Label("选择文件…", systemImage: "doc.badge.plus")
                         }
                         .buttonStyle(.drCompactNeutral)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "link")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(resolvedRemoteURL != nil ? DRColor.accent : DRColor.dim)
+                        TextField(
+                            "文档链接",
+                            text: $remoteURLText,
+                            prompt: Text("粘贴 PDF / Excel / CSV 或网页链接，如 https://...pdf")
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("travel.import.remoteURL")
+                        if !remoteURLText.isEmpty {
+                            Button {
+                                remoteURLText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .onChange(of: remoteURLText) { _, newVal in
+                        applyURLAutofillIfNeeded(from: newVal)
                     }
 
                     if let fileURL = selectedFileURL {
@@ -1134,6 +1162,11 @@ public struct TravelBenefitImportSheet: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(DRColor.line, lineWidth: 0.5)
                             .allowsHitTesting(false)
+                    }
+                    .onChange(of: pastedText) { _, newVal in
+                        if remoteURLText.isEmpty {
+                            applyURLAutofillIfNeeded(from: newVal)
+                        }
                     }
 
                     if let imgName = pastedImageName {
@@ -1403,6 +1436,47 @@ public struct TravelBenefitImportSheet: View {
         #endif
     }
 
+    private var resolvedRemoteURL: URL? {
+        let explicit = remoteURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty, let url = parseSingleHTTPURL(explicit) {
+            return url
+        }
+        // Also recognize a standalone pasted http(s) URL in the paste editor seamlessly
+        let pasted = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if selectedFileURL == nil && pastedImageData == nil,
+           !pasted.contains(where: \.isNewline),
+           let url = parseSingleHTTPURL(pasted) {
+            return url
+        }
+        return nil
+    }
+
+    private func parseSingleHTTPURL(_ raw: String) -> URL? {
+        guard !raw.contains(where: \.isWhitespace),
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false else {
+            return nil
+        }
+        return url
+    }
+
+    private func applyURLAutofillIfNeeded(from raw: String) {
+        guard let url = parseSingleHTTPURL(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        if initialProgram == nil, let inferred = TravelBenefitDocumentParser.inferIssuerFromURL(url) {
+            issuer = inferred
+            if programName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                programName = "\(inferred) · \(kind.title)"
+            }
+        } else if programName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let base = url.deletingPathExtension().lastPathComponent
+            if !base.isEmpty && base != "/" {
+                programName = base
+            }
+        }
+    }
+
     private func runParse() {
         errorMessage = nil
         isParsing = true
@@ -1411,6 +1485,8 @@ public struct TravelBenefitImportSheet: View {
         let source: TravelBenefitDocumentParser.InputSource
         if let fileURL = selectedFileURL {
             source = .fileURL(fileURL)
+        } else if let remoteURL = resolvedRemoteURL {
+            source = .remoteURL(remoteURL)
         } else {
             source = .pasted(text: pastedText, imageData: pastedImageData)
         }
@@ -1424,8 +1500,9 @@ public struct TravelBenefitImportSheet: View {
             ruleGuestPolicy = draft.rules.guestPolicy ?? ""
             ruleCancelPolicy = draft.rules.cancellationPolicy ?? ""
             rulePointsCost = draft.rules.pointsCostNote ?? ""
-            // Default to incremental merge for pasted snippets when updating an existing program; full replace for files
-            importMode = (selectedFileURL == nil && existingMatch != nil) ? .mergeIncremental : .replaceProgram
+            // Default to incremental merge for pasted snippets when updating an existing program; full replace for files/remote docs
+            let isDocumentSource = (selectedFileURL != nil || resolvedRemoteURL != nil)
+            importMode = (!isDocumentSource && existingMatch != nil) ? .mergeIncremental : .replaceProgram
         }
     }
 
