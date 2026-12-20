@@ -224,7 +224,17 @@ public struct GlobalSearchResultsView: View {
             case .jcb: return "JCB"
             }
         }
-        return [holding.institution, networkName]
+        let feeSummary: String? = {
+            guard holding.kind == .card, let fee = holding.annualFee else { return nil }
+            switch fee.policy {
+            case .free:
+                return "免年费"
+            case .charged:
+                let waived = fee.isWaivedForCurrentCycle(asOf: store.referenceDate)
+                return "年费 \(fee.formattedAmount)（\(waived ? "本轮已免" : "本轮未免")）"
+            }
+        }()
+        return [holding.institution, networkName, feeSummary]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")

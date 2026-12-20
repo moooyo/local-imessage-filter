@@ -1090,6 +1090,7 @@ public struct ManualCreateSheetView: View {
     @State private var cardNetwork: CardNetwork = .unionpay
     @State private var cardTier: CardTier = .platinum
     @State private var cardType: CardType = .credit
+    @State private var annualFeeForm: CardAnnualFeeFormState
     @State private var errorMessage: String?
     @State private var manualDedupStatus: AIRecognitionDedupStatus = .new
 
@@ -1153,6 +1154,7 @@ public struct ManualCreateSheetView: View {
         _issuer = State(initialValue: defaultIssuer)
         _trackingMode = State(initialValue: tracksExistingOffer ? .existing : .manual)
         _family = State(initialValue: entitlementFamily)
+        _annualFeeForm = State(initialValue: CardAnnualFeeFormState(referenceDate: store.referenceDate))
     }
 
     public var body: some View {
@@ -1350,6 +1352,15 @@ public struct ManualCreateSheetView: View {
                         TextField("地区", text: $region, prompt: Text("选填，如中国内地"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
+                    }
+                    if kind == .card {
+                        Divider()
+                            .padding(.vertical, 4)
+                        CardAnnualFeeFormSection(
+                            state: $annualFeeForm,
+                            referenceDate: store.referenceDate,
+                            labelWidth: 80
+                        )
                     }
                 }
             }
@@ -1659,7 +1670,19 @@ public struct ManualCreateSheetView: View {
                         }
                     }
                 }
-                _ = try store.createManualHolding(
+                let builtAnnualFee: CardAnnualFee?
+                if kind == .card {
+                    switch annualFeeForm.build(asOf: store.referenceDate) {
+                    case .success(let fee):
+                        builtAnnualFee = fee
+                    case .failure(let error):
+                        errorMessage = error.message
+                        return
+                    }
+                } else {
+                    builtAnnualFee = nil
+                }
+                let createdHolding = try store.createManualHolding(
                     kind: kind == .card ? .card : .account,
                     institution: issuer,
                     name: title,
@@ -1667,9 +1690,14 @@ public struct ManualCreateSheetView: View {
                     tier: kind == .card ? cardTier : nil,
                     cardType: kind == .card ? cardType : nil,
                     last4: trimmedTail.isEmpty ? nil : trimmedTail,
-                    region: region.isEmpty ? nil : region
+                    region: region.isEmpty ? nil : region,
+                    annualFee: builtAnnualFee
                 )
-                store.openSpace(.wallet)
+                if kind == .card {
+                    store.openHolding(id: createdHolding.id, fromTitle: "新增卡片")
+                } else {
+                    store.openSpace(.wallet)
+                }
             }
             dismiss()
         } catch {

@@ -320,19 +320,22 @@ public struct WalletExpiryRowView: View {
     let isSelected: Bool
     let onSelect: (() -> Void)?
     let onOpenAirlineMember: ((AirlineEventIdentity) -> Void)?
+    let onEditHolding: ((HoldingRecord) -> Void)?
 
     public init(
         row: WalletExpiryRow,
         store: WorkspaceStore? = nil,
         isSelected: Bool = false,
         onSelect: (() -> Void)? = nil,
-        onOpenAirlineMember: ((AirlineEventIdentity) -> Void)? = nil
+        onOpenAirlineMember: ((AirlineEventIdentity) -> Void)? = nil,
+        onEditHolding: ((HoldingRecord) -> Void)? = nil
     ) {
         self.row = row
         self.store = store
         self.isSelected = isSelected
         self.onSelect = onSelect
         self.onOpenAirlineMember = onOpenAirlineMember
+        self.onEditHolding = onEditHolding
     }
 
     public var body: some View {
@@ -377,23 +380,52 @@ public struct WalletExpiryRowView: View {
         .onTapGesture { onSelect?() }
         .contextMenu {
             if let store {
-                if case .airlineValidity(let event) = row.source, let onOpenAirlineMember {
-                    Button {
-                        onOpenAirlineMember(event.identity)
-                    } label: {
-                        Label("查看会籍到期明细", systemImage: "person.crop.circle")
-                    }
-                }
-                if let state = row.state, [.available, .claimable, .promised].contains(state) {
+                if case .cardAnnualFee(let holding, _) = row.source {
                     Button {
                         do {
-                            try store.toggleEntitlementMute(id: row.entitlementID)
-                            store.scheduleNotificationReconcile()
+                            try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
                         } catch {
                             store.showToast(error.localizedDescription)
                         }
                     } label: {
-                        Label(row.isMuted ? "开启到期提醒" : "关闭到期提醒", systemImage: row.isMuted ? "bell" : "bell.slash")
+                        Label("标记本轮已免年费", systemImage: "checkmark.circle")
+                    }
+                    Button {
+                        do {
+                            try store.toggleCardAnnualFeeReminderMute(holdingId: holding.id)
+                        } catch {
+                            store.showToast(error.localizedDescription)
+                        }
+                    } label: {
+                        Label(row.isMuted ? "开启年费提醒" : "关闭年费提醒", systemImage: row.isMuted ? "bell" : "bell.slash")
+                    }
+                    if let onEditHolding {
+                        Divider()
+                        Button {
+                            onEditHolding(holding)
+                        } label: {
+                            Label("编辑卡片资料…", systemImage: "pencil")
+                        }
+                    }
+                } else {
+                    if case .airlineValidity(let event) = row.source, let onOpenAirlineMember {
+                        Button {
+                            onOpenAirlineMember(event.identity)
+                        } label: {
+                            Label("查看会籍到期明细", systemImage: "person.crop.circle")
+                        }
+                    }
+                    if let state = row.state, [.available, .claimable, .promised].contains(state) {
+                        Button {
+                            do {
+                                try store.toggleEntitlementMute(id: row.entitlementID)
+                                store.scheduleNotificationReconcile()
+                            } catch {
+                                store.showToast(error.localizedDescription)
+                            }
+                        } label: {
+                            Label(row.isMuted ? "开启到期提醒" : "关闭到期提醒", systemImage: row.isMuted ? "bell" : "bell.slash")
+                        }
                     }
                 }
             }
@@ -403,6 +435,9 @@ public struct WalletExpiryRowView: View {
     private var expiryTitle: String {
         if case .airlineValidity(let event) = row.source {
             return event.kind == .redeemableExpiry ? "可兑换里程到期" : "定级里程与航段 · 本期考核截止"
+        }
+        if case .cardAnnualFee = row.source {
+            return row.title
         }
         if row.state == .claimable && !row.title.hasSuffix("领取截止") {
             return "\(row.title) · 领取截止"
@@ -415,6 +450,19 @@ public struct WalletExpiryRowView: View {
             return event.kind == .redeemableExpiry
                 ? "\(event.accountTitle) · 官方批次"
                 : "\(event.accountTitle) · 合并为 1 项"
+        }
+        if case .cardAnnualFee(let holding, _) = row.source {
+            var parts: [String] = []
+            if let waiver = holding.annualFee?.formattedWaiverSummary, !waiver.isEmpty {
+                parts.append(waiver)
+            } else {
+                parts.append(IssuerRegistry.canonicalName(for: holding.institution))
+            }
+            parts.append("本轮未免")
+            if row.isMuted {
+                parts.append("提醒关")
+            }
+            return parts.joined(separator: " · ")
         }
         let cardLabel: String = {
             if case .entitlement(let ent) = row.source {
@@ -1946,6 +1994,7 @@ public struct HoldingProfileEditorSheet: View {
     @State private var name: String
     @State private var last4: String
     @State private var region: String
+    @State private var annualFeeForm: CardAnnualFeeFormState
     @State private var showImpactAlert = false
     @State private var errorMessage: String?
 
@@ -1955,6 +2004,7 @@ public struct HoldingProfileEditorSheet: View {
         _name = State(initialValue: holding.name)
         _last4 = State(initialValue: holding.last4 ?? "")
         _region = State(initialValue: holding.region ?? "")
+        _annualFeeForm = State(initialValue: CardAnnualFeeFormState(from: holding.annualFee, referenceDate: store.referenceDate))
     }
 
     private var isCard: Bool { holding.kind == .card }
@@ -1973,6 +2023,87 @@ public struct HoldingProfileEditorSheet: View {
                 Spacer()
             }
 
+            if isCard && annualFeeForm.mode == .charged {
+                ScrollView {
+                    editorFormSections
+                }
+                .frame(maxHeight: 460)
+            } else {
+                editorFormSections
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.danger)
+            }
+
+            SheetFooterBar {
+                Button("取消") { dismiss() }
+                    .buttonStyle(.drNeutral)
+                    .keyboardShortcut(.cancelAction)
+                Button("保存资料") {
+                    let suffix = last4.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !suffix.isEmpty {
+                        let digits = "0123456789"
+                        if isCard {
+                            guard suffix.count == 4, suffix.allSatisfy(digits.contains) else {
+                                errorMessage = "卡号尾号须为 4 位数字。"
+                                return
+                            }
+                        } else {
+                            let alphanumeric = digits + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                            guard suffix.allSatisfy(alphanumeric.contains) else {
+                                errorMessage = "账户号仅支持英文字母和数字。"
+                                return
+                            }
+                        }
+                    }
+                    let feeUpdate: CardAnnualFee??
+                    if isCard {
+                        switch annualFeeForm.build(asOf: store.referenceDate) {
+                        case .success(let builtFee):
+                            feeUpdate = .some(builtFee)
+                        case .failure(let error):
+                            errorMessage = error.message
+                            return
+                        }
+                    } else {
+                        feeUpdate = .none
+                    }
+                    do {
+                        try store.updateHolding(
+                            id: holding.id,
+                            name: name,
+                            last4: suffix,
+                            region: region,
+                            annualFee: feeUpdate
+                        )
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.drPrimary)
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(22)
+        .frame(width: isCard && annualFeeForm.mode == .charged ? 450 : 420)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
+        .alert(isCard ? "换卡或停用影响" : "停用或变更账户影响", isPresented: $showImpactAlert) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(isCard
+                 ? "修改尾号不会影响历史已记录流水；若停用此卡，共享权益池余额会在其余有效卡片下继续保留，独立券码不受影响。"
+                 : "修改会员号或备注不会影响历史里程与变动流水；独立权益与历史记录将继续保留。")
+        }
+    }
+
+    private var editorFormSections: some View {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 profileRow("名称") {
                     TextField("名称", text: $name, prompt: Text("必填"))
@@ -2002,62 +2133,27 @@ public struct HoldingProfileEditorSheet: View {
                     .allowsHitTesting(false)
             }
 
+            if isCard {
+                CardAnnualFeeFormSection(
+                    state: $annualFeeForm,
+                    referenceDate: store.referenceDate,
+                    labelWidth: 76
+                )
+                .padding(14)
+                .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
+            }
+
             Button(isCard ? "查看换卡或停用影响 ›" : "查看停用或变更账户影响 ›") {
                 showImpactAlert = true
             }
             .font(DRFont.footnoteStrong)
             .foregroundStyle(DRColor.accent)
             .buttonStyle(.plain)
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(DRFont.caption)
-                    .foregroundStyle(DRColor.danger)
-            }
-
-            SheetFooterBar {
-                Button("取消") { dismiss() }
-                    .buttonStyle(.drNeutral)
-                    .keyboardShortcut(.cancelAction)
-                Button("保存资料") {
-                    let suffix = last4.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !suffix.isEmpty {
-                        let digits = "0123456789"
-                        if isCard {
-                            guard suffix.count == 4, suffix.allSatisfy(digits.contains) else {
-                                errorMessage = "卡号尾号须为 4 位数字。"
-                                return
-                            }
-                        } else {
-                            let alphanumeric = digits + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                            guard suffix.allSatisfy(alphanumeric.contains) else {
-                                errorMessage = "账户号仅支持英文字母和数字。"
-                                return
-                            }
-                        }
-                    }
-                    do {
-                        try store.updateHolding(id: holding.id, name: name, last4: suffix, region: region)
-                        dismiss()
-                    } catch {
-                        errorMessage = error.localizedDescription
-                    }
-                }
-                .buttonStyle(.drPrimary)
-                .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(22)
-        .frame(width: 420)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .drOpaqueSheetSurface()
-        .alert(isCard ? "换卡或停用影响" : "停用或变更账户影响", isPresented: $showImpactAlert) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text(isCard
-                 ? "修改尾号不会影响历史已记录流水；若停用此卡，共享权益池余额会在其余有效卡片下继续保留，独立券码不受影响。"
-                 : "修改会员号或备注不会影响历史里程与变动流水；独立权益与历史记录将继续保留。")
         }
     }
 

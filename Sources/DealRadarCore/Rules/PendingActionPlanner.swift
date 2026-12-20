@@ -340,6 +340,31 @@ public enum PendingActionPlanner {
             )
         }
 
+        // MARK: Section 2C — Upcoming Unwaived Card Annual Fees (7-day window; mute never hides)
+        for feeEvent in CalendarPlanner.activeCardAnnualFeeEvents(holdings: holdings, asOf: today)
+        where feeEvent.billingDate >= today && feeEvent.billingDate <= windowEndCivil {
+            let holding = feeEvent.holding
+            let fee = feeEvent.annualFee
+            let identity = ActionEventIdentity.cardAnnualFee(holdingID: holding.id, billingDate: feeEvent.billingDate)
+            let cardLabel = "\(holding.canonicalInstitution) · \(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")"
+            let detailParts = [fee.formattedAmount, fee.formattedWaiverSummary]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+            byIdentity[identity] = PendingActionItem(
+                identity: identity,
+                section: .expiringWallet,
+                title: "\(cardLabel) · 年费收取",
+                detail: detailParts.isEmpty ? "本轮未免年费" : "\(detailParts.joined(separator: " · ")) · 本轮未免",
+                localDate: feeEvent.billingDate,
+                exactTime: nil,
+                governingTimeZoneID: localTimeZone.identifier,
+                isMuted: fee.reminderMuted,
+                remindersEnabled: !fee.reminderMuted,
+                requiresFitVerification: false,
+                airlineEvent: nil
+            )
+        }
+
         // MARK: Section 3 — Tracked Enrollment Deadlines & Timed Drops Within 7 Days
         // Visibility is strictly independent of `participation.reminderLevel` (C10).
         // Pad expansion end by 1 day so DST transitions never clip a date-only item on `govToday + windowDays`.

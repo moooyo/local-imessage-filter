@@ -186,6 +186,29 @@ extension CalendarPlanner {
                     localTimeZone: localTimeZone
                 ))
             }
+
+            // MARK: Trigger 1C — Unwaived Card Annual Fee Billing Dates (7d + 1d)
+            let today = civilDate(of: now, in: localTimeZone)
+            for feeEvent in activeCardAnnualFeeEvents(holdings: holdings, asOf: today)
+            where !feeEvent.annualFee.reminderMuted {
+                let holding = feeEvent.holding
+                let fee = feeEvent.annualFee
+                let cardLabel = "\(holding.canonicalInstitution) · \(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")"
+                let waiverSuffix = fee.formattedWaiverSummary.map { "（\($0)）" } ?? ""
+                reminders.append(contentsOf: makeDateOnlyLeadReminders(
+                    eventIdentity: .cardAnnualFee(holdingID: holding.id, billingDate: feeEvent.billingDate),
+                    title: "\(cardLabel) · 年费收取",
+                    bodyPrefix: "本轮年费 \(fee.formattedAmount) 尚未标记免除\(waiverSuffix)",
+                    localDate: feeEvent.billingDate,
+                    dayLeads: [("7d", 7), ("1d", 1)],
+                    daytimeHour: daytimeHour,
+                    governingTimeZoneID: localTimeZone.identifier,
+                    profile: profile,
+                    now: now,
+                    horizonEnd: horizonEnd,
+                    localTimeZone: localTimeZone
+                ))
+            }
         }
 
         // MARK: Triggers 2 & 3 — Opt-In Tracked Occurrences (Enrollment Deadlines & Timed Drops)

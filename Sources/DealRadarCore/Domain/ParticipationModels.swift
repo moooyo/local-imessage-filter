@@ -1,6 +1,262 @@
 import Foundation
 import GRDB
 
+// MARK: - Card Annual Fee (Structured Metadata in holdings.metadata_json)
+
+public enum AnnualFeeCurrency: String, Codable, Hashable, CaseIterable, Sendable {
+    case cny = "CNY"
+    case usd = "USD"
+    case hkd = "HKD"
+    case eur = "EUR"
+    case gbp = "GBP"
+    case jpy = "JPY"
+
+    public var symbol: String {
+        switch self {
+        case .cny: return "¥"
+        case .usd: return "$"
+        case .hkd: return "HK$"
+        case .eur: return "€"
+        case .gbp: return "£"
+        case .jpy: return "JPY "
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .cny: return "人民币 (¥)"
+        case .usd: return "美元 ($)"
+        case .hkd: return "港币 (HK$)"
+        case .eur: return "欧元 (€)"
+        case .gbp: return "英镑 (£)"
+        case .jpy: return "日元 (JPY)"
+        }
+    }
+
+    public func formattedAmount(minorUnits: Int64) -> String {
+        let dec = Decimal(minorUnits) / Decimal(ScaledQuantity.scaleFactor)
+        let num = dec.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+        return "\(symbol)\(num)"
+    }
+}
+
+public enum AnnualFeeWaiverKind: String, Codable, Hashable, CaseIterable, Sendable {
+    case spendCount = "spend_count"
+    case spendAmount = "spend_amount"
+    case points
+    case assetBalance = "asset_balance"
+    case rigid
+    case custom
+
+    public var displayTitle: String {
+        switch self {
+        case .spendCount: return "消费笔数达标"
+        case .spendAmount: return "消费金额达标"
+        case .points: return "积分抵扣"
+        case .assetBalance: return "资产达标"
+        case .rigid: return "刚性年费（不可减免）"
+        case .custom: return "自定义条件"
+        }
+    }
+
+    public var requiresTargetValue: Bool {
+        switch self {
+        case .spendCount, .spendAmount, .points, .assetBalance: return true
+        case .rigid, .custom: return false
+        }
+    }
+
+    public var usesCurrency: Bool {
+        self == .spendAmount || self == .assetBalance
+    }
+}
+
+public struct AnnualFeeWaiverRule: Codable, Hashable, Sendable {
+    public var kind: AnnualFeeWaiverKind
+    /// Signed fixed-point value at scale = 2 (`ScaledQuantity.scaleFactor`), e.g. 600 = 6 笔, 18_000_000 = 180,000.
+    public var targetMinorUnits: Int64?
+    public var currency: AnnualFeeCurrency?
+    public var note: String?
+
+    public init(
+        kind: AnnualFeeWaiverKind,
+        targetMinorUnits: Int64? = nil,
+        currency: AnnualFeeCurrency? = nil,
+        note: String? = nil
+    ) {
+        self.kind = kind
+        self.targetMinorUnits = kind.requiresTargetValue ? targetMinorUnits : nil
+        self.currency = kind.usesCurrency ? currency : nil
+        let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.note = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    public func formattedSummary(defaultCurrency: AnnualFeeCurrency = .cny) -> String {
+        let extra = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = (extra?.isEmpty == false) ? " · \(extra!)" : ""
+
+        switch kind {
+        case .rigid:
+            return "刚性年费\(suffix)"
+        case .spendCount:
+            if let units = targetMinorUnits, units > 0 {
+                let dec = Decimal(units) / Decimal(ScaledQuantity.scaleFactor)
+                let num = dec.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+                return "消费满 \(num) 笔免\(suffix)"
+            }
+            return extra ?? "消费笔数达标免"
+        case .spendAmount:
+            if let units = targetMinorUnits, units > 0 {
+                let cur = currency ?? defaultCurrency
+                return "消费满 \(cur.formattedAmount(minorUnits: units)) 免\(suffix)"
+            }
+            return extra ?? "消费金额达标免"
+        case .points:
+            if let units = targetMinorUnits, units > 0 {
+                let dec = Decimal(units) / Decimal(ScaledQuantity.scaleFactor)
+                let num = dec.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+                return "\(num) 积分抵扣\(suffix)"
+            }
+            return extra ?? "积分抵扣年费"
+        case .assetBalance:
+            if let units = targetMinorUnits, units > 0 {
+                let cur = currency ?? defaultCurrency
+                return "资产达 \(cur.formattedAmount(minorUnits: units)) 免\(suffix)"
+            }
+            return extra ?? "资产达标免"
+        case .custom:
+            return extra ?? "条件免年费"
+        }
+    }
+}
+
+public enum CardAnnualFeePolicy: String, Codable, Hashable, CaseIterable, Sendable {
+    case free
+    case charged
+}
+
+public struct CardAnnualFee: Codable, Hashable, Sendable {
+    public var policy: CardAnnualFeePolicy
+    /// Fixed-point fee amount at scale = 2 (`ScaledQuantity.scaleFactor`).
+    public var amountMinorUnits: Int64?
+    public var currency: AnnualFeeCurrency
+    public var waiver: AnnualFeeWaiverRule?
+    /// Concrete anchor billing date (month & day define the annual billing anniversary).
+    /// Once `today > billingDate`, `nextBillingDate(asOf:)` automatically rolls forward year-by-year.
+    public var billingDate: CivilDate?
+    /// Exact cycle billing date that was marked waived; automatically expires when the cycle rolls over.
+    public var waivedForBillingDate: CivilDate?
+    /// Fallback waiver flag used only when `policy == .charged` and `billingDate == nil`.
+    public var waivedWithoutBillingDate: Bool
+    /// When true, silences OS notifications while keeping 7-day pending actions visible until waived.
+    public var reminderMuted: Bool
+
+    public init(
+        policy: CardAnnualFeePolicy,
+        amountMinorUnits: Int64? = nil,
+        currency: AnnualFeeCurrency = .cny,
+        waiver: AnnualFeeWaiverRule? = nil,
+        billingDate: CivilDate? = nil,
+        waivedForBillingDate: CivilDate? = nil,
+        waivedWithoutBillingDate: Bool = false,
+        reminderMuted: Bool = false
+    ) {
+        self.policy = policy
+        if policy == .free {
+            self.amountMinorUnits = nil
+            self.currency = currency
+            self.waiver = nil
+            self.billingDate = nil
+            self.waivedForBillingDate = nil
+            self.waivedWithoutBillingDate = false
+            self.reminderMuted = false
+        } else {
+            self.amountMinorUnits = amountMinorUnits
+            self.currency = currency
+            self.waiver = waiver
+            self.billingDate = billingDate
+            self.waivedForBillingDate = billingDate != nil ? waivedForBillingDate : nil
+            self.waivedWithoutBillingDate = billingDate == nil ? waivedWithoutBillingDate : false
+            self.reminderMuted = reminderMuted
+        }
+    }
+
+    public static func anniversaryDate(year: Int, month: Int, day: Int) -> CivilDate {
+        let clampedMonth = max(1, min(12, month))
+        let maxDay = CalendarPlanner.monthBounds(year: year, month: clampedMonth)?.end.day ?? 28
+        let clampedDay = max(1, min(maxDay, day))
+        return CivilDate(year: year, month: clampedMonth, day: clampedDay)
+    }
+
+    /// Computes the concrete next annual fee billing date on or after `today`.
+    /// Automatically rolls forward year-by-year once the anchor billing date has passed,
+    /// preserving the original month/day anchor (clamping Feb 29 -> Feb 28 in non-leap years).
+    public func nextBillingDate(asOf today: CivilDate) -> CivilDate? {
+        guard policy == .charged, let anchor = billingDate else { return nil }
+        if anchor >= today {
+            return anchor
+        }
+        var year = today.year
+        var candidate = Self.anniversaryDate(year: year, month: anchor.month, day: anchor.day)
+        if candidate < today {
+            year += 1
+            candidate = Self.anniversaryDate(year: year, month: anchor.month, day: anchor.day)
+        }
+        return candidate
+    }
+
+    /// Returns whether the annual fee is waived for the current active billing cycle as of `today`.
+    /// Automatically resets to `false` once the cycle rolls forward to a new year.
+    public func isWaivedForCurrentCycle(asOf today: CivilDate) -> Bool {
+        if policy == .free { return true }
+        if let currentDue = nextBillingDate(asOf: today) {
+            return waivedForBillingDate == currentDue
+        }
+        return waivedWithoutBillingDate
+    }
+
+    /// Updates waiver status for the current cycle as of `today`, binding it to the concrete next billing date.
+    public mutating func setWaivedForCurrentCycle(_ waived: Bool, asOf today: CivilDate) {
+        guard policy == .charged else { return }
+        if let currentDue = nextBillingDate(asOf: today) {
+            waivedForBillingDate = waived ? currentDue : nil
+            waivedWithoutBillingDate = false
+        } else {
+            waivedForBillingDate = nil
+            waivedWithoutBillingDate = waived
+        }
+    }
+
+    public var formattedAmount: String {
+        switch policy {
+        case .free:
+            return "免年费"
+        case .charged:
+            if let units = amountMinorUnits, units > 0 {
+                return currency.formattedAmount(minorUnits: units)
+            }
+            return "有年费"
+        }
+    }
+
+    public var formattedWaiverSummary: String? {
+        guard policy == .charged else { return nil }
+        return waiver?.formattedSummary(defaultCurrency: currency)
+    }
+}
+
+public struct HoldingMetadata: Codable, Hashable, Sendable {
+    public var annualFee: CardAnnualFee?
+
+    public init(annualFee: CardAnnualFee? = nil) {
+        self.annualFee = annualFee
+    }
+
+    public var isEmpty: Bool {
+        annualFee == nil
+    }
+}
+
 // MARK: - HoldingRecord (GRDB Table: holdings)
 
 public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, PersistableRecord {
@@ -49,6 +305,7 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         cardType: CardType? = nil,
         last4: String? = nil,
         region: String? = nil,
+        annualFee: CardAnnualFee? = nil,
         metadataJSON: String = "{}",
         active: Bool = true,
         createdAt: String = ISO8601Timestamp.string(),
@@ -64,10 +321,37 @@ public struct HoldingRecord: Codable, Hashable, Sendable, FetchableRecord, Persi
         self.cardType = cardType
         self.last4 = last4
         self.region = region
-        self.metadataJSON = metadataJSON
+        if let annualFee {
+            var meta = (metadataJSON == "{}" || metadataJSON.isEmpty)
+                ? HoldingMetadata()
+                : CoreJSON.decode(HoldingMetadata.self, from: metadataJSON, default: HoldingMetadata())
+            meta.annualFee = annualFee
+            self.metadataJSON = meta.isEmpty ? "{}" : CoreJSON.encode(meta)
+        } else {
+            self.metadataJSON = metadataJSON
+        }
         self.active = active
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    public var holdingMetadata: HoldingMetadata {
+        get {
+            if metadataJSON == "{}" || metadataJSON.isEmpty { return HoldingMetadata() }
+            return CoreJSON.decode(HoldingMetadata.self, from: metadataJSON, default: HoldingMetadata())
+        }
+        set {
+            metadataJSON = newValue.isEmpty ? "{}" : CoreJSON.encode(newValue)
+        }
+    }
+
+    public var annualFee: CardAnnualFee? {
+        get { holdingMetadata.annualFee }
+        set {
+            var meta = holdingMetadata
+            meta.annualFee = newValue
+            holdingMetadata = meta
+        }
     }
 }
 

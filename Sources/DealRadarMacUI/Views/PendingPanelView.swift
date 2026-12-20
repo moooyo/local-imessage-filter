@@ -6,6 +6,7 @@ public struct PendingPanelView: View {
     let store: WorkspaceStore
     let onSelectOffer: (String) -> Void
     let onSelectEntitlement: (String) -> Void
+    let onSelectHolding: ((String) -> Void)?
     let onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)?
     let onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)?
     let onClose: (() -> Void)?
@@ -24,6 +25,7 @@ public struct PendingPanelView: View {
         onSelectOffer: @escaping (String) -> Void,
         onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)? = nil,
         onSelectEntitlement: @escaping (String) -> Void,
+        onSelectHolding: ((String) -> Void)? = nil,
         onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -33,6 +35,7 @@ public struct PendingPanelView: View {
             onSelectOffer: onSelectOffer,
             onSelectTrackedOffer: onSelectTrackedOffer,
             onSelectEntitlement: onSelectEntitlement,
+            onSelectHolding: onSelectHolding,
             onSelectAirlineValidity: onSelectAirlineValidity,
             onClose: onClose
         )
@@ -44,6 +47,7 @@ public struct PendingPanelView: View {
         onSelectOffer: @escaping (String) -> Void,
         onSelectTrackedOffer: ((String, String?, OccurrenceIdentity?) -> Void)? = nil,
         onSelectEntitlement: @escaping (String) -> Void,
+        onSelectHolding: ((String) -> Void)? = nil,
         onSelectAirlineValidity: ((AirlineEventIdentity) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -51,6 +55,7 @@ public struct PendingPanelView: View {
         self.onSelectOffer = onSelectOffer
         self.onSelectTrackedOffer = onSelectTrackedOffer
         self.onSelectEntitlement = onSelectEntitlement
+        self.onSelectHolding = onSelectHolding
         self.onSelectAirlineValidity = onSelectAirlineValidity
         self.onClose = onClose
         _activeReceiptId = State(initialValue: initialReceiptID)
@@ -156,6 +161,13 @@ public struct PendingPanelView: View {
                                             }
                                         case .expiringEntitlement(let entId):
                                             onSelectEntitlement(entId)
+                                        case .cardAnnualFee(let holdingId, _):
+                                            if let onSelectHolding {
+                                                onSelectHolding(holdingId)
+                                            } else {
+                                                store.openHolding(id: holdingId, fromTitle: "待办汇总")
+                                                onClose?()
+                                            }
                                         case .trackedDeadline(let offerId):
                                             selectTrackedOffer(offerId, event: item.eventIdentity)
                                         case .macReceipt:
@@ -192,6 +204,13 @@ public struct PendingPanelView: View {
                                             selectTrackedOffer(offerId, event: item.eventIdentity)
                                         case .expiringEntitlement(let entId):
                                             onSelectEntitlement(entId)
+                                        case .cardAnnualFee(let holdingId, _):
+                                            if let onSelectHolding {
+                                                onSelectHolding(holdingId)
+                                            } else {
+                                                store.openHolding(id: holdingId, fromTitle: "待办汇总")
+                                                onClose?()
+                                            }
                                         case .airlineValidity(let event):
                                             if let onSelectAirlineValidity {
                                                 onSelectAirlineValidity(event)

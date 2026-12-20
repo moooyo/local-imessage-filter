@@ -940,6 +940,27 @@ public final class LocalSearchEngine: @unchecked Sendable {
         case nil: ""
         }
 
+        let annualFeeLabel: String = {
+            guard holding.kind == .card, let fee = holding.annualFee else { return "" }
+            let today = CalendarPlanner.civilDate(of: Date(), in: .current)
+            switch fee.policy {
+            case .free:
+                return "年费 免年费 终身免年费"
+            case .charged:
+                let waived = fee.isWaivedForCurrentCycle(asOf: today)
+                let due = fee.nextBillingDate(asOf: today)
+                let dueText = due.map { "\($0.isoString) \($0.year)年\($0.month)月\($0.day)日 \($0.month)月\($0.day)日" } ?? ""
+                return [
+                    "年费",
+                    fee.formattedAmount,
+                    fee.currency.rawValue,
+                    fee.formattedWaiverSummary ?? "",
+                    waived ? "本轮已免 已免年费" : "本轮未免 未免年费",
+                    dueText,
+                ].joined(separator: " ")
+            }
+        }()
+
         let issuerHeaderSimple = Self.toSimplifiedLower("\(holding.institution) \(holding.canonicalInstitution) \(currentCanonicalInstitution)")
         let issuerSimple = cachedAliases.simplified.isEmpty ? issuerHeaderSimple : "\(issuerHeaderSimple) \(cachedAliases.simplified)"
         let nameSimple = Self.toSimplifiedLower(holding.name)
@@ -952,6 +973,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 cardTypeLabel,
                 holding.last4 ?? "",
                 holding.region ?? "",
+                annualFeeLabel,
             ].joined(separator: " ")
         )
         let dynamicPy = Self.toPinyin(

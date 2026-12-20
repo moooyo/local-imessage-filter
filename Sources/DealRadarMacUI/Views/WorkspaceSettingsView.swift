@@ -115,6 +115,9 @@ public struct WorkspaceMenuBarView: View {
             onSelectEntitlement: { id in
                 openWorkspace { store.openEntitlement(id: id, fromTitle: "菜单栏") }
             },
+            onSelectHolding: { id in
+                openWorkspace { store.openHolding(id: id, fromTitle: "菜单栏") }
+            },
             onSelectAirlineValidity: { event in
                 openWorkspace {
                     ui.triggerDetailAction(.openAirlineAccount(event.entitlementID, event))

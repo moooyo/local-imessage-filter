@@ -95,7 +95,59 @@ extension OffscreenSnapshotTests {
         XCTAssertTrue(staleAirline.entitlement.airlineMetadata.sessionNeedsReauth)
         XCTAssertTrue(staleAirline.validityEvents.isEmpty)
 
+        let feeContainer = try DatabaseContainer(inMemory: true)
+        let feeRepo = WalletRepository(container: feeContainer)
+        let chargedFee = CardAnnualFee(
+            policy: .charged,
+            amountMinorUnits: 360_000,
+            currency: .cny,
+            waiver: AnnualFeeWaiverRule(kind: .points, targetMinorUnits: 10_000_000, note: "永久积分"),
+            billingDate: day.addingDays(12)
+        )
+        var waivedFee = CardAnnualFee(
+            policy: .charged,
+            amountMinorUnits: 200_000,
+            currency: .cny,
+            waiver: AnnualFeeWaiverRule(kind: .spendAmount, targetMinorUnits: 18_000_000, currency: .cny),
+            billingDate: day.addingDays(95)
+        )
+        waivedFee.setWaivedForCurrentCycle(true, asOf: day)
+        let unwaivedCard = try feeRepo.saveHolding(HoldingRecord(
+            id: "snapshot-fee-unwaived", kind: .card, institution: "招商银行", name: "经典白金卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "8821", region: "中国内地",
+            annualFee: chargedFee, createdAt: timestamp, updatedAt: timestamp
+        ), now: timestamp)
+        let waivedCard = try feeRepo.saveHolding(HoldingRecord(
+            id: "snapshot-fee-waived", kind: .card, institution: "中国工商银行", name: "牡丹香格里拉白金卡",
+            network: .visa, tier: .platinum, cardType: .credit, last4: "4096", region: "中国内地",
+            annualFee: waivedFee, createdAt: timestamp, updatedAt: timestamp
+        ), now: timestamp)
+        let feeStore = WorkspaceStore(container: feeContainer, fixedReferenceDate: day)
+
         return [
+            Snapshot("wallet-card-annual-fee-strip", width: 380, height: 144) {
+                VStack(spacing: 4) {
+                    CardAnnualFeeStripView(
+                        holding: unwaivedCard, fee: chargedFee, store: feeStore,
+                        isSelected: true, onSelect: {}, onEditHolding: { _ in }
+                    )
+                    CardAnnualFeeStripView(
+                        holding: waivedCard, fee: waivedFee, store: feeStore,
+                        isSelected: false, onSelect: {}, onEditHolding: { _ in }
+                    )
+                }
+                .padding(8)
+                .background(DRColor.listBackground)
+            },
+            Snapshot("wallet-card-annual-fee-detail", width: 610, height: 520) {
+                WalletCardDetailView(
+                    store: feeStore, holdingId: unwaivedCard.id,
+                    onEditHolding: { _ in }, onSelectEntitlement: { _, _ in }
+                )
+            },
+            Snapshot("wallet-card-profile-annual-fee", width: 450, height: 620) {
+                HoldingProfileEditorSheet(store: feeStore, holding: unwaivedCard)
+            },
             Snapshot("wallet-expiry-rows", width: 400, height: 140) {
                 VStack(spacing: 4) {
                     WalletExpiryRowView(row: voucherExpiry, store: store, isSelected: true)
@@ -123,7 +175,7 @@ extension OffscreenSnapshotTests {
             Snapshot("wallet-stale-miles-detail", width: 610, height: 560) {
                 WalletDetailView(store: store, entitlementId: staleMiles.id, contextHoldingId: nil)
             },
-            Snapshot("wallet-card-profile", width: 420, height: 310) {
+            Snapshot("wallet-card-profile", width: 420, height: 380) {
                 HoldingProfileEditorSheet(store: store, holding: card)
             },
             Snapshot("wallet-account-profile", width: 420, height: 310) {

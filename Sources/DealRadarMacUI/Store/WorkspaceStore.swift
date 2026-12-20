@@ -668,6 +668,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedInstitutionKey = nil
         selectedSpace = .wallet
         walletDisplayMode = .byCard
+        if let holding = holdings.first(where: { $0.id == id }), holding.kind == .card {
+            selectedWalletRowId = "card::\(id)"
+            return
+        }
         if let group = walletCardGroups(statusFilter: nil, institutionKey: nil).first(where: { $0.holding?.id == id }),
            let firstRow = group.rows.first {
             selectedWalletRowId = "\(id)::\(firstRow.entitlement.id)"
@@ -1848,6 +1852,28 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             )
         }
 
+        // 3. Unwaived card annual fee billing dates (auto-rolled forward by year)
+        for feeEvent in CalendarPlanner.activeCardAnnualFeeEvents(holdings: holdings, asOf: referenceDate) {
+            let holding = feeEvent.holding
+            if let instFilter, !instFilter.isEmpty, !matchesInstitution(holding.institution, filterKey: instFilter) {
+                continue
+            }
+            let cardTitle = "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "") · 年费收取"
+            rows.append(
+                WalletExpiryRow(
+                    id: "annual_fee:\(holding.id):\(feeEvent.billingDate.isoString)",
+                    entitlementID: holding.id,
+                    issuer: holding.institution,
+                    title: cardTitle,
+                    detail: feeEvent.annualFee.formattedAmount,
+                    localDate: feeEvent.billingDate,
+                    state: nil,
+                    isMuted: feeEvent.annualFee.reminderMuted,
+                    source: .cardAnnualFee(holding, feeEvent.billingDate)
+                )
+            )
+        }
+
         return rows.sorted { lhs, rhs in
             if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
             return lhs.id < rhs.id
@@ -2116,6 +2142,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 expiries.append(PreviewPendingItem(
                     eventIdentity: item.identity,
                     kind: .airlineValidity(air),
+                    issuer: issuer,
+                    title: cleanTitle,
+                    subtitle: item.detail,
+                    dueDisplay: dueDisplay,
+                    isUrgent: daysRemaining <= 7
+                ))
+            case .cardAnnualFee(let holdingID, let billingDate):
+                let holding = holdings.first(where: { $0.id == holdingID })
+                let issuer = holding?.institution ?? ""
+                let cleanTitle = stripIssuerPrefix(item.title, issuer: issuer)
+                let dueDisplay = daysRemaining >= 0 ? "\(day) · \(daysRemaining) 天" : day
+                expiries.append(PreviewPendingItem(
+                    eventIdentity: item.identity,
+                    kind: .cardAnnualFee(holdingId: holdingID, billingDate: billingDate),
                     issuer: issuer,
                     title: cleanTitle,
                     subtitle: item.detail,
@@ -2599,7 +2639,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         activeToast = WorkspaceToast(message: "余额已校准为 \(qty.formattedString)")
     }
 
-    public func updateHolding(id: String, name: String, last4: String?, region: String?) throws {
+    public func updateHolding(
+        id: String,
+        name: String,
+        last4: String?,
+        region: String?,
+        annualFee: CardAnnualFee?? = nil
+    ) throws {
         guard let existing = holdings.first(where: { $0.id == id }) else {
             throw WorkspaceWriteError.recordNotFound("未找到对应卡片或账户。")
         }
@@ -2613,13 +2659,64 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         draft.last4 = (trimmedLast4?.isEmpty == false) ? trimmedLast4 : nil
         let trimmedRegion = region?.trimmingCharacters(in: .whitespacesAndNewlines)
         draft.region = (trimmedRegion?.isEmpty == false) ? trimmedRegion : nil
+        if let annualFeeUpdate = annualFee {
+            draft.annualFee = existing.kind == .card ? annualFeeUpdate : nil
+        }
         do {
             _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
         } catch {
             throw mapCoreError(error, defaultMessage: "更新卡片资料失败。")
         }
         reload()
+        scheduleNotificationReconcile()
         activeToast = WorkspaceToast(message: "已更新「\(trimmedName)」资料")
+    }
+
+    public func toggleCardAnnualFeeWaived(holdingId: String) throws {
+        guard let existing = holdings.first(where: { $0.id == holdingId && $0.active }),
+              existing.kind == .card,
+              var fee = existing.annualFee,
+              fee.policy == .charged else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应卡片的年费设置。")
+        }
+        let nextWaived = !fee.isWaivedForCurrentCycle(asOf: referenceDate)
+        fee.setWaivedForCurrentCycle(nextWaived, asOf: referenceDate)
+        var draft = existing
+        draft.annualFee = fee
+        do {
+            _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新年费状态失败。")
+        }
+        reload()
+        scheduleNotificationReconcile()
+        let cycleLabel = fee.nextBillingDate(asOf: referenceDate).map { "\($0.year)年\($0.month)月\($0.day)日轮次" } ?? "当前轮次"
+        activeToast = WorkspaceToast(
+            message: nextWaived
+                ? "已标记「\(existing.name)」\(cycleLabel)免年费"
+                : "已恢复「\(existing.name)」\(cycleLabel)为未免年费"
+        )
+    }
+
+    public func toggleCardAnnualFeeReminderMute(holdingId: String) throws {
+        guard let existing = holdings.first(where: { $0.id == holdingId && $0.active }),
+              existing.kind == .card,
+              var fee = existing.annualFee,
+              fee.policy == .charged else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应卡片的年费设置。")
+        }
+        let nextMuted = !fee.reminderMuted
+        fee.reminderMuted = nextMuted
+        var draft = existing
+        draft.annualFee = fee
+        do {
+            _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新年费提醒失败。")
+        }
+        reload()
+        scheduleNotificationReconcile()
+        activeToast = WorkspaceToast(message: nextMuted ? "已静音该卡年费通知（待办仍保留）" : "已开启该卡年费到期通知")
     }
 
     public func toggleEntitlementMute(id: String) throws {
@@ -3047,7 +3144,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         tier: CardTier?,
         cardType: CardType?,
         last4: String?,
-        region: String?
+        region: String?,
+        annualFee: CardAnnualFee? = nil
     ) throws -> HoldingRecord {
         let trimmedInst = institution.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3064,11 +3162,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             cardType: cardType,
             last4: last4?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
             region: region?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            annualFee: kind == .card ? annualFee : nil,
             createdAt: now,
             updatedAt: now
         )
         let saved = try walletRepo.saveHolding(holding, now: now)
         reload()
+        scheduleNotificationReconcile()
         activeToast = WorkspaceToast(message: "已录入「\(saved.canonicalInstitution) · \(saved.name)」")
         return saved
     }
@@ -3819,6 +3919,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
         } else if entitlements.contains(where: { $0.id == targetRecordID && $0.deletedAt == nil }) {
             openEntitlement(id: targetRecordID, fromTitle: "系统提醒")
+        } else if holdings.contains(where: { $0.id == targetRecordID && $0.active }) {
+            openHolding(id: targetRecordID, fromTitle: "系统提醒")
         }
     }
 

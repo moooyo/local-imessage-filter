@@ -819,6 +819,7 @@ public struct WalletExpiryRow: Identifiable, Hashable, Sendable {
     public enum Source: Hashable, Sendable {
         case entitlement(EntitlementRecord)
         case airlineValidity(AirlineValidityEvent)
+        case cardAnnualFee(HoldingRecord, CivilDate)
     }
 
     public let id: String
@@ -886,6 +887,7 @@ public struct PreviewPendingItem: Identifiable, Hashable, Sendable {
         case trackedDeadline(offerId: String)
         case expiringEntitlement(entitlementId: String)
         case airlineValidity(AirlineEventIdentity)
+        case cardAnnualFee(holdingId: String, billingDate: CivilDate)
         case macReceipt(receiptId: String)
     }
 

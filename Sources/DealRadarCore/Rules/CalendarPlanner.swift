@@ -476,6 +476,33 @@ public enum CalendarPlanner {
             }
         }
 
+        // 6. Unwaived card annual fee billing dates (auto-rolled forward by year)
+        if options.contains(.walletExpiries) {
+            for item in activeCardAnnualFeeEvents(holdings: holdings, asOf: startCivil)
+            where item.billingDate >= startCivil && item.billingDate <= endCivil {
+                let cardTitle = "\(item.holding.canonicalInstitution) · \(item.holding.name)\(item.holding.last4.map { " ··\($0)" } ?? "")"
+                let detailParts = [item.annualFee.formattedAmount, item.annualFee.formattedWaiverSummary]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                events.append(
+                    CalendarEvent(
+                        identity: .cardAnnualFee(holdingID: item.holding.id, billingDate: item.billingDate),
+                        localDate: item.billingDate,
+                        exactTime: nil,
+                        governingTimeZoneID: localTimeZone.identifier,
+                        issuer: item.holding.institution,
+                        title: "\(cardTitle) · 年费收取",
+                        subtitle: detailParts.joined(separator: " · "),
+                        periodKey: nil,
+                        occurrenceState: nil,
+                        airlineEvent: nil,
+                        isMuted: item.annualFee.reminderMuted,
+                        remindersEnabled: !item.annualFee.reminderMuted
+                    )
+                )
+            }
+        }
+
         return events.sorted { lhs, rhs in
             if lhs.localDate != rhs.localDate { return lhs.localDate < rhs.localDate }
             if let lt = lhs.exactTime, let rt = rhs.exactTime, lt != rt { return lt < rt }
@@ -484,6 +511,33 @@ public enum CalendarPlanner {
     }
 
     // MARK: - Internal Helpers (Shared with PendingActionPlanner & WalletRepository)
+
+    public struct CardAnnualFeeEvent: Equatable, Hashable, Sendable {
+        public let holding: HoldingRecord
+        public let annualFee: CardAnnualFee
+        public let billingDate: CivilDate
+    }
+
+    /// Projects active bank cards with a charged, currently unwaived annual fee and concrete next billing date.
+    public static func activeCardAnnualFeeEvents(
+        holdings: [HoldingRecord],
+        asOf today: CivilDate
+    ) -> [CardAnnualFeeEvent] {
+        var result: [CardAnnualFeeEvent] = []
+        for holding in holdings where holding.active && holding.kind == .card {
+            guard let fee = holding.annualFee,
+                  fee.policy == .charged,
+                  !fee.isWaivedForCurrentCycle(asOf: today),
+                  let due = fee.nextBillingDate(asOf: today) else {
+                continue
+            }
+            result.append(CardAnnualFeeEvent(holding: holding, annualFee: fee, billingDate: due))
+        }
+        return result.sorted { lhs, rhs in
+            if lhs.billingDate != rhs.billingDate { return lhs.billingDate < rhs.billingDate }
+            return lhs.holding.id < rhs.holding.id
+        }
+    }
 
     static func isAirlineValidityAccount(_ entitlement: EntitlementRecord) -> Bool {
         entitlement.family == .pointsMilesAccount
