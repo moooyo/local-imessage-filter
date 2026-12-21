@@ -360,7 +360,8 @@ struct AcquisitionAndPosterDiscoveryTests {
             }
             #expect((try await h.fetchSource(missingSrc.id)).discoverStatus == .failed)
 
-            // 4. offers=[] while qrEntries attributes a primary action to "Coffee" must NOT silently mark .done or fabricate.
+            // 4. offers=[] with stray QR ownerOffer (e.g. receipts, POS ads, personal passes) must ignore QR entries
+            //    and mark .done cleanly rather than polluting failedCount or fabricating offers.
             try Data("img-a".utf8).write(to: h.store.fileURL(sha256: "a", ext: "png"))
             let gapTr = RecordingTransport { req in
                 switch req.schemaName {
@@ -375,12 +376,25 @@ struct AcquisitionAndPosterDiscoveryTests {
                 visionCodes: [VisionCodeRegion(id: "QR1", payload: "https://example.invalid/pass", bbox: [0, 0, 0.2, 0.2], assetHash: "a")],
                 assetHashes: ["a.png"]
             ))
-            await #expect(throws: PipelineDiscoveryError.incompletePosterDiscovery(offers: ["Coffee"])) {
-                _ = try await h.pipeline(gapTr).processSource(gapSrc)
-            }
-            let failedGap = try await h.fetchSource(gapSrc.id)
-            #expect(failedGap.discoverStatus == .failed && failedGap.failureReason?.contains("Coffee") == true)
+            let gapOut = try await h.pipeline(gapTr).processSource(gapSrc)
+            #expect(gapOut.discoveredOfferIds.isEmpty)
+            let doneGap = try await h.fetchSource(gapSrc.id)
+            #expect(doneGap.discoverStatus == .done && doneGap.failureReason == nil)
             #expect((try h.offers.fetchActiveOffers()).count == 1) // Only the delayed offer from step 2 exists.
+
+            // 5. Task cancellation during inference must leave source pending rather than marking it failed.
+            let cancelTr = RecordingTransport { _ in
+                throw CancellationError()
+            }
+            let cancelSrc = try h.sources.captureSource(SourceRecord(
+                id: "s-cancel", kind: .messages, streamKey: "demo", receivedAt: t1, factStatus: .done,
+                rawText: "【招商银行】消费达标享好礼", blocks: [SourceBlock(id: "B1", author: "bank", text: "【招商银行】消费达标享好礼")]
+            ))
+            await #expect(throws: CancellationError.self) {
+                _ = try await h.pipeline(cancelTr).processSource(cancelSrc)
+            }
+            let pendingCancel = try await h.fetchSource(cancelSrc.id)
+            #expect(pendingCancel.discoverStatus == .pending && pendingCancel.failureReason == nil)
         }
     }
 }

@@ -5,7 +5,6 @@ import os
 
 public enum PipelineDiscoveryError: Error, Equatable, Sendable {
     case missingPosterMaterial(String)
-    case incompletePosterDiscovery(offers: [String])
 }
 
 public struct SourceProcessingOutcome: Sendable {
@@ -236,6 +235,8 @@ public final class PipelineOrchestrator: Sendable {
                         includeFactQuestion: needsFactGate
                     )
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 if source.discoverStatus == .pending {
                     try sourceRepo.markSourceLaneStatus(
@@ -283,7 +284,7 @@ public final class PipelineOrchestrator: Sendable {
                     )
                 } else {
                     let cards: [DiscoverCard]
-                    let posterCollection: PosterMaterialCollection
+                    let attributedPosterEntries: [AttributedPosterEntry]
                     if loadedPosters.isEmpty {
                         cards = try await queue.enqueue(priority: priority) { [transport] in
                             try await DiscoverCodec.discover(
@@ -292,7 +293,7 @@ public final class PipelineOrchestrator: Sendable {
                                 transport: transport
                             )
                         }
-                        posterCollection = PosterMaterialCollection(attributedEntries: [], posterOffers: [])
+                        attributedPosterEntries = []
                     } else {
                         // Resolve Vision QR regions per poster upfront (running off-pool Vision fallback if needed)
                         // so posters with QR codes execute Discover + QR attribution in a SINGLE VLM pass (Arm B2),
@@ -307,8 +308,6 @@ public final class PipelineOrchestrator: Sendable {
                         var mergedCards: [DiscoverCard] = []
                         var seenCards: Set<DiscoverCard> = []
                         var attributedEntries: [AttributedPosterEntry] = []
-                        var inferredPosterOffers: [String] = []
-                        var seenPosterOffers: Set<String> = []
 
                         for (index, poster) in loadedPosters.enumerated() {
                             let scopedCodes = codesByPoster[index]
@@ -346,30 +345,17 @@ public final class PipelineOrchestrator: Sendable {
                                 for qr in result.qrEntries {
                                     if case .accepted(let entry) = EvidenceGuard.validatePosterCode(qr, source: scopedSource) {
                                         attributedEntries.append(AttributedPosterEntry(ownerOffer: qr.ownerOffer, entry: entry))
-                                        let trimmedOwner = qr.ownerOffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        if !trimmedOwner.isEmpty,
-                                           trimmedOwner.uppercased() != "NONE",
-                                           seenPosterOffers.insert(trimmedOwner).inserted {
-                                            inferredPosterOffers.append(trimmedOwner)
-                                        }
                                     }
                                 }
                             }
                         }
                         cards = mergedCards
-                        posterCollection = PosterMaterialCollection(
-                            attributedEntries: attributedEntries,
-                            posterOffers: inferredPosterOffers
-                        )
+                        attributedPosterEntries = attributedEntries
                     }
 
                     // Release encoded poster buffers immediately once the single VLM pass finishes,
                     // before link preview fetches, Match, ExtractFit, and DB commit.
                     loadedPosters.removeAll(keepingCapacity: false)
-
-                    if cards.isEmpty && !posterCollection.posterOffers.isEmpty {
-                        throw PipelineDiscoveryError.incompletePosterDiscovery(offers: posterCollection.posterOffers)
-                    }
 
                     // Extract URL previews only when Discover actually produced offers (zero wasted AI/HTTPS work on empty results).
                     let textURLs = cards.isEmpty ? [] : IssuerRegistry.extractOrderedURLs(from: source.rawText)
@@ -393,7 +379,7 @@ public final class PipelineOrchestrator: Sendable {
 
                     var posterEntriesByCard: [[OfferEntry]] = Array(repeating: [], count: cards.count)
                     if !cards.isEmpty {
-                        for item in posterCollection.attributedEntries {
+                        for item in attributedPosterEntries {
                             if let ownerIndex = Self.resolvePosterOwnerIndex(ownerOffer: item.ownerOffer, cards: cards) {
                                 posterEntriesByCard[ownerIndex].append(item.entry)
                             }
@@ -588,6 +574,8 @@ public final class PipelineOrchestrator: Sendable {
                         throw WriteConflict.stale("match")
                     }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,
                                                     failureReason: String(describing: error), expectedRevision: source.revision)
@@ -631,6 +619,8 @@ public final class PipelineOrchestrator: Sendable {
                 }
                 try Task.checkCancellation()
                 (factsApplied, pendingQueued) = try sourceRepo.commitFacts(plans, source: source)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, factStatus: .failed,
                                                     failureReason: String(describing: error), expectedRevision: source.revision)
@@ -675,11 +665,6 @@ public final class PipelineOrchestrator: Sendable {
     private struct AttributedPosterEntry {
         let ownerOffer: String
         let entry: OfferEntry
-    }
-
-    private struct PosterMaterialCollection {
-        let attributedEntries: [AttributedPosterEntry]
-        let posterOffers: [String]
     }
 
     private static func fetchTextLinkEntriesConcurrently(

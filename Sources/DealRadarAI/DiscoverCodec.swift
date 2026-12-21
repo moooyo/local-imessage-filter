@@ -98,7 +98,7 @@ public enum DiscoverCodec {
        - 必须覆盖输入中列出的每一个码编号（按 `qrId` 一一对应），严禁按数组顺序硬配对！
        - `captionText`: 如实抄录该码正上方或正下方紧邻的简短标注文字（如“扫码报名”“长按关注公众号”“扫码下载App”）；若码周围无任何专属文字标注，必须填 ""。
        - `purpose`: 依据 `captionText` 与布局判断，仅限 ["enrollment", "claim", "redemption", "lookup", "support", "follow", "referral", "reference", "unknown"] 之一；下载App填 "reference"，无标注裸码填 "reference" 或 "unknown"。
-       - `ownerOffer`: 仅当 `captionText` 或紧邻区域文字明确指向某个具体活动时，填该活动的简短名称；若为关注公众号、联系客服、推荐邀请、下载App、或 `captionText` 为空/放在两个活动中间无明确归属，必须填 "NONE"。
+       - `ownerOffer`: 仅当 `offers` 非空且 `captionText` 或紧邻区域文字明确指向其中某个具体活动时，填该活动的简短名称；若 `offers` 为空，或为关注公众号、联系客服、推荐邀请、下载App、或 `captionText` 为空/放在两个活动中间无明确归属，一律必须填 "NONE"。
        - `isPrimaryAction`: 只有当 `purpose` 为 "enrollment"、"claim" 或 "redemption" 且 `ownerOffer != "NONE"` 时才可为 true；其余一律为 false。
     """
 
