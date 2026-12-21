@@ -6,18 +6,24 @@ import UserNotifications
 
 @MainActor
 final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    var onRouteNotification: ((String) -> Void)?
-    var onTerminate: (() -> Void)?
+    static weak var attachedStore: WorkspaceStore?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
         if NSApp.applicationIconImage == nil, let icon = AppIconMarkView.nsImage {
             NSApp.applicationIconImage = icon
         }
+        // Start production listeners (Messages, wx-db, notifications) even when launched hidden
+        // (e.g. `open -g -j` or a hidden Login Item) before the main SwiftUI window mounts.
+        if let store = Self.attachedStore {
+            Task { @MainActor in
+                await store.startProductionRuntime()
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        onTerminate?()
+        Self.attachedStore?.runtime?.stop()
     }
 
     nonisolated func userNotificationCenter(
@@ -35,7 +41,7 @@ final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUs
         guard let targetID, !targetID.isEmpty else { return }
         await MainActor.run {
             NSApp.activate(ignoringOtherApps: true)
-            self.onRouteNotification?(targetID)
+            Self.attachedStore?.handleNotificationRoute(targetRecordID: targetID)
         }
     }
 }
@@ -48,7 +54,9 @@ struct DealRadarApp: App {
 
     init() {
         do {
-            _store = State(initialValue: try WorkspaceStore.production(deferInitialLoad: true))
+            let productionStore = try WorkspaceStore.production(deferInitialLoad: true)
+            DealRadarNotificationDelegate.attachedStore = productionStore
+            _store = State(initialValue: productionStore)
         } catch {
             fatalError("Failed to open local Rewards Filter library: \(error)")
         }
@@ -59,12 +67,6 @@ struct DealRadarApp: App {
             MacRootView(store: store, ui: ui)
                 .frame(minWidth: 760, minHeight: 580)
                 .task {
-                    appDelegate.onRouteNotification = { targetID in
-                        store.handleNotificationRoute(targetRecordID: targetID)
-                    }
-                    appDelegate.onTerminate = {
-                        store.runtime?.stop()
-                    }
                     await store.startProductionRuntime()
                 }
         } defaultValue: {
