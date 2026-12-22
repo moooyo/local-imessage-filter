@@ -1315,7 +1315,7 @@ public struct OfferDetailView: View {
     // MARK: - 4. Adaptive Facts Strip (3-Column Default, 4-Column for Airline Offers with Travel/Cabin Facts)
 
     private func metadataFactsStrip(_ detail: OfferDetailProjection, compact: Bool) -> some View {
-        let timeValue = formatOfferActivityTimeRange(detail, referenceYear: store.referenceDate.year) ?? "长期有效"
+        let timeValue = formatOfferActivityTimeRange(detail, referenceYear: store.referenceDate.year) ?? "未写明"
         let explicitQuota = quotaAndCapSummary(detail)
         let airlineFacts = airlineTravelAndCabinFacts(detail)
         var facts: [(label: String, value: String)] = [
@@ -2103,6 +2103,9 @@ private func formatOfferActivityTimeRange(
                 return "\(yearPrefix)\(endDay.month)月1日 – \(endDay.day)日"
             }
             return "截至 \(formatFriendlyChineseDeadline(rawDeadline, referenceYear: referenceYear))"
+        }
+        if rawDeadline == "长期" {
+            return "长期有效"
         }
         if rawDeadline.hasPrefix("截至") || rawDeadline.contains("长期") || rawDeadline.contains("不限") {
             return rawDeadline
