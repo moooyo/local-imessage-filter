@@ -76,6 +76,36 @@ struct CheckoutScreenshotFilterTests {
         订单编号 123456 订单金额 ¥52.50 交易时间 2026-11-08 22:42
         """
         #expect(VisionPosterAnalyzer.isCheckoutScreenText(jdOrderReceipt))
+
+        let icbcCashbackWalletList = """
+        刷卡金 刷卡金使用指南 这样消费后刷卡金即可到账
+        便民38元刷卡金 38.00元 定向商户 满200.00元可用 有效期: 2026.12.16 - 2026.12.23
+        电影18元刷卡金 18.00元 定向商户 满90.00元可用
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(icbcCashbackWalletList))
+
+        let bocPersonalBenefitsList = """
+        我的专属权益 历史权益 全部 立减金 待使用 即将过期
+        您有5份权益尚未使用，快去使用吧~
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(bocPersonalBenefitsList))
+
+        let alipaySavingsSummary = """
+        支付宝立减金 我的权益> 2388.15元 银行卡支付累计已省 省钱明细 本月已省155.67元
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(alipaySavingsSummary))
+
+        let wechatPostPaySavings = """
+        微信支付 多次优惠已使用，本次节省¥0.70 本次可领取1个优惠
+        ¥6.66立减金满¥1000可用 交通银行信用卡 选这个
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(wechatPostPaySavings))
+
+        let kfcConfirmOrder = """
+        确认订单 价格明细 商品小计 ¥52.9 【广发银行】肯德基47.5元购50 -¥50
+        卡券优惠 已使用1张> 共优惠 ¥50.6 合计¥2.9
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(kfcConfirmOrder))
     }
 
     @Test("Preserves legitimate first-bind campaign posters, official coupon pages, and roundup guides")
@@ -118,6 +148,14 @@ struct CheckoutScreenshotFilterTests {
         还款优惠 满2500减0.75元 2026.12.31结束 满3500减1.05元 2026.12.31结束
         """
         #expect(!VisionPosterAnalyzer.isCheckoutScreenText(jdPromoWithEndDate))
+
+        // Legitimate ICBC spend-campaign page that happens to show a "我的刷卡金" card section
+        let icbcSpendCampaignPage = """
+        ICBC 工银信用卡 消费达标礼 最高领40元刷卡金
+        我的刷卡金 暂未达标 5元刷卡金 消费累计满10000元可领
+        消费统计时间: 2026年12月1日00:00:00-2026年12月
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(icbcSpendCampaignPage))
 
         // Verify DiscoverCodec itself still preserves genuine first-bind offers
         let genuineFirstBind = DiscoverCard(

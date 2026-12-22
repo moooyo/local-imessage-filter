@@ -223,6 +223,7 @@ public enum VisionPosterAnalyzer {
 
     private static let officialCampaignGuardMarkers: [String] = [
         "活动时间", "活动规则", "活动期间", "参与方式", "活动对象", "活动详情",
+        "消费统计时间", "消费累计满", "暂未达标", "达标领奖时间",
         "使用须知", "票券有效期", "使用说明", "使用限制", "适用银行卡",
         "每人限", "名额有限", "先到先得", "一图速览", "薅羊毛", "今日剩余",
         "扫码参与", "如何参与", "报名", "有效期至", "领取攻略", "还款优惠",
@@ -296,6 +297,31 @@ public enum VisionPosterAnalyzer {
             return true
         }
         if hasMaskedCardTail && hasPaymentMethodLabel && trimmed.contains("原价") && trimmed.contains("消费") {
+            return true
+        }
+        // Pattern G: Personal already-received cashback / voucher wallet list or savings summary screenshots
+        // (e.g. ICBC "刷卡金使用指南 / 这样消费后刷卡金即可到账", BOC "我的专属权益 + 待使用/历史权益",
+        //  Alipay "银行卡支付累计已省 + 省钱明细", WeChat Pay "多次优惠已使用 + 本次节省")
+        if trimmed.contains("刷卡金使用指南") || trimmed.contains("这样消费后刷卡金即可到账") {
+            return true
+        }
+        if (trimmed.contains("我的刷卡金") || trimmed.contains("总刷卡金") || trimmed.contains("可用刷卡金"))
+            && (trimmed.contains("定向商户") || trimmed.contains("待使用") || trimmed.contains("已使用")) {
+            return true
+        }
+        if trimmed.contains("我的专属权益")
+            && (trimmed.contains("历史权益") || trimmed.contains("待使用") || trimmed.contains("尚未使用")) {
+            return true
+        }
+        if trimmed.contains("省钱明细") && (trimmed.contains("累计已省") || trimmed.contains("本月已省")) {
+            return true
+        }
+        if trimmed.contains("多次优惠已使用") && trimmed.contains("本次节省") {
+            return true
+        }
+        // Pattern H: Personal merchant order confirmation screen ("确认订单 + 商品小计 + 共优惠/已使用/合计")
+        if trimmed.contains("确认订单") && trimmed.contains("商品小计")
+            && (trimmed.contains("共优惠") || trimmed.contains("已使用") || trimmed.contains("合计¥") || trimmed.contains("合计￥")) {
             return true
         }
         return false
