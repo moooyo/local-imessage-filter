@@ -1655,15 +1655,20 @@ public struct TrackingDetailView: View {
             .frame(height: 14)
 
             GeometryReader { geo in
+                let maxLabelWidth = max(60, geo.size.width / CGFloat(max(sorted.count, 1)) - 8)
                 ZStack(alignment: .topLeading) {
                     ForEach(Array(sorted.enumerated()), id: \.offset) { _, tier in
                         let frac = min(1.0, max(0.0, Double(tier.threshold.minorUnits) / Double(maxThreshold)))
-                        let labelView = Text("\(formattedGroupedQuantity(tier.threshold)) · 得 \(tier.reward)")
+                        let labelText = "\(formattedGroupedQuantity(tier.threshold)) · 得 \(tier.reward)"
+                        let labelAlignment: Alignment = frac >= 0.99 ? .trailing : (frac <= 0.12 ? .leading : .center)
+                        let labelView = Text(labelText)
                             .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
                             .lineLimit(1)
-                            .fixedSize()
+                            .truncationMode(.tail)
+                            .frame(maxWidth: maxLabelWidth, alignment: labelAlignment)
+                            .help(labelText)
 
                         if frac >= 0.99 {
                             HStack(spacing: 0) {
@@ -1676,13 +1681,16 @@ public struct TrackingDetailView: View {
                                 .frame(height: 16, alignment: .leading)
                                 .offset(x: max(0, geo.size.width * frac - 6))
                         } else {
+                            let halfWidth = maxLabelWidth / 2
+                            let clampedX = min(max(halfWidth, geo.size.width * frac), max(halfWidth, geo.size.width - halfWidth))
                             labelView
-                                .position(x: geo.size.width * frac, y: 8)
+                                .position(x: clampedX, y: 8)
                         }
                     }
                 }
             }
             .frame(height: 16)
+            .clipped()
         }
     }
 

@@ -4764,7 +4764,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return val
         }
         let cardCount = holdings.filter {
-            $0.kind == .card && IssuerRegistry.canonicalKey(for: $0.institution) == key
+            $0.active && $0.kind == .card && IssuerRegistry.canonicalKey(for: $0.institution) == key
         }.count
         return cardCount > 1 ? "\(cardCount) 张" : nil
     }
