@@ -46,7 +46,7 @@ public enum DiscoverCodec {
     - category: card_apply | points_bonus | timed_drop | task_campaign | direct_discount
     - audience: all | new_customer(新户) | existing_customer(老户) | invited(受邀) | unknown
     - cadence: 简短周期/限次/刷新规则（如“限1次”“每周五”“每月2次·周五至日”），原文未提填 null
-    - deadline: 仅限标准 ISO 日期 “YYYY-MM-DD” 或 “长期”，原文未写明具体日期填 null（严禁输出“2026-12月”“当月底”“剩余X天”等非标准文本）
+    - deadline: 明确仅限活动消费/报名/参与截止日期，输出标准 ISO 日期 “YYYY-MM-DD” 或 “长期”；严禁将达标后的领奖/兑换截止日、奖品发放日或卡券本身有效期填入 `deadline`（可写在 `benefit` 或 `path` 中）；原文未明确写出消费/报名/参与截止日期（或日期被截断不全）时必须填 null（严禁输出“2026-12月”“当月底”“剩余X天”等非标准文本）
     - path: 一句话参与方式（如“先在App报名”“BoC Pay扫码”），原文未提填 null
     绝对不要为了填满字段而编造原文未写明的信息；仅输出 JSON 对象。
     """
