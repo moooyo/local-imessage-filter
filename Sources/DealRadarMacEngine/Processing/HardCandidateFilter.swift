@@ -250,9 +250,10 @@ public enum HardCandidateFilter {
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
         let targetIsUndated = (target.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let targetNormTitleForWindow = (mode == .offerDedup && targetIsUndated)
+        let targetNormTitleForDedup = (mode == .offerDedup)
             ? normalizeTitleForComparison(target.title, issuer: target.issuer)
             : ""
+        let targetNormTitleForWindow = targetIsUndated ? targetNormTitleForDedup : ""
         let targetTitleGramsForWindow = targetNormTitleForWindow.isEmpty
             ? Set<String>()
             : extractCJK2GramsAndTokens(targetNormTitleForWindow)
@@ -311,7 +312,14 @@ public enum HardCandidateFilter {
             // remain eligible to update the offer produced by the same source.
             let isSameSourceRevision = target.sourceId.map { entry.sourceIds.contains($0) } ?? false
             if mode == .offerDedup, !isSameSourceRevision, !deadlinesCompatibleForDedup(target.deadline, cand.deadline) {
-                return false
+                let allowClaimGracePass = !targetPrimaryKey.isEmpty
+                    && entry.canonicalIssuerKey == targetPrimaryKey
+                    && !targetNormTitleForDedup.isEmpty
+                    && entry.normTitle() == targetNormTitleForDedup
+                    && deadlinesWithinClaimGraceGap(target.deadline, cand.deadline)
+                if !allowClaimGracePass {
+                    return false
+                }
             }
 
             // Time window check (known long-term validity, overlapping deadline, recent 60d / 120d,
@@ -621,7 +629,17 @@ public enum HardCandidateFilter {
         prepared: PreparedCandidate,
         targetPrepared: PreparedCandidate? = nil
     ) -> Bool {
-        guard deadlinesCompatibleForDedup(target.deadline, prepared.offer.deadline) else { return false }
+        let targetNormTitle = targetPrepared?.normTitle() ?? normalizeTitleForComparison(target.title, issuer: target.issuer)
+        let candNormTitle = prepared.normTitle()
+        if !deadlinesCompatibleForDedup(target.deadline, prepared.offer.deadline) {
+            let sameIssuer = !prepared.canonicalIssuerKey.isEmpty
+                && IssuerRegistry.canonicalKey(for: target.issuer) == prepared.canonicalIssuerKey
+            let allowClaimGracePass = sameIssuer
+                && !targetNormTitle.isEmpty
+                && targetNormTitle == candNormTitle
+                && deadlinesWithinClaimGraceGap(target.deadline, prepared.offer.deadline)
+            guard allowClaimGracePass else { return false }
+        }
         if !prepared.specificCampaignURLs.isEmpty {
             let targetURLs: Set<String>
             if let tp = targetPrepared {
@@ -634,8 +652,6 @@ public enum HardCandidateFilter {
             }
         }
 
-        let targetNormTitle = targetPrepared?.normTitle() ?? normalizeTitleForComparison(target.title, issuer: target.issuer)
-        let candNormTitle = prepared.normTitle()
         if !targetNormTitle.isEmpty && targetNormTitle == candNormTitle { return true }
 
         let targetNums = targetPrepared?.titleBenefitNums()
@@ -792,6 +808,27 @@ public enum HardCandidateFilter {
         if CalendarPlanner.isLongTermDeadline(a) && CalendarPlanner.isLongTermDeadline(b) { return true }
         // Distinct explicit calendar dates (e.g. 2026-10-25 vs 2026-11-01) indicate separate campaign periods.
         return false
+    }
+
+    /// Returns true when two explicit ISO dates differ by 1...6 calendar days (strictly under a 7-day
+    /// weekly cycle) so a spend cutoff (e.g. `2026-12-31`) and a delayed claim cutoff (`2027-01-05`)
+    /// on the exact same bank + title can pass through to `MatchCodec` for dedup verification.
+    private static func deadlinesWithinClaimGraceGap(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let aRaw = lhs?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let bRaw = rhs?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let a = CivilDate(isoString: aRaw),
+              let b = CivilDate(isoString: bRaw) else {
+            return false
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let da = cal.date(from: DateComponents(year: a.year, month: a.month, day: a.day)),
+              let db = cal.date(from: DateComponents(year: b.year, month: b.month, day: b.day)),
+              let days = cal.dateComponents([.day], from: da, to: db).day else {
+            return false
+        }
+        let gap = abs(days)
+        return gap >= 1 && gap <= 6
     }
 
     // MARK: - Signal & Hard-Exclusion Helpers

@@ -686,6 +686,42 @@ struct OfferDeduplicationRegressionTests {
         #expect(HardCandidateFilter.deterministicOfferMatch(for: decTarget, benefit: "报名后每日首笔满18元线上消费可享随机金额返现", from: [octOffer]) == nil)
         #expect(!HardCandidateFilter.isPlausibleAIDedupCandidate(target: decTarget, benefit: "报名后每日首笔满18元线上消费可享随机金额返现", candidate: octOffer))
 
+        // 1b. Same bank + exact same title with a 1...6 day gap (e.g. spend cutoff 12-31 vs claim cutoff 1-5)
+        //     passes Stage-1 so MatchCodec can verify identical thresholds/rewards and merge,
+        //     while a 7-day weekly gap (10-25 vs 11-01) stays strictly excluded.
+        let icbcSpendCutoff = OfferRecord(
+            id: "icbc-spend-1231",
+            issuer: "中国工商银行",
+            title: "工银信用卡消费达标礼",
+            benefit: "消费累计满10000元领5元刷卡金；满20000元领10元；满30000元领25元",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            sourceIds: ["s-a"],
+            publishedAt: "2026-12-22T03:27:22Z"
+        )
+        let icbcClaimCutoff = CandidateTarget(
+            issuer: "工银信用卡",
+            title: "工银信用卡消费达标礼",
+            text: "消费满10000元领5元刷卡金；满20000元领10元；满30000元领25元；最高40元",
+            category: .taskCampaign,
+            deadline: "2027-01-05",
+            receivedAt: "2026-12-22T03:31:28Z"
+        )
+        #expect(HardCandidateFilter.selectCandidates(for: icbcClaimCutoff, from: [icbcSpendCutoff], mode: .offerDedup).map(\.id) == ["icbc-spend-1231"])
+        #expect(HardCandidateFilter.isPlausibleAIDedupCandidate(target: icbcClaimCutoff, benefit: icbcClaimCutoff.text, candidate: icbcSpendCutoff))
+        #expect(HardCandidateFilter.deterministicOfferMatch(for: icbcClaimCutoff, benefit: icbcClaimCutoff.text, from: [icbcSpendCutoff]) == nil)
+
+        let weeklyWave1 = OfferRecord(
+            id: "citic-weekly-1", issuer: "中信银行", title: "88元立返金限量领", benefit: "限量领取88元立返金",
+            category: .timedDrop, deadline: "2026-10-25", sourceIds: ["ww1"], publishedAt: "2026-10-20T00:00:00Z"
+        )
+        let weeklyWave2 = CandidateTarget(
+            issuer: "中信银行", title: "88元立返金限量领", text: "限量领取88元立返金",
+            category: .timedDrop, deadline: "2026-11-01", receivedAt: "2026-10-27T00:00:00Z"
+        )
+        #expect(HardCandidateFilter.selectCandidates(for: weeklyWave2, from: [weeklyWave1], mode: .offerDedup).isEmpty)
+        #expect(!HardCandidateFilter.isPlausibleAIDedupCandidate(target: weeklyWave2, benefit: weeklyWave2.text, candidate: weeklyWave1))
+
         // 2. LibraryMaintenanceService keeps distinct dated waves separate while merging exact same-wave duplicates
         let db2 = try DatabaseContainer(inMemory: true)
         let repo2 = OfferRepository(container: db2)
