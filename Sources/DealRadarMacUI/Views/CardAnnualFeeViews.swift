@@ -703,6 +703,8 @@ public struct WalletCardListRowView: View {
                         .font(DRFont.footnoteStrong)
                         .foregroundStyle(DRColor.ink)
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .frame(maxWidth: 112, alignment: .trailing)
                 } else if let firstBadge = todo.badges.first {
                     todoPill(firstBadge)
                     if todo.badges.count > 1 {
@@ -710,7 +712,7 @@ public struct WalletCardListRowView: View {
                     }
                 }
             }
-            .fixedSize()
+            .fixedSize(horizontal: holding.kind == .card, vertical: true)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
@@ -894,7 +896,7 @@ public struct WalletCardDetailView: View {
                                     IssuerMarkView(issuer: holding.institution, size: 40, cornerRadius: 10)
                                 }
                             )
-                            Spacer(minLength: 8)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                             HStack(spacing: 6) {
                                 repaymentCapsuleButton(holding: holding, cycle: holding.billingCycle, today: today)
                                 annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
@@ -1781,7 +1783,14 @@ public struct WalletCardDetailView: View {
                     return isExpiringSoon(ent.expiresAt, today: today)
                 }()
 
-                HStack(spacing: 11) {
+                let trimmedValue = row.displayValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let showValueInline = !trimmedValue.isEmpty
+                    && trimmedValue.count <= 12
+                    && !trimmedValue.contains("·")
+                    && !trimmedValue.contains("，")
+                    && !trimmedValue.contains("。")
+
+                HStack(alignment: .center, spacing: 11) {
                     Image(systemName: benefitSymbol(for: ent.family))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(DRColor.accent)
@@ -1793,12 +1802,23 @@ public struct WalletCardDetailView: View {
                             .font(DRFont.bodyStrong)
                             .foregroundStyle(DRColor.ink)
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !trimmedValue.isEmpty && !showValueInline {
+                            Text(verbatim: trimmedValue)
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         HStack(spacing: 6) {
                             if let exp = row.expiryDisplay {
                                 Text(verbatim: exp)
                                     .font(DRFont.captionStrong)
                                     .foregroundStyle(isSoon ? DRColor.gold : DRColor.dim)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
                                     .background(isSoon ? DRColor.sand : DRColor.hover, in: Capsule())
@@ -1806,6 +1826,8 @@ public struct WalletCardDetailView: View {
                                 Text("常驻权益")
                                     .font(DRFont.caption)
                                     .foregroundStyle(DRColor.dim)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             if rollingEarliest != nil, let firstPending = rollingPending.first {
                                 let totalPending = rollingPending.reduce(Int64(0)) { $0 + $1.quantity.minorUnits }
@@ -1813,6 +1835,8 @@ public struct WalletCardDetailView: View {
                                 Text(verbatim: "待到账 \(pQty.formattedString)")
                                     .font(DRFont.captionStrong)
                                     .foregroundStyle(DRColor.accent)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
                                     .background(DRColor.tint, in: Capsule())
@@ -1824,19 +1848,20 @@ public struct WalletCardDetailView: View {
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         onSelectEntitlement(holding.id, ent.id)
                     }
 
                     HStack(spacing: 8) {
-                        if !row.displayValue.isEmpty {
-                            Text(verbatim: row.displayValue)
+                        if showValueInline {
+                            Text(verbatim: trimmedValue)
                                 .font(DRFont.footnoteStrong)
                                 .foregroundStyle(DRColor.ink)
                                 .monospacedDigit()
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                         if canQuickDeduct {
                             Button("-1") {
@@ -1861,7 +1886,7 @@ public struct WalletCardDetailView: View {
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(DRColor.dim)
                     }
-                    .fixedSize()
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)

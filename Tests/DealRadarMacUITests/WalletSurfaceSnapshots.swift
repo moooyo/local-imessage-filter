@@ -122,6 +122,40 @@ extension OffscreenSnapshotTests {
             network: .visa, tier: .platinum, cardType: .credit, last4: "4096", region: "中国内地",
             annualFee: waivedFee, createdAt: timestamp, updatedAt: timestamp
         ), now: timestamp)
+        let longPrivilege = EntitlementRecord(
+            id: "snapshot-fee-long-privilege",
+            family: .standingPrivilege,
+            issuer: "招商银行",
+            title: "境外机场贵宾厅（龙腾 · 高端通道）",
+            valueDisplay: "2026年8-12月免费享境外龙腾 · 单季境外满$5,000享四选一（境外接送1/境内接送2/携伴3/代驾4）",
+            linkedHoldingIds: [unwaivedCard.id],
+            expiresAt: "2026-12-31",
+            state: .available,
+            createdAt: timestamp
+        )
+        let poolBenefit = EntitlementRecord(
+            id: "snapshot-fee-lounge-pool",
+            family: .allowancePool,
+            issuer: "招商银行",
+            title: "机场贵宾厅（次数池）",
+            valueDisplay: "5 次",
+            linkedHoldingIds: [unwaivedCard.id],
+            expiresAt: "2026-12-31",
+            logs: [
+                EntitlementLogEntry(
+                    id: "snapshot-fee-lounge-grant",
+                    kind: .balanceCheckpoint,
+                    deltaMinorUnits: 500,
+                    unit: .count,
+                    effectiveAt: timestamp,
+                    origin: .official,
+                    createdAt: timestamp
+                )
+            ],
+            state: .available,
+            createdAt: timestamp
+        )
+        _ = try feeRepo.grantEntitlements([longPrivilege, poolBenefit], now: timestamp)
         let feeStore = WorkspaceStore(container: feeContainer, fixedReferenceDate: day)
 
         return [

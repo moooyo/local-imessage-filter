@@ -168,6 +168,7 @@ public struct MacRootView: View {
                             }
                     }
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             }
