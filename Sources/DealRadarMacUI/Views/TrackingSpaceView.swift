@@ -2571,8 +2571,11 @@ public struct ManualProgressEditorSheet: View {
             }
         }
         .padding(22)
-        .drOpaqueSheetSurface()
         .frame(width: 410)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .drOpaqueSheetSurface()
+        .onChange(of: amountText) { _, _ in errorMessage = nil }
+        .onChange(of: unitMode) { _, _ in errorMessage = nil }
     }
 
     private func addMonetaryIncrement(_ delta: Double) {

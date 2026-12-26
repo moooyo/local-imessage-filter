@@ -1,7 +1,7 @@
 import DealRadarCore
 import SwiftUI
 
-/// Card-focused filter bar for `卡包 → 我的卡片` (`全部卡片` / `本月待办 N` / `查年费 N`).
+/// Card-focused filter bar for `卡包 → 我的卡片` (`全部` / `本月待办 N` / `待完成 N` / `查还款 N` / `查年费 N`).
 public struct WalletHeaderControlsView: View {
     @Bindable var store: WorkspaceStore
 
@@ -12,14 +12,38 @@ public struct WalletHeaderControlsView: View {
     public var body: some View {
         if store.walletDisplayMode == .byCard && !store.holdings.filter({ $0.active }).isEmpty {
             let todoCount = store.walletTodoCardCount()
+            let incompleteCount = store.walletIncompleteTaskCardCount()
             let repayCount = store.configuredRepaymentCardCount()
             let unwaivedCount = store.unwaivedAnnualFeeCardCount()
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
-                    allCardsPill(isSelected: !store.walletTodoOnly && !store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly)
-                    monthlyTodoPill(count: todoCount, isSelected: store.walletTodoOnly && !store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly)
-                    repaymentPill(count: repayCount, isSelected: store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly)
-                    unwaivedAnnualFeePill(count: unwaivedCount, isSelected: store.walletUnwaivedAnnualFeeOnly)
+                    allCardsPill(
+                        isSelected: !store.walletTodoOnly
+                            && !store.walletIncompleteTasksOnly
+                            && !store.walletRepaymentMode
+                            && !store.walletUnwaivedAnnualFeeOnly
+                    )
+                    monthlyTodoPill(
+                        count: todoCount,
+                        isSelected: store.walletTodoOnly
+                            && !store.walletIncompleteTasksOnly
+                            && !store.walletRepaymentMode
+                            && !store.walletUnwaivedAnnualFeeOnly
+                    )
+                    incompleteTasksPill(
+                        count: incompleteCount,
+                        isSelected: store.walletIncompleteTasksOnly
+                            && !store.walletRepaymentMode
+                            && !store.walletUnwaivedAnnualFeeOnly
+                    )
+                    repaymentPill(
+                        count: repayCount,
+                        isSelected: store.walletRepaymentMode && !store.walletUnwaivedAnnualFeeOnly
+                    )
+                    unwaivedAnnualFeePill(
+                        count: unwaivedCount,
+                        isSelected: store.walletUnwaivedAnnualFeeOnly
+                    )
                 }
                 .padding(.horizontal, 14)
             }
@@ -31,6 +55,7 @@ public struct WalletHeaderControlsView: View {
     private func allCardsPill(isSelected: Bool) -> some View {
         Button {
             store.walletTodoOnly = false
+            store.walletIncompleteTasksOnly = false
             store.walletRepaymentMode = false
             store.walletUnwaivedAnnualFeeOnly = false
         } label: {
@@ -54,6 +79,7 @@ public struct WalletHeaderControlsView: View {
                 store.walletTodoOnly = false
             } else {
                 store.walletTodoOnly = true
+                store.walletIncompleteTasksOnly = false
                 store.walletRepaymentMode = false
                 store.walletUnwaivedAnnualFeeOnly = false
             }
@@ -79,6 +105,38 @@ public struct WalletHeaderControlsView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private func incompleteTasksPill(count: Int, isSelected: Bool) -> some View {
+        Button {
+            if isSelected {
+                store.walletIncompleteTasksOnly = false
+            } else {
+                store.walletIncompleteTasksOnly = true
+                store.walletTodoOnly = false
+                store.walletRepaymentMode = false
+                store.walletUnwaivedAnnualFeeOnly = false
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text("待完成")
+                if count > 0 {
+                    Text(verbatim: "\(count)")
+                        .monospacedDigit()
+                        .opacity(isSelected ? 0.9 : 0.78)
+                }
+            }
+            .font(DRFont.footnoteStrong)
+            .foregroundStyle(isSelected ? Color.white : (count > 0 ? DRColor.accent : DRColor.ink))
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 5)
+            .background(isSelected ? DRColor.solid : (count > 0 ? DRColor.tint : DRColor.hover), in: Capsule())
+            .contentShape(Capsule())
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("wallet.filter.incompleteTasks")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
     private func repaymentPill(count: Int, isSelected: Bool) -> some View {
         Button {
             if isSelected {
@@ -86,6 +144,7 @@ public struct WalletHeaderControlsView: View {
             } else {
                 store.walletRepaymentMode = true
                 store.walletTodoOnly = false
+                store.walletIncompleteTasksOnly = false
                 store.walletUnwaivedAnnualFeeOnly = false
             }
         } label: {
@@ -117,6 +176,7 @@ public struct WalletHeaderControlsView: View {
             } else {
                 store.walletUnwaivedAnnualFeeOnly = true
                 store.walletTodoOnly = false
+                store.walletIncompleteTasksOnly = false
                 store.walletRepaymentMode = false
             }
         } label: {

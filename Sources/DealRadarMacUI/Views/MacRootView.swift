@@ -1989,6 +1989,16 @@ public struct MacRootView: View {
                     store.walletUnwaivedAnnualFeeOnly = false
                 }
             )
+        } else if store.walletIncompleteTasksOnly {
+            WorkspaceEmptyStateView(
+                title: "暂无待完成卡片",
+                message: "当前没有需要消费达标或待报名的跟踪任务。",
+                systemImage: "checkmark.circle",
+                actionTitle: "显示全部卡片",
+                action: {
+                    store.walletIncompleteTasksOnly = false
+                }
+            )
         } else if store.walletTodoOnly {
             WorkspaceEmptyStateView(
                 title: "本月暂无待办卡片",
@@ -3893,8 +3903,11 @@ private struct WalletCardGroupsScrollListView: View {
     }
 
     private var sections: [BankSection] {
-        // When `查年费`, `查还款`, or single-bank filter is active, keep flat soonest-first order.
-        if store.walletUnwaivedAnnualFeeOnly || store.walletRepaymentMode || store.selectedInstitutionKey != nil {
+        // When `查年费`, `查还款`, `待完成`, or single-bank filter is active, keep flat priority order.
+        if store.walletUnwaivedAnnualFeeOnly
+            || store.walletRepaymentMode
+            || store.walletIncompleteTasksOnly
+            || store.selectedInstitutionKey != nil {
             return [BankSection(id: "flat", title: "", items: groups)]
         }
 
@@ -3931,6 +3944,7 @@ private struct WalletCardGroupsScrollListView: View {
     var body: some View {
         let feeMode = store.walletUnwaivedAnnualFeeOnly
         let repayMode = store.walletRepaymentMode
+        let incompleteMode = store.walletIncompleteTasksOnly && !feeMode && !repayMode
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(Array(sections.enumerated()), id: \.element.id) { secIdx, section in
@@ -3966,6 +3980,7 @@ private struct WalletCardGroupsScrollListView: View {
                                     isSelected: isSelected,
                                     showAnnualFeeMode: feeMode,
                                     showRepaymentMode: repayMode,
+                                    showIncompleteTasksMode: incompleteMode,
                                     onSelect: {
                                         onClearExpirySelection()
                                         if holding.kind == .card {
@@ -3991,7 +4006,7 @@ private struct WalletCardGroupsScrollListView: View {
         .scrollEdgeEffectStyle(.soft, for: .top)
         .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
-        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.walletTodoOnly):\(store.walletRepaymentMode):\(store.walletUnwaivedAnnualFeeOnly)")
+        .id("wallet-cards:\(store.selectedInstitutionKey ?? "all"):\(store.walletTodoOnly):\(store.walletIncompleteTasksOnly):\(store.walletRepaymentMode):\(store.walletUnwaivedAnnualFeeOnly)")
     }
 }
 

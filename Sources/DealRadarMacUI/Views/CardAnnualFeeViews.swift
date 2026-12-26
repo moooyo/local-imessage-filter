@@ -609,6 +609,7 @@ public struct WalletCardListRowView: View {
     let isSelected: Bool
     let showAnnualFeeMode: Bool
     let showRepaymentMode: Bool
+    let showIncompleteTasksMode: Bool
     let onSelect: () -> Void
     let onEditHolding: (HoldingRecord) -> Void
 
@@ -620,6 +621,7 @@ public struct WalletCardListRowView: View {
         isSelected: Bool,
         showAnnualFeeMode: Bool,
         showRepaymentMode: Bool = false,
+        showIncompleteTasksMode: Bool = false,
         onSelect: @escaping () -> Void,
         onEditHolding: @escaping (HoldingRecord) -> Void
     ) {
@@ -630,6 +632,7 @@ public struct WalletCardListRowView: View {
         self.isSelected = isSelected
         self.showAnnualFeeMode = showAnnualFeeMode
         self.showRepaymentMode = showRepaymentMode
+        self.showIncompleteTasksMode = showIncompleteTasksMode
         self.onSelect = onSelect
         self.onEditHolding = onEditHolding
     }
@@ -705,10 +708,13 @@ public struct WalletCardListRowView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                         .frame(maxWidth: 112, alignment: .trailing)
-                } else if let firstBadge = todo.badges.first {
-                    todoPill(firstBadge)
-                    if todo.badges.count > 1 {
-                        todoPill(todo.badges[1])
+                } else {
+                    let displayedBadges = showIncompleteTasksMode ? todo.incompleteBadges : todo.badges
+                    if let firstBadge = displayedBadges.first {
+                        todoPill(firstBadge)
+                        if displayedBadges.count > 1 {
+                            todoPill(displayedBadges[1])
+                        }
                     }
                 }
             }
@@ -811,6 +817,9 @@ public struct WalletCardListRowView: View {
         let bg: Color
         switch badge.tone {
         case .claim:
+            fg = DRColor.gold
+            bg = DRColor.sand
+        case .enroll:
             fg = DRColor.gold
             bg = DRColor.sand
         case .spend:
@@ -1651,22 +1660,38 @@ public struct WalletCardDetailView: View {
             || (task.offer.userNotes?.contains("次月") == true)
             || task.offer.benefit.contains("次月")
         let hasAutoRollingPool = store.hasLinkedRollingPool(forOfferId: task.id)
+        let needsEnrollment = store.taskNeedsEnrollment(task)
+        let hasSpendTarget = highestTarget.map { $0.minorUnits > 0 } ?? false
         let nextTier = task.offer.planningRules?.nextUnachievedTier(for: currentVal)
         let currentMinorForUnit: Int64 = {
             guard let target = highestTarget, let cur = currentVal, cur.unit == target.unit else { return 0 }
             return cur.minorUnits
+        }()
+        let taskKindLabel: String = {
+            if !hasSpendTarget && needsEnrollment {
+                return hasClaimTrack ? "② 活动报名" : "活动报名"
+            }
+            return hasClaimTrack ? "② 本月刷卡任务" : "本月刷卡任务"
         }()
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(hasClaimTrack ? "② 本月刷卡任务" : "本月刷卡任务")
+                        Text(taskKindLabel)
                             .font(DRFont.captionStrong)
                             .foregroundStyle(DRColor.accent)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(DRColor.tint, in: Capsule())
+                        if needsEnrollment {
+                            Text("待报名")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.gold)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.sand, in: Capsule())
+                        }
                         if isCrossMonthUnlock {
                             Text("次月解锁")
                                 .font(DRFont.captionStrong)
@@ -1701,17 +1726,35 @@ public struct WalletCardDetailView: View {
                     onOpenTrackedOffer?(task.id)
                 }
 
-                if let onOpenProgress {
-                    Button("记进度") {
-                        onOpenProgress(task.id)
+                HStack(spacing: 6) {
+                    if needsEnrollment {
+                        Button("我已报名") {
+                            do {
+                                try store.confirmTaskEnrollment(for: task)
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.gold)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DRColor.sand, in: Capsule())
+                        .buttonStyle(.plain)
                     }
-                    .font(DRFont.captionStrong)
-                    .foregroundStyle(DRColor.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(DRColor.tint, in: Capsule())
-                    .buttonStyle(.plain)
+                    if let onOpenProgress, hasSpendTarget || !needsEnrollment {
+                        Button("记进度") {
+                            onOpenProgress(task.id)
+                        }
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DRColor.tint, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
                 }
+                .fixedSize()
             }
 
             if let target = highestTarget, target.minorUnits > 0 {

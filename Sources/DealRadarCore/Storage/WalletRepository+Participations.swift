@@ -4,18 +4,42 @@ import GRDB
 extension WalletRepository {
     // MARK: - Participations (Deterministic UUIDv5 Scope ID)
 
+    static func fetchParticipationByScope(
+        offerId: String,
+        periodKey: String,
+        subjectHoldingId: String?,
+        in db: Database
+    ) throws -> ParticipationRecord? {
+        let detID = DeterministicUUID.participationID(
+            offerId: offerId,
+            periodKey: periodKey,
+            subjectHoldingId: subjectHoldingId
+        )
+        if let byID = try ParticipationRecord.fetchOne(db, key: detID) {
+            return byID
+        }
+        var query = ParticipationRecord
+            .filter(Column("offer_id") == offerId && Column("period_key") == periodKey)
+        if let subjectHoldingId {
+            query = query.filter(Column("subject_holding_id") == subjectHoldingId)
+        } else {
+            query = query.filter(Column("subject_holding_id") == nil)
+        }
+        return try query.fetchOne(db)
+    }
+
     public func fetchParticipation(
         offerId: String,
         periodKey: String,
         subjectHoldingId: String? = nil
     ) throws -> ParticipationRecord? {
-        let id = DeterministicUUID.participationID(
-            offerId: offerId,
-            periodKey: periodKey,
-            subjectHoldingId: subjectHoldingId
-        )
-        return try db.read { db in
-            try ParticipationRecord.fetchOne(db, key: id)
+        try db.read { db in
+            try Self.fetchParticipationByScope(
+                offerId: offerId,
+                periodKey: periodKey,
+                subjectHoldingId: subjectHoldingId,
+                in: db
+            )
         }
     }
 
@@ -536,7 +560,12 @@ extension WalletRepository {
         guard var offer = try OfferRecord.fetchOne(db, key: offerId), offer.deletedAt == nil else {
             throw WriteConflict.inactive
         }
-        let existing = try ParticipationRecord.fetchOne(db, key: detID)
+        let existing = try Self.fetchParticipationByScope(
+            offerId: offerId,
+            periodKey: periodKey,
+            subjectHoldingId: subjectHoldingId,
+            in: db
+        )
         var rec = existing ?? ParticipationRecord(
             id: detID, offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
             createdAt: now

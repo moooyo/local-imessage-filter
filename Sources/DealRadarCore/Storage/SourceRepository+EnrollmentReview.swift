@@ -205,8 +205,12 @@ extension SourceRepository {
                 shouldPersistCycle = true
             }
         }
-        let id = DeterministicUUID.participationID(offerId: offer.id, periodKey: period, subjectHoldingId: holdingID)
-        let saved = try ParticipationRecord.fetchOne(db, key: id)
+        let saved = try WalletRepository.fetchParticipationByScope(
+            offerId: offer.id,
+            periodKey: period,
+            subjectHoldingId: holdingID,
+            in: db
+        )
         let periodResolution = CalendarPlanner.resolveReceiptPeriod(
             modelPeriod: evidence.period,
             manualInput: period,

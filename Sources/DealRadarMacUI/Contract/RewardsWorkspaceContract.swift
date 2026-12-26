@@ -840,6 +840,7 @@ public struct WalletHoldingGroup: Identifiable, Hashable, Sendable {
 public struct WalletCardTodoBadge: Hashable, Sendable {
     public enum Tone: Hashable, Sendable {
         case claim
+        case enroll
         case spend
         case expiring
         case done
@@ -848,15 +849,40 @@ public struct WalletCardTodoBadge: Hashable, Sendable {
     public let tone: Tone
 }
 
-/// Current-month action summary for a held card (`本月可领` + `本月刷卡任务` + `14天内即将清零`).
+/// Current-month action summary for a held card (`本月可领` + `本月刷卡/报名任务` + `14天内即将清零`).
 public struct WalletCardTodoSummary: Hashable, Sendable {
     public let claimableRows: [WalletEntitlementRow]
     public let monthlyTasks: [TrackedCampaignRow]
+    public let needsEnrollmentTasks: [TrackedCampaignRow]
+    public let needsSpendTasks: [TrackedCampaignRow]
     public let expiringSoonRows: [WalletEntitlementRow]
     public let badges: [WalletCardTodoBadge]
+    public let incompleteBadges: [WalletCardTodoBadge]
+
+    public init(
+        claimableRows: [WalletEntitlementRow],
+        monthlyTasks: [TrackedCampaignRow],
+        needsEnrollmentTasks: [TrackedCampaignRow] = [],
+        needsSpendTasks: [TrackedCampaignRow] = [],
+        expiringSoonRows: [WalletEntitlementRow],
+        badges: [WalletCardTodoBadge],
+        incompleteBadges: [WalletCardTodoBadge] = []
+    ) {
+        self.claimableRows = claimableRows
+        self.monthlyTasks = monthlyTasks
+        self.needsEnrollmentTasks = needsEnrollmentTasks
+        self.needsSpendTasks = needsSpendTasks
+        self.expiringSoonRows = expiringSoonRows
+        self.badges = badges
+        self.incompleteBadges = incompleteBadges
+    }
 
     public var hasTodo: Bool {
         !claimableRows.isEmpty || !monthlyTasks.isEmpty || !expiringSoonRows.isEmpty
+    }
+
+    public var hasIncompleteTask: Bool {
+        !needsEnrollmentTasks.isEmpty || !needsSpendTasks.isEmpty
     }
 }
 

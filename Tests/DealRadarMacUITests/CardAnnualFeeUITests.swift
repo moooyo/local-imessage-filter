@@ -1,5 +1,7 @@
+import AppKit
 import DealRadarCore
 @testable import DealRadarMacUI
+import SwiftUI
 import XCTest
 
 @MainActor
@@ -183,5 +185,362 @@ final class CardAnnualFeeUITests: XCTestCase {
         try store.toggleCardAnnualFeeWaived(holdingId: soonerCard.id)
         XCTAssertEqual(store.unwaivedAnnualFeeCardCount(), 2)
         XCTAssertEqual(store.filteredWalletCardGroups().map(\.id), [laterCard.id, undatedCard.id])
+    }
+
+    func testWalletIncompleteTasksFilterCoversSpendAndEnrollment() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let refDay = CivilDate(year: 2026, month: 12, day: 26)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: refDay)
+
+        let spendPendingCard = try store.createManualHolding(
+            kind: .card, institution: "广发银行", name: "多利白金卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "7641", region: nil
+        )
+        let spendDoneCard = try store.createManualHolding(
+            kind: .card, institution: "中国农业银行", name: "精粹白金卡",
+            network: .visa, tier: .platinum, cardType: .credit, last4: "8773", region: nil
+        )
+        let enrollAndSpendCard = try store.createManualHolding(
+            kind: .card, institution: "汇丰银行", name: "Pulse 钻石卡",
+            network: .unionpay, tier: .infinite, cardType: .credit, last4: "7583", region: nil
+        )
+        let enrollOnlyCard = try store.createManualHolding(
+            kind: .card, institution: "招商银行", name: "经典白金卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "2849", region: nil
+        )
+        let claimOnlyCard = try store.createManualHolding(
+            kind: .card, institution: "中国工商银行", name: "无界白金卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "2861", region: nil
+        )
+
+        func seedTrackedOffer(
+            id: String,
+            issuer: String,
+            title: String,
+            holdingId: String,
+            periodKey: String,
+            deadline: String,
+            planning: OfferPlanningRules,
+            enrolled: Bool,
+            progressMinorUnits: Int64? = nil
+        ) throws {
+            var offer = OfferRecord(
+                id: id,
+                issuer: issuer,
+                title: title,
+                benefit: "测试权益",
+                category: .taskCampaign,
+                deadline: deadline,
+                trackingState: .explicitTracked,
+                publishedAt: "2026-12-01T00:00:00Z"
+            )
+            offer.planningRules = planning
+            _ = try offerRepo.insertOffer(offer)
+            _ = try walletRepo.enableTrackingAndReminders(
+                offerId: id,
+                periodKey: periodKey,
+                subjectHoldingId: holdingId,
+                reminderLevel: .off,
+                now: "2026-12-01T00:00:00Z"
+            )
+            if enrolled {
+                _ = try walletRepo.confirmEnrollment(
+                    offerId: id,
+                    periodKey: periodKey,
+                    subjectHoldingId: holdingId,
+                    state: .enrolled,
+                    now: "2026-12-02T00:00:00Z"
+                )
+            }
+            store.reload()
+            if let minor = progressMinorUnits {
+                try store.recordProgress(
+                    offerId: id,
+                    label: "本月消费",
+                    value: ScaledQuantity(minorUnits: minor, unit: .cny),
+                    cutoffDate: refDay
+                )
+            }
+        }
+
+        // 1. Partial spend (72%) -> included in 待完成
+        try seedTrackedOffer(
+            id: "offer-cgb-spend",
+            issuer: "广发银行",
+            title: "广发多利每月返现",
+            holdingId: spendPendingCard.id,
+            periodKey: "2026-12",
+            deadline: "2026-12-31",
+            planning: OfferPlanningRules(
+                enrollmentMode: EnrollmentMode.none,
+                enrollmentCycle: .monthly,
+                tiers: [SpendTier(threshold: ScaledQuantity(minorUnits: 1_000_000, unit: .cny), reward: "返¥100")]
+            ),
+            enrolled: true,
+            progressMinorUnits: 720_000
+        )
+
+        // 2. Achieved spend (¥33,339 / ¥10,000) -> excluded from 待完成, still in 本月待办
+        try seedTrackedOffer(
+            id: "offer-abc-done",
+            issuer: "中国农业银行",
+            title: "农行精粹白5倍积分",
+            holdingId: spendDoneCard.id,
+            periodKey: "2026-12",
+            deadline: "2026-12-31",
+            planning: OfferPlanningRules(
+                enrollmentMode: EnrollmentMode.none,
+                enrollmentCycle: .monthly,
+                tiers: [SpendTier(threshold: ScaledQuantity(minorUnits: 1_000_000, unit: .cny), reward: "4万积分")]
+            ),
+            enrolled: true,
+            progressMinorUnits: 3_333_900
+        )
+
+        // 3. Manual enrollment + spend target (not yet enrolled, period 2027-01 without enrollmentDeadline) -> included in 待完成
+        try seedTrackedOffer(
+            id: "offer-hsbc-enroll-spend",
+            issuer: "汇丰银行",
+            title: "汇丰 Pulse 5% 奖赏钱",
+            holdingId: enrollAndSpendCard.id,
+            periodKey: "2027-01",
+            deadline: "2027-12-31",
+            planning: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentCycle: .monthly,
+                tiers: [SpendTier(threshold: ScaledQuantity(minorUnits: 684_600, unit: .cny), reward: "$100 RC")]
+            ),
+            enrolled: false
+        )
+
+        // 4. Enrollment-only manual task (no spend tiers) -> included in 待完成 until enrolled
+        try seedTrackedOffer(
+            id: "offer-cmb-enroll-only",
+            issuer: "招商银行",
+            title: "生日10倍积分先报名",
+            holdingId: enrollOnlyCard.id,
+            periodKey: "2026-12",
+            deadline: "2026-12-31",
+            planning: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentCycle: .monthly,
+                enrollmentDeadline: "2026-12-31"
+            ),
+            enrolled: false
+        )
+
+        // 5. Claimable-only entitlement card -> in 本月待办, NOT in 待完成
+        let claimEnt = EntitlementRecord(
+            family: .recurringClaimRight,
+            issuer: "中国工商银行",
+            title: "银联无界卡季礼",
+            valueDisplay: "云闪付领季卡",
+            linkedHoldingIds: [claimOnlyCard.id],
+            state: .claimable
+        )
+        try container.writer.write { db in
+            try claimEnt.insert(db)
+        }
+
+        store.reload()
+
+        XCTAssertEqual(store.walletTodoCardCount(), 5)
+        XCTAssertEqual(store.walletIncompleteTaskCardCount(), 3)
+        XCTAssertEqual(
+            store.walletIncompleteTaskCardCount(institutionKey: IssuerRegistry.canonicalKey(for: "汇丰银行")),
+            1
+        )
+
+        // Enable `待完成` filter: needs-enrollment cards float ahead of spend-only cards; done & claim-only excluded
+        store.walletIncompleteTasksOnly = true
+        let filteredIDs = store.filteredWalletCardGroups().map(\.id)
+        XCTAssertEqual(filteredIDs.count, 3)
+        XCTAssertEqual(Set(filteredIDs.prefix(2)), Set([enrollAndSpendCard.id, enrollOnlyCard.id]))
+        XCTAssertEqual(filteredIDs.last, spendPendingCard.id)
+
+        // Badge verification
+        let hsbcSummary = store.walletCardTodoSummary(for: enrollAndSpendCard.id)
+        XCTAssertEqual(hsbcSummary.incompleteBadges.map(\.text), ["待报名", "月刷 ¥6,846"])
+        XCTAssertEqual(hsbcSummary.incompleteBadges.map(\.tone), [.enroll, .spend])
+
+        let cgbSummary = store.walletCardTodoSummary(for: spendPendingCard.id)
+        XCTAssertEqual(cgbSummary.incompleteBadges.map(\.text), ["刷 72%"])
+
+        let abcSummary = store.walletCardTodoSummary(for: spendDoneCard.id)
+        XCTAssertFalse(abcSummary.hasIncompleteTask)
+        XCTAssertEqual(abcSummary.badges.map(\.text), ["本月达标"])
+
+        // Confirming enrollment on enrollment-only card removes it from 待完成 immediately
+        let cmbTask = try XCTUnwrap(store.walletCardTodoSummary(for: enrollOnlyCard.id).needsEnrollmentTasks.first)
+        try store.confirmTaskEnrollment(for: cmbTask)
+        XCTAssertEqual(store.walletIncompleteTaskCardCount(), 2)
+        XCTAssertFalse(store.walletCardTodoSummary(for: enrollOnlyCard.id).hasIncompleteTask)
+
+        // Confirming enrollment on enroll+spend card clears `待报名` while keeping its spend target in 待完成
+        let hsbcTask = try XCTUnwrap(store.walletCardTodoSummary(for: enrollAndSpendCard.id).needsEnrollmentTasks.first)
+        try store.confirmTaskEnrollment(for: hsbcTask)
+        let hsbcAfterEnroll = store.walletCardTodoSummary(for: enrollAndSpendCard.id)
+        XCTAssertTrue(hsbcAfterEnroll.needsEnrollmentTasks.isEmpty)
+        XCTAssertEqual(hsbcAfterEnroll.incompleteBadges.map(\.text), ["月刷 ¥6,846"])
+        XCTAssertEqual(store.walletIncompleteTaskCardCount(), 2)
+
+        // Completing spend removes card from 待完成
+        try store.recordProgress(
+            offerId: "offer-cgb-spend",
+            label: "本月消费",
+            value: ScaledQuantity(minorUnits: 1_000_000, unit: .cny),
+            cutoffDate: refDay
+        )
+        XCTAssertEqual(store.walletIncompleteTaskCardCount(), 1)
+        XCTAssertEqual(store.filteredWalletCardGroups().map(\.id), [enrollAndSpendCard.id])
+    }
+
+    func testCustomParticipationIDSupportsProgressAndEnrollmentWrites() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let refDay = CivilDate(year: 2026, month: 12, day: 26)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: refDay)
+
+        let card = try store.createManualHolding(
+            kind: .card, institution: "中国农业银行", name: "悦卡·悦享生活信用卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "5781", region: nil
+        )
+        var offer = OfferRecord(
+            id: "track-monthly-abc-yueka-5781",
+            issuer: "中国农业银行",
+            title: "农行悦卡·悦享生活(5781) · 每月消费达标月月兑",
+            benefit: "¥888 / ¥1,888 / ¥8,888 三档",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            trackingState: .explicitTracked,
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        offer.planningRules = OfferPlanningRules(
+            enrollmentMode: .manual,
+            enrollmentCycle: .monthly,
+            tiers: [
+                SpendTier(threshold: ScaledQuantity(minorUnits: 888_800, unit: .cny), reward: "三档全满")
+            ]
+        )
+        _ = try offerRepo.insertOffer(offer)
+
+        // Seed a participation using a human-readable primary key (not DeterministicUUID) matching live data.
+        let customPart = ParticipationRecord(
+            id: "part-2026-12-abc-yueka-5781",
+            offerId: offer.id,
+            periodKey: "2026-12",
+            subjectHoldingId: card.id,
+            enrollmentState: .notEnrolled,
+            trackingEnabled: true,
+            trackingSource: .explicit,
+            createdAt: "2026-12-01T00:00:00Z"
+        )
+        try container.writer.write { db in
+            try customPart.insert(db)
+        }
+        store.reload()
+
+        let fetched = try walletRepo.fetchParticipation(
+            offerId: offer.id,
+            periodKey: "2026-12",
+            subjectHoldingId: card.id
+        )
+        XCTAssertEqual(fetched?.id, "part-2026-12-abc-yueka-5781")
+
+        // Confirm enrollment updates the existing custom-ID row instead of failing unique scope constraint.
+        let task = try XCTUnwrap(store.walletCardTodoSummary(for: card.id).needsEnrollmentTasks.first)
+        try store.confirmTaskEnrollment(for: task)
+        XCTAssertTrue(store.walletCardTodoSummary(for: card.id).needsEnrollmentTasks.isEmpty)
+
+        // Recording progress updates the existing custom-ID row instead of throwing WriteConflict.inactive.
+        try store.recordProgress(
+            offerId: offer.id,
+            label: "已累计 ¥8,890",
+            value: ScaledQuantity(minorUnits: 889_000, unit: .cny),
+            cutoffDate: refDay
+        )
+        let summaryAfter = store.walletCardTodoSummary(for: card.id)
+        XCTAssertFalse(summaryAfter.hasIncompleteTask)
+        XCTAssertEqual(summaryAfter.badges.map(\.text), ["本月达标"])
+    }
+
+    func testManualProgressEditorSheetPresentationDoesNotClip() throws {
+        struct SheetHost: View {
+            let store: WorkspaceStore
+            let offerId: String
+            let title: String
+            @State private var shown = true
+            var body: some View {
+                Color.clear
+                    .frame(width: 1262, height: 798)
+                    .sheet(isPresented: $shown) {
+                        ManualProgressEditorSheet(store: store, offerId: offerId, offerTitle: title)
+                    }
+            }
+        }
+
+        let container = try DatabaseContainer(inMemory: true)
+        let refDay = CivilDate(year: 2026, month: 12, day: 26)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: refDay)
+
+        let card = try store.createManualHolding(
+            kind: .card, institution: "中国农业银行", name: "悦卡·悦享生活信用卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "5781", region: nil
+        )
+        var offer = OfferRecord(
+            id: "track-monthly-abc-yueka-5781",
+            issuer: "中国农业银行",
+            title: "农行悦卡·悦享生活(5781) · 每月消费达标月月兑",
+            benefit: "¥888 / ¥1,888 / ¥8,888 三档",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            trackingState: .explicitTracked,
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        offer.planningRules = OfferPlanningRules(
+            enrollmentMode: EnrollmentMode.none,
+            enrollmentCycle: .monthly,
+            tiers: [SpendTier(threshold: ScaledQuantity(minorUnits: 888_800, unit: .cny), reward: "8888档")]
+        )
+        _ = try offerRepo.insertOffer(offer)
+        _ = try walletRepo.enableTrackingAndReminders(
+            offerId: offer.id, periodKey: "2026-12", subjectHoldingId: card.id,
+            reminderLevel: .off, now: "2026-12-01T00:00:00Z"
+        )
+        store.reload()
+
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let win = NSWindow(
+            contentRect: NSRect(x: -5000, y: -5000, width: 1262, height: 798),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.contentView = NSHostingView(rootView: SheetHost(store: store, offerId: offer.id, title: offer.title))
+        win.orderBack(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        defer { win.close() }
+
+        let sheet = try XCTUnwrap(win.sheets.first)
+        XCTAssertEqual(sheet.frame.width, 410, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(sheet.frame.height, 400)
+        XCTAssertLessThan(sheet.frame.height, 500)
+
+        let root = try XCTUnwrap(sheet.contentView?.superview)
+        let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+        root.cacheDisplay(in: root.bounds, to: rep)
+        var opaqueRows = 0
+        for y in 0..<rep.pixelsHigh {
+            if (rep.colorAt(x: rep.pixelsWide / 2, y: y)?.alphaComponent ?? 0) > 0.5 {
+                opaqueRows += 1
+            }
+        }
+        XCTAssertEqual(opaqueRows, rep.pixelsHigh)
     }
 }

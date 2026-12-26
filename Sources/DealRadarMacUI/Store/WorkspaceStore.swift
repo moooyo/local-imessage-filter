@@ -170,6 +170,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public var benefitsDisplayMode: BenefitsDisplayMode = .byStatus
     public var selectedWalletStatus: WalletStatusFilter = .current
     public var walletTodoOnly: Bool = false
+    public var walletIncompleteTasksOnly: Bool = false
     public var walletRepaymentMode: Bool = false
     public var walletUnwaivedAnnualFeeOnly: Bool = false
 
@@ -1698,6 +1699,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     }
                 }
         }
+        if walletIncompleteTasksOnly && !walletUnwaivedAnnualFeeOnly {
+            let matched: [(index: Int, group: WalletHoldingGroup, needsEnrollment: Bool)] = base.enumerated().compactMap { idx, group in
+                guard let holding = group.holding else { return nil }
+                let summary = walletCardTodoSummary(for: holding.id, linkedRows: group.rows)
+                guard summary.hasIncompleteTask else { return nil }
+                return (idx, group, !summary.needsEnrollmentTasks.isEmpty)
+            }
+            return matched
+                .sorted { lhs, rhs in
+                    if lhs.needsEnrollment != rhs.needsEnrollment { return lhs.needsEnrollment }
+                    return lhs.index < rhs.index
+                }
+                .map(\.group)
+        }
         guard walletTodoOnly && !walletUnwaivedAnnualFeeOnly else { return base }
         return base.filter { group in
             guard let holding = group.holding else { return false }
@@ -1733,6 +1748,63 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
+    public func walletIncompleteTaskCardCount(institutionKey: String? = nil) -> Int {
+        let groups = walletCardGroups(
+            statusFilter: .current,
+            institutionKey: institutionKey ?? selectedInstitutionKey,
+            unwaivedAnnualFeeOnly: false
+        )
+        return groups.reduce(into: 0) { count, group in
+            guard let holding = group.holding else { return }
+            if walletCardTodoSummary(for: holding.id, linkedRows: group.rows).hasIncompleteTask {
+                count += 1
+            }
+        }
+    }
+
+    public func taskNeedsEnrollment(_ task: TrackedCampaignRow) -> Bool {
+        guard !task.isStopped else { return false }
+        if task.phases.contains(.needsEnrollment)
+            || task.statusCategory == .needsEnrollment
+            || task.openOccurrence?.canConfirmNow == true {
+            return true
+        }
+        guard task.offer.planningRules?.enrollmentMode == .manual else { return false }
+        let occState = task.openOccurrence?.enrollmentState
+        if occState == .enrolled || occState == .skipped { return false }
+        return task.currentParticipation.enrollmentState == .notEnrolled
+    }
+
+    public func isTaskSpendAchieved(_ task: TrackedCampaignRow) -> Bool {
+        if task.headlineProgress?.isAchieved == true { return true }
+        let tiers = task.offer.planningRules?.tiers ?? []
+        if let target = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits }),
+           target.minorUnits > 0,
+           let cur = task.headlineProgress?.value,
+           cur.unit == target.unit,
+           cur.minorUnits >= target.minorUnits {
+            return true
+        }
+        return false
+    }
+
+    public func taskNeedsSpend(_ task: TrackedCampaignRow) -> Bool {
+        guard !task.isStopped && !isTaskSpendAchieved(task) else { return false }
+        let tiers = task.offer.planningRules?.tiers ?? []
+        if tiers.contains(where: { $0.threshold.minorUnits > 0 }) {
+            return true
+        }
+        if task.headlineProgress != nil {
+            return true
+        }
+        if task.offer.planningRules?.enrollmentMode == .manual {
+            return false
+        }
+        return task.phases.contains(.inProgress)
+            && !task.phases.contains(.claimable)
+            && !task.phases.contains(.promised)
+    }
+
     public func hasLinkedRollingPool(forOfferId offerId: String) -> Bool {
         entitlements.contains { ent in
             ent.deletedAt == nil
@@ -1758,6 +1830,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let monthlyTasks = cachedAllTrackedRowsSnapshot().rows.filter { row in
             !row.isStopped && row.currentParticipation.subjectHoldingId == holdingId
         }
+        let needsEnrollmentTasks = monthlyTasks.filter(taskNeedsEnrollment)
+        let needsSpendTasks = monthlyTasks.filter(taskNeedsSpend)
 
         let today = referenceDate
         let expiringSoonRows = rows.filter { row in
@@ -1794,6 +1868,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return (days >= 0 && days <= 5) ? days : nil
         }()
 
+        var incompleteBadges: [WalletCardTodoBadge] = []
+        if !needsEnrollmentTasks.isEmpty {
+            let label = needsEnrollmentTasks.count > 1 ? "待报名 \(needsEnrollmentTasks.count)" : "待报名"
+            incompleteBadges.append(WalletCardTodoBadge(text: label, tone: .enroll))
+        }
+        if let spendTask = needsSpendTasks.first {
+            incompleteBadges.append(Self.makeSpendBadge(for: spendTask))
+        }
+
         var badges: [WalletCardTodoBadge] = []
         if let repayDays = urgentRepaymentDays {
             badges.append(
@@ -1815,27 +1898,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             let label = claimableRows.count > 1 ? "待领 \(claimableRows.count)" : "待领取"
             badges.append(WalletCardTodoBadge(text: label, tone: .claim))
         }
-        if let firstTask = monthlyTasks.first {
-            let tiers = firstTask.offer.planningRules?.tiers ?? []
-            let highestTarget = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits })
-            let currentVal = firstTask.headlineProgress?.value
-            if firstTask.headlineProgress?.isAchieved == true {
-                badges.append(WalletCardTodoBadge(text: "本月达标", tone: .done))
-            } else if let target = highestTarget, target.minorUnits > 0,
-                      let cur = currentVal, cur.unit == target.unit {
-                let pct = Int(min(100, (Double(cur.minorUnits) / Double(target.minorUnits)) * 100.0).rounded())
-                if pct >= 100 {
-                    badges.append(WalletCardTodoBadge(text: "本月达标", tone: .done))
-                } else if pct > 0 {
-                    badges.append(WalletCardTodoBadge(text: "刷 \(pct)%", tone: .spend))
-                } else {
-                    badges.append(WalletCardTodoBadge(text: "月刷 \(Self.compactSpendTarget(target))", tone: .spend))
-                }
-            } else if let target = highestTarget, target.minorUnits > 0 {
-                badges.append(WalletCardTodoBadge(text: "月刷 \(Self.compactSpendTarget(target))", tone: .spend))
-            } else {
-                badges.append(WalletCardTodoBadge(text: "月刷任务", tone: .spend))
-            }
+        if !incompleteBadges.isEmpty {
+            badges.append(contentsOf: incompleteBadges)
+        } else if !monthlyTasks.isEmpty {
+            badges.append(WalletCardTodoBadge(text: "本月达标", tone: .done))
         } else if !expiringSoonRows.isEmpty && badges.isEmpty {
             let label = expiringSoonRows.count > 1 ? "\(expiringSoonRows.count)项将清零" : "即将清零"
             badges.append(WalletCardTodoBadge(text: label, tone: .expiring))
@@ -1844,9 +1910,30 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return WalletCardTodoSummary(
             claimableRows: claimableRows,
             monthlyTasks: monthlyTasks,
+            needsEnrollmentTasks: needsEnrollmentTasks,
+            needsSpendTasks: needsSpendTasks,
             expiringSoonRows: expiringSoonRows,
-            badges: badges
+            badges: badges,
+            incompleteBadges: incompleteBadges
         )
+    }
+
+    private static func makeSpendBadge(for task: TrackedCampaignRow) -> WalletCardTodoBadge {
+        let tiers = task.offer.planningRules?.tiers ?? []
+        let highestTarget = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits })
+        let currentVal = task.headlineProgress?.value
+        if let target = highestTarget, target.minorUnits > 0,
+           let cur = currentVal, cur.unit == target.unit {
+            let pct = Int(min(99, (Double(cur.minorUnits) / Double(target.minorUnits)) * 100.0).rounded())
+            if pct > 0 {
+                return WalletCardTodoBadge(text: "刷 \(pct)%", tone: .spend)
+            }
+            return WalletCardTodoBadge(text: "月刷 \(compactSpendTarget(target))", tone: .spend)
+        }
+        if let target = highestTarget, target.minorUnits > 0 {
+            return WalletCardTodoBadge(text: "月刷 \(compactSpendTarget(target))", tone: .spend)
+        }
+        return WalletCardTodoBadge(text: "月刷任务", tone: .spend)
     }
 
     private static func compactSpendTarget(_ qty: ScaledQuantity) -> String {
@@ -3214,6 +3301,27 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let label = catalog.offerMeta[identity.offerID]?.periodDisplay ?? identity.periodKey
         activeToast = WorkspaceToast(message: "已记录「\(label)」报名", undoToken: token)
         return token
+    }
+
+    public func confirmTaskEnrollment(for task: TrackedCampaignRow) throws {
+        if let occ = task.openOccurrence, occ.canConfirmNow {
+            _ = try confirmOpenOccurrence(identity: occ.identity)
+            return
+        }
+        let part = task.currentParticipation
+        do {
+            _ = try walletRepo.confirmEnrollment(
+                offerId: task.id,
+                periodKey: part.periodKey,
+                subjectHoldingId: part.subjectHoldingId,
+                state: .enrolled,
+                now: nextTimestamp()
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "本期报名状态已变更，请刷新后核对。")
+        }
+        reloadTrackingMutation(affectedOfferId: task.id)
+        activeToast = WorkspaceToast(message: "已记录「\(task.periodLabel)」报名")
     }
 
     public func skipOccurrence(identity: OccurrenceIdentity) throws {
@@ -5527,6 +5635,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         selectedTrackingPhases = []
         selectedWalletStatus = .current
         walletTodoOnly = false
+        walletIncompleteTasksOnly = false
+        walletRepaymentMode = false
         walletUnwaivedAnnualFeeOnly = false
         benefitsDisplayMode = .byStatus
         travelLookupQuery = ""
