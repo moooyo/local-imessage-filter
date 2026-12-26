@@ -951,10 +951,15 @@ public struct WalletCardDetailView: View {
                             monthlyTodoDualTrackCard(holding: holding, todo: todo)
                         }
 
+                        // Future-period tracked plans (e.g. next-month subscribed/scheduled campaigns)
+                        if !todo.upcomingTasks.isEmpty {
+                            upcomingPlanCard(tasks: todo.upcomingTasks)
+                        }
+
                         // Card Benefits & Allowance Pools
                         if !regularRows.isEmpty {
                             linkedEntitlementsCard(holding: holding, rows: regularRows, today: today)
-                        } else if todo.claimableRows.isEmpty && todo.monthlyTasks.isEmpty {
+                        } else if todo.claimableRows.isEmpty && todo.monthlyTasks.isEmpty && todo.upcomingTasks.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("暂无绑定权益")
                                     .font(DRFont.bodyStrong)
@@ -1667,9 +1672,13 @@ public struct WalletCardDetailView: View {
             guard let target = highestTarget, let cur = currentVal, cur.unit == target.unit else { return 0 }
             return cur.minorUnits
         }()
+        let isMonthlyCycle = (task.offer.planningRules?.enrollmentCycle ?? .monthly) == .monthly
         let taskKindLabel: String = {
             if !hasSpendTarget && needsEnrollment {
                 return hasClaimTrack ? "② 活动报名" : "活动报名"
+            }
+            if !isMonthlyCycle {
+                return hasClaimTrack ? "② 刷卡任务" : "刷卡任务"
             }
             return hasClaimTrack ? "② 本月刷卡任务" : "本月刷卡任务"
         }()
@@ -1770,7 +1779,7 @@ public struct WalletCardDetailView: View {
                 let targetDisplay = formatScaledQuantity(target)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
-                        Text(verbatim: "本月已刷 \(curDisplay) / \(targetDisplay)")
+                        Text(verbatim: "\(isMonthlyCycle ? "本月已刷" : "当期已刷") \(curDisplay) / \(targetDisplay)")
                             .font(DRFont.caption)
                             .foregroundStyle(DRColor.ink)
                             .monospacedDigit()
@@ -1850,6 +1859,182 @@ public struct WalletCardDetailView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+    }
+
+    // MARK: - Upcoming Period Plan Card (`下期计划`)
+
+    private func upcomingPlanCard(tasks: [TrackedCampaignRow]) -> some View {
+        let distinctPeriods = Set(tasks.map(\.currentParticipation.periodKey))
+        let headerPeriodText: String = {
+            if distinctPeriods.count == 1, let key = distinctPeriods.first {
+                return upcomingPeriodLabel(key)
+            }
+            return "\(tasks.count) 项待生效"
+        }()
+
+        return VStack(spacing: 0) {
+            HStack {
+                Text("下期计划")
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                Spacer()
+                Text(verbatim: headerPeriodText)
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            ForEach(tasks) { task in
+                Rectangle().fill(DRColor.line).frame(height: 1)
+                upcomingPlanTaskRow(task: task)
+            }
+        }
+        .drElevatedCard(cornerRadius: 14)
+        .accessibilityIdentifier("wallet.card.upcomingPlanCard")
+    }
+
+    private func upcomingPlanTaskRow(task: TrackedCampaignRow) -> some View {
+        let tiers = (task.offer.planningRules?.tiers ?? []).sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+        let needsEnrollment = store.taskNeedsEnrollment(task)
+        let isEnrolled = task.currentParticipation.enrollmentState == .enrolled
+        let periodText = upcomingPeriodLabel(task.currentParticipation.periodKey)
+        let reminderText = upcomingReminderLabel(for: task)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    DRFlowLayout(spacing: 6, lineSpacing: 5) {
+                        Text(verbatim: "\(periodText)生效")
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.dim)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(DRColor.hover, in: Capsule())
+                        if isEnrolled {
+                            Text("已报名")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.good)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.mint, in: Capsule())
+                        } else if needsEnrollment {
+                            Text("待报名")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.gold)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.sand, in: Capsule())
+                        }
+                        if let reminderText {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bell.fill")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(verbatim: reminderText)
+                            }
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(DRColor.tint, in: Capsule())
+                            .monospacedDigit()
+                        }
+                    }
+
+                    Text(task.offer.title)
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(task.offer.benefit)
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onOpenTrackedOffer?(task.id)
+                }
+
+                if needsEnrollment {
+                    Button("我已报名") {
+                        do {
+                            try store.confirmTaskEnrollment(for: task)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.gold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(DRColor.sand, in: Capsule())
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+            }
+
+            if tiers.count == 1, let only = tiers.first, only.threshold.minorUnits > 0 {
+                Text(verbatim: "计划目标 \(formatScaledQuantity(only.threshold))")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+            } else if tiers.count > 1 {
+                DRFlowLayout(spacing: 6, lineSpacing: 5) {
+                    ForEach(Array(tiers.enumerated()), id: \.offset) { _, tier in
+                        let rewardText = tier.rewardQuantity?.formattedString ?? shortTierRewardLabel(tier.reward)
+                        Text(verbatim: "\(compactTierThreshold(tier.threshold)) · \(rewardText)")
+                            .font(DRFont.caption)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .foregroundStyle(DRColor.dim)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(DRColor.hover, in: Capsule())
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func upcomingPeriodLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "-")
+        if parts.count == 2, parts[0].count == 4, parts[0].allSatisfy(\.isNumber) {
+            let second = String(parts[1])
+            if let month = Int(second), (1...12).contains(month) {
+                return "\(parts[0])年\(month)月"
+            }
+            if second.uppercased().hasPrefix("Q"), let q = Int(second.dropFirst()), (1...4).contains(q) {
+                return "\(parts[0])年 Q\(q)"
+            }
+        }
+        if trimmed.count == 4, trimmed.allSatisfy(\.isNumber) {
+            return "\(trimmed)年"
+        }
+        return trimmed.isEmpty ? "下期" : trimmed
+    }
+
+    private func upcomingReminderLabel(for task: TrackedCampaignRow) -> String? {
+        let active = task.currentParticipation.personalReminders.compactMap { rem -> (Date, String)? in
+            guard rem.enabled, rem.deletedAt == nil,
+                  let date = ISO8601Timestamp.date(from: rem.fireAt) else {
+                return nil
+            }
+            return (date, rem.timeZone)
+        }
+        guard let earliest = active.min(by: { $0.0 < $1.0 }) else { return nil }
+        let tz = TimeZone(identifier: earliest.1) ?? TimeZone(identifier: "Asia/Shanghai") ?? .current
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let comps = cal.dateComponents([.month, .day, .hour, .minute], from: earliest.0)
+        guard let month = comps.month, let day = comps.day else { return nil }
+        let hhmm = String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
+        return "提醒 \(month)月\(day)日 \(hhmm)"
     }
 
     // MARK: - Rich Linked Benefits List
@@ -2059,7 +2244,7 @@ public struct WalletCardDetailView: View {
             if val >= 1_000, val.truncatingRemainder(dividingBy: 1_000) == 0 {
                 return "¥\(Int(val / 1_000))k"
             }
-            return "¥\(Int(val.rounded()))"
+            return "¥\(Int(val.rounded()).formatted(.number.grouping(.automatic)))"
         case .count:
             return "\(Int(val.rounded()))笔"
         default:

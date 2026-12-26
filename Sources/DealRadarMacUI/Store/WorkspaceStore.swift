@@ -1817,6 +1817,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
+    public static func isUpcomingTask(_ task: TrackedCampaignRow, asOf today: CivilDate) -> Bool {
+        guard let bounds = CalendarPlanner.periodBounds(for: task.currentParticipation.periodKey) else {
+            return false
+        }
+        return bounds.start > today
+    }
+
     public func walletCardTodoSummary(
         for holdingId: String,
         linkedRows: [WalletEntitlementRow]? = nil
@@ -1829,14 +1836,23 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 .first(where: { $0.holding?.id == holdingId })?.rows ?? []
         }
 
+        let today = referenceDate
         let claimableRows = rows.filter { $0.entitlement.state == .claimable }
-        let monthlyTasks = cachedAllTrackedRowsSnapshot().rows.filter { row in
+        let allCardTasks = cachedAllTrackedRowsSnapshot().rows.filter { row in
             !row.isStopped && row.currentParticipation.subjectHoldingId == holdingId
         }
+        let monthlyTasks = allCardTasks.filter { !Self.isUpcomingTask($0, asOf: today) }
+        let upcomingTasks = allCardTasks
+            .filter { Self.isUpcomingTask($0, asOf: today) }
+            .sorted { lhs, rhs in
+                let lKey = lhs.currentParticipation.periodKey
+                let rKey = rhs.currentParticipation.periodKey
+                if lKey != rKey { return lKey < rKey }
+                return lhs.offer.id < rhs.offer.id
+            }
         let needsEnrollmentTasks = monthlyTasks.filter(taskNeedsEnrollment)
         let needsSpendTasks = monthlyTasks.filter(taskNeedsSpend)
 
-        let today = referenceDate
         let expiringSoonRows = rows.filter { row in
             guard row.entitlement.state == .available else { return false }
             if let rolling = row.entitlement.earliestRollingExpiryBatch(asOf: today, timeZoneIdentifier: previewZone.identifier) {
@@ -1913,6 +1929,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         return WalletCardTodoSummary(
             claimableRows: claimableRows,
             monthlyTasks: monthlyTasks,
+            upcomingTasks: upcomingTasks,
             needsEnrollmentTasks: needsEnrollmentTasks,
             needsSpendTasks: needsSpendTasks,
             expiringSoonRows: expiringSoonRows,
@@ -1925,18 +1942,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let tiers = task.offer.planningRules?.tiers ?? []
         let highestTarget = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits })
         let currentVal = task.headlineProgress?.value
+        let isMonthly = (task.offer.planningRules?.enrollmentCycle ?? .monthly) == .monthly
+        let spendPrefix = isMonthly ? "月刷" : "刷"
         if let target = highestTarget, target.minorUnits > 0,
            let cur = currentVal, cur.unit == target.unit {
             let pct = Int(min(99, (Double(cur.minorUnits) / Double(target.minorUnits)) * 100.0).rounded())
             if pct > 0 {
                 return WalletCardTodoBadge(text: "刷 \(pct)%", tone: .spend)
             }
-            return WalletCardTodoBadge(text: "月刷 \(compactSpendTarget(target))", tone: .spend)
+            return WalletCardTodoBadge(text: "\(spendPrefix) \(compactSpendTarget(target))", tone: .spend)
         }
         if let target = highestTarget, target.minorUnits > 0 {
-            return WalletCardTodoBadge(text: "月刷 \(compactSpendTarget(target))", tone: .spend)
+            return WalletCardTodoBadge(text: "\(spendPrefix) \(compactSpendTarget(target))", tone: .spend)
         }
-        return WalletCardTodoBadge(text: "月刷任务", tone: .spend)
+        return WalletCardTodoBadge(text: isMonthly ? "月刷任务" : "刷卡任务", tone: .spend)
     }
 
     private static func compactSpendTarget(_ qty: ScaledQuantity) -> String {

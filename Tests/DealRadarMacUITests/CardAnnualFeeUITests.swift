@@ -299,14 +299,14 @@ final class CardAnnualFeeUITests: XCTestCase {
             progressMinorUnits: 3_333_900
         )
 
-        // 3. Manual enrollment + spend target (not yet enrolled, period 2027-01 without enrollmentDeadline) -> included in 待完成
+        // 3. Manual enrollment + spend target (not yet enrolled, current period 2026-12 without enrollmentDeadline) -> included in 待完成
         try seedTrackedOffer(
             id: "offer-hsbc-enroll-spend",
             issuer: "汇丰银行",
             title: "汇丰 Pulse 5% 奖赏钱",
             holdingId: enrollAndSpendCard.id,
-            periodKey: "2027-01",
-            deadline: "2027-12-31",
+            periodKey: "2026-12",
+            deadline: "2026-12-31",
             planning: OfferPlanningRules(
                 enrollmentMode: .manual,
                 enrollmentCycle: .monthly,
@@ -395,6 +395,169 @@ final class CardAnnualFeeUITests: XCTestCase {
         )
         XCTAssertEqual(store.walletIncompleteTaskCardCount(), 1)
         XCTAssertEqual(store.filteredWalletCardGroups().map(\.id), [enrollAndSpendCard.id])
+    }
+
+    func testFuturePeriodTasksSeparateIntoUpcomingPlanAndActivateOnPeriodStart() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let decDay = CivilDate(year: 2026, month: 12, day: 26)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let decStore = WorkspaceStore(container: container, fixedReferenceDate: decDay)
+
+        let ccbCard = try decStore.createManualHolding(
+            kind: .card, institution: "中国建设银行", name: "龙卡尊享白金信用卡（大山白）",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "9043", region: nil
+        )
+        let cmbCard = try decStore.createManualHolding(
+            kind: .card, institution: "招商银行", name: "经典版白金信用卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "2849", region: nil
+        )
+        let hsbcCard = try decStore.createManualHolding(
+            kind: .card, institution: "汇丰银行", name: "Pulse 银联双币钻石信用卡",
+            network: .unionpay, tier: .infinite, cardType: .credit, last4: "7583", region: "HK"
+        )
+
+        func seedFutureOffer(
+            id: String,
+            issuer: String,
+            title: String,
+            holdingId: String,
+            periodKey: String,
+            planning: OfferPlanningRules,
+            enrolled: Bool
+        ) throws {
+            var offer = OfferRecord(
+                id: id,
+                issuer: issuer,
+                title: title,
+                benefit: "测试未来周期任务",
+                category: .taskCampaign,
+                deadline: "2027-01-31",
+                trackingState: .explicitTracked,
+                publishedAt: "2026-12-26T00:00:00Z"
+            )
+            offer.planningRules = planning
+            _ = try offerRepo.insertOffer(offer)
+            _ = try walletRepo.enableTrackingAndReminders(
+                offerId: id,
+                periodKey: periodKey,
+                subjectHoldingId: holdingId,
+                reminderLevel: .off,
+                now: "2026-12-26T00:00:00Z"
+            )
+            if enrolled {
+                _ = try walletRepo.confirmEnrollment(
+                    offerId: id,
+                    periodKey: periodKey,
+                    subjectHoldingId: holdingId,
+                    state: .enrolled,
+                    now: "2026-12-26T00:01:00Z"
+                )
+            }
+        }
+
+        try seedFutureOffer(
+            id: "offer-ccb-shuashuale-202701",
+            issuer: "中国建设银行",
+            title: "建行大山白(9043) · 积分刷刷乐 5 倍积分（2027-01）",
+            holdingId: ccbCard.id,
+            periodKey: "2027-01",
+            planning: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentCycle: .monthly,
+                tiers: [SpendTier(threshold: ScaledQuantity(minorUnits: 1_000_000, unit: .cny), reward: "5万龙积分")]
+            ),
+            enrolled: true
+        )
+        try seedFutureOffer(
+            id: "offer-cmb-bday-202701",
+            issuer: "招商银行",
+            title: "招行经典白(2849) · 2027-01-18 生日当天10倍积分",
+            holdingId: cmbCard.id,
+            periodKey: "2027-01",
+            planning: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentCycle: .yearly,
+                tiers: [SpendTier(threshold: ScaledQuantity(minorUnits: 2_224_000, unit: .cny), reward: "1万永久积分")]
+            ),
+            enrolled: false
+        )
+        try seedFutureOffer(
+            id: "offer-hsbc-pulse-202701",
+            issuer: "汇丰银行",
+            title: "汇丰 Pulse(7583) · 2027 每月 ¥6,846 拿满 5% 奖赏钱",
+            holdingId: hsbcCard.id,
+            periodKey: "2027-01",
+            planning: OfferPlanningRules(
+                enrollmentMode: .manual,
+                enrollmentCycle: .monthly,
+                tiers: [
+                    SpendTier(threshold: ScaledQuantity(minorUnits: 300_000, unit: .cny), reward: "解锁 +2.6%"),
+                    SpendTier(threshold: ScaledQuantity(minorUnits: 684_600, unit: .cny), reward: "$100 RC")
+                ]
+            ),
+            enrolled: false
+        )
+        try seedFutureOffer(
+            id: "offer-hsbc-guru-202701",
+            issuer: "汇丰银行",
+            title: "汇丰 Pulse(7583) · 2027 Travel Guru 开放登记",
+            holdingId: hsbcCard.id,
+            periodKey: "2027-01",
+            planning: OfferPlanningRules(enrollmentMode: .manual, enrollmentCycle: .yearly),
+            enrolled: false
+        )
+
+        decStore.reload()
+
+        // In 2026-12, none of the 2027-01 tasks pollute 本月待办 or 待完成; all appear in upcomingTasks.
+        XCTAssertEqual(decStore.walletTodoCardCount(), 0)
+        XCTAssertEqual(decStore.walletIncompleteTaskCardCount(), 0)
+
+        let ccbDec = decStore.walletCardTodoSummary(for: ccbCard.id)
+        XCTAssertTrue(ccbDec.monthlyTasks.isEmpty)
+        XCTAssertEqual(ccbDec.upcomingTasks.map(\.id), ["offer-ccb-shuashuale-202701"])
+        XCTAssertFalse(ccbDec.hasTodo)
+        XCTAssertFalse(ccbDec.hasIncompleteTask)
+
+        let cmbDec = decStore.walletCardTodoSummary(for: cmbCard.id)
+        XCTAssertTrue(cmbDec.monthlyTasks.isEmpty)
+        XCTAssertEqual(cmbDec.upcomingTasks.map(\.id), ["offer-cmb-bday-202701"])
+        XCTAssertTrue(cmbDec.badges.isEmpty)
+
+        let hsbcDec = decStore.walletCardTodoSummary(for: hsbcCard.id)
+        XCTAssertTrue(hsbcDec.monthlyTasks.isEmpty)
+        XCTAssertEqual(hsbcDec.upcomingTasks.map(\.id), ["offer-hsbc-guru-202701", "offer-hsbc-pulse-202701"])
+        XCTAssertFalse(hsbcDec.hasIncompleteTask)
+
+        // Early enrollment confirmation on an upcoming task succeeds and stays in upcomingTasks until 2027-01.
+        let hsbcUpcoming = try XCTUnwrap(hsbcDec.upcomingTasks.first { $0.id == "offer-hsbc-pulse-202701" })
+        try decStore.confirmTaskEnrollment(for: hsbcUpcoming)
+        let hsbcDecAfter = decStore.walletCardTodoSummary(for: hsbcCard.id)
+        XCTAssertEqual(
+            hsbcDecAfter.upcomingTasks.first(where: { $0.id == "offer-hsbc-pulse-202701" })?.currentParticipation.enrollmentState,
+            .enrolled
+        )
+        XCTAssertTrue(hsbcDecAfter.monthlyTasks.isEmpty)
+
+        // On 2027-01-01, all 2027-01 tasks promote automatically into monthlyTasks and 待完成.
+        let janStore = WorkspaceStore(container: container, fixedReferenceDate: CivilDate(year: 2027, month: 1, day: 1))
+        XCTAssertEqual(janStore.walletTodoCardCount(), 3)
+        XCTAssertEqual(janStore.walletIncompleteTaskCardCount(), 3)
+
+        let ccbJan = janStore.walletCardTodoSummary(for: ccbCard.id)
+        XCTAssertTrue(ccbJan.upcomingTasks.isEmpty)
+        XCTAssertEqual(ccbJan.monthlyTasks.map(\.id), ["offer-ccb-shuashuale-202701"])
+        XCTAssertEqual(ccbJan.incompleteBadges.map(\.text), ["月刷 ¥1万"])
+
+        let cmbJan = janStore.walletCardTodoSummary(for: cmbCard.id)
+        XCTAssertTrue(cmbJan.upcomingTasks.isEmpty)
+        XCTAssertEqual(cmbJan.incompleteBadges.map(\.text), ["待报名", "刷 ¥22,240"])
+
+        let hsbcJan = janStore.walletCardTodoSummary(for: hsbcCard.id)
+        XCTAssertTrue(hsbcJan.upcomingTasks.isEmpty)
+        XCTAssertEqual(hsbcJan.monthlyTasks.count, 2)
+        XCTAssertEqual(hsbcJan.incompleteBadges.map(\.text), ["待报名", "月刷 ¥6,846"])
     }
 
     func testCustomParticipationIDSupportsProgressAndEnrollmentWrites() throws {

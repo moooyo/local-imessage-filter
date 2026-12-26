@@ -852,10 +852,12 @@ public struct WalletCardTodoBadge: Hashable, Sendable {
     public let tone: Tone
 }
 
-/// Current-month action summary for a held card (`本月可领` + `本月刷卡/报名任务` + `14天内即将清零`).
+/// Current-month action summary for a held card (`本月可领` + `本月刷卡/报名任务` + `14天内即将清零`),
+/// plus future-period `upcomingTasks` rendered separately under `下期计划`.
 public struct WalletCardTodoSummary: Hashable, Sendable {
     public let claimableRows: [WalletEntitlementRow]
     public let monthlyTasks: [TrackedCampaignRow]
+    public let upcomingTasks: [TrackedCampaignRow]
     public let needsEnrollmentTasks: [TrackedCampaignRow]
     public let needsSpendTasks: [TrackedCampaignRow]
     public let expiringSoonRows: [WalletEntitlementRow]
@@ -865,6 +867,7 @@ public struct WalletCardTodoSummary: Hashable, Sendable {
     public init(
         claimableRows: [WalletEntitlementRow],
         monthlyTasks: [TrackedCampaignRow],
+        upcomingTasks: [TrackedCampaignRow] = [],
         needsEnrollmentTasks: [TrackedCampaignRow] = [],
         needsSpendTasks: [TrackedCampaignRow] = [],
         expiringSoonRows: [WalletEntitlementRow],
@@ -873,6 +876,7 @@ public struct WalletCardTodoSummary: Hashable, Sendable {
     ) {
         self.claimableRows = claimableRows
         self.monthlyTasks = monthlyTasks
+        self.upcomingTasks = upcomingTasks
         self.needsEnrollmentTasks = needsEnrollmentTasks
         self.needsSpendTasks = needsSpendTasks
         self.expiringSoonRows = expiringSoonRows
