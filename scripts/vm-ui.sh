@@ -31,7 +31,7 @@ Commands:
   appearance <light|dark>           Switch macOS appearance inside the VM
   launch [options]                  Stage and launch an app bundle inside the VM
     --preview                       Use DealRadarMacPreview.app (default)
-    --prod                          Use dist/Rewards Filter.app
+    --prod                          Use dist/Rewards Filter.app if present, otherwise /Applications/Rewards Filter.app
     --app <path>                    Use an explicit .app bundle path on host
     --build                         Build the selected app on host before launching
     --appearance <light|dark>       Set VM appearance before launching
@@ -266,7 +266,11 @@ cmd_launch() {
             if [[ "$do_build" == "1" ]]; then
                 "$ROOT_DIR/scripts/build-app.sh" Release
             fi
-            app_path="$ROOT_DIR/dist/Rewards Filter.app"
+            if [[ -d "$ROOT_DIR/dist/Rewards Filter.app" ]]; then
+                app_path="$ROOT_DIR/dist/Rewards Filter.app"
+            else
+                app_path="/Applications/Rewards Filter.app"
+            fi
             ;;
         explicit)
             app_path="$explicit_app"

@@ -12,7 +12,7 @@ Usage: ./scripts/build-app.sh [Debug|Release] [--install|-i]
 
 Options:
   Debug|Release   Xcode build configuration (default: Release)
-  --install, -i   Quit any running app, copy signed bundle to /Applications, and verify signature
+  --install, -i   Quit any running app, install signed bundle to /Applications, verify signature, and clean up dist/
   --help, -h      Show this help message
 EOF
 }
@@ -45,6 +45,7 @@ case "$(echo "$RAW_CONFIG" | tr '[:upper:]' '[:lower:]')" in
     *)       XCODE_CONFIG="$RAW_CONFIG" ;;
 esac
 
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$DISPLAY_NAME.app"
 PROJECT_PATH="$ROOT_DIR/macOS/DealRadar.xcodeproj"
@@ -69,9 +70,14 @@ if [[ ! -d "$BUILT_APP" ]]; then
     exit 1
 fi
 
-mkdir -p "$DIST_DIR"
-rm -rf "$APP_BUNDLE" "$DIST_DIR/DealRadar.app"
-ditto "$BUILT_APP" "$APP_BUNDLE"
+if [[ "$INSTALL_TO_APPS" == "1" ]]; then
+    SIGN_TARGET="$BUILT_APP"
+else
+    mkdir -p "$DIST_DIR"
+    rm -rf "$APP_BUNDLE" "$DIST_DIR/DealRadar.app"
+    ditto "$BUILT_APP" "$APP_BUNDLE"
+    SIGN_TARGET="$APP_BUNDLE"
+fi
 
 # Resolve a stable signing identity so macOS TCC (Full Disk Access) persists across rebuilds.
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -90,20 +96,30 @@ fi
 
 echo "Signing with identity: $SIGN_IDENTITY"
 if [[ -f "$ENTITLEMENTS_FILE" ]]; then
-    codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_IDENTITY" "$SIGN_TARGET"
 else
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$SIGN_TARGET"
 fi
 
-codesign --verify --deep --strict "$APP_BUNDLE"
-echo "Packaged: $APP_BUNDLE"
+codesign --verify --deep --strict "$SIGN_TARGET"
 
 if [[ "$INSTALL_TO_APPS" == "1" ]]; then
     INSTALLED_APP="/Applications/$DISPLAY_NAME.app"
     osascript -e "tell application \"$DISPLAY_NAME\" to quit" 2>/dev/null || true
     sleep 0.5
     rm -rf "$INSTALLED_APP"
-    ditto "$APP_BUNDLE" "$INSTALLED_APP"
+    ditto "$SIGN_TARGET" "$INSTALLED_APP"
     codesign --verify --deep --strict "$INSTALLED_APP"
+
+    # Remove any leftover dist/ bundle so Spotlight and LaunchServices only register /Applications.
+    for stale_app in "$APP_BUNDLE" "$DIST_DIR/DealRadar.app"; do
+        if [[ -d "$stale_app" ]]; then
+            "$LSREGISTER" -u "$stale_app" >/dev/null 2>&1 || true
+            rm -rf "$stale_app"
+        fi
+    done
+
     echo "Installed: $INSTALLED_APP"
+else
+    echo "Packaged: $APP_BUNDLE"
 fi
