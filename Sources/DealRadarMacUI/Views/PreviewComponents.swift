@@ -527,6 +527,8 @@ public struct EntrySplitActionControl: View {
                         }
                         Text(titleOverride ?? defaultWebTitle)
                             .font(compact ? DRFont.footnoteStrong : DRFont.calloutStrong)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     .padding(.leading, compact ? 12 : 16)
                     .padding(.trailing, compact ? 10 : 12)
@@ -612,6 +614,7 @@ public struct EntrySplitActionControl: View {
     private func actionPill(title: String, systemImage: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
+                .lineLimit(1)
         }
         .buttonStyle(DRPillButtonStyle(prominent ? .primary : .secondary, compact: compact))
     }

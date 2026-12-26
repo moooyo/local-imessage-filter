@@ -781,61 +781,59 @@ public struct WalletDetailView: View {
                 let isStaleAirline = detail.entitlement.family == .pointsMilesAccount
                     && detail.entitlement.airlineMetadata.sessionNeedsReauth
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            if let onReturnToCard,
-                               let cid = contextHoldingId,
-                               let card = store.holdings.first(where: { $0.id == cid }) {
-                                Button {
-                                    onReturnToCard()
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "chevron.left")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text("返回 \(card.name)\(card.last4.map { " ··\($0)" } ?? "")")
-                                            .font(DRFont.footnoteStrong)
-                                    }
-                                    .foregroundStyle(DRColor.ink)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 5)
-                                    .background(DRColor.hover, in: Capsule())
-                                    .contentShape(Capsule())
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if let onReturnToCard,
+                           let cid = contextHoldingId,
+                           let card = store.holdings.first(where: { $0.id == cid }) {
+                            Button {
+                                onReturnToCard()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("返回 \(card.name)\(card.last4.map { " ··\($0)" } ?? "")")
+                                        .font(DRFont.footnoteStrong)
                                 }
-                                .buttonStyle(.plain)
+                                .foregroundStyle(DRColor.ink)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(DRColor.hover, in: Capsule())
+                                .contentShape(Capsule())
                             }
-
-                            detailHeader(detail, isStaleAirline: isStaleAirline)
-                                .id("wallet-detail-top")
-
-                            heroValueBlock(detail, isStaleAirline: isStaleAirline)
-
-                            if detail.entitlement.family == .allowancePool {
-                                sharedPoolBody(detail, compact: compact)
-                            } else if detail.entitlement.family == .voucherInstance {
-                                voucherBody(detail)
-                            } else if detail.entitlement.family == .pointsMilesAccount {
-                                airlineBody(detail)
-                            } else {
-                                genericEntitlementBody(detail)
-                            }
-
-                            if canToggleWalletMute(detail.entitlement) {
-                                expiryReminderRow(detail.entitlement)
-                            }
+                            .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, compact ? 16 : 36)
-                        .padding(.top, 18)
-                        .padding(.bottom, 28)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        detailHeader(detail, isStaleAirline: isStaleAirline)
+
+                        heroValueBlock(detail, isStaleAirline: isStaleAirline)
+
+                        if detail.entitlement.family == .allowancePool {
+                            sharedPoolBody(detail, compact: compact)
+                        } else if detail.entitlement.family == .voucherInstance {
+                            voucherBody(detail)
+                        } else if detail.entitlement.family == .pointsMilesAccount {
+                            airlineBody(detail)
+                        } else {
+                            genericEntitlementBody(detail)
+                        }
+
+                        if canToggleWalletMute(detail.entitlement) {
+                            expiryReminderRow(detail.entitlement)
+                        }
                     }
-                    .scrollEdgeEffectStyle(.soft, for: .top)
-                    .scrollEdgeEffectStyle(.soft, for: .bottom)
-                    .clipped()
-                    .onChange(of: entitlementId) { _, _ in
-                        revealVoucherCode = false
-                        proxy.scrollTo("wallet-detail-top", anchor: .top)
-                    }
+                    .padding(.horizontal, compact ? 16 : 36)
+                    .padding(.top, 18)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .drStableLegacyScrollbar()
+                }
+                .drStableDetailScroll(resetID: "\(entitlementId)|\(contextHoldingId ?? "")")
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
+                .clipped()
+                .onChange(of: entitlementId) { _, _ in
+                    revealVoucherCode = false
                 }
                 .background(DRColor.paper)
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
@@ -2626,7 +2624,7 @@ public struct HoldingProfileEditorSheet: View {
             }
         }
         .padding(22)
-        .frame(width: isCard && annualFeeForm.mode == .charged ? 450 : 420)
+        .frame(width: isCard ? 450 : 420)
         .frame(maxHeight: .infinity, alignment: .top)
         .drOpaqueSheetSurface()
         .alert(isCard ? "换卡或停用影响" : "停用或变更账户影响", isPresented: $showImpactAlert) {

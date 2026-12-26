@@ -834,7 +834,9 @@ public struct TrackingCalendarDayAgendaView: View {
                         }
                     }
                 }
+                .drStableLegacyScrollbar()
             }
+            .drStableDetailScroll(resetID: selectedDay)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .clipped()
 
@@ -1273,14 +1275,12 @@ public struct TrackingDetailView: View {
                 ScrollViewReader { proxy in
                     detailScroll(row: row, slots: slots, slotPeriodKey: slotPeriodKey,
                                  currentPeriodKey: currentPeriodKey, progressLogs: progressLogs,
-                                 fitStatus: fitStatus, award: award)
+                                 fitStatus: fitStatus, award: award, shouldResetScroll: focusID == nil)
                     .onChange(of: focusID, initial: true) { _, target in
                         if let target { proxy.scrollTo(target) }
                     }
                     .onChange(of: offerId) { _, _ in
-                        if focusID == nil {
-                            proxy.scrollTo("tracking-detail-top", anchor: .top)
-                        }
+                        showProgressLogs = false
                     }
                 }
                 .background(DRColor.paper)
@@ -1327,7 +1327,8 @@ public struct TrackingDetailView: View {
 
     private func detailScroll(
         row: TrackedCampaignRow, slots: [TrackingSlotDetail], slotPeriodKey: String?,
-        currentPeriodKey: String, progressLogs: [ProgressSnapshot], fitStatus: FitStatus?, award: EntitlementRecord?
+        currentPeriodKey: String, progressLogs: [ProgressSnapshot], fitStatus: FitStatus?, award: EntitlementRecord?,
+        shouldResetScroll: Bool
     ) -> some View {
         let personalReminders = row.currentParticipation.personalReminders.filter { $0.deletedAt == nil }
         let deadlineRow = syntheticCampaignDeadlineRow(for: row, slots: slots, periodKey: slotPeriodKey ?? currentPeriodKey)
@@ -1345,7 +1346,6 @@ public struct TrackingDetailView: View {
                         SemanticTag("已停止", tone: .neutral)
                     }
                 }
-                .id("tracking-detail-top")
 
                 Text(row.offer.title)
                     .font(DRFont.detailTitle)
@@ -1487,7 +1487,10 @@ public struct TrackingDetailView: View {
             .padding(.horizontal, isCompact ? 16 : 36)
             .padding(.top, 18)
             .padding(.bottom, 28)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drStableLegacyScrollbar()
         }
+        .drStableDetailScroll(resetID: offerId, shouldReset: shouldResetScroll)
         .scrollEdgeEffectStyle(.soft, for: .top)
         .scrollEdgeEffectStyle(.soft, for: .bottom)
         .clipped()

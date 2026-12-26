@@ -4487,6 +4487,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 await snapshotTask
                 self.populateInitialSelectionsIfNeeded()
                 self.isInitialLoading = false
+                Task { @MainActor [weak self] in
+                    await self?.prewarmActiveOfferSourcesAsync()
+                }
                 await runtimeTask
             } else {
                 await self.runtime?.start()
@@ -4656,6 +4659,25 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             if let rec { result[id] = rec }
         }
         return result
+    }
+
+    /// Prewarms evidence `SourceRecord`s for active offers off the main thread so first-click
+    /// source chips in `OfferDetailView` render immediately with their final labels and no reflow.
+    public func prewarmActiveOfferSourcesAsync() async {
+        var seen = Set<String>()
+        var ids: [String] = []
+        let limit = Self.maxCachedSourceRecords / 2
+        for offer in activeOffers {
+            for ev in offer.evidence {
+                let sid = ev.sourceId
+                guard !sid.isEmpty, cachedSourceRecordsByID[sid] == nil, seen.insert(sid).inserted else { continue }
+                ids.append(sid)
+                if ids.count >= limit { break }
+            }
+            if ids.count >= limit { break }
+        }
+        guard !ids.isEmpty else { return }
+        _ = await loadSourceRecordsAsync(ids: ids)
     }
 
     /// Batch-loads any uncached `SourceRecord`s in a single SQLite read and returns all matches.

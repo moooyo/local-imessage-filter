@@ -885,23 +885,36 @@ public struct WalletCardDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         // Top Card Identity Header + Repayment & Annual Fee Capsules (3B-P1 Native Popovers)
-                        HStack(alignment: .center, spacing: 12) {
-                            RecordIdentityHeaderView(
-                                issuer: "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")",
-                                subtitle: cardSpecsSubtitle(holding),
-                                onTapIssuer: {
-                                    store.openInstitution(IssuerRegistry.canonicalKey(for: holding.institution))
-                                },
-                                leading: {
-                                    IssuerMarkView(issuer: holding.institution, size: 40, cornerRadius: 10)
-                                }
-                            )
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                            HStack(spacing: 6) {
-                                repaymentCapsuleButton(holding: holding, cycle: holding.billingCycle, today: today)
-                                annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
+                        let headerIdentity = RecordIdentityHeaderView(
+                            issuer: "\(holding.name)\(holding.last4.map { " ··\($0)" } ?? "")",
+                            subtitle: cardSpecsSubtitle(holding),
+                            onTapIssuer: {
+                                store.openInstitution(IssuerRegistry.canonicalKey(for: holding.institution))
+                            },
+                            leading: {
+                                IssuerMarkView(issuer: holding.institution, size: 40, cornerRadius: 10)
                             }
-                            .fixedSize()
+                        )
+                        let headerCapsules = HStack(spacing: 6) {
+                            repaymentCapsuleButton(holding: holding, cycle: holding.billingCycle, today: today)
+                            annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
+                        }
+                        .fixedSize()
+
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .center, spacing: 12) {
+                                headerIdentity
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                headerCapsules
+                            }
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                headerIdentity
+                                DRFlowLayout(spacing: 6, lineSpacing: 6) {
+                                    repaymentCapsuleButton(holding: holding, cycle: holding.billingCycle, today: today)
+                                    annualFeeCapsuleButton(holding: holding, fee: fee, today: today)
+                                }
+                            }
                         }
 
                         // Imminent unpaid monthly repayment alert (within 5 days)
@@ -950,7 +963,9 @@ public struct WalletCardDetailView: View {
                     .padding(.top, 18)
                     .padding(.bottom, 28)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .drStableLegacyScrollbar()
                 }
+                .drStableDetailScroll(resetID: holdingId)
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .clipped()
@@ -1467,31 +1482,64 @@ public struct WalletCardDetailView: View {
     }
 
     private func imminentAnnualFeeBanner(holding: HoldingRecord, fee: CardAnnualFee, due: CivilDate, days: Int) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(DRColor.gold)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: "年费 \(fee.formattedAmount) 将于 \(formatChineseBillingDate(due)) 收取（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
-                    .font(DRFont.footnoteStrong)
-                    .foregroundStyle(DRColor.ink)
-                if let waiver = fee.formattedWaiverSummary {
-                    Text(waiver)
-                        .font(DRFont.caption)
-                        .foregroundStyle(DRColor.dim)
-                        .lineLimit(1)
-                }
+        let waiveButton = Button("标为已免") {
+            do {
+                try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
+            } catch {
+                errorMessage = error.localizedDescription
             }
-            Spacer(minLength: 6)
-            Button("标为已免") {
-                do {
-                    try store.toggleCardAnnualFeeWaived(holdingId: holding.id)
-                } catch {
-                    errorMessage = error.localizedDescription
-                }
-            }
-            .buttonStyle(.drFlatChipCompact)
         }
+        .buttonStyle(.drFlatChipCompact)
+        .fixedSize()
+
+        return Group {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(DRColor.gold)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: "年费 \(fee.formattedAmount) 将于 \(formatChineseBillingDate(due)) 收取（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let waiver = fee.formattedWaiverSummary {
+                                Text(waiver)
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        waiveButton
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(DRColor.gold)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: "年费 \(fee.formattedAmount) 将于 \(formatChineseBillingDate(due)) 收取（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(DRColor.ink)
+                        if let waiver = fee.formattedWaiverSummary {
+                            Text(waiver)
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    waiveButton
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1790,103 +1838,124 @@ public struct WalletCardDetailView: View {
                     && !trimmedValue.contains("，")
                     && !trimmedValue.contains("。")
 
-                HStack(alignment: .center, spacing: 11) {
-                    Image(systemName: benefitSymbol(for: ent.family))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(DRColor.accent)
-                        .frame(width: 28, height: 28)
-                        .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(ent.title)
-                            .font(DRFont.bodyStrong)
+                let trailingControls = HStack(spacing: 8) {
+                    if showValueInline {
+                        Text(verbatim: trimmedValue)
+                            .font(DRFont.footnoteStrong)
                             .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    if canQuickDeduct {
+                        Button("-1") {
+                            do {
+                                _ = try store.deductSharedPool(
+                                    entitlementId: ent.id,
+                                    minorUnits: ScaledQuantity.scaleFactor
+                                )
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(DRColor.tint, in: Capsule())
+                        .buttonStyle(.plain)
+                        .help("记录使用 1 次 / 1 点")
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(DRColor.dim)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                let rowLeadingInfo = VStack(alignment: .leading, spacing: 3) {
+                    Text(ent.title)
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if !trimmedValue.isEmpty && !showValueInline {
+                        Text(verbatim: trimmedValue)
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
 
-                        if !trimmedValue.isEmpty && !showValueInline {
-                            Text(verbatim: trimmedValue)
-                                .font(DRFont.footnote)
+                    HStack(spacing: 6) {
+                        if let exp = row.expiryDisplay {
+                            Text(verbatim: exp)
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(isSoon ? DRColor.gold : DRColor.dim)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(isSoon ? DRColor.sand : DRColor.hover, in: Capsule())
+                        } else {
+                            Text("常驻权益")
+                                .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        HStack(spacing: 6) {
-                            if let exp = row.expiryDisplay {
-                                Text(verbatim: exp)
-                                    .font(DRFont.captionStrong)
-                                    .foregroundStyle(isSoon ? DRColor.gold : DRColor.dim)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(isSoon ? DRColor.sand : DRColor.hover, in: Capsule())
-                            } else {
-                                Text("常驻权益")
-                                    .font(DRFont.caption)
-                                    .foregroundStyle(DRColor.dim)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            if rollingEarliest != nil, let firstPending = rollingPending.first {
-                                let totalPending = rollingPending.reduce(Int64(0)) { $0 + $1.quantity.minorUnits }
-                                let pQty = ScaledQuantity(minorUnits: totalPending, unit: firstPending.quantity.unit)
-                                Text(verbatim: "待到账 \(pQty.formattedString)")
-                                    .font(DRFont.captionStrong)
-                                    .foregroundStyle(DRColor.accent)
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(DRColor.tint, in: Capsule())
-                            } else if let change = row.latestChangeText {
-                                Text(change)
-                                    .font(DRFont.caption)
-                                    .foregroundStyle(DRColor.dim)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onSelectEntitlement(holding.id, ent.id)
-                    }
-
-                    HStack(spacing: 8) {
-                        if showValueInline {
-                            Text(verbatim: trimmedValue)
-                                .font(DRFont.footnoteStrong)
-                                .foregroundStyle(DRColor.ink)
-                                .monospacedDigit()
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
-                        if canQuickDeduct {
-                            Button("-1") {
-                                do {
-                                    _ = try store.deductSharedPool(
-                                        entitlementId: ent.id,
-                                        minorUnits: ScaledQuantity.scaleFactor
-                                    )
-                                } catch {
-                                    errorMessage = error.localizedDescription
-                                }
-                            }
-                            .font(DRFont.captionStrong)
-                            .foregroundStyle(DRColor.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(DRColor.tint, in: Capsule())
-                            .buttonStyle(.plain)
-                            .help("记录使用 1 次 / 1 点")
+                        if rollingEarliest != nil, let firstPending = rollingPending.first {
+                            let totalPending = rollingPending.reduce(Int64(0)) { $0 + $1.quantity.minorUnits }
+                            let pQty = ScaledQuantity(minorUnits: totalPending, unit: firstPending.quantity.unit)
+                            Text(verbatim: "待到账 \(pQty.formattedString)")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.accent)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(DRColor.tint, in: Capsule())
+                        } else if let change = row.latestChangeText {
+                            Text(change)
+                                .font(DRFont.caption)
+                                .foregroundStyle(DRColor.dim)
+                                .lineLimit(1)
                         }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(DRColor.dim)
                     }
-                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onSelectEntitlement(holding.id, ent.id)
+                }
+
+                Group {
+                    if isCompact {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: benefitSymbol(for: ent.family))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(DRColor.accent)
+                                    .frame(width: 28, height: 28)
+                                    .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                rowLeadingInfo
+                            }
+                            HStack {
+                                Spacer()
+                                trailingControls
+                            }
+                        }
+                    } else {
+                        HStack(alignment: .center, spacing: 11) {
+                            Image(systemName: benefitSymbol(for: ent.family))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(DRColor.accent)
+                                .frame(width: 28, height: 28)
+                                .background(DRColor.tint, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            rowLeadingInfo
+                            trailingControls
+                        }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)

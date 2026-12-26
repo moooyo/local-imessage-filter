@@ -856,7 +856,13 @@ public struct OfferDetailView: View {
     @Environment(\.isCompactDetail) private var envIsCompact
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private struct DetailWidthTier: Equatable {
+        let isCompact: Bool
+        let stackStatusCards: Bool
+    }
+
     @State private var measuredCompact = false
+    @State private var stackStatusCards = false
     @State private var showFullEvidence = false
     @State private var showAutoFitReason = false
     @State private var highlightedFact: OfferRuleFact?
@@ -896,11 +902,10 @@ public struct OfferDetailView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             recordHeader(detail)
-                                .id("offer-detail-top")
 
                             offerHeadlines(detail)
 
-                            statusAndNextStepRow(detail, compact: compact, posterURL: posterURL)
+                            statusAndNextStepRow(detail, compact: compact, stacked: compact || stackStatusCards, posterURL: posterURL)
 
                             metadataFactsStrip(detail, compact: compact)
 
@@ -923,7 +928,9 @@ public struct OfferDetailView: View {
                         .padding(.top, 18)
                         .padding(.bottom, 28)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .drStableLegacyScrollbar()
                     }
+                    .drStableDetailScroll(resetID: offerId)
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .scrollEdgeEffectStyle(.soft, for: .bottom)
                     .clipped()
@@ -933,7 +940,6 @@ public struct OfferDetailView: View {
                         highlightedFact = nil
                         openingWxDBSourceId = nil
                         asyncLoadedSources = [:]
-                        proxy.scrollTo("offer-detail-top", anchor: .top)
                     }
                     .task(id: offerId) {
                         let missingCheck = store.cachedSourceRecords(ids: evidenceSourceIDs)
@@ -957,8 +963,12 @@ public struct OfferDetailView: View {
                 }
                 .background(DRColor.paper)
                 .environment(\.isCompactDetail, compact)
-                .onGeometryChange(for: Bool.self, of: { $0.size.width < 360 }) { next in
-                    if measuredCompact != next { measuredCompact = next }
+                .onGeometryChange(
+                    for: DetailWidthTier.self,
+                    of: { DetailWidthTier(isCompact: $0.size.width < 360, stackStatusCards: $0.size.width < 500) }
+                ) { next in
+                    if measuredCompact != next.isCompact { measuredCompact = next.isCompact }
+                    if stackStatusCards != next.stackStatusCards { stackStatusCards = next.stackStatusCards }
                 }
                 .onChange(of: ui?.detailActionTrigger) { _, _ in
                     guard let action = ui?.pendingDetailAction else { return }
@@ -1136,7 +1146,7 @@ public struct OfferDetailView: View {
     // MARK: - 3. Two-Column Status + Next Step Cards
 
     @ViewBuilder
-    private func statusAndNextStepRow(_ detail: OfferDetailProjection, compact: Bool, posterURL: URL?) -> some View {
+    private func statusAndNextStepRow(_ detail: OfferDetailProjection, compact: Bool, stacked: Bool, posterURL: URL?) -> some View {
         let primaryEntry = detail.offer.entries.first(where: { entry in
             EntryPresentationMode.classify(entry) != .posterSunCode || posterURL != nil
         })
@@ -1144,9 +1154,9 @@ public struct OfferDetailView: View {
             || detail.offer.planningRules?.enrollmentDeadline != nil
             || detail.openOccurrence != nil
 
-        if compact || !hasNextStep {
+        if stacked || !hasNextStep {
             VStack(alignment: .leading, spacing: 12) {
-                applicabilityCard(detail, compact: compact)
+                applicabilityCard(detail, compact: true)
                 if hasNextStep {
                     nextStepCard(detail, primaryEntry: primaryEntry, compact: compact, posterURL: posterURL)
                 }
@@ -1173,6 +1183,7 @@ public struct OfferDetailView: View {
                 Spacer(minLength: 4)
                 Button("调整") { showFitSheet = true }
                     .buttonStyle(.drFlatChip)
+                    .fixedSize()
             }
 
             if detail.isManualFitOverride {
@@ -1284,7 +1295,7 @@ public struct OfferDetailView: View {
                         posterImageURL: posterURL,
                         onOpenPoster: { showPosterSheet = true }
                     )
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: !compact, vertical: false)
                 }
 
                 if detail.fitStatus == .eligible, let occ = detail.openOccurrence, occ.canConfirmNow {
@@ -1777,45 +1788,68 @@ public struct OfferDetailView: View {
             }
             return !detail.officialEvidence.isEmpty
         }()
-        return HStack(spacing: 10) {
-            SemanticTag("已更新", tone: .warning)
-            Text(formatPublishedDate(change.changedAt))
-                .font(DRFont.footnote)
+        let summaryLine = HStack(spacing: 4) {
+            if isOfficialChange {
+                Text("官方公告")
+                    .foregroundStyle(DRColor.dim)
+            }
+            Text(fieldName)
+                .font(DRFont.footnoteStrong)
+            Text(change.previous)
+                .strikethrough()
                 .foregroundStyle(DRColor.dim)
-                .monospacedDigit()
-            HStack(spacing: 4) {
-                if isOfficialChange {
-                    Text("官方公告")
-                        .foregroundStyle(DRColor.dim)
-                }
-                Text(fieldName)
-                    .font(DRFont.footnoteStrong)
-                Text(change.previous)
-                    .strikethrough()
-                    .foregroundStyle(DRColor.dim)
-                Text("→")
-                    .foregroundStyle(DRColor.dim)
-                Text(change.current)
-                    .font(DRFont.footnoteStrong)
-            }
-            .font(DRFont.footnote)
-            .foregroundStyle(DRColor.ink)
-            .lineLimit(1)
-            .monospacedDigit()
-
-            Spacer(minLength: 4)
-
-            Button("查看出处") {
-                if let sourceId = change.sourceId, store.isWxDBSource(id: sourceId) {
-                    Task { await store.openWxDBContextInBrowser(sourceId: sourceId) }
-                } else {
-                    inspectOriginal(proxy)
-                }
-            }
-            .font(DRFont.footnote)
-            .foregroundStyle(DRColor.accent)
-            .buttonStyle(.plain)
+            Text("→")
+                .foregroundStyle(DRColor.dim)
+            Text(change.current)
+                .font(DRFont.footnoteStrong)
         }
+        .font(DRFont.footnote)
+        .foregroundStyle(DRColor.ink)
+        .lineLimit(1)
+        .monospacedDigit()
+
+        let inspectButton = Button("查看出处") {
+            if let sourceId = change.sourceId, store.isWxDBSource(id: sourceId) {
+                Task { await store.openWxDBContextInBrowser(sourceId: sourceId) }
+            } else {
+                inspectOriginal(proxy)
+            }
+        }
+        .font(DRFont.footnote)
+        .foregroundStyle(DRColor.accent)
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                SemanticTag("已更新", tone: .warning)
+                Text(formatPublishedDate(change.changedAt))
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.dim)
+                    .monospacedDigit()
+                summaryLine
+                Spacer(minLength: 4)
+                inspectButton
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    SemanticTag("已更新", tone: .warning)
+                    Text(formatPublishedDate(change.changedAt))
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                    Spacer(minLength: 4)
+                    inspectButton
+                }
+                Text("\(isOfficialChange ? "官方公告 " : "")\(fieldName) \(change.previous) → \(change.current)")
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(DRColor.page.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))

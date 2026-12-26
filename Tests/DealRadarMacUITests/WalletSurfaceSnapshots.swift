@@ -209,7 +209,7 @@ extension OffscreenSnapshotTests {
             Snapshot("wallet-stale-miles-detail", width: 610, height: 560) {
                 WalletDetailView(store: store, entitlementId: staleMiles.id, contextHoldingId: nil)
             },
-            Snapshot("wallet-card-profile", width: 420, height: 380) {
+            Snapshot("wallet-card-profile", width: 450, height: 380) {
                 HoldingProfileEditorSheet(store: store, holding: card)
             },
             Snapshot("wallet-account-profile", width: 420, height: 310) {

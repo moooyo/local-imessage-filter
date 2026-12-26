@@ -191,7 +191,9 @@ public struct SettingsSplitView: View {
                 .padding(.top, 18)
                 .padding(.bottom, 24)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .drStableLegacyScrollbar()
             }
+            .drStableLegacyScrollViewport()
             .scrollEdgeEffectStyle(.soft, for: .top)
             .ignoresSafeArea(.container, edges: .top)
             .background(DRColor.paper, ignoresSafeAreaEdges: .all)
@@ -390,6 +392,7 @@ public struct SettingsSplitView: View {
             Spacer()
             trailing()
         }
+        .frame(minHeight: 28)
     }
 
     private func settingsSection<Content: View>(

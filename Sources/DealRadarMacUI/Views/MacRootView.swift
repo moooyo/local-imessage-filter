@@ -95,8 +95,14 @@ public struct MacRootView: View {
     @State private var confirmDeleteOfferId: String?
     @State private var rowActionErrorMessage: String?
     @State private var selectedWalletExpiryRowId: String?
+    private struct WorkspaceWidthClass: Equatable {
+        let isCompact: Bool
+        let isTightToolbar: Bool
+    }
+
     @State private var warningBannerDismissed = false
     @State private var isCompactWorkspace = false
+    @State private var isTightToolbar = false
     @State private var isSearchPresented = false
     @State private var userMiddleColumnWidth: CGFloat = 388
     @State private var dragStartMiddleWidth: CGFloat?
@@ -239,8 +245,12 @@ public struct MacRootView: View {
                 isSearchPresented = true
             }
         }
-        .onGeometryChange(for: Bool.self, of: { $0.size.width < 950 }) {
-            isCompactWorkspace = $0
+        .onGeometryChange(
+            for: WorkspaceWidthClass.self,
+            of: { WorkspaceWidthClass(isCompact: $0.size.width < 950, isTightToolbar: $0.size.width < 1180) }
+        ) { next in
+            if isCompactWorkspace != next.isCompact { isCompactWorkspace = next.isCompact }
+            if isTightToolbar != next.isTightToolbar { isTightToolbar = next.isTightToolbar }
         }
         .navigationTitle("")
         .toolbar(removing: .title)
@@ -332,12 +342,19 @@ public struct MacRootView: View {
     // MARK: - Open 56pt Liquid Glass Workspace Toolbar (Design Spec 1:1)
 
     private var workspaceTopToolbar: some View {
-        HStack(spacing: 0) {
-            middleToolbarSegment
-                .frame(width: activeMiddleColumnWidth, height: 56, alignment: .leading)
+        let useFixedMiddleToolbarWidth = !isCompactWorkspace && (!isTightToolbar || isCalendarWideMode)
+        return HStack(spacing: 0) {
+            if useFixedMiddleToolbarWidth {
+                middleToolbarSegment
+                    .frame(width: activeMiddleColumnWidth, height: 56, alignment: .leading)
+                    .clipped()
+            } else {
+                middleToolbarSegment
+                    .frame(height: 56, alignment: .leading)
+            }
 
             detailToolbarSegment
-                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: 56, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: 56, alignment: .leading)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 56)
@@ -372,7 +389,7 @@ public struct MacRootView: View {
                             #endif
                         }
                         .gesture(
-                            DragGesture(minimumDistance: 1)
+                            DragGesture(minimumDistance: 1, coordinateSpace: .global)
                                 .onChanged { value in
                                     let base = dragStartMiddleWidth ?? userMiddleColumnWidth
                                     if dragStartMiddleWidth == nil {
@@ -434,12 +451,15 @@ public struct MacRootView: View {
                 }
                 .padding(.leading, 12)
 
-                Spacer(minLength: 0)
+                if !isCompactWorkspace && !isTightToolbar {
+                    Spacer(minLength: 0)
+                }
             } else {
                 let isPlainPrimarySpace = store.selectedInstitutionKey == nil
                     && !store.canNavigateBack
                     && columnVisibility != .detailOnly
                     && !isCompactWorkspace
+                    && !isTightToolbar
 
                 if store.canNavigateBack {
                     Button {
@@ -464,21 +484,27 @@ public struct MacRootView: View {
                         .font(DRFont.toolbarTitle)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
+                .layoutPriority(store.selectedInstitutionKey != nil ? -1 : 0)
                 .padding(.leading, (store.canNavigateBack || columnVisibility == .detailOnly) ? 0 : 8.5)
                 .frame(width: isPlainPrimarySpace ? 92 : nil, alignment: .leading)
 
-                if store.isSelectedInstitutionAirline && !isCompactWorkspace {
+                let embedInstitutionControlsInList = store.selectedInstitutionKey != nil && (isCompactWorkspace || isTightToolbar)
+
+                if store.isSelectedInstitutionAirline && !embedInstitutionControlsInList {
                     airlineAccountButton(inToolbar: true)
                         .padding(.leading, 12)
                 }
 
-                if !isCompactWorkspace && (store.selectedInstitutionKey != nil || store.activeSpace != .cardApply) {
+                if !isCompactWorkspace && !embedInstitutionControlsInList && (store.selectedInstitutionKey != nil || store.activeSpace != .cardApply) {
                     workspaceModePickerView
                         .padding(.leading, isPlainPrimarySpace ? 0 : 12)
                 }
 
-                Spacer(minLength: 0)
+                if !isCompactWorkspace && (!isTightToolbar || isCalendarWideMode) {
+                    Spacer(minLength: 0)
+                }
 
                 if isCalendarWideMode && !isCompactWorkspace {
                     DRToolbarGlassGroup {
@@ -525,12 +551,17 @@ public struct MacRootView: View {
     }
 
     private var detailToolbarSegment: some View {
-        HStack(spacing: 10) {
+        let itemSpacing: CGFloat = isCompactWorkspace ? 6 : (isTightToolbar ? 8 : 10)
+        let leadingInset: CGFloat = isCompactWorkspace ? 8 : (isTightToolbar ? 10 : 24)
+        let trailingInset: CGFloat = isCompactWorkspace ? 10 : (isTightToolbar ? 12 : 14)
+        let searchWidth: CGFloat = isCompactWorkspace ? 84 : (isTightToolbar ? 96 : 250)
+
+        return HStack(spacing: itemSpacing) {
             MacIsolatedView {
                 detailActionBarItems
             }
 
-            Spacer(minLength: 10)
+            Spacer(minLength: itemSpacing)
 
             DRToolbarGlassGroup {
                 pendingToolbarButton
@@ -540,8 +571,10 @@ public struct MacRootView: View {
 
             DRToolbarSearchField(
                 text: nativeSearchTextBinding,
-                prompt: isCompactWorkspace ? "搜索…" : "搜索活动、卡包与权益",
-                width: isCompactWorkspace ? 180 : 250,
+                prompt: (isCompactWorkspace || isTightToolbar) ? "搜索…" : "搜索活动、卡包与权益",
+                width: searchWidth,
+                minWidth: searchWidth,
+                showShortcutHint: !isCompactWorkspace && !isTightToolbar,
                 focusBinding: $isSearchFieldFocused,
                 onClear: {
                     searchController.reset()
@@ -550,10 +583,9 @@ public struct MacRootView: View {
                     isSearchFieldFocused = false
                 }
             )
-            .layoutPriority(-1)
         }
-        .padding(.leading, 24)
-        .padding(.trailing, 14)
+        .padding(.leading, leadingInset)
+        .padding(.trailing, trailingInset)
     }
 
     private func syncCalendarSelectionToVisibleMonth() {
@@ -1447,7 +1479,7 @@ public struct MacRootView: View {
         VStack(spacing: 0) {
             discoveryWarningBanner
 
-            if isCompactWorkspace && store.selectedInstitutionKey != nil {
+            if (isCompactWorkspace || isTightToolbar) && store.selectedInstitutionKey != nil {
                 let spaces: [PrimarySpace] = store.isSelectedInstitutionAirline
                     ? [.discovery, .tracking]
                     : [.discovery, .tracking, .wallet, .benefits]
@@ -1620,7 +1652,9 @@ public struct MacRootView: View {
                             }
                         }
                         .padding(.bottom, 20)
+                        .drStableLegacyScrollbar()
                     }
+                    .drStableLegacyScrollViewport(trailingContentMargin: Self.listScrollbarGutter)
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .clipped()
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
@@ -1778,7 +1812,9 @@ public struct MacRootView: View {
                             }
                         }
                         .padding(.bottom, 20)
+                        .drStableLegacyScrollbar()
                     }
+                    .drStableLegacyScrollViewport(trailingContentMargin: Self.listScrollbarGutter)
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .clipped()
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
@@ -1895,7 +1931,9 @@ public struct MacRootView: View {
                             }
                         }
                         .padding(.bottom, 20)
+                        .drStableLegacyScrollbar()
                     }
+                    .drStableLegacyScrollViewport(trailingContentMargin: Self.listScrollbarGutter)
                     .scrollEdgeEffectStyle(.soft, for: .top)
                     .clipped()
                     .contentMargins(.trailing, Self.listScrollbarGutter, for: .scrollContent)
@@ -2077,7 +2115,9 @@ public struct MacRootView: View {
                         }
                         .padding(.horizontal, 28)
                         .padding(.vertical, 24)
+                        .drStableLegacyScrollbar()
                     }
+                    .drStableLegacyScrollViewport()
                     .clipped()
                     .id("search-holding:\(holdingId)")
                 } else {
@@ -3945,7 +3985,9 @@ private struct WalletCardGroupsScrollListView: View {
                 }
             }
             .padding(.bottom, 24)
+            .drStableLegacyScrollbar()
         }
+        .drStableLegacyScrollViewport(trailingContentMargin: scrollbarGutter)
         .scrollEdgeEffectStyle(.soft, for: .top)
         .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
@@ -4047,7 +4089,9 @@ private struct BenefitsIssuerGroupsScrollListView: View {
                 }
             }
             .padding(.bottom, 24)
+            .drStableLegacyScrollbar()
         }
+        .drStableLegacyScrollViewport(trailingContentMargin: scrollbarGutter)
         .scrollEdgeEffectStyle(.soft, for: .top)
         .clipped()
         .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)

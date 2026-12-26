@@ -191,10 +191,13 @@ public struct TravelLookupListColumnView: View {
                         }
                     }
                     .padding(.bottom, 20)
+                    .drStableLegacyScrollbar()
                 }
+                .drStableLegacyScrollViewport(trailingContentMargin: scrollbarGutter)
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .clipped()
                 .contentMargins(.trailing, scrollbarGutter, for: .scrollContent)
+                .id("travel-list:\(store.travelLookupKind.rawValue)")
                 .onAppear {
                     ensureSelectionIfNeeded(in: groups)
                 }
@@ -423,7 +426,9 @@ public struct TravelLookupDetailView: View {
                     .padding(.top, 18)
                     .padding(.bottom, 28)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .drStableLegacyScrollbar()
                 }
+                .drStableDetailScroll(resetID: entryId)
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .scrollEdgeEffectStyle(.soft, for: .bottom)
                 .clipped()
@@ -1699,14 +1704,21 @@ struct TravelChipFlowLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
+        let childProposal = maxWidth.isFinite
+            ? ProposedViewSize(width: maxWidth, height: nil)
+            : .unspecified
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
         var usedWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > maxWidth {
+            let rawSize = subview.sizeThatFits(childProposal)
+            let size = CGSize(
+                width: maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width,
+                height: rawSize.height
+            )
+            if x > 0 && x + size.width > maxWidth + 0.5 {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
@@ -1715,17 +1727,20 @@ struct TravelChipFlowLayout: Layout {
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
-        return CGSize(width: usedWidth, height: y + rowHeight)
+        return CGSize(width: maxWidth.isFinite ? min(usedWidth, maxWidth) : usedWidth, height: y + rowHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        let childProposal = ProposedViewSize(width: maxWidth, height: nil)
         var x = bounds.minX
         var y = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX {
+            let rawSize = subview.sizeThatFits(childProposal)
+            let size = CGSize(width: min(rawSize.width, maxWidth), height: rawSize.height)
+            if x > bounds.minX && x + size.width > bounds.maxX + 0.5 {
                 x = bounds.minX
                 y += rowHeight + spacing
                 rowHeight = 0

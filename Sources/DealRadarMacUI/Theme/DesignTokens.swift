@@ -524,14 +524,21 @@ struct DRFlowLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
+        let childProposal = maxWidth.isFinite
+            ? ProposedViewSize(width: maxWidth, height: nil)
+            : .unspecified
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0
         var totalWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
+            let rawSize = subview.sizeThatFits(childProposal)
+            let size = CGSize(
+                width: maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width,
+                height: rawSize.height
+            )
+            if currentX > 0 && currentX + size.width > maxWidth + 0.5 {
                 currentX = 0
                 currentY += rowHeight + lineSpacing
                 rowHeight = 0
@@ -544,12 +551,15 @@ struct DRFlowLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        let childProposal = ProposedViewSize(width: maxWidth, height: nil)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let rawSize = subview.sizeThatFits(childProposal)
+            let size = CGSize(width: min(rawSize.width, maxWidth), height: rawSize.height)
             if currentX > bounds.minX && currentX + size.width > bounds.maxX + 0.5 {
                 currentX = bounds.minX
                 currentY += rowHeight + lineSpacing
@@ -558,6 +568,136 @@ struct DRFlowLayout: Layout {
             subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
             currentX += size.width + spacing
             rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var drStableScrollContentWidth: CGFloat? = nil
+}
+
+/// Reactively tracks macOS legacy vs overlay scrollbar preference so scroll content reserves
+/// the exact legacy scroller gutter (`17pt` on macOS 27) regardless of whether content overflows.
+@MainActor
+@Observable
+final class DRScrollerStyleMonitor {
+    static let shared = DRScrollerStyleMonitor()
+    private(set) var legacyVerticalGutter: CGFloat = DRScrollerStyleMonitor.currentGutter()
+    #if canImport(AppKit)
+    private var observer: NSObjectProtocol?
+    #endif
+
+    private init() {
+        #if canImport(AppKit)
+        observer = NotificationCenter.default.addObserver(
+            forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.legacyVerticalGutter = Self.currentGutter()
+            }
+        }
+        #endif
+    }
+
+    private static func currentGutter() -> CGFloat {
+        #if canImport(AppKit)
+        NSScroller.preferredScrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            : 0
+        #else
+        0
+        #endif
+    }
+}
+
+extension View {
+    /// Resets a detail `ScrollView` to the exact top edge (`y = 0`, preserving top padding) on item switch
+    /// only when actually scrolled away from the top, avoiding both the 18pt inner-anchor jump and
+    /// unnecessary overlay-scrollbar flashes when already at the top. Also publishes the stable legacy
+    /// scroller content width to inner `.drStableLegacyScrollbar()` content.
+    func drStableDetailScroll<ResetID: Equatable>(
+        resetID: ResetID,
+        shouldReset: Bool = true,
+        trailingContentMargin: CGFloat = 0
+    ) -> some View {
+        modifier(DRStableDetailScrollModifier(resetID: resetID, shouldReset: shouldReset))
+            .drStableLegacyScrollViewport(trailingContentMargin: trailingContentMargin)
+    }
+
+    /// Publishes the exact non-jumping content width (`outerWidth - legacyScrollerWidth - trailingContentMargin`)
+    /// for a `ScrollView` when macOS legacy (`Always` / mouse) scrollbars are active. In overlay mode
+    /// (`WhenScrolling`), publishes `nil` and leaves layout untouched.
+    func drStableLegacyScrollViewport(trailingContentMargin: CGFloat = 0) -> some View {
+        modifier(DRLegacyScrollViewportModifier(trailingContentMargin: trailingContentMargin))
+    }
+
+    /// Constrains inner `ScrollView` content to the enclosing viewport's stable legacy width so switching
+    /// between short and overflowing items never jumps horizontally by the legacy scroller width.
+    func drStableLegacyScrollbar() -> some View {
+        modifier(DRLegacyScrollbarContentModifier())
+    }
+}
+
+private struct DRStableDetailScrollModifier<ResetID: Equatable>: ViewModifier {
+    let resetID: ResetID
+    let shouldReset: Bool
+    @State private var scrollPosition = ScrollPosition(edge: .top)
+    @State private var isScrolledFromTop = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                (geo.contentOffset.y + geo.contentInsets.top) > 0.5
+            } action: { _, scrolled in
+                if isScrolledFromTop != scrolled {
+                    isScrolledFromTop = scrolled
+                }
+            }
+            .onChange(of: resetID) { _, _ in
+                if shouldReset && isScrolledFromTop {
+                    scrollPosition.scrollTo(edge: .top)
+                }
+            }
+    }
+}
+
+private struct DRLegacyScrollViewportModifier: ViewModifier {
+    let trailingContentMargin: CGFloat
+    @State private var viewportWidth: CGFloat = 0
+    private let scrollerMonitor = DRScrollerStyleMonitor.shared
+
+    private var stableContentWidth: CGFloat? {
+        let gutter = scrollerMonitor.legacyVerticalGutter
+        guard gutter > 0 else { return nil }
+        let usable = viewportWidth - gutter - trailingContentMargin
+        return usable > 0 ? usable : nil
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.drStableScrollContentWidth, stableContentWidth)
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { newWidth in
+                if abs(viewportWidth - newWidth) > 0.25 {
+                    viewportWidth = newWidth
+                }
+            }
+    }
+}
+
+private struct DRLegacyScrollbarContentModifier: ViewModifier {
+    @Environment(\.drStableScrollContentWidth) private var stableWidth
+
+    func body(content: Content) -> some View {
+        if let stableWidth {
+            content
+                .frame(width: stableWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            content
         }
     }
 }
@@ -1061,6 +1201,8 @@ struct DRToolbarSearchField: View {
     @Binding var text: String
     var prompt: String
     var width: CGFloat = 250
+    var minWidth: CGFloat? = nil
+    var showShortcutHint: Bool = true
     var focusBinding: FocusState<Bool>.Binding
     var onClear: () -> Void
     @Environment(\.colorScheme) private var colorScheme
@@ -1073,6 +1215,7 @@ struct DRToolbarSearchField: View {
         let focusedFill = colorScheme == .dark
             ? Color(red: 0.169, green: 0.169, blue: 0.188)
             : Color.white
+        let effectiveMinWidth = minWidth ?? min(width, 150)
 
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
@@ -1093,7 +1236,7 @@ struct DRToolbarSearchField: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索")
-            } else if !showFocusRing {
+            } else if showShortcutHint && !showFocusRing {
                 Text("⌘K")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(DRColor.dim.opacity(0.85))
@@ -1102,7 +1245,7 @@ struct DRToolbarSearchField: View {
         }
         .padding(.leading, 14)
         .padding(.trailing, 12)
-        .frame(minWidth: min(width, 150), idealWidth: width, maxWidth: width)
+        .frame(minWidth: effectiveMinWidth, idealWidth: width, maxWidth: width)
         .frame(height: 36)
         .background {
             ZStack {

@@ -141,7 +141,9 @@ public struct GlobalSearchResultsView: View {
                         }
                     }
                     .padding(.bottom, 12)
+                    .drStableLegacyScrollbar()
                 }
+                .drStableDetailScroll(resetID: activeKeyword, trailingContentMargin: 8)
                 .scrollEdgeEffectStyle(.soft, for: .top)
                 .clipped()
                 .contentMargins(.trailing, 8, for: .scrollContent)
