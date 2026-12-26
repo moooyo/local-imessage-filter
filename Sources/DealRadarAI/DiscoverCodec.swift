@@ -535,7 +535,7 @@ public enum DiscoverCodec {
         "微信支付", "支付宝", "微信付款", "支付宝付款", "立即支付", "确认支付", "收银台", "立减",
     ]
     private static let bareDiscountAmountRegex = try! NSRegularExpression(
-        pattern: #"(?:微信|支付宝|云闪付)?(?:立减金|立返金|刷卡金|立减|立返|红包|减)\s*\d+(?:\.\d+)?\s*(?:元|块|rmb|¥)?"#,
+        pattern: #"(?:最高|至高)?(?:微信|支付宝|云闪付)?(?:立减金|立返金|刷卡金|立减|立返|红包|减)\s*\d+(?:\.\d+)?\s*(?:元|块|rmb|¥)?"#,
         options: .caseInsensitive
     )
     private static let regionalBankNameRegex = try! NSRegularExpression(
@@ -545,7 +545,7 @@ public enum DiscoverCodec {
         "满", "消费", "单笔", "折", "%", "返现", "首刷", "首绑", "首次", "新户", "新客", "达标", "累计",
         "报名", "领券", "领取", "抢", "兑换", "任务", "活动", "专享", "特惠", "礼遇", "优惠券",
         "代金券", "券包", "周三", "周五", "周末", "每天", "每日", "每周", "每月", "扫码", "打卡",
-        "随机", "最高", "至高", "保底", "笔笔",
+        "随机", "保底", "笔笔",
     ]
     private static let genericIssuerCardWords = [
         "信用卡", "借记卡", "储蓄卡", "银行卡", "微信支付", "支付宝", "云闪付", "微信", "银联", "支付", "付款", "立减金", "立减", "银行",

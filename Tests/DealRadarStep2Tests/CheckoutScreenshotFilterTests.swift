@@ -106,10 +106,48 @@ struct CheckoutScreenshotFilterTests {
         卡券优惠 已使用1张> 共优惠 ¥50.6 合计¥2.9
         """
         #expect(VisionPosterAnalyzer.isCheckoutScreenText(kfcConfirmOrder))
+
+        let wechatVoucherWalletList = """
+        14:59 优惠券 建设银行信用卡 ¥25 银行立减金 满¥25.01可用 有效期至2026/12/30 23:59
+        建设银行信用卡 ¥6 银行立减金 满¥20可用 有效期至2027/01/06 23:59
+        交通银行 3笔 剩余可用 多笔立减优惠 共3笔，满指定金额可用 有效期至2026/12/27 23:59
+        中信银行 ¥3.5 满¥1000可用 使用 使用 使用 使用
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(wechatVoucherWalletList))
+
+        let cmbOwnedVoucherDetail = """
+        劵详情 3元携程支付返现券（满3.1元可用，储蓄卡专享）
+        有效日期 2026-12-16 至 2026-12-31 使用说明 仅限携程（程支付）绑定招行储蓄卡支付使用
+        立即使用 【使用细则】 登录招商银行APP-我的卡券栏目查询
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(cmbOwnedVoucherDetail))
+
+        let ctripPersonalWalletHome = """
+        升级为程支付账户 0.00 返现（元） 0.00 现金金额（元） 0.00 礼品卡（元）
+        银行卡（张）4 拿去花 9,500.00 可用额度（元） 先享后付
+        银行卡优惠 农业银行信用卡 最高减99元 中国银行信用卡 最高减60元
+        """
+        #expect(VisionPosterAnalyzer.isCheckoutScreenText(ctripPersonalWalletHome))
+
+        // Bare "最高减99元" teaser without threshold/scene/path is also dropped by DiscoverCodec.
+        #expect(DiscoverCodec.normalizeAndFilterCard(DiscoverCard(
+            issuer: "中国农业银行",
+            title: "农行信用卡最高减99元",
+            benefit: "最高减99元",
+            category: .directDiscount,
+            audience: .all
+        )) == nil)
     }
 
     @Test("Preserves legitimate first-bind campaign posters, official coupon pages, and roundup guides")
     func preservesLegitimateFirstBindAndCampaignPosters() {
+        let claimableCouponDetail = """
+        中国农业银行 刷卡达标享好礼 优惠券详情
+        刷卡达标享好礼-消费1万返50元刷卡金（12月） 免费领取
+        活动内容 名额限1.5万份，先领先得，领完即止。
+        """
+        #expect(!VisionPosterAnalyzer.isCheckoutScreenText(claimableCouponDetail))
+
         let firstBindPoster = """
         中国农业银行储蓄卡首绑抖音支付立减5元
         活动时间：2026年12月1日-12月31日

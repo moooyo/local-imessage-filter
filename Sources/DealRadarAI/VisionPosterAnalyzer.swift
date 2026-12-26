@@ -239,12 +239,22 @@ public enum VisionPosterAnalyzer {
     private static let checkoutCache = OSAllocatedUnfairLock(initialState: CheckoutCacheState())
     private static let maxCheckoutCacheEntries = 512
 
-    private static let officialCampaignGuardMarkers: [String] = [
+    private static let campaignAcquisitionMarkers: [String] = [
         "活动时间", "活动规则", "活动期间", "参与方式", "活动对象", "活动详情",
         "消费统计时间", "消费累计满", "暂未达标", "达标领奖时间",
-        "使用须知", "票券有效期", "使用说明", "使用限制", "适用银行卡",
         "每人限", "名额有限", "先到先得", "一图速览", "薅羊毛", "今日剩余",
-        "扫码参与", "如何参与", "报名", "有效期至", "领取攻略", "还款优惠",
+        "扫码参与", "如何参与", "报名", "领取攻略", "还款优惠",
+        "免费领取", "立即领取", "去领取", "立即购买", "立即抢购", "1元购", "0.01元购",
+    ]
+
+    private static let officialCampaignGuardMarkers: [String] = campaignAcquisitionMarkers + [
+        "使用须知", "票券有效期", "使用说明", "使用限制", "适用银行卡", "有效期至",
+    ]
+
+    private static let personalWalletBalanceChromeMarkers: [String] = [
+        "可用额度（元）", "可用额度(元)", "现金金额（元）", "现金金额(元)",
+        "返现（元）", "返现(元)", "礼品卡（元）", "礼品卡(元)",
+        "余额（元）", "余额(元)", "拿去花", "先享后付",
     ]
 
     private static let checkoutScreenHeaderMarkers: [String] = [
@@ -272,6 +282,40 @@ public enum VisionPosterAnalyzer {
     public static func isCheckoutScreenText(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 10 else { return false }
+
+        // Personal already-owned voucher wallet / voucher detail screens often contain "有效期至" or "使用说明",
+        // so evaluate them BEFORE the broad `officialCampaignGuardMarkers` bypass while still guarding against
+        // any real campaign acquisition markers ("活动规则", "报名", "免费领取", "先到先得", "今日剩余", etc.).
+        let hasCampaignAcquisitionCue = campaignAcquisitionMarkers.contains(where: { trimmed.contains($0) })
+        if !hasCampaignAcquisitionCue {
+            // Pattern I1: WeChat Pay / Alipay personal already-claimed coupon wallet list
+            // ("优惠券 / 我的卡券" + "银行立减金 / 多笔立减优惠" + repeated "有效期至" / "使用" or "剩余可用").
+            let hasVoucherListHeader = trimmed.contains("优惠券") || trimmed.contains("我的卡券") || trimmed.contains("卡券包")
+            let hasBankVoucherRow = trimmed.contains("银行立减金") || trimmed.contains("多笔立减优惠") || trimmed.contains("立减金")
+            let expiryCount = trimmed.components(separatedBy: "有效期至").count - 1
+            let useActionCount = trimmed.components(separatedBy: "使用").count - 1
+            if hasVoucherListHeader && hasBankVoucherRow
+                && (expiryCount >= 2 || useActionCount >= 3 || trimmed.contains("剩余可用")) {
+                return true
+            }
+            // Pattern I2: Bank-app single already-claimed voucher detail ("券详情 / 劵详情 / 卡券详情" + "立即使用"
+            // + "有效日期 / 【有效期】 / 【使用细则】 / 我的卡券") with zero acquisition/claim path.
+            let hasVoucherDetailHeader = trimmed.contains("券详情") || trimmed.contains("劵详情") || trimmed.contains("卡券详情")
+            if hasVoucherDetailHeader
+                && trimmed.contains("立即使用")
+                && (trimmed.contains("有效日期") || trimmed.contains("【有效期】") || trimmed.contains("【使用细则】") || trimmed.contains("我的卡券")) {
+                return true
+            }
+            // Pattern J: Payment/travel app personal wallet home screen ("银行卡（张）" + multiple account-balance/credit labels)
+            // whose footer merely shows bare bank-promo teaser badges ("最高减99元") with no rules.
+            let hasPersonalWalletHeader = trimmed.contains("银行卡（张）") || trimmed.contains("银行卡(张)") || trimmed.contains("我的钱包")
+            if hasPersonalWalletHeader {
+                let balanceChromeHits = personalWalletBalanceChromeMarkers.filter { trimmed.contains($0) }.count
+                if balanceChromeHits >= 2 {
+                    return true
+                }
+            }
+        }
 
         // Hard guard: never drop legitimate official campaign / coupon / first-bind posters or guides.
         if officialCampaignGuardMarkers.contains(where: { trimmed.contains($0) }) {
