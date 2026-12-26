@@ -63,6 +63,8 @@ struct DiscoverySplitRevisionPipelineTests {
 
         let t1 = "2026-12-10T10:00:00.000Z"
         let t2 = "2026-12-10T10:05:00.000Z"
+        let d1 = try #require(ISO8601Timestamp.date(from: t1))
+        let d2 = try #require(ISO8601Timestamp.date(from: t2))
         let cmbDebit = HoldingRecord(
             id: "hold-cmb-debit", kind: .card, institution: "招商银行",
             name: "招行银联储蓄卡", network: .unionpay, tier: .classic, cardType: .debit
@@ -97,7 +99,7 @@ struct DiscoverySplitRevisionPipelineTests {
         }
         """)
 
-        let out1 = try await pipeline.processSource(savedSrc1)
+        let out1 = try await pipeline.processSource(savedSrc1, now: d1)
         let offerId = try #require(out1.discoveredOfferIds.first)
         let initial = try #require(try offerRepo.fetchOffer(id: offerId))
         #expect(FitEvaluator.evaluate(offer: initial, holdings: [cmbDebit], catalogInitialized: true) == .eligible)
@@ -130,7 +132,7 @@ struct DiscoverySplitRevisionPipelineTests {
         }
         """)
 
-        let out2 = try await pipeline.processSource(refreshed)
+        let out2 = try await pipeline.processSource(refreshed, now: d2)
         #expect(out2.mergedIntoOfferIds == [offerId])
 
         let enriched = try #require(try offerRepo.fetchOffer(id: offerId))
@@ -162,6 +164,8 @@ struct DiscoverySplitRevisionPipelineTests {
 
         let t1 = "2026-12-10T10:00:00.000Z"
         let t2 = "2026-12-10T10:05:00.000Z"
+        let d1 = try #require(ISO8601Timestamp.date(from: t1))
+        let d2 = try #require(ISO8601Timestamp.date(from: t2))
 
         let savedSrc1 = try sourceRepo.captureSource(
             SourceRecord(
@@ -182,7 +186,7 @@ struct DiscoverySplitRevisionPipelineTests {
         """)
         transport.enqueue(schema: "fit_predicate", json: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
 
-        let out1 = try await pipeline.processSource(savedSrc1)
+        let out1 = try await pipeline.processSource(savedSrc1, now: d1)
         let offerId = try #require(out1.discoveredOfferIds.first)
 
         let posterRef = try attachStore.store(data: makeMinimalPNG(), ext: "png", role: .poster, sourceId: savedSrc1.id)
@@ -202,7 +206,7 @@ struct DiscoverySplitRevisionPipelineTests {
         transport.enqueue(schema: "match_enum", json: #"{"match":"A"}"#)
         transport.enqueue(schema: "fit_predicate", json: #"{"clauses":[],"exclusions":[],"hasUnmodeledCondition":false}"#)
 
-        let out2 = try await pipeline.processSource(refreshed)
+        let out2 = try await pipeline.processSource(refreshed, now: d2)
         #expect(out2.mergedIntoOfferIds == [offerId])
 
         let updated = try #require(try offerRepo.fetchOffer(id: offerId))
