@@ -1541,7 +1541,10 @@ public struct TrackingDetailView: View {
 
                     Spacer(minLength: 4)
 
-                    let originText = progress.origin == .official ? "官方进度" : "手动记录"
+                    let originText: String = {
+                        if row.includesAutoSpendEstimate { return "按推送预估" }
+                        return progress.origin == .official ? "官方进度" : "手动记录"
+                    }()
                     let cutoffText = progress.cutoffDate.map { "截至 \($0.month)月\($0.day)日 · " } ?? ""
                     Text("\(cutoffText)\(originText)")
                         .font(DRFont.footnote)
@@ -1602,7 +1605,7 @@ public struct TrackingDetailView: View {
                                 .font(DRFont.footnote)
                                 .foregroundStyle(DRColor.ink)
                             Spacer()
-                            Text(snap.origin == .official ? "官方" : "手动记录")
+                            Text(snap.isAutoSpendDelta ? "推送自动" : (snap.origin == .official ? "官方" : "手动记录"))
                                 .font(DRFont.caption)
                                 .foregroundStyle(DRColor.dim)
                             if let cutoff = snap.cutoffDate {
@@ -2375,6 +2378,7 @@ public struct ManualProgressEditorSheet: View {
     let offerId: String
     let offerTitle: String
     private let currencyUnit: MeasureUnit
+    private let supportsAutoSpendProgress: Bool
     @Environment(\.dismiss) private var dismiss
 
     @State private var unitMode: UnitMode
@@ -2382,6 +2386,7 @@ public struct ManualProgressEditorSheet: View {
     @State private var countValue: Int
     @State private var label = ""
     @State private var cutoffDate: Date
+    @State private var autoSpendEnabled: Bool
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore, offerId: String, offerTitle: String) {
@@ -2396,6 +2401,9 @@ public struct ManualProgressEditorSheet: View {
         _cutoffDate = State(initialValue: cutoffDate)
 
         let tracked = store.trackedCampaign(offerId: offerId)
+        self.supportsAutoSpendProgress = (tracked?.currentParticipation.subjectHoldingId != nil)
+            && !(tracked?.offer.planningRules?.tiers ?? []).isEmpty
+        _autoSpendEnabled = State(initialValue: tracked?.offer.planningRules?.isAutoSpendProgressEnabled ?? true)
         let existingValue = tracked?.headlineProgress?.value
         let tierUnit = tracked?.offer.planningRules?.tiers?.first?.threshold.unit
         let detectedUnit = existingValue?.unit ?? tierUnit
@@ -2548,6 +2556,49 @@ public struct ManualProgressEditorSheet: View {
                         .textFieldStyle(.roundedBorder)
                 }
                 DatePicker("截至日期", selection: $cutoffDate, displayedComponents: .date)
+                if supportsAutoSpendProgress {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle(
+                            "从消费推送自动累加",
+                            isOn: Binding(
+                                get: { autoSpendEnabled },
+                                set: { next in
+                                    autoSpendEnabled = next
+                                    do {
+                                        try store.setAutoSpendProgressEnabled(offerId: offerId, enabled: next)
+                                        errorMessage = nil
+                                        if let refreshed = store.trackedCampaign(offerId: offerId)?.headlineProgress?.value {
+                                            if refreshed.unit == .cny || refreshed.unit == .usd || refreshed.unit == .hkd {
+                                                let whole = refreshed.minorUnits / 100
+                                                let frac = abs(refreshed.minorUnits % 100)
+                                                if frac == 0 {
+                                                    amountText = "\(whole)"
+                                                } else if frac % 10 == 0 {
+                                                    amountText = "\(whole).\(frac / 10)"
+                                                } else {
+                                                    amountText = String(format: "%lld.%02lld", whole, frac)
+                                                }
+                                            } else if refreshed.unit == .count {
+                                                countValue = max(0, Int((Double(refreshed.minorUnits) / 100.0).rounded()))
+                                            }
+                                        }
+                                    } catch {
+                                        autoSpendEnabled = !next
+                                        errorMessage = error.localizedDescription
+                                    }
+                                }
+                            )
+                        )
+                        .font(DRFont.footnote)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        Text("按尾号与同币种累加并扣减退款，保存金额可校准")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                            .lineLimit(1)
+                    }
+                }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -14,6 +14,7 @@ public struct SourceProcessingOutcome: Sendable {
     public let factsApplied: Int
     public let pendingFactsQueued: Int
     public let billingCycleUpdatedHoldingIds: [String]
+    public let spendProgressUpdatedParticipationIds: [String]
 
     public init(
         sourceId: String,
@@ -21,7 +22,8 @@ public struct SourceProcessingOutcome: Sendable {
         mergedIntoOfferIds: [String] = [],
         factsApplied: Int = 0,
         pendingFactsQueued: Int = 0,
-        billingCycleUpdatedHoldingIds: [String] = []
+        billingCycleUpdatedHoldingIds: [String] = [],
+        spendProgressUpdatedParticipationIds: [String] = []
     ) {
         self.sourceId = sourceId
         self.discoveredOfferIds = discoveredOfferIds
@@ -29,6 +31,7 @@ public struct SourceProcessingOutcome: Sendable {
         self.factsApplied = factsApplied
         self.pendingFactsQueued = pendingFactsQueued
         self.billingCycleUpdatedHoldingIds = billingCycleUpdatedHoldingIds
+        self.spendProgressUpdatedParticipationIds = spendProgressUpdatedParticipationIds
     }
 }
 
@@ -146,15 +149,30 @@ public final class PipelineOrchestrator: Sendable {
         var discoveredIDs: [String] = []
         var mergedIDs: [String] = []
         var billingUpdatedHoldingIDs: [String] = []
+        var spendUpdatedParticipationIDs: [String] = []
 
-        // Deterministic zero-AI sync of exact credit-card statement & repayment dates from official bank SMS.
-        if source.kind == .messages, let walletRepo {
-            if let synced = try? CardBillingCycleSMSParser.syncHoldings(
-                from: [source],
-                walletRepository: walletRepo,
-                now: ISO8601Timestamp.string(from: now)
-            ), !synced.isEmpty {
-                billingUpdatedHoldingIDs = synced.map(\.holdingId)
+        // Deterministic zero-AI sync of exact credit-card statement & repayment dates from official bank SMS,
+        // plus card-scoped spend/refund progress deltas from bank SMS & WeChat official notices (`1A`/`2A`/`3A`).
+        if let walletRepo {
+            let nowISO = ISO8601Timestamp.string(from: now)
+            if source.kind == .messages {
+                if let synced = try? CardBillingCycleSMSParser.syncHoldings(
+                    from: [source],
+                    walletRepository: walletRepo,
+                    now: nowISO
+                ), !synced.isEmpty {
+                    billingUpdatedHoldingIDs = synced.map(\.holdingId)
+                }
+            }
+            if source.kind == .messages || source.kind == .wxOfficial {
+                if let syncedSpend = try? CardSpendProgressNoticeParser.syncParticipations(
+                    from: [source],
+                    walletRepository: walletRepo,
+                    referenceDate: ISO8601Timestamp.civilDate(from: now),
+                    now: nowISO
+                ), !syncedSpend.isEmpty {
+                    spendUpdatedParticipationIDs = syncedSpend.map(\.participationId)
+                }
             }
         }
 
@@ -170,7 +188,8 @@ public final class PipelineOrchestrator: Sendable {
             )
             return SourceProcessingOutcome(
                 sourceId: source.id,
-                billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs
+                billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs,
+                spendProgressUpdatedParticipationIds: spendUpdatedParticipationIDs
             )
         }
 
@@ -634,7 +653,8 @@ public final class PipelineOrchestrator: Sendable {
             mergedIntoOfferIds: mergedIDs,
             factsApplied: factsApplied,
             pendingFactsQueued: pendingQueued,
-            billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs
+            billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs,
+            spendProgressUpdatedParticipationIds: spendUpdatedParticipationIDs
         )
     }
 

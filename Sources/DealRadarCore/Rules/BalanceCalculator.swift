@@ -10,6 +10,9 @@ public struct ProgressSummary: Equatable, Sendable {
     public let latestRemainingGap: ProgressSnapshot?
     public let latestAchievement: ProgressSnapshot?
     public var isAchieved: Bool { latestAchievement != nil }
+    public var includesAutoSpendEstimate: Bool {
+        appliedDeltas.contains(where: \.isAutoSpendDelta)
+    }
     public let headline: ProgressSnapshot?
 }
 
@@ -44,6 +47,10 @@ public enum BalanceCalculator {
         if let baseline = latestTotal {
             let baselineDay = effectiveProgressDay(for: baseline)
             let baselineValue = baseline.value
+            let baselineCreatedDay = baseline.origin.isUserConfirmed
+                ? ISO8601Timestamp.civilDate(from: baseline.createdAt)
+                : nil
+            let baselineCreatedKey = FieldClock.key(baseline.createdAt)
             for delta in orderedDeltas {
                 // Same-source dominance: a delta emitted by the same source as the baseline total is already covered.
                 if let baseSrc = baseline.sourceId, !baseSrc.isEmpty, delta.sourceId == baseSrc {
@@ -60,9 +67,28 @@ public enum BalanceCalculator {
                 if deltaDay > totalDay {
                     appliedDeltas.append(delta)
                 } else if deltaDay == totalDay {
-                    incomparableDeltas.append(delta)
+                    // Auto-spend notices carry exact transaction timestamps: apply same-day transactions
+                    // strictly occurring after a live user-confirmed baseline recorded on the same day.
+                    if delta.isAutoSpendDelta,
+                       baselineCreatedDay == totalDay,
+                       FieldClock.key(delta.createdAt) > baselineCreatedKey {
+                        appliedDeltas.append(delta)
+                    } else {
+                        incomparableDeltas.append(delta)
+                    }
                 }
                 // deltaDay < totalDay is superseded by the newer confirmed cumulative total.
+            }
+        } else if let primaryUnit = orderedDeltas.first(where: { $0.isAutoSpendDelta && $0.cutoffDate != nil && $0.value != nil })?.value?.unit {
+            for delta in orderedDeltas {
+                if delta.isAutoSpendDelta,
+                   delta.cutoffDate != nil,
+                   let val = delta.value,
+                   val.unit == primaryUnit {
+                    appliedDeltas.append(delta)
+                } else {
+                    incomparableDeltas.append(delta)
+                }
             }
         } else {
             incomparableDeltas = orderedDeltas
@@ -71,13 +97,17 @@ public enum BalanceCalculator {
         let effectiveTotal: ScaledQuantity?
         if let baseVal = latestTotal?.value {
             let deltaSum = appliedDeltas.compactMap(\.value?.minorUnits).reduce(Int64(0), +)
-            effectiveTotal = ScaledQuantity(minorUnits: baseVal.minorUnits + deltaSum, unit: baseVal.unit)
+            let combined = baseVal.minorUnits + deltaSum
+            effectiveTotal = ScaledQuantity(minorUnits: deltaSum < 0 ? max(0, combined) : combined, unit: baseVal.unit)
+        } else if let firstAuto = appliedDeltas.first?.value {
+            let deltaSum = appliedDeltas.compactMap(\.value?.minorUnits).reduce(Int64(0), +)
+            effectiveTotal = ScaledQuantity(minorUnits: max(0, deltaSum), unit: firstAuto.unit)
         } else {
             effectiveTotal = nil
         }
 
         // Non-delta observations (totals, remaining gaps, achievements) compete by cutoffDate / user dominance;
-        // incremental deltas never displace a non-delta snapshot and never pose as cumulative totals.
+        // incremental deltas never displace a non-delta snapshot and ordinary official deltas never pose as totals.
         let headline: ProgressSnapshot?
         let leaders = [latestTotal, latestRemainingGap, latestAchievement].compactMap { $0 }
         if let bestNonDelta = selectLatestSnapshot(from: leaders) {
@@ -101,8 +131,23 @@ public enum BalanceCalculator {
             } else {
                 headline = bestNonDelta
             }
+        } else if !appliedDeltas.isEmpty, let effectiveTotal, let latestDelta = appliedDeltas.last {
+            let latestCutoff = appliedDeltas.compactMap(\.cutoffDate).max()
+            headline = ProgressSnapshot(
+                id: latestDelta.id,
+                originKey: latestDelta.originKey,
+                label: "按推送累计 \(effectiveTotal.formattedString)",
+                value: effectiveTotal,
+                progressKind: .total,
+                cutoffDate: latestCutoff,
+                origin: .official,
+                sourceId: latestDelta.sourceId,
+                sourceBlock: latestDelta.sourceBlock,
+                createdAt: latestDelta.createdAt,
+                deletedAt: nil
+            )
         } else {
-            // Only deltas exist: preserve `.delta` progressKind so callers never mistake it for a cumulative total.
+            // Only ordinary deltas exist: preserve `.delta` progressKind so callers never mistake it for a cumulative total.
             headline = orderedDeltas.last
         }
 

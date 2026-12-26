@@ -565,6 +565,14 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
     public var mergeKey: String {
         originKey ?? id
     }
+
+    /// Stable `originKey` prefix for deterministic bank spend/refund auto-progress deltas.
+    public static let autoSpendOriginKeyPrefix = "auto-spend:"
+
+    /// Whether this snapshot is an automatic incremental delta derived from a personal bank spend/refund notice.
+    public var isAutoSpendDelta: Bool {
+        progressKind == .delta && (originKey?.hasPrefix(Self.autoSpendOriginKeyPrefix) == true)
+    }
 }
 
 public enum ParticipationTrackingSource: String, Codable, Hashable, CaseIterable, Sendable {

@@ -332,6 +332,13 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
     public var periodQuota: PeriodQuota?
     public var dropSchedule: DropSchedule?
     public var tiers: [SpendTier]?
+    /// Whether matching bank spend/refund notices automatically append `.delta` progress snapshots
+    /// for card-scoped spend tasks. Defaults to `true` when `nil`.
+    public var autoTrackSpendProgress: Bool?
+
+    public var isAutoSpendProgressEnabled: Bool {
+        autoTrackSpendProgress ?? true
+    }
 
     public init(
         enrollmentMode: EnrollmentMode? = nil,
@@ -342,7 +349,8 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
         validWeekdays: [Int]? = nil,
         periodQuota: PeriodQuota? = nil,
         dropSchedule: DropSchedule? = nil,
-        tiers: [SpendTier]? = nil
+        tiers: [SpendTier]? = nil,
+        autoTrackSpendProgress: Bool? = nil
     ) {
         self.enrollmentMode = enrollmentMode
         self.enrollmentCycle = enrollmentCycle
@@ -353,6 +361,7 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
         self.periodQuota = periodQuota
         self.dropSchedule = dropSchedule
         self.tiers = tiers
+        self.autoTrackSpendProgress = autoTrackSpendProgress
     }
 }
 

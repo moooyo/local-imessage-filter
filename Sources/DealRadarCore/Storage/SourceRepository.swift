@@ -577,6 +577,18 @@ public final class SourceRepository: Sendable {
         }
     }
 
+    /// Fetches personal SMS and official-account bank notices received on or after `startISO`,
+    /// ordered chronologically for deterministic spend-progress rescan.
+    public func fetchBankNoticeSources(since startISO: String) throws -> [SourceRecord] {
+        try db.read { db in
+            try SourceRecord
+                .filter([SourceKind.messages.rawValue, SourceKind.wxOfficial.rawValue].contains(Column("kind")))
+                .filter(sql: "julianday(received_at) >= julianday(?)", arguments: [startISO])
+                .order(sql: "julianday(received_at) ASC, id ASC")
+                .fetchAll(db)
+        }
+    }
+
     /// Fetches all original sources linked to an offer (via `source_ids_json` and `evidence_json`).
     public func fetchSources(forOfferId offerId: String) throws -> [SourceRecord] {
         try db.read { db in

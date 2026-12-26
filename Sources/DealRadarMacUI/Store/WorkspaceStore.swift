@@ -1459,7 +1459,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return l != r ? l > r : lhs.0.id < rhs.0.id
         }
         .compactMap { offer, part in
-            let headline = BalanceCalculator.headlineProgressSnapshot(from: part.logs)
+            let progressSummary = BalanceCalculator.progressSummary(from: part.logs)
+            let headline = progressSummary.headline
             let open = makeOpenOccurrence(for: offer, participation: part)
             let linkedEnts = entitlementsByOffer[offer.id] ?? []
             let (rawStatus, category, rawPhases) = classifyTrackingStatus(
@@ -1503,6 +1504,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 statusCategory: category,
                 phases: phases,
                 headlineProgress: headline,
+                includesAutoSpendEstimate: progressSummary.includesAutoSpendEstimate,
                 priorPeriodNote: catalog.priorPeriodNotes[offer.id] ?? priorNote,
                 openOccurrence: stopped ? nil : open,
                 isStopped: stopped,
@@ -1519,6 +1521,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 statusCategory: category,
                 phases: phases,
                 headlineProgress: headline,
+                includesAutoSpendEstimate: progressSummary.includesAutoSpendEstimate,
                 priorPeriodNote: baseRow.priorPeriodNote,
                 openOccurrence: baseRow.openOccurrence,
                 isStopped: stopped,
@@ -3432,6 +3435,61 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             message: toastText,
             undoToken: token
         )
+    }
+
+    public func setAutoSpendProgressEnabled(offerId: String, enabled: Bool) throws {
+        guard let base = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        let now = nextTimestamp()
+        var rules = base.planningRules ?? OfferPlanningRules()
+        rules.autoTrackSpendProgress = enabled
+        let updatedOffer: OfferRecord
+        do {
+            updatedOffer = try offerRepo.updateOfferFields(
+                offerId: offerId,
+                patch: OfferFieldPatch(planningRules: .some(rules)),
+                basedOn: base,
+                now: now
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新自动累计设置失败，请刷新后重试。")
+        }
+        applyUpdatedOffer(updatedOffer)
+
+        if !enabled {
+            if let part = activeParticipation(for: offerId) {
+                let cleared = try walletRepo.clearAutoSpendProgressSnapshots(
+                    participationId: part.id,
+                    asOf: referenceDate,
+                    now: now
+                )
+                for ent in cleared.updatedEntitlements {
+                    applyUpdatedEntitlement(ent)
+                }
+            }
+            reloadTrackingMutation(affectedOfferId: offerId)
+            activeToast = WorkspaceToast(message: "已关闭该任务消费推送自动累加")
+        } else {
+            let synced = (try? CardSpendProgressNoticeParser.rescanStoredBankNotices(
+                sourceRepository: sourceRepo,
+                walletRepository: walletRepo,
+                filterOfferIds: [offerId],
+                referenceDate: referenceDate,
+                now: now
+            )) ?? []
+            if synced.contains(where: { !$0.updatedRollingEntitlementIds.isEmpty }) {
+                reload()
+            } else {
+                reloadTrackingMutation(affectedOfferId: offerId)
+            }
+            let txCount = synced.reduce(0) { $0 + $1.appliedSnapshots.count }
+            activeToast = WorkspaceToast(
+                message: txCount > 0
+                    ? "已开启消费推送自动累加（补充 \(txCount) 笔）"
+                    : "已开启消费推送自动累加"
+            )
+        }
     }
 
     public func setReminderLevel(offerId: String, level: ReminderLevel) throws {

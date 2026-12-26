@@ -342,6 +342,21 @@ public final class MacEngineRuntime {
         await refreshDiagnostics(skipMessagesPermissionCheck: true)
         let startedAt = Date()
         if !isPaused {
+            // Deterministic zero-AI rescan of stored bank notices for active current-period spend tasks (`4A`).
+            let sRepo = self.sourceRepo
+            let wRepo = self.walletRepo
+            let rescannedSpend = await Task.detached(priority: .utility) {
+                (try? CardSpendProgressNoticeParser.rescanStoredBankNotices(
+                    sourceRepository: sRepo,
+                    walletRepository: wRepo
+                )) ?? []
+            }.value
+            if !rescannedSpend.isEmpty {
+                let txCount = rescannedSpend.reduce(0) { $0 + $1.appliedSnapshots.count }
+                lastRuntimeNote = "已从当月消费推送自动补充 \(txCount) 笔刷卡进度"
+                onDataChanged?()
+                await reconcileNotifications()
+            }
             await pollMessagesAndProcessPending()
             if wxDBStatus.isAvailable && !wxDBPreferences.selectedRooms.isEmpty {
                 await pollWxDBAndProcessPending()
@@ -615,6 +630,19 @@ public final class MacEngineRuntime {
         do {
             let page = try await wxDBAdapter.pollLive(limit: 100)
             capturedCount = page.capturedSources.count
+            let syncedSpend: [WalletRepository.AutoSpendCommitItem]
+            if !page.capturedSources.isEmpty {
+                let captured = page.capturedSources
+                let wRepo = self.walletRepo
+                syncedSpend = await Task.detached(priority: .utility) {
+                    (try? CardSpendProgressNoticeParser.syncParticipations(
+                        from: captured,
+                        walletRepository: wRepo
+                    )) ?? []
+                }.value
+            } else {
+                syncedSpend = []
+            }
             wxDBConsecutiveFailures = 0
             // Avoid issuing a redundant GET /api/status on every silent 60s idle poll;
             // only probe status on explicit user sync or when recovering from a non-available state.
@@ -624,7 +652,13 @@ public final class MacEngineRuntime {
             }
             if capturedCount > 0 {
                 queueKnownEmpty = false
-                lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源"
+                if !syncedSpend.isEmpty {
+                    let txCount = syncedSpend.reduce(0) { $0 + $1.appliedSnapshots.count }
+                    lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源，并自动记录 \(txCount) 笔刷卡进度"
+                    await reconcileNotifications()
+                } else {
+                    lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源"
+                }
                 onDataChanged?()
             } else if userInitiated {
                 lastRuntimeNote = "wx-db 已同步，暂无新微信消息"
@@ -674,19 +708,31 @@ public final class MacEngineRuntime {
             defer { if userInitiated { isScanningMessages = false } }
             do {
                 let wRepo = self.walletRepo
-                let (page, syncedBilling) = try await Task.detached(priority: .utility) {
+                let (page, syncedBilling, syncedSpend) = try await Task.detached(priority: .utility) {
                     let polled = try await adapter.pollLive(limit: 100)
                     let synced = (try? CardBillingCycleSMSParser.syncHoldings(
                         from: polled.capturedSources,
                         walletRepository: wRepo
                     )) ?? []
-                    return (polled, synced)
+                    let spend = (try? CardSpendProgressNoticeParser.syncParticipations(
+                        from: polled.capturedSources,
+                        walletRepository: wRepo
+                    )) ?? []
+                    return (polled, synced, spend)
                 }.value
                 capturedCount = page.capturedSources.count
                 if capturedCount > 0 {
                     queueKnownEmpty = false
-                    if !syncedBilling.isEmpty {
-                        lastRuntimeNote = "已捕获 \(capturedCount) 条新短信，并自动更新 \(syncedBilling.count) 张卡的账单/还款日"
+                    if !syncedBilling.isEmpty || !syncedSpend.isEmpty {
+                        var parts: [String] = ["已捕获 \(capturedCount) 条新短信"]
+                        if !syncedBilling.isEmpty {
+                            parts.append("自动更新 \(syncedBilling.count) 张卡的账单/还款日")
+                        }
+                        if !syncedSpend.isEmpty {
+                            let txCount = syncedSpend.reduce(0) { $0 + $1.appliedSnapshots.count }
+                            parts.append("自动记录 \(txCount) 笔刷卡进度")
+                        }
+                        lastRuntimeNote = parts.joined(separator: "，")
                         await reconcileNotifications()
                     } else {
                         lastRuntimeNote = "已捕获 \(capturedCount) 条新短信"
@@ -806,16 +852,16 @@ public final class MacEngineRuntime {
                 let orchestrator = self.orchestrator
                 var processedCount = 0
 
-                // Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction SMS.
+                // Zero-AI instant bypass for trivial WeChat group noise and routine bank bill/transaction notices.
                 var trivialTargets: [(id: String, expectedRevision: Int)] = []
-                var trivialSMSSources: [SourceRecord] = []
+                var trivialBankNoticeSources: [SourceRecord] = []
                 var nonTrivial: [SourceRecord] = []
                 nonTrivial.reserveCapacity(pending.count)
                 for src in pending {
                     if TrivialGroupNoiseFilter.shouldSkipZeroAI(src) {
                         trivialTargets.append((src.id, src.revision))
-                        if src.kind == .messages {
-                            trivialSMSSources.append(src)
+                        if src.kind == .messages || src.kind == .wxOfficial {
+                            trivialBankNoticeSources.append(src)
                         }
                     } else {
                         nonTrivial.append(src)
@@ -823,18 +869,22 @@ public final class MacEngineRuntime {
                 }
                 if !trivialTargets.isEmpty {
                     let targets = trivialTargets
-                    let smsBatch = trivialSMSSources
+                    let noticeBatch = trivialBankNoticeSources
                     let wRepo = self.walletRepo
-                    let (markedCount, syncedBilling) = try await Task.detached(priority: .utility) {
+                    let (markedCount, syncedBilling, syncedSpend) = try await Task.detached(priority: .utility) {
                         let synced = (try? CardBillingCycleSMSParser.syncHoldings(
-                            from: smsBatch,
+                            from: noticeBatch,
+                            walletRepository: wRepo
+                        )) ?? []
+                        let spend = (try? CardSpendProgressNoticeParser.syncParticipations(
+                            from: noticeBatch,
                             walletRepository: wRepo
                         )) ?? []
                         let done = try repo.markSourcesDoneBatch(targets)
-                        return (done, synced)
+                        return (done, synced, spend)
                     }.value
                     processedCount += markedCount
-                    if !syncedBilling.isEmpty {
+                    if !syncedBilling.isEmpty || !syncedSpend.isEmpty {
                         anyContentDeltaAcrossRun = true
                         onDataChanged?()
                     } else {
@@ -861,6 +911,7 @@ public final class MacEngineRuntime {
                                     || outcome.factsApplied > 0
                                     || outcome.pendingFactsQueued > 0
                                     || !outcome.billingCycleUpdatedHoldingIds.isEmpty
+                                    || !outcome.spendProgressUpdatedParticipationIds.isEmpty
                             }
                         }
                         while let changed = await group.next() {
@@ -892,6 +943,7 @@ public final class MacEngineRuntime {
                                         || outcome.factsApplied > 0
                                         || outcome.pendingFactsQueued > 0
                                         || !outcome.billingCycleUpdatedHoldingIds.isEmpty
+                                        || !outcome.spendProgressUpdatedParticipationIds.isEmpty
                                 }
                             }
                         }

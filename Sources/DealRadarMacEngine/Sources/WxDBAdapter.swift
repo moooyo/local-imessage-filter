@@ -241,15 +241,18 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
     }
 
-    /// Lists selectable WeChat groups (`group`) and official accounts (`biz`) from `wx-db`.
+    /// Lists selectable WeChat groups (`group`) and official accounts (`biz`) from `wx-db`,
+    /// also surfacing legacy non-`gh_` bank/card official accounts (such as `jinsuiqqcard` or `cmb4008205555`)
+    /// that `wx-db` classifies under `kind = person`.
     public func listSelectableRooms(query: String? = nil, limitPerKind: Int = 500) async throws -> [WxDBRoomSummary] {
         guard let cfg = config else { throw WxDBClientError.unconfigured }
         let clampedLimit = max(1, min(1000, limitPerKind))
         var results: [WxDBRoomSummary] = []
+        var seenRoomIds: Set<String> = []
 
-        for kind in WxDBRoomKind.allCases {
+        func fetchKind(_ rawKind: String) async throws -> [WxDBRoomSummary] {
             var items = [
-                URLQueryItem(name: "kind", value: kind.rawValue),
+                URLQueryItem(name: "kind", value: rawKind),
                 URLQueryItem(name: "limit", value: String(clampedLimit)),
             ]
             if let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
@@ -257,7 +260,32 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             }
             let data = try await getJSON(path: "/api/rooms", queryItems: items, config: cfg, timeout: 15)
             let page = try JSONDecoder().decode(RoomsPageResponse.self, from: data)
-            results.append(contentsOf: page.items)
+            return page.items
+        }
+
+        for kind in WxDBRoomKind.allCases {
+            for room in try await fetchKind(kind.rawValue) where seenRoomIds.insert(room.roomId).inserted {
+                results.append(room)
+            }
+        }
+
+        // Legacy bank official accounts with custom handles (e.g. `jinsuiqqcard`, `cmb4008205555`) are stored
+        // by `wx-db` under `kind = person`. Pull them non-fatally and normalize them to `.biz` so the picker
+        // and poller treat them identically to `gh_*` official accounts.
+        if let personRooms = try? await fetchKind("person") {
+            for room in personRooms where Self.isLegacyOfficialAccount(room) && seenRoomIds.insert(room.roomId).inserted {
+                results.append(
+                    WxDBRoomSummary(
+                        roomId: room.roomId,
+                        title: room.title,
+                        kind: WxDBRoomKind.biz.rawValue,
+                        messageCount: room.messageCount,
+                        lastTs: room.lastTs,
+                        lastPreview: room.lastPreview,
+                        pinnedTs: room.pinnedTs
+                    )
+                )
+            }
         }
 
         return results.sorted { lhs, rhs in
@@ -267,6 +295,31 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             if lhs.lastTs != rhs.lastTs { return lhs.lastTs > rhs.lastTs }
             return lhs.title < rhs.title
         }
+    }
+
+    private static let legacyOfficialTitleKeywords: [String] = [
+        "银行", "信用卡", "微信支付", "云闪付", "银联",
+    ]
+
+    static func isLegacyOfficialAccount(_ room: WxDBRoomSummary) -> Bool {
+        guard room.kind == "person" else { return false }
+        let rid = room.roomId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rid.isEmpty,
+              !rid.hasPrefix("wxid_"),
+              !rid.hasPrefix("unknown:"),
+              !rid.contains("@"),
+              rid != "notification_messages",
+              rid != "notifymessage",
+              rid != "weixin" else {
+            return false
+        }
+        let title = room.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return false }
+        if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: title),
+           known.domain == .bank || known.domain == .payment || known.domain == .cardNetwork {
+            return true
+        }
+        return legacyOfficialTitleKeywords.contains(where: { title.contains($0) })
     }
 
     // MARK: - SourceAdapter (Live Poll)

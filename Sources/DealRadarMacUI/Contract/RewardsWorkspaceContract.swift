@@ -768,6 +768,7 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let statusCategory: TrackingStatusFilter
     public let phases: Set<TrackingPhaseFilter>
     public let headlineProgress: ProgressSnapshot?
+    public let includesAutoSpendEstimate: Bool
     public let priorPeriodNote: PriorPeriodInlineNote?
     public let openOccurrence: OpenOccurrenceSummary?
     public let isStopped: Bool
@@ -784,6 +785,7 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
         statusCategory: TrackingStatusFilter,
         phases: Set<TrackingPhaseFilter>? = nil,
         headlineProgress: ProgressSnapshot?,
+        includesAutoSpendEstimate: Bool = false,
         priorPeriodNote: PriorPeriodInlineNote?,
         openOccurrence: OpenOccurrenceSummary?,
         isStopped: Bool = false,
@@ -805,6 +807,7 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
             }
         }
         self.headlineProgress = headlineProgress
+        self.includesAutoSpendEstimate = includesAutoSpendEstimate
         self.priorPeriodNote = priorPeriodNote
         self.openOccurrence = openOccurrence
         self.isStopped = isStopped

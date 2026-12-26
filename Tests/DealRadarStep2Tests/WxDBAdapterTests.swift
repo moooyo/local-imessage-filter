@@ -95,6 +95,42 @@ struct WxDBAdapterTests {
         #expect(rooms[1].roomId == "100@chatroom")
     }
 
+    @Test("listSelectableRooms surfaces legacy non-gh_ bank official accounts classified as person and excludes real contacts")
+    func listSelectableRoomsIncludesLegacyBankOfficialAccounts() async throws {
+        let transport = MockWxDBTransport { req in
+            let kind = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "kind" })?.value
+            switch kind {
+            case "group":
+                return (200, Data(#"{"total":0,"items":[]}"#.utf8), [:])
+            case "biz":
+                let json = #"{"total":1,"items":[{"room_id":"gh_7288643f1fe1","title":"中信银行信用卡","kind":"biz","message_count":670,"last_ts":1700003000,"pinned_ts":null}]}"#
+                return (200, Data(json.utf8), [:])
+            case "person":
+                let json = """
+                {"total":5,"items":[
+                  {"room_id":"jinsuiqqcard","title":"农业银行信用卡","kind":"person","message_count":707,"last_ts":1700004000,"pinned_ts":null},
+                  {"room_id":"cmb4008205555","title":"招商银行信用卡","kind":"person","message_count":137,"last_ts":1700002000,"pinned_ts":null},
+                  {"room_id":"wxid_abc123","title":"农行 春晓","kind":"person","message_count":24,"last_ts":1700005000,"pinned_ts":null},
+                  {"room_id":"259849854@openim","title":"建行王安琪","kind":"person","message_count":63,"last_ts":1700006000,"pinned_ts":null},
+                  {"room_id":"mcdonalds888","title":"麦当劳","kind":"person","message_count":71,"last_ts":1700007000,"pinned_ts":null}
+                ]}
+                """
+                return (200, Data(json.utf8), [:])
+            default:
+                return (200, Data(#"{"total":0,"items":[]}"#.utf8), [:])
+            }
+        }
+
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok"),
+            transport: transport
+        )
+        let rooms = try await adapter.listSelectableRooms()
+        #expect(rooms.map(\.roomId) == ["jinsuiqqcard", "gh_7288643f1fe1", "cmb4008205555"])
+        #expect(rooms.allSatisfy { $0.roomKind == .biz })
+    }
+
     @Test("pollLive uses 5-minute rewind with all 3 keyset params, deduplicates msg_key, separates quotes, and downloads posters")
     func pollLiveRewindQuotesAndBlobs() async throws {
         let (_, repo, attachments, tempDir) = try makeFixtureEnv()

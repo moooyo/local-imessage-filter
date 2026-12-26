@@ -1564,7 +1564,7 @@ public struct WalletCardDetailView: View {
                     .font(DRFont.bodyStrong)
                     .foregroundStyle(DRColor.ink)
                 Spacer()
-                Text(hasBoth ? "先领上月，再刷下月" : "\(store.referenceDate.year)年\(store.referenceDate.month)月")
+                Text(verbatim: hasBoth ? "先领上月，再刷下月" : "\(store.referenceDate.year)年\(store.referenceDate.month)月")
                     .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                     .monospacedDigit()
@@ -1707,6 +1707,14 @@ public struct WalletCardDetailView: View {
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(DRColor.mint, in: Capsule())
+                        }
+                        if task.includesAutoSpendEstimate {
+                            Text("按推送预估")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.dim)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(DRColor.hover, in: Capsule())
                         }
                     }
 
