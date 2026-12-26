@@ -51,7 +51,15 @@ APP_BUNDLE="$DIST_DIR/$DISPLAY_NAME.app"
 PROJECT_PATH="$ROOT_DIR/macOS/DealRadar.xcodeproj"
 ENTITLEMENTS_FILE="$ROOT_DIR/macOS/App/DealRadar.entitlements"
 DERIVED_DIR="$(mktemp -d /tmp/dealradar-build-app.XXXXXX)"
-trap 'rm -rf "$DERIVED_DIR"' EXIT
+BUILT_APP="$DERIVED_DIR/Build/Products/$XCODE_CONFIG/$DISPLAY_NAME.app"
+cleanup() {
+    # xcodebuild registers the temp product with LaunchServices; unregister it before deleting.
+    if [[ -d "$BUILT_APP" ]]; then
+        "$LSREGISTER" -u "$BUILT_APP" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$DERIVED_DIR"
+}
+trap cleanup EXIT
 
 export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
 
@@ -64,7 +72,6 @@ xcodebuild build \
     -derivedDataPath "$DERIVED_DIR" \
     CODE_SIGNING_ALLOWED=NO
 
-BUILT_APP="$DERIVED_DIR/Build/Products/$XCODE_CONFIG/$DISPLAY_NAME.app"
 if [[ ! -d "$BUILT_APP" ]]; then
     echo "Error: Built app not found at $BUILT_APP" >&2
     exit 1
