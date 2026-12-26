@@ -574,6 +574,68 @@ public enum IssuerRegistry {
             || lowered.contains("airlines") || lowered.contains("airways")
     }
 
+    private static let officialURLDomainMap: [(suffix: String, issuerKey: String)] = [
+        ("ccb.com", "ccb"),
+        ("ccb.cn", "ccb"),
+        ("abchina.com.cn", "abc"),
+        ("abchina.com", "abc"),
+        ("icbc.com.cn", "icbc"),
+        ("icbc.com", "icbc"),
+        ("boc.cn", "boc"),
+        ("cmbchina.com", "cmb"),
+        ("cmbt.cn", "cmb"),
+        ("bankcomm.com", "bocom"),
+        ("95559.com.cn", "bocom"),
+        ("cib.com.cn", "cib"),
+        ("ecitic.com", "citic"),
+        ("zxcard.cn", "citic"),
+        ("citicbank.com", "citic"),
+        ("spdb.com.cn", "spdb"),
+        ("spdbccc.com.cn", "spdb"),
+        ("cgbchina.com.cn", "cgb"),
+        ("gdb.com.cn", "cgb"),
+        ("pingan.com.cn", "pab"),
+        ("pingan.com", "pab"),
+        ("cebbank.com", "ceb"),
+        ("cmbc.com.cn", "cmbc"),
+        ("hxb.com.cn", "hxb"),
+        ("psbc.com", "psbc"),
+        ("hsbc.com.cn", "hsbc"),
+        ("hsbc.com.hk", "hsbc"),
+        ("bosc.cn", "bosc"),
+        ("bankofbeijing.com.cn", "bob"),
+        ("cup.com.cn", "unionpay"),
+        ("95516.com", "unionpay"),
+    ]
+
+    /// Maps an unambiguous official bank/card-network campaign URL host (e.g. `syx6.dmsp.ccb.com`)
+    /// to its canonical issuer. Returns `nil` for generic third-party or unrecognized hosts.
+    public static func matchIssuerFromURL(_ urlString: String) -> CanonicalIssuer? {
+        guard let host = URLComponents(string: urlString)?.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        for entry in officialURLDomainMap {
+            if host == entry.suffix || host.hasSuffix("." + entry.suffix) {
+                return aliasLookup[entry.issuerKey]
+            }
+        }
+        return nil
+    }
+
+    /// Extracts distinct canonical bank/network issuers identified by official campaign URLs inside `text`.
+    public static func extractOfficialURLIssuers(from text: String) -> [CanonicalIssuer] {
+        let urls = extractOrderedURLs(from: text)
+        guard !urls.isEmpty else { return [] }
+        var seen = Set<String>()
+        var result: [CanonicalIssuer] = []
+        for url in urls {
+            if let issuer = matchIssuerFromURL(url), seen.insert(issuer.key).inserted {
+                result.append(issuer)
+            }
+        }
+        return result
+    }
+
     private static let orderedURLRegex = try! NSRegularExpression(
         pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#
     )

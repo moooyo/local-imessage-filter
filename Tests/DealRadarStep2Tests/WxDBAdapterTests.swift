@@ -1,8 +1,11 @@
+import CoreGraphics
 import DealRadarCore
 import DealRadarMacEngine
 import Foundation
+import ImageIO
 import os
 import Testing
+import UniformTypeIdentifiers
 
 @Suite("wx-db HTTP Pull Adapter")
 struct WxDBAdapterTests {
@@ -24,6 +27,20 @@ struct WxDBAdapterTests {
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
             return (data, response)
         }
+    }
+
+    private func makeValidPNG(width: Int = 600, height: Int = 800) throws -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let img = try #require(ctx.makeImage())
+        let out = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, img, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        return out as Data
     }
 
     private func makeFixtureEnv() throws -> (DatabaseContainer, SourceRepository, AttachmentStore, URL) {
@@ -83,7 +100,7 @@ struct WxDBAdapterTests {
         let (_, repo, attachments, tempDir) = try makeFixtureEnv()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let samplePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let samplePNG = try makeValidPNG(width: 600, height: 800)
         let callCounter = OSAllocatedUnfairLock(initialState: 0)
 
         let transport = MockWxDBTransport { req in
@@ -323,5 +340,192 @@ struct WxDBAdapterTests {
             rawText: "短信"
         )
         #expect(await adapter.resolveContextWebURL(for: smsSource) == nil)
+    }
+
+    @Test("pending_images tracks thumb-only WeChat images and captures them once wx-db upgrades to original")
+    func pendingImageUpgradeCapturesFullResPoster() async throws {
+        let (_, repo, attachments, tempDir) = try makeFixtureEnv()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let posterPNG = try makeValidPNG(width: 750, height: 1200)
+        let sha = String(repeating: "b", count: 64)
+        let state = OSAllocatedUnfairLock(initialState: (
+            now: Date(timeIntervalSince1970: 1_700_000_000),
+            upgraded: false
+        ))
+
+        let transport = MockWxDBTransport { req in
+            let path = req.url?.path ?? ""
+            if path.hasPrefix("/blob/") {
+                return (200, posterPNG, ["Content-Type": "image/png"])
+            }
+            let isUpgraded = state.withLock { $0.upgraded }
+            let query = req.url?.query ?? ""
+            // Return the pending-image message when polled initially or when refreshed around sent_ts=1700000000.
+            if query.contains("after_ts=1699999999") || !query.contains("after_ts=") {
+                let quality = isUpgraded ? "original" : "thumb"
+                let json = """
+                [
+                  {
+                    "id": 301,
+                    "msg_key": "srv:grp:img301",
+                    "room_id": "100@chatroom",
+                    "sender": "wxid_bob",
+                    "sender_name": "Bob",
+                    "sent_ts": 1700000000,
+                    "sort_seq": 1,
+                    "recalled": false,
+                    "text": "",
+                    "attachments": [
+                      {"slot": "main", "role": "image", "quality": "\(quality)", "blob_sha256": "\(sha)", "filename": "promo.png", "mime": "image/png"}
+                    ]
+                  }
+                ]
+                """
+                return (200, Data(json.utf8), [:])
+            }
+            return (200, Data("[]".utf8), [:])
+        }
+
+        let room = WxDBRoomSelection(roomId: "100@chatroom", title: "卡友群", kind: .group)
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok", selectedRooms: [room]),
+            sourceRepository: repo,
+            attachmentStore: attachments,
+            transport: transport,
+            nowProvider: { state.withLock { $0.now } }
+        )
+
+        // First poll sees only `quality: "thumb"` -> does not create a blurry source, records tracker.
+        let p1 = try await adapter.pollLive(limit: 50)
+        #expect(p1.capturedSources.isEmpty)
+
+        // Advance past 2-minute backoff and flip wx-db image to `original`.
+        state.withLock {
+            $0.now = $0.now.addingTimeInterval(180)
+            $0.upgraded = true
+        }
+        let p2 = try await adapter.pollLive(limit: 50)
+        #expect(p2.capturedSources.count == 1)
+        #expect(p2.capturedSources[0].upstreamId == "srv:grp:img301")
+        #expect(p2.capturedSources[0].assetHashes.count == 1)
+    }
+
+    @Test("24h reconciliation captures delayed out-of-order messages older than 30-minute rewind window")
+    func periodicReconcileCapturesDelayedMessages() async throws {
+        let (_, repo, attachments, tempDir) = try makeFixtureEnv()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let nowLock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_010_000))
+        let includeDelayed = OSAllocatedUnfairLock(initialState: false)
+
+        let transport = MockWxDBTransport { req in
+            let q = Dictionary(
+                uniqueKeysWithValues: (URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+                    .map { ($0.name, $0.value ?? "") }
+            )
+            let afterTs = Int64(q["after_ts"] ?? "0") ?? 0
+            let showDelayed = includeDelayed.withLock { $0 }
+            if !q.keys.contains("after_ts") {
+                let json = """
+                [{"id":500,"msg_key":"srv:grp:500","room_id":"100@chatroom","sender":"u1","sender_name":"A","sent_ts":1700010000,"sort_seq":1,"recalled":false,"text":"最新消息","attachments":[]}]
+                """
+                return (200, Data(json.utf8), [:])
+            }
+            // Delayed message has sent_ts = 1700002000 (8000s older than cursor -> outside 1800s rewind, inside 24h reconcile).
+            if showDelayed && afterTs < 1_700_002_000 {
+                let json = """
+                [
+                  {"id":599,"msg_key":"srv:grp:delayed","room_id":"100@chatroom","sender":"u2","sender_name":"B","sent_ts":1700002000,"sort_seq":1,"recalled":false,"text":"延迟2小时同步的建行满减活动","attachments":[]},
+                  {"id":500,"msg_key":"srv:grp:500","room_id":"100@chatroom","sender":"u1","sender_name":"A","sent_ts":1700010000,"sort_seq":1,"recalled":false,"text":"最新消息","attachments":[]}
+                ]
+                """
+                return (200, Data(json.utf8), [:])
+            }
+            return (200, Data("[]".utf8), [:])
+        }
+
+        let room = WxDBRoomSelection(roomId: "100@chatroom", title: "卡友群", kind: .group)
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok", selectedRooms: [room]),
+            sourceRepository: repo,
+            attachmentStore: attachments,
+            transport: transport,
+            nowProvider: { nowLock.withLock { $0 } }
+        )
+
+        let p1 = try await adapter.pollLive(limit: 50)
+        #expect(p1.capturedSources.map(\.upstreamId) == ["srv:grp:500"])
+
+        // 35 minutes later, a delayed message synced into wx-db with sent_ts 2+ hours earlier.
+        includeDelayed.withLock { $0 = true }
+        nowLock.withLock { $0 = $0.addingTimeInterval(2_100) }
+        let p2 = try await adapter.pollLive(limit: 50)
+        #expect(p2.capturedSources.map(\.upstreamId) == ["srv:grp:delayed"])
+    }
+
+    @Test("sparse-text official articles attach static promo posters for VLM while filtering GIFs, thin buttons, and undecodable blobs")
+    func sparseOfficialArticleExtractsContentPostersOnly() async throws {
+        let (_, repo, attachments, tempDir) = try makeFixtureEnv()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let posterSHA = String(repeating: "c", count: 64)
+        let buttonSHA = String(repeating: "d", count: 64)
+        let gifSHA = String(repeating: "e", count: 64)
+        let corruptSHA = String(repeating: "f", count: 64)
+
+        let posterData = try makeValidPNG(width: 750, height: 1100)
+        let buttonStripData = try makeValidPNG(width: 750, height: 121)
+        let gifHeaderData = Data("GIF89a\u{01}\u{00}\u{01}\u{00}".utf8)
+        let rawHEVCData = Data([0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF])
+
+        let transport = MockWxDBTransport { req in
+            let path = req.url?.path ?? ""
+            if path.contains(posterSHA) { return (200, posterData, ["Content-Type": "image/png"]) }
+            if path.contains(buttonSHA) { return (200, buttonStripData, ["Content-Type": "image/png"]) }
+            if path.contains(gifSHA) { return (200, gifHeaderData, ["Content-Type": "image/gif"]) }
+            if path.contains(corruptSHA) { return (200, rawHEVCData, ["Content-Type": "image/jpeg"]) }
+            if path.contains("/api/articles/99") {
+                let html = "<article><img src=\\\"/blob/\(gifSHA)\\\"><img src=\\\"/blob/\(posterSHA)\\\"><img src=\\\"/blob/\(buttonSHA)\\\"><img src=\\\"/blob/\(corruptSHA)\\\"><p>以上内容为广告</p></article>"
+                let json = """
+                {"id":99,"canonical_url":"https://mp.weixin.qq.com/s/ccb","publisher_name":"中国建设银行","title":"建行支付立减金活动合集","capture_state":"complete","safe_html":"\(html)"}
+                """
+                return (200, Data(json.utf8), [:])
+            }
+            let json = """
+            [
+              {
+                "id": 401,
+                "msg_key": "srv:biz:401",
+                "room_id": "gh_ccb",
+                "sender": "gh_ccb",
+                "sender_name": "中国建设银行",
+                "sent_ts": 1700000000,
+                "sort_seq": 1,
+                "recalled": false,
+                "text": "",
+                "attachments": [],
+                "articles": [
+                  {"article_id": 99, "item_index": 0, "title": "建行支付立减金活动合集", "publisher_name": "中国建设银行", "canonical_url": "https://mp.weixin.qq.com/s/ccb", "capture_state": "complete"}
+                ]
+              }
+            ]
+            """
+            return (200, Data(json.utf8), [:])
+        }
+
+        let room = WxDBRoomSelection(roomId: "gh_ccb", title: "中国建设银行", kind: .biz)
+        let adapter = WxDBAdapter(
+            config: WxDBConfig(baseURL: URL(string: "http://127.0.0.1:8787")!, apiToken: "tok", selectedRooms: [room]),
+            sourceRepository: repo,
+            attachmentStore: attachments,
+            transport: transport
+        )
+
+        let res = try await adapter.pollLive(limit: 50)
+        #expect(res.capturedSources.count == 1)
+        let src = res.capturedSources[0]
+        // Only the 750x1100 static poster should be attached (GIF, 750x121 button strip, and corrupt HEVC all filtered out).
+        #expect(src.assetHashes.count == 1)
     }
 }

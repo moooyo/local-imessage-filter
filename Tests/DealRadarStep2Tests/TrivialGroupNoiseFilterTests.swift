@@ -666,4 +666,74 @@ struct TrivialGroupNoiseFilterTests {
         #expect(window.hasEarlier == true)
         #expect(window.hasLater == true)
     }
+
+    @Test("DiscoverCodec deterministic guards fix 4B audience/issuer/category hallucinations and honor official bank URLs (4A/5A)")
+    func discoverCodecDeterministicGuards4A5A() {
+        // 1. Hallucinated wrong bank issuer ("中国建设银行" on unambiguous "中行APP" text) + hallucinated new_customer -> invited
+        let bocText = "中行APP--生活--惠聚安徽--信用卡优惠--感恩回馈，特邀专享--安徽专属--领盒马礼品卡30"
+        let bocFixed = DiscoverCodec.normalizeAndFilterCard(
+            DiscoverCard(
+                issuer: "中国建设银行",
+                title: "中行APP领盒马礼品卡30元",
+                benefit: "领盒马礼品卡30元",
+                category: .directDiscount,
+                audience: .newCustomer
+            ),
+            receivedAt: "2026-12-20T11:35:00Z",
+            sourceText: bocText,
+            hasPosterImages: false
+        )
+        #expect(bocFixed?.issuer == "中国银行")
+        #expect(bocFixed?.audience == .invited)
+
+        // 2. Hallucinated card_apply + new_customer on plain deposit transfer promo -> task_campaign + all
+        let cmbText = "广州招行去20大毛 符合的先报名，转8000放24小时就可以领20🧧 https://actship-activityui.paas.cmbchina.com/Main?activityId=1"
+        let cmbFixed = DiscoverCodec.normalizeAndFilterCard(
+            DiscoverCard(
+                issuer: "招商银行",
+                title: "招行信用卡新户转存领红包",
+                benefit: "转8000元放24小时领20元红包",
+                category: .cardApply,
+                audience: .newCustomer
+            ),
+            receivedAt: "2026-12-26T07:02:00Z",
+            sourceText: cmbText,
+            hasPosterImages: false
+        )
+        #expect(cmbFixed?.category == .taskCampaign)
+        #expect(cmbFixed?.audience == .all)
+
+        // 3. Official bank campaign URL exempts bare discount summary from checkout-fragment rejection
+        let ccbURLText = "https://syx6.dmsp.ccb.com/ccbact/m3958/DP21142612161547GG5A-act.html#/ 建行信用卡14元立减金"
+        #expect(IssuerRegistry.extractOfficialURLIssuers(from: ccbURLText).map(\.key) == ["ccb"])
+        let ccbKept = DiscoverCodec.normalizeAndFilterCard(
+            DiscoverCard(
+                issuer: "中国建设银行",
+                title: "建行信用卡14元立减金",
+                benefit: "建行信用卡立减14元",
+                category: .directDiscount,
+                audience: .all
+            ),
+            receivedAt: "2026-12-24T01:34:00Z",
+            sourceText: ccbURLText,
+            hasPosterImages: false
+        )
+        #expect(ccbKept != nil)
+
+        // 4. Merchant acquiring fee spam rejected
+        #expect(DiscoverCodec.normalizeAndFilterCard(
+            DiscoverCard(
+                issuer: "长沙银行",
+                title: "长沙银行收单手续费减免活动",
+                benefit: "商户收单绑定长沙银行对私账户，扫码交易手续费减免",
+                category: .taskCampaign,
+                audience: .unknown
+            ),
+            receivedAt: "2026-12-21T06:44:00Z"
+        ) == nil)
+
+        // 5. Undecodable raw HEVC bytes rejected by VisionPosterAnalyzer.isDecodableImage
+        let rawHEVC = Data([0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01])
+        #expect(VisionPosterAnalyzer.isDecodableImage(rawHEVC) == false)
+    }
 }

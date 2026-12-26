@@ -571,17 +571,18 @@ struct PosterMaterialAndBackfillCutoffTests {
         // Advance clock so any redundant KV write would produce a distinct `updated_at`.
         recorder.lock.withLock { recorder.currentNow = Date(timeIntervalSince1970: TimeInterval(seedTs + 7_200)) }
 
-        // Poll 2: first idle poll past 5-min window runs rewind once, skips KV write, and settles cursor.
+        // Poll 2: first idle poll past rewind window runs rewind once (+ due 24h reconcile after 1h elapsed), skips KV write, and settles cursor.
         _ = try await adapter.pollLive(limit: 50)
-        // Poll 3: subsequent idle poll uses exact cursor `(after_ts, after_seq, after_id)`.
+        // Poll 3: immediate subsequent idle poll uses exact settled cursor `(after_ts, after_seq, after_id)`.
         _ = try await adapter.pollLive(limit: 50)
 
         let captured = recorder.lock.withLock { recorder.queries }
-        #expect(captured.count == 3)
-        #expect(captured[1]["after_ts"] == String(seedTs - 300))
-        #expect(captured[2]["after_ts"] == String(seedTs))
-        #expect(captured[2]["after_seq"] == "7")
-        #expect(captured[2]["after_id"] == "42")
+        #expect(captured.count == 4)
+        #expect(captured[1]["after_ts"] == String(seedTs - WxDBAdapter.liveRewindSeconds))
+        #expect(captured[2]["after_ts"] == String(seedTs + 7_200 - WxDBAdapter.reconcileWindowSeconds))
+        #expect(captured[3]["after_ts"] == String(seedTs))
+        #expect(captured[3]["after_seq"] == "7")
+        #expect(captured[3]["after_id"] == "42")
 
         let afterIdleUpdatedAt = try await db.writer.read { db in
             try String.fetchOne(db, sql: "SELECT updated_at FROM local_kv WHERE key = ?", arguments: [cursorKey])

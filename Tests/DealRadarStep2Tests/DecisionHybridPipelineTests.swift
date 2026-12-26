@@ -1,8 +1,11 @@
+import CoreGraphics
 import DealRadarAI
 import DealRadarCore
 import DealRadarMacEngine
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 
 private final class RecordingChatTransport: AIInferenceTransport, @unchecked Sendable {
     private let lock = NSLock()
@@ -659,13 +662,18 @@ struct DecisionHybridPipelineTests {
         #expect(decision1.calls.count == 1)
 
         // 2. wx_group with a readable poster skips JointGate completely (0 decision calls).
-        let tinyPNG = Data([
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-            0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x01, 0x2C,
-            0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        ])
-        let posterRef = try stack.attachments.store(data: tinyPNG, ext: "png", role: .poster, sourceId: "wx-group-poster")
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: 300, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImg = try #require(ctx.makeImage())
+        let pngBuf = NSMutableData()
+        let pngDest = try #require(CGImageDestinationCreateWithData(pngBuf as CFMutableData, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(pngDest, cgImg, nil)
+        #expect(CGImageDestinationFinalize(pngDest))
+        let readablePNG = pngBuf as Data
+        let posterRef = try stack.attachments.store(data: readablePNG, ext: "png", role: .poster, sourceId: "wx-group-poster")
         let posterGroupSrc = try stack.sourceRepo.captureSource(SourceRecord(
             id: "wx-group-poster",
             kind: .wxGroup,

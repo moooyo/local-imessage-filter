@@ -449,12 +449,42 @@ struct DealRadarCoreKernelTests {
             Issue.record("Ambiguous multi-candidate receipt must route to pending_facts")
         }
 
-        // Airline mileage SMS -> rejected
+        // Airline mileage SMS -> ordinary balance rejected, explicit expiry notice accepted (6A)
         let airlineSMS = FactReadItem(src: "B1", category: .balanceCheckpoint, polarity: .confirmed, issuer: "中国南方航空", summary: "里程余额52000", amount: 52000, unit: .miles)
         if case .rejected(let r) = EvidenceGuard.validateFact(airlineSMS, source: smsSource) {
             #expect(r == "airline_mileage_sms_excluded")
         } else {
             Issue.record("Airline mileage SMS must be rejected")
+        }
+
+        let expirySource = SourceRecord(
+            id: "s-csair-exp",
+            kind: .messages,
+            streamKey: "messages:default",
+            senderId: "95539",
+            receivedAt: "2026-12-25T02:08:00Z",
+            rawText: "【南航】您尾号7382的会员卡有302里程将在2027-01-01零点到期。",
+            blocks: [SourceBlock(id: "B1", author: "95539", quoted: false, text: "【南航】您尾号7382的会员卡有302里程将在2027-01-01零点到期。")]
+        )
+        let expiryFact = FactReadItem(
+            src: "B1",
+            category: .awardDelivered,
+            polarity: .confirmed,
+            issuer: "中国南方航空",
+            summary: "南航302里程即将到期",
+            quantity: 302,
+            amount: 302,
+            unit: .miles,
+            expiresAt: "2027-01-01",
+            rewardKind: .voucher
+        )
+        if case .grantEntitlements(let records) = EvidenceGuard.validateFact(expiryFact, source: expirySource) {
+            #expect(records.count == 1)
+            #expect(records[0].canonicalIssuer == "中国南方航空")
+            #expect(records[0].expiresAt == "2027-01-01")
+            #expect(records[0].state == .available)
+        } else {
+            Issue.record("Explicit airline mileage expiry SMS must create an expiring entitlement")
         }
 
         // Negation -> rejected

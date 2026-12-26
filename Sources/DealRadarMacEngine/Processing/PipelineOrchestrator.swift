@@ -887,7 +887,7 @@ public final class PipelineOrchestrator: Sendable {
                     sourceId: source.id
                 )
                 if let imgData = try? store.readData(for: ref), !imgData.isEmpty {
-                    if isWxDBMedia && VisionPosterAnalyzer.isUnreadableThumbnail(imgData) {
+                    if isWxDBMedia && (!VisionPosterAnalyzer.isDecodableImage(imgData) || VisionPosterAnalyzer.isUnreadableThumbnail(imgData)) {
                         continue
                     }
                     if source.kind != .manual && VisionPosterAnalyzer.isCheckoutScreenshot(imgData, assetHash: ref.sha256) {

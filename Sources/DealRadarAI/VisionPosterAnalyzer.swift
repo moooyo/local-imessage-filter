@@ -206,10 +206,28 @@ public enum VisionPosterAnalyzer {
         return pixelDimensions(of: source)
     }
 
+    /// Returns `true` when `rawData` decodes as a valid raster image with positive pixel dimensions.
+    public static func isDecodableImage(_ rawData: Data) -> Bool {
+        pixelDimensions(of: rawData) != nil
+    }
+
     /// Returns `true` when `rawData` decodes as a real image whose longest edge is below `minimumReadablePosterLongEdge`.
     public static func isUnreadableThumbnail(_ rawData: Data) -> Bool {
         guard let dims = pixelDimensions(of: rawData) else { return false }
         return max(dims.width, dims.height) < minimumReadablePosterLongEdge
+    }
+
+    /// Filters official-account article illustrations to real static promo posters, dropping animated GIFs,
+    /// small decorative icons/QR tiles, thin horizontal button strips (e.g. 750x121), and footer ad banners (1024x260).
+    public static func isArticleContentPoster(_ rawData: Data) -> Bool {
+        guard !rawData.isEmpty,
+              !rawData.starts(with: Data("GIF8".utf8)),
+              let dims = pixelDimensions(of: rawData) else {
+            return false
+        }
+        guard dims.width >= 450, dims.height >= 400 else { return false }
+        let widthToHeight = Double(dims.width) / Double(dims.height)
+        return widthToHeight <= 2.5
     }
 
     // MARK: - Checkout / Payment-Selection Screenshot Guard (Preserving Legitimate First-Bind Posters)

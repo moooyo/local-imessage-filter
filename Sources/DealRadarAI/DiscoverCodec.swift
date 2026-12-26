@@ -16,35 +16,35 @@ public enum DiscoverCodec {
        - 银行或支付平台活动页展示的多个合作商户代金券列表（如交通银行「最红星期五」、招商银行「周三五折」、广发「超级广发日」、或某行白金卡/权益领券页下展示的名创优品/奈雪/必胜客/海底捞/肯德基/霸王茶姬等合作品牌列表），`issuer` 必须填写主办银行或支付平台（如“交通银行”“招商银行”），合并为一条活动并保留适用范围，绝不能把每个合作商家拆成独立条目或把商家名写成 `issuer`。
        - 通过支付宝、微信支付、云闪付、京东金融、抖音支付等渠道付款但**明确仅限某一家银行卡**参与的活动（如支付宝还建行/中行信用卡满减、京东金融农行数币还款、云闪付工行满减），`issuer` 必须填写该银行（如“中国建设银行”“中国农业银行”），付款方式写在 `path` 中；只有不限银行或多行通用的支付平台补贴，才把支付平台写成 `issuer`。
     4. 明确正收益边界：
-       - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay/翼支付等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品、限时免首年年费、以及银行存款/资产提升达标送明确立减金/卡券的活动属于有效优惠。
-       - 必须明确识别出具体主办机构；若截图/正文无法确认具体银行、卡组织、支付平台、航司或酒店品牌，直接返回 {"offers": []}，绝不要填“银行”“未知”“未明确”“信用卡”或活动名充当 `issuer`。
+       - 仅提取与银行、信用卡/借记卡、卡组织（银联/Visa/万事达/运通/JCB）、支付平台（微信支付/支付宝/云闪付/Apple Pay/翼支付等）、航司/酒店常旅客或金融权益相关的明确优惠机会；办卡首刷送明确立减金/赠品、限时免首年年费、明确写明高额返现比例/金额的升级白金卡活动、以及银行存款/资产提升达标送明确立减金/卡券/银行积分（如工银i豆、龙积分、招行积分等）的活动属于有效优惠。
+       - 必须明确识别出具体主办机构；若输入包含 `urlDomainIssuers`（银行官方活动域名解析结果），可据此确认主办银行；若截图/正文与域名均无法确认具体银行、卡组织、支付平台、航司或酒店品牌，直接返回 {"offers": []}，绝不要填“银行”“未知”“未明确”“信用卡”或活动名充当 `issuer`。
        - 未写明具体金额或是否免费的模糊“年费优惠”升级邀请、仅罗列某张信用卡常驻基础权益（如常驻返现比例、机场贵宾厅、代驾、盗失险、常驻年费/达标免年费政策，且无新户/首刷/限时开卡赠礼）的卡片介绍、**无具体折扣比例/加赠倍数/明确金额的常规积分商城或客户经理朋友圈泛泛引流贴**（如“积分兑换又来啦，立减金/京东券/米面粮油啥都有”）、仍需支付息费的账单/现金分期或取现/透支手续费打折、**消费贷/信用贷/网贷借款利率优惠券或首借免息/借款返红包等贷款推销**（如融e借、网商贷、借呗等）、以及**无额外满减/立减/返现的纯免息分期**（如纯 12/24 期 0 息），均不属于本应用范围（返回 {"offers": []}）。
        - **无保底纯概率抽奖/盲盒/开运签/瓜分**（如“至高抽88元”“瓜分万份好礼”“1分钱抽奖赢会员”且无明确保底金额）一律返回 {"offers": []}；若明确写有 **>=5 元保底金额**（如“抽5-20元微信立减金”“保底得10元”）则属于有效优惠。
-       - 普通电商商品打折、商场自身团购/开业券（如万象天地/皇庭广场无银行补贴）、外卖/餐饮平台自身补贴（如京东外卖/美团无银行补贴）、非银行会员卡（如小红书小红卡、京东PLUS联名会员）、运营商普通话费/流量包、听歌体验卡、1～2 元极低面额凑单小券，均返回 {"offers": []}。
-       - 基金/理财体验金、付费买保险才返券的搭售活动、以及 **POS 机/电签/码牌/刷卡机售卖或费率推广**（含押金/流量费/万25码牌等灰产广告），返回 {"offers": []}。
+       - 普通电商商品打折、商场自身团购/开业券（如万象天地/皇庭广场无银行补贴）、外卖/餐饮平台自身补贴（如京东外卖/美团无银行补贴）、非银行会员卡（如小红书小红卡、京东PLUS联名会员）、运营商普通话费/流量包、听歌体验卡、1～2 元极低面额凑单小券、以及仅奖励少量虚拟积分/喵币且无明确现金或券面值的拉人裂变任务，均返回 {"offers": []}。
+       - 基金/理财体验金、付费买保险才返券的搭售活动、以及 **POS 机/电签/码牌/刷卡机售卖、费率推广或商户收单手续费减免广告**（含押金/流量费/万25码牌/商户收单绑定对私账户等），返回 {"offers": []}。
        - 正文或海报明确标注“已售罄”“已抢完”“已结束”“名额已满”且无周期补货说明的失效信息，返回 {"offers": []}。
        - 微信「摇优惠 / 摇一摇」随机摇出的立减金或红包、拼多多砍一刀/拉人助力、群友个人二手出收/代拍代订、卡商代充（如“过期不管”“其他渠道报这里”）、闲鱼/转转商品截图，直接返回 {"offers": []}。
     5. 回执、晒单、已得奖励规则与模糊图片硬隔离：
        - 个人报名成功回执、达标通知、已发券/入账通知、验证码、普通消费/入账/账单/扣款截屏、群友“领取成功 / 已存入微信账号”等个人晒单截图、提问与闲聊，本身绝不是新优惠。
        - 仅展示“已发放/已到手”奖励的余额或核销使用规则（例如“我的刷卡金 / 总刷卡金 / 可用余额 / 刷卡金规则 / 立减金使用说明 / 消费满X元可抵扣已得刷卡金”）的截图或文本，**除非上下文明确说明了当前可参与获取该奖励的具体活动规则与入口**，否则一律返回 {"offers": []}。
-       - 微信/支付宝收银台付款选卡页、添加银行卡页，或个人定向/已领立减金提示中，**仅显示“XX银行立减X元”而没有任何具体活动规则、消费门槛、适用场景或明确参与方式**的碎片信息（很可能是个人立减金或特定账号特异提示），一律返回 {"offers": []}。
+       - 微信/支付宝收银台付款选卡页、添加银行卡页，或个人定向/已领立减金提示中，**仅显示“XX银行立减X元”而没有任何具体活动规则、消费门槛、适用场景或明确参与方式**的碎片信息（很可能是个人立减金或特定账号特异提示），一律返回 {"offers": []}；**但若消息附带明确的银行官方活动链接（如 ccb.com / abchina.com / cib.com.cn / cmbchina.com 等）且写明具体立减/返现/1元购金额，属于有效官方活动入口而非收银台碎片，应正常提取**。
        - 电商平台或分期商城的单品商品详情页截图（例如白酒、数码、日用品标注“指导价/到手价/信用卡分期0手续费/积分抵现”等），若**未明确写明具体主办银行名称及完整活动规则/入口**，一律返回 {"offers": []}，绝不要拿商品品牌（如“五粮液”“华为”“爱奇艺”）或活动口号充当 `issuer`。
-       - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”，只输出后半段的新活动，绝对不要把前半段的回执也写成一条优惠。
+       - 如果同一条消息里“前半段是回执/消费/验证码，后半段另附一个新活动”（例如“感谢您参与A活动！温馨提示：您还可同步报名B活动，本月资产达标可领80000工银i豆”），必须提取后半段的新活动，绝对不要把前半段的回执写成优惠，也不要因前半段是回执就漏掉后半段的新活动。
        - 若附带海报图片模糊、分辨率过低或无法清晰辨认具体机构与金额规则，严禁猜测或编造活动内容，必须直接返回 {"offers": []}。
     6. 群聊多发言人隔离：
        - 若输入包含不同 author 的群聊消息或他人 [QUOTED] 引用，绝对禁止把不同发言人的片段拼凑成一条优惠。
     7. 分类互斥优先级（按以下顺序择一归类，避免同一活动摇摆）：
-       - `card_apply`：**严格仅限信用卡**新办卡/核卡首刷礼/推荐办卡礼/明确限时免首年年费活动；借记卡或银行存款开户礼、老户升级返现归 `task_campaign`，纯支付工具首绑归 `direct_discount`，常驻年费/权益介绍不提取。
+       - `card_apply`：**严格仅限信用卡**新办卡/核卡首刷礼/推荐办卡礼/明确限时免首年年费活动；借记卡、银行存款转存/理财资产达标礼、老户升级返现一律归 `task_campaign`（严禁编造“信用卡新户”），纯支付工具首绑归 `direct_discount`，常驻年费/权益介绍不提取。
        - `points_bonus`：只要核心收益是多倍积分、积分加赠、积分抵现、积分兑换权益/还款金或里程加赠兑换（无论是否需先报名或领券），一律归 `points_bonus`。
        - `timed_drop`：核心动作是在固定时间点（如每日0点/10点、每周五）蹲点抢券/抢限量名额。
        - `task_campaign`：需先报名，或累计消费/笔数/资产提升达标后返现/领奖（含银行存款/借记卡开户达标礼、老户升级达标礼）。
        - `direct_discount`：无需复杂累计达标或定时蹲抢，直接付款满减/立减/首绑立减/即享折扣。
     输出 JSON 对象 {"offers": [...]}，其中每个元素为包含 8 个字段的 JSON 对象（无有效新优惠时返回 {"offers": []}）：
-    - issuer: 具体机构或品牌名（严禁填“银行”“未知”“未明确”）
-    - title: 简短中文标题（6-16字）
+    - issuer: 具体机构或品牌名（必须与原文或 urlDomainIssuers 一致，严禁填错银行或填“银行”“未知”“未明确”）
+    - title: 简短中文标题（6-16字，严禁编造原文未写的“信用卡”“新户”）
     - benefit: 核心正向收益与门槛（保留“最高/保底/首月免费/第二杯半价/共享上限”等限定词）
     - category: card_apply | points_bonus | timed_drop | task_campaign | direct_discount
-    - audience: all | new_customer(新户) | existing_customer(老户) | invited(受邀) | unknown
+    - audience: 默认填 all；**仅当原文明确写出“新户/新客/首次办卡/首刷礼”时才填 new_customer**，普通“主卡持卡人/名下信用卡/持卡人”必须填 all；明确写“受邀/特邀/邀约专享/定向”填 invited；明确写“老户/老客户/存量客户”填 existing_customer；无法判断填 unknown
     - cadence: 简短周期/限次/刷新规则（如“限1次”“每周五”“每月2次·周五至日”），原文未提填 null
     - deadline: 明确仅限活动消费/报名/参与截止日期，输出标准 ISO 日期 “YYYY-MM-DD” 或 “长期”；严禁将达标后的领奖/兑换截止日、奖品发放日或卡券本身有效期填入 `deadline`（可写在 `benefit` 或 `path` 中）；原文未明确写出消费/报名/参与截止日期（或日期被截断不全）时必须填 null（严禁输出“2026-12月”“当月底”“剩余X天”等非标准文本）
     - path: 一句话参与方式（如“先在App报名”“BoC Pay扫码”），原文未提填 null
@@ -182,7 +182,12 @@ public enum DiscoverCodec {
                 maxTokens: 2048
             )
             let resp = try await transport.send(req)
-            return try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
+            return try decodeValidatedCards(
+                from: resp,
+                receivedAt: source.receivedAt,
+                sourceText: source.rawText,
+                hasPosterImages: false
+            )
         }
 
         // Deliver every attached poster image to the extractor so pure-image, delayed-attachment,
@@ -235,7 +240,12 @@ public enum DiscoverCodec {
             maxTokens: 2048
         )
         let resp = try await transport.send(req)
-        return try decodeValidatedCards(from: resp, receivedAt: source.receivedAt)
+        return try decodeValidatedCards(
+            from: resp,
+            receivedAt: source.receivedAt,
+            sourceText: source.rawText,
+            hasPosterImages: true
+        )
     }
 
     /// Single-pass VLM extraction for a poster that has host-detected Vision QR/MP regions:
@@ -288,7 +298,12 @@ public enum DiscoverCodec {
         )
         let resp = try await transport.send(req)
         let decoded = try OMLXClient.decodeJSONResponse(MergedPosterQREnvelope.self, from: resp)
-        let cards = try validateCards(decoded.offers, receivedAt: source.receivedAt)
+        let cards = try validateCards(
+            decoded.offers,
+            receivedAt: source.receivedAt,
+            sourceText: source.rawText,
+            hasPosterImages: true
+        )
         let sanitized = VisionPosterAnalyzer.sanitizeAttribution(
             cards.map(\.title),
             decoded.qrEntries,
@@ -453,8 +468,19 @@ public enum DiscoverCodec {
         "具体奖品未在图中列明", "因图片模糊", "待确认",
     ]
     private static let posHardwareSpamRegex = try! NSRegularExpression(
-        pattern: #"(?:盛付通|星驿付|拉卡拉|合利宝|电签|刷卡机|码牌|买断版|循环送|无流量费|押金\d+元/台|费率0\.\d|万\d+手续费|银联Pay神机)"#
+        pattern: #"(?:盛付通|星驿付|拉卡拉|合利宝|电签|刷卡机|码牌|买断版|循环送|无流量费|押金\d+元/台|费率0\.\d|万\d+手续费|银联Pay神机|商户收单|收单手续费)"#
     )
+    private static let explicitNewCustomerMarkers = [
+        "新户", "新客", "新用户", "新办", "首刷", "首次办卡", "首次开卡", "首次开通",
+        "首次使用", "首次绑", "首绑", "开卡礼", "核卡", "未持有", "从未持有",
+        "首次申", "首次消费", "新人", "首次办理", "邀请新",
+    ]
+    private static let explicitInvitedMarkers = [
+        "特邀", "受邀", "邀约专享", "定向邀约", "转发无效", "定向客户", "专属邀约",
+    ]
+    private static let explicitExistingCustomerMarkers = [
+        "老户", "老客户", "存量客户", "已持卡",
+    ]
     private static let lotteryGimmickMarkers = [
         "抽奖", "有机会抽", "抽最高", "至高抽", "盲盒", "开运签", "瓜分", "锦鲤", "转盘", "砸金蛋",
     ]
@@ -620,12 +646,36 @@ public enum DiscoverCodec {
     /// boundaries (`card_apply`, `points_bonus`) and normalizes non-ISO deadlines.
     public static func normalizeAndFilterCard(
         _ card: DiscoverCard,
-        receivedAt: String? = nil
+        receivedAt: String? = nil,
+        sourceText: String? = nil,
+        hasPosterImages: Bool = false
     ) -> DiscoverCard? {
         let rawIssuer = card.issuer.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = card.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let benefit = card.benefit.trimmingCharacters(in: .whitespacesAndNewlines)
-        let issuer = resolveSponsoringBankIssuer(rawIssuer: rawIssuer, title: title, benefit: benefit, path: card.path)
+        let trimmedSource = sourceText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var issuer = resolveSponsoringBankIssuer(rawIssuer: rawIssuer, title: title, benefit: benefit, path: card.path)
+
+        // Deterministic bank-issuer consistency check on text-only sources: when the source text
+        // unambiguously names a single known bank (e.g. "中行APP") and the 4B model hallucinated a
+        // different bank (e.g. "中国建设银行"), reconcile back to the source's actual bank.
+        if !hasPosterImages, !trimmedSource.isEmpty,
+           let matchedCardIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: issuer),
+           matchedCardIssuer.domain == .bank {
+            var sourceBankKeys = Set(
+                IssuerRegistry.extractEntityKeys(issuer: "", title: "", text: trimmedSource)
+                    .filter { bankIssuersByKey[$0] != nil }
+            )
+            for urlIssuer in IssuerRegistry.extractOfficialURLIssuers(from: trimmedSource) where urlIssuer.domain == .bank {
+                sourceBankKeys.insert(urlIssuer.key)
+            }
+            if sourceBankKeys.count == 1,
+               let onlyKey = sourceBankKeys.first,
+               onlyKey != matchedCardIssuer.key,
+               let onlyBank = bankIssuersByKey[onlyKey] {
+                issuer = onlyBank.canonicalName
+            }
+        }
         let combined = "\(issuer) \(title) \(benefit) \(card.path ?? "")"
 
         // 1. Vague / unknown issuer, orphan bank branch without parent bank, or blurry unverified benefit
@@ -707,6 +757,12 @@ public enum DiscoverCodec {
                 resolvedCategory = .taskCampaign
             } else if isPaymentFirstBind {
                 resolvedCategory = .directDiscount
+            } else if !hasPosterImages, !trimmedSource.isEmpty,
+                      !newCardApplyEventMarkers.contains(where: { trimmedSource.contains($0) }),
+                      !trimmedSource.contains("联名卡") {
+                resolvedCategory = paymentFirstBindMarkers.contains(where: { trimmedSource.contains($0) })
+                    ? .directDiscount
+                    : .taskCampaign
             } else if !hasNewCardEvent {
                 if activeCampaignFallbackMarkers.contains(where: { titleBenefit.contains($0) }) {
                     resolvedCategory = .taskCampaign
@@ -720,13 +776,37 @@ public enum DiscoverCodec {
             resolvedCategory = .pointsBonus
         }
 
+        // 8b. Reconcile hallucinated `new_customer` audience from 4B extraction when neither the source text
+        //     (for text-only sources) nor the extracted offer fields (for posters) carry any new-customer cue.
+        var resolvedAudience = card.audience
+        if resolvedAudience == .newCustomer {
+            let audienceEvidence: String
+            if !hasPosterImages && !trimmedSource.isEmpty {
+                audienceEvidence = trimmedSource
+            } else {
+                audienceEvidence = "\(trimmedSource) \(title) \(benefit) \(card.path ?? "")"
+            }
+            let hasExplicitNewCue = explicitNewCustomerMarkers.contains(where: { audienceEvidence.contains($0) })
+            if !hasExplicitNewCue && (!hasPosterImages || resolvedCategory != .cardApply) {
+                if explicitInvitedMarkers.contains(where: { audienceEvidence.contains($0) }) {
+                    resolvedAudience = .invited
+                } else if explicitExistingCustomerMarkers.contains(where: { audienceEvidence.contains($0) }) {
+                    resolvedAudience = .existingCustomer
+                } else {
+                    resolvedAudience = .all
+                }
+            }
+        }
+
         // 9. Normalize deadline strictly to YYYY-MM-DD, "长期", or nil
         let normalizedDeadline = normalizeDeadline(card.deadline, receivedAt: receivedAt)
 
         // 10. Drop bare checkout / personal instant-discount fragments that have only an isolated
         //     discount amount (e.g. "中山农商立减6.6元" with path "添加银行卡" or nil) and no campaign,
         //     threshold, concrete spending scene, schedule, or actionable participation path.
-        if isBareInstantDiscountWithoutCampaignOrPath(
+        //     Sources carrying an explicit official bank campaign URL (e.g. ccb.com / abchina.com) are exempt.
+        let hasOfficialBankURL = !trimmedSource.isEmpty && !IssuerRegistry.extractOfficialURLIssuers(from: trimmedSource).isEmpty
+        if !hasOfficialBankURL && isBareInstantDiscountWithoutCampaignOrPath(
             issuer: issuer,
             category: resolvedCategory,
             title: title,
@@ -743,7 +823,7 @@ public enum DiscoverCodec {
             title: title,
             benefit: benefit,
             category: resolvedCategory,
-            audience: card.audience,
+            audience: resolvedAudience,
             cadence: card.cadence,
             deadline: normalizedDeadline,
             path: card.path
@@ -890,15 +970,24 @@ public enum DiscoverCodec {
 
     private static func decodeValidatedCards(
         from resp: AIChatResponse,
-        receivedAt: String? = nil
+        receivedAt: String? = nil,
+        sourceText: String? = nil,
+        hasPosterImages: Bool = false
     ) throws -> [DiscoverCard] {
         let decoded = try OMLXClient.decodeJSONResponse(OffersEnvelope.self, from: resp).offers
-        return try validateCards(decoded, receivedAt: receivedAt)
+        return try validateCards(
+            decoded,
+            receivedAt: receivedAt,
+            sourceText: sourceText,
+            hasPosterImages: hasPosterImages
+        )
     }
 
     private static func validateCards(
         _ decoded: [DiscoverCard],
-        receivedAt: String? = nil
+        receivedAt: String? = nil,
+        sourceText: String? = nil,
+        hasPosterImages: Bool = false
     ) throws -> [DiscoverCard] {
         // Validate non-blank required fields before publication.
         for card in decoded {
@@ -908,6 +997,13 @@ public enum DiscoverCodec {
                 throw OMLXClientError.decodeFailed("blank_required_discover_field")
             }
         }
-        return decoded.compactMap { normalizeAndFilterCard($0, receivedAt: receivedAt) }
+        return decoded.compactMap {
+            normalizeAndFilterCard(
+                $0,
+                receivedAt: receivedAt,
+                sourceText: sourceText,
+                hasPosterImages: hasPosterImages
+            )
+        }
     }
 }

@@ -158,19 +158,30 @@ public struct URLSessionWxDBTransport: WxDBHTTPTransport, Sendable {
 /// Pulls user-selected WeChat groups (`wx_group`) and official-account rooms (`wx_official`)
 /// from an external `wx-db` HTTP API (`wx-db web`).
 /// - Always passes all three keyset cursor parameters `(after_ts, after_seq, after_id)` / `(before_ts, before_seq, before_id)`.
-/// - Uses a 5-minute rewind window on live polls paired with `(stream_key, upstream_id = msg_key)` idempotency so
-///   out-of-order delayed sync messages are never skipped.
-/// - Consumes offline-captured article HTML on `partial` or `complete`, with bounded exponential-backoff + 7-day TTL
-///   for `pending` articles (preventing endless retries on unsigned WeChat URLs).
+/// - Uses a 30-minute rewind window on live polls plus periodic 24-hour lightweight `msg_key` reconciliation paired with
+///   `(stream_key, upstream_id = msg_key)` idempotency so out-of-order delayed sync messages are never skipped.
+/// - Tracks `quality == "thumb"` images in `wxdb:pending_images` with exponential backoff + 7-day TTL so messages whose
+///   original high-res images arrive asynchronously in `wx-db` are captured once upgraded.
+/// - Consumes offline-captured article HTML on `partial` or `complete` (attaching static promo poster `/blob/` images
+///   for sparse-text image-heavy articles so 4B VLM can read them), with bounded backoff + 7-day TTL for `pending` articles.
 public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
-    public static let liveRewindSeconds: Int64 = 300
+    public static let liveRewindSeconds: Int64 = 1_800
+    public static let reconcileIntervalSeconds: Int64 = 1_800
+    public static let reconcileWindowSeconds: Int64 = 24 * 3600
+    public static let maxReconcilePagesPerRoom = 25
     public static let pendingArticleTTLSeconds: Int64 = 7 * 24 * 3600
     public static let maxPendingArticleChecksPerPoll = 16
+    public static let pendingImageTTLSeconds: Int64 = 7 * 24 * 3600
+    public static let maxPendingImageChecksPerPoll = 16
     private static let maxArticlePlainTextChars = 16_000
+    private static let sparseArticlePlainTextThreshold = 300
+    private static let maxArticlePosterImagesPerArticle = 12
+    private static let maxArticlePosterImagesPerSource = 16
     private static let maxPendingArticleAttempts = 12
+    private static let maxPendingImageAttempts = 12
     private static let offerArticleTitleKeywords: [String] = [
-        "立减金", "返现", "满减", "刷卡金", "优惠", "活动", "合集",
-        "权益", "开卡", "首刷", "新客", "新户", "达标", "积分", "里程", "领券", "福利",
+        "立减金", "立减", "返现", "满减", "刷卡金", "优惠", "活动", "合集",
+        "权益", "开卡", "首刷", "新客", "新户", "达标", "积分", "里程", "领券", "券", "福利", "好礼", "礼遇",
     ]
 
     public let streamKey: String = "wxdb:selected"
@@ -178,8 +189,10 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
     private let lock = NSLock()
     private var _config: WxDBConfig?
     /// Tracks rooms whose last poll past `liveRewindSeconds` saw no new messages, allowing subsequent idle polls
-    /// to query the exact cursor `(after_ts, after_seq, after_id)` instead of re-fetching the same 5-minute window forever.
+    /// to query the exact cursor `(after_ts, after_seq, after_id)` instead of re-fetching the same 30-minute window forever.
     private var settledCursorByRoom: [String: MessageCursor] = [:]
+    /// Last epoch timestamp when a 24-hour lightweight `msg_key` reconciliation ran per room (reset on cold launch).
+    private var lastReconcileTsByRoom: [String: Int64] = [:]
     private let sourceRepo: SourceRepository?
     private let attachmentStore: AttachmentStore?
     private let transport: any WxDBHTTPTransport
@@ -331,44 +344,71 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             }
         }
 
-        var allPendingArticles: [(sourceId: String, articleId: Int64, priority: Int)] = []
+        var allPendingArticles: [PendingArticleSeed] = []
+        var allPendingImages: [PendingImageSeed] = []
         for outcome in roomOutcomes {
             totalRaw += outcome.rawCount
             if !outcome.reachedEnd { reachedEnd = false }
             captured.append(contentsOf: outcome.captured)
             allPendingArticles.append(contentsOf: outcome.pendingArticles)
+            allPendingImages.append(contentsOf: outcome.pendingImages)
         }
 
-        if !allPendingArticles.isEmpty {
-            let nowDate = nowProvider()
-            let nowISO = ISO8601Timestamp.string(from: nowDate)
-            let nowEpoch = Int64(nowDate.timeIntervalSince1970)
-            var trackers = (try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey)) ?? []
-            var existingPairs = Set(trackers.map { "\($0.sourceId):\($0.articleId)" })
-            var appendedAny = false
-            for entry in allPendingArticles {
-                let pairKey = "\(entry.sourceId):\(entry.articleId)"
-                if existingPairs.insert(pairKey).inserted {
-                    trackers.append(PendingArticleTracker(
-                        sourceId: entry.sourceId,
-                        articleId: entry.articleId,
-                        firstSeenTs: nowEpoch,
-                        lastCheckedTs: nowEpoch,
-                        attempts: 0,
-                        priority: entry.priority
-                    ))
-                    appendedAny = true
-                }
-            }
-            if appendedAny {
-                try sourceRepo.writeKV(trackers, key: Self.pendingArticlesKey, now: nowISO)
-            }
-        }
+        try persistPendingArticleTrackers(allPendingArticles, sourceRepo: sourceRepo)
+        try persistPendingImageTrackers(allPendingImages, sourceRepo: sourceRepo)
 
         let refreshedArticles = try await refreshPendingArticles(config: cfg, sourceRepo: sourceRepo)
         captured.append(contentsOf: refreshedArticles)
 
+        let refreshedImages = try await refreshPendingImages(config: cfg, sourceRepo: sourceRepo)
+        captured.append(contentsOf: refreshedImages)
+
         return SourcePageResult(capturedSources: captured, rawRowCount: totalRaw, reachedEnd: reachedEnd)
+    }
+
+    /// Reconciles all selected rooms from `sinceTs` forward using lightweight ID-only existence checks,
+    /// capturing any delayed/out-of-order messages or newly upgraded full-res images missing from `sources`.
+    public func reconcileSelectedRooms(
+        sinceTs: Int64,
+        maxPagesPerRoom: Int = WxDBAdapter.maxReconcilePagesPerRoom
+    ) async throws -> [SourceRecord] {
+        guard let cfg = config else { throw WxDBClientError.unconfigured }
+        guard let sourceRepo, !cfg.selectedRooms.isEmpty else { return [] }
+
+        var captured: [SourceRecord] = []
+        var allPendingArticles: [PendingArticleSeed] = []
+        var allPendingImages: [PendingImageSeed] = []
+        for room in cfg.selectedRooms {
+            let outcome = try await reconcileSingleRoom(
+                room: room,
+                sinceTs: sinceTs,
+                maxPages: max(1, maxPagesPerRoom),
+                config: cfg,
+                sourceRepo: sourceRepo
+            )
+            captured.append(contentsOf: outcome.captured)
+            allPendingArticles.append(contentsOf: outcome.pendingArticles)
+            allPendingImages.append(contentsOf: outcome.pendingImages)
+        }
+        try persistPendingArticleTrackers(allPendingArticles, sourceRepo: sourceRepo)
+        try persistPendingImageTrackers(allPendingImages, sourceRepo: sourceRepo)
+        return captured
+    }
+
+    private struct PendingArticleSeed: Sendable {
+        let sourceId: String
+        let articleId: Int64
+        let priority: Int
+        let title: String
+        let isOfficial: Bool
+    }
+
+    private struct PendingImageSeed: Sendable {
+        let roomId: String
+        let roomTitle: String
+        let roomKind: WxDBRoomKind
+        let msgKey: String
+        let sentTs: Int64
     }
 
     private struct RoomPollOutcome: Sendable {
@@ -376,7 +416,8 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         let captured: [SourceRecord]
         let rawCount: Int
         let reachedEnd: Bool
-        let pendingArticles: [(sourceId: String, articleId: Int64, priority: Int)]
+        let pendingArticles: [PendingArticleSeed]
+        let pendingImages: [PendingImageSeed]
     }
 
     private func pollSingleRoom(
@@ -407,7 +448,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                     config: cfg
                 )
             } else {
-                // 5-minute rewind window defends against delayed/out-of-order Mac sync uploads;
+                // 30-minute rewind window defends against delayed/out-of-order Mac/iOS sync uploads;
                 // (stream_key, upstream_id = msg_key) keeps capture strictly idempotent.
                 usedRewindWindow = true
                 let rewindTs = max(0, cursor.sentTs - Self.liveRewindSeconds)
@@ -436,12 +477,13 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         let roomReachedEnd = rows.count < perRoomLimit
         let stream = Self.roomStreamKey(room.roomId)
         let pageSourceIDs = rows.map { DeterministicUUID.make(name: "wxdb:\(stream):\($0.msgKey)") }
-        // ID-only existence query avoids loading multi-KB raw_text/blocks_json across the 5-minute rewind window.
+        // ID-only existence query avoids loading multi-KB raw_text/blocks_json across the rewind window.
         let existingIDs = rows.isEmpty ? Set<String>() : ((try? sourceRepo.fetchExistingSourceIDs(ids: pageSourceIDs)) ?? [])
 
         var maxCursor = existingLive
         var preparedRecords: [SourceRecord] = []
-        var pendingArticles: [(sourceId: String, articleId: Int64, priority: Int)] = []
+        var pendingArticles: [PendingArticleSeed] = []
+        var pendingImages: [PendingImageSeed] = []
         for (row, srcID) in zip(rows, pageSourceIDs) {
             let rowCursor = MessageCursor(sentTs: row.sentTs, sortSeq: row.sortSeq, id: row.id)
             if maxCursor == nil || rowCursor > maxCursor! {
@@ -450,15 +492,31 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             if existingIDs.contains(srcID) {
                 continue
             }
-            if let prepared = try await prepareMessageRecord(row, room: room, config: cfg) {
-                preparedRecords.append(prepared.record)
+            let prepared = try await prepareMessageRecord(row, room: room, config: cfg)
+            if let record = prepared.record {
+                preparedRecords.append(record)
                 for art in prepared.pendingArticles {
-                    pendingArticles.append((prepared.record.id, art.id, art.priority))
+                    pendingArticles.append(PendingArticleSeed(
+                        sourceId: record.id,
+                        articleId: art.id,
+                        priority: art.priority,
+                        title: art.title,
+                        isOfficial: room.kind == .biz
+                    ))
                 }
+            }
+            if prepared.hasPendingImage {
+                pendingImages.append(PendingImageSeed(
+                    roomId: room.roomId,
+                    roomTitle: room.title,
+                    roomKind: room.kind,
+                    msgKey: row.msgKey,
+                    sentTs: row.sentTs
+                ))
             }
         }
 
-        let captured: [SourceRecord]
+        var captured: [SourceRecord]
         if !preparedRecords.isEmpty {
             let nowISO = ISO8601Timestamp.string(from: nowProvider())
             captured = try sourceRepo.captureSourcesBatch(preparedRecords, now: nowISO)
@@ -474,23 +532,201 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             lock.withLock { settledCursorByRoom[room.roomId] = cursor }
         }
 
+        // Seed reconcile clock on first contact; on cold launch or every 30 min thereafter, run a lightweight
+        // 24-hour `msg_key` diff to catch messages uploaded >30 min out of order (e.g. delayed iOS/Mac sync).
+        if existingLive == nil {
+            lock.withLock { lastReconcileTsByRoom[room.roomId] = nowTs }
+        } else {
+            let shouldReconcile = lock.withLock { () -> Bool in
+                guard let last = lastReconcileTsByRoom[room.roomId] else { return true }
+                return (nowTs - last) >= Self.reconcileIntervalSeconds
+            }
+            if shouldReconcile {
+                lock.withLock { lastReconcileTsByRoom[room.roomId] = nowTs }
+                let reconcileSince = max(0, nowTs - Self.reconcileWindowSeconds)
+                if let reconciled = try? await reconcileSingleRoom(
+                    room: room,
+                    sinceTs: reconcileSince,
+                    maxPages: Self.maxReconcilePagesPerRoom,
+                    config: cfg,
+                    sourceRepo: sourceRepo
+                ) {
+                    captured.append(contentsOf: reconciled.captured)
+                    pendingArticles.append(contentsOf: reconciled.pendingArticles)
+                    pendingImages.append(contentsOf: reconciled.pendingImages)
+                }
+            }
+        }
+
         return RoomPollOutcome(
             index: index,
             captured: captured,
             rawCount: rows.count,
             reachedEnd: roomReachedEnd,
-            pendingArticles: pendingArticles
+            pendingArticles: pendingArticles,
+            pendingImages: pendingImages
         )
     }
 
+    private func reconcileSingleRoom(
+        room: WxDBRoomSelection,
+        sinceTs: Int64,
+        maxPages: Int,
+        config cfg: WxDBConfig,
+        sourceRepo: SourceRepository
+    ) async throws -> (captured: [SourceRecord], pendingArticles: [PendingArticleSeed], pendingImages: [PendingImageSeed]) {
+        let stream = Self.roomStreamKey(room.roomId)
+        let pageLimit = 200
+        var afterTs = max(0, sinceTs)
+        var afterSeq: Int64 = 0
+        var afterId: Int64 = 0
+
+        var captured: [SourceRecord] = []
+        var pendingArticles: [PendingArticleSeed] = []
+        var pendingImages: [PendingImageSeed] = []
+        var pages = 0
+
+        while pages < maxPages {
+            pages += 1
+            let rows = try await fetchRoomMessages(
+                roomId: room.roomId,
+                queryItems: [
+                    URLQueryItem(name: "after_ts", value: String(afterTs)),
+                    URLQueryItem(name: "after_seq", value: String(afterSeq)),
+                    URLQueryItem(name: "after_id", value: String(afterId)),
+                    URLQueryItem(name: "limit", value: String(pageLimit)),
+                ],
+                config: cfg
+            )
+            guard !rows.isEmpty else { break }
+
+            let pageSourceIDs = rows.map { DeterministicUUID.make(name: "wxdb:\(stream):\($0.msgKey)") }
+            let existingIDs = (try? sourceRepo.fetchExistingSourceIDs(ids: pageSourceIDs)) ?? []
+
+            var preparedRecords: [SourceRecord] = []
+            for (row, srcID) in zip(rows, pageSourceIDs) {
+                if existingIDs.contains(srcID) { continue }
+                let prepared = try await prepareMessageRecord(row, room: room, config: cfg)
+                if let record = prepared.record {
+                    preparedRecords.append(record)
+                    for art in prepared.pendingArticles {
+                        pendingArticles.append(PendingArticleSeed(
+                            sourceId: record.id,
+                            articleId: art.id,
+                            priority: art.priority,
+                            title: art.title,
+                            isOfficial: room.kind == .biz
+                        ))
+                    }
+                }
+                if prepared.hasPendingImage {
+                    pendingImages.append(PendingImageSeed(
+                        roomId: room.roomId,
+                        roomTitle: room.title,
+                        roomKind: room.kind,
+                        msgKey: row.msgKey,
+                        sentTs: row.sentTs
+                    ))
+                }
+            }
+
+            if !preparedRecords.isEmpty {
+                let nowISO = ISO8601Timestamp.string(from: nowProvider())
+                let saved = try sourceRepo.captureSourcesBatch(preparedRecords, now: nowISO)
+                captured.append(contentsOf: saved)
+            }
+
+            if let last = rows.last {
+                afterTs = last.sentTs
+                afterSeq = last.sortSeq
+                afterId = last.id
+            }
+            if rows.count < pageLimit { break }
+        }
+
+        return (captured, pendingArticles, pendingImages)
+    }
+
+    private func persistPendingArticleTrackers(
+        _ seeds: [PendingArticleSeed],
+        sourceRepo: SourceRepository
+    ) throws {
+        guard !seeds.isEmpty else { return }
+        let nowDate = nowProvider()
+        let nowISO = ISO8601Timestamp.string(from: nowDate)
+        let nowEpoch = Int64(nowDate.timeIntervalSince1970)
+        var trackers = (try sourceRepo.readKV([PendingArticleTracker].self, key: Self.pendingArticlesKey)) ?? []
+        var existingPairs = Set(trackers.map { "\($0.sourceId):\($0.articleId)" })
+        var appendedAny = false
+        for entry in seeds {
+            let pairKey = "\(entry.sourceId):\(entry.articleId)"
+            if existingPairs.insert(pairKey).inserted {
+                trackers.append(PendingArticleTracker(
+                    sourceId: entry.sourceId,
+                    articleId: entry.articleId,
+                    firstSeenTs: nowEpoch,
+                    lastCheckedTs: nowEpoch,
+                    attempts: 0,
+                    priority: entry.priority,
+                    title: entry.title,
+                    isOfficial: entry.isOfficial
+                ))
+                appendedAny = true
+            }
+        }
+        if appendedAny {
+            try sourceRepo.writeKV(trackers, key: Self.pendingArticlesKey, now: nowISO)
+        }
+    }
+
+    private func persistPendingImageTrackers(
+        _ seeds: [PendingImageSeed],
+        sourceRepo: SourceRepository
+    ) throws {
+        guard !seeds.isEmpty else { return }
+        let nowDate = nowProvider()
+        let nowISO = ISO8601Timestamp.string(from: nowDate)
+        let nowEpoch = Int64(nowDate.timeIntervalSince1970)
+        var trackers = (try sourceRepo.readKV([PendingImageTracker].self, key: Self.pendingImagesKey)) ?? []
+        var existingKeys = Set(trackers.map { "\($0.roomId):\($0.msgKey)" })
+        var appendedAny = false
+        for entry in seeds {
+            let key = "\(entry.roomId):\(entry.msgKey)"
+            if existingKeys.insert(key).inserted {
+                trackers.append(PendingImageTracker(
+                    roomId: entry.roomId,
+                    roomTitle: entry.roomTitle,
+                    roomKind: entry.roomKind,
+                    msgKey: entry.msgKey,
+                    sentTs: entry.sentTs,
+                    firstSeenTs: nowEpoch,
+                    lastCheckedTs: nowEpoch,
+                    attempts: 0
+                ))
+                appendedAny = true
+            }
+        }
+        if appendedAny {
+            try sourceRepo.writeKV(trackers, key: Self.pendingImagesKey, now: nowISO)
+        }
+    }
+
     // MARK: - Message & Article Ingestion
+
+    private struct PreparedMessageOutcome {
+        let record: SourceRecord?
+        let pendingArticles: [(id: Int64, priority: Int, title: String)]
+        let hasPendingImage: Bool
+    }
 
     private func prepareMessageRecord(
         _ row: WebMessageRow,
         room: WxDBRoomSelection,
         config: WxDBConfig
-    ) async throws -> (record: SourceRecord, pendingArticles: [(id: Int64, priority: Int)])? {
-        guard !row.recalled else { return nil }
+    ) async throws -> PreparedMessageOutcome {
+        guard !row.recalled else {
+            return PreparedMessageOutcome(record: nil, pendingArticles: [], hasPendingImage: false)
+        }
 
         let stream = Self.roomStreamKey(room.roomId)
         let nowDate = nowProvider()
@@ -526,8 +762,11 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
 
         // Download image attachments (posters/screenshots) into local AttachmentStore & retain wx-db OCR excerpts.
+        // Track messages whose image attachment is currently only `quality == "thumb"` (or missing `blob_sha256`)
+        // so `refreshPendingImages` captures them once wx-db upgrades them to `original`.
         var assetHashes: [String] = []
         var blobJobs: [(index: Int, sha: String, mime: String?, filename: String?)] = []
+        var sawPendingThumbImage = false
         for (idx, att) in row.attachments.enumerated() {
             if let ocr = att.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines), !ocr.isEmpty {
                 appendBlock(author: "图片文字", quoted: false, text: ocr)
@@ -535,14 +774,16 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             if let transcript = att.transcriptText?.trimmingCharacters(in: .whitespacesAndNewlines), !transcript.isEmpty {
                 appendBlock(author: row.senderName.isEmpty ? room.title : row.senderName, quoted: false, text: transcript)
             }
-            guard att.role == "image",
-                  att.slot != "thumb",
-                  att.quality != "thumb",
-                  let sha = att.blobSha256,
-                  !sha.isEmpty,
-                  attachmentStore != nil else { continue }
+            guard att.role == "image" else { continue }
+            if att.slot == "thumb" || att.quality == "thumb" || (att.blobSha256?.isEmpty ?? true) {
+                sawPendingThumbImage = true
+                continue
+            }
+            guard let sha = att.blobSha256, !sha.isEmpty, attachmentStore != nil else { continue }
             blobJobs.append((idx, sha, att.mime, att.filename))
         }
+        let hasPendingImage = sawPendingThumbImage && blobJobs.isEmpty
+
         if let attachmentStore, !blobJobs.isEmpty {
             if blobJobs.count == 1, let job = blobJobs.first {
                 if let storedHash = await downloadBlobIfAvailable(
@@ -580,17 +821,45 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         }
 
         // Hydrate linked official-account articles (consumes `partial` or `complete` offline HTML immediately;
+        // attaches static promo poster `/blob/` images for sparse-text image-heavy articles so 4B VLM can read them;
         // tracks `pending` articles with exponential backoff + TTL, prioritizing promo/offer titles).
-        var pendingArticles: [(id: Int64, priority: Int)] = []
+        var pendingArticles: [(id: Int64, priority: Int, title: String)] = []
         let articles = row.articles ?? []
+        var articlePosterCount = 0
         for artRef in articles.sorted(by: { $0.itemIndex < $1.itemIndex }) {
             let pub = artRef.publisherName ?? room.title
             if artRef.captureState == "complete" || artRef.captureState == "partial" {
                 if let article = try? await fetchArticle(id: artRef.articleId, config: config) {
+                    let resolvedTitle = article.title ?? artRef.title
                     let plain = Self.extractPlainText(fromSafeHTML: article.safeHtml)
-                    let header = [article.title ?? artRef.title, article.canonicalUrl].filter { !$0.isEmpty }.joined(separator: "\n")
+                    let header = [resolvedTitle, article.canonicalUrl].filter { !$0.isEmpty }.joined(separator: "\n")
                     let body = plain.isEmpty ? header : "\(header)\n\n\(plain)"
                     appendBlock(author: article.publisherName ?? pub, quoted: false, text: body)
+
+                    if let attachmentStore,
+                       articlePosterCount < Self.maxArticlePosterImagesPerSource,
+                       Self.shouldExtractArticlePosters(
+                           plainText: plain,
+                           title: resolvedTitle,
+                           isOfficial: room.kind == .biz,
+                           articleCountInMessage: articles.count
+                       ) {
+                        let remainingBudget = min(
+                            Self.maxArticlePosterImagesPerArticle,
+                            Self.maxArticlePosterImagesPerSource - articlePosterCount
+                        )
+                        let shas = Self.extractArticleBlobSHA256s(fromSafeHTML: article.safeHtml)
+                        let posterHashes = await downloadArticlePosterBlobs(
+                            shas: shas,
+                            config: config,
+                            store: attachmentStore,
+                            maxCount: remainingBudget
+                        )
+                        for h in posterHashes where !assetHashes.contains(h) {
+                            assetHashes.append(h)
+                            articlePosterCount += 1
+                        }
+                    }
                 } else {
                     appendBlock(author: pub, quoted: false, text: "\(artRef.title)\n\(artRef.canonicalUrl)")
                 }
@@ -598,12 +867,14 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
                 appendBlock(author: pub, quoted: false, text: "\(artRef.title)\n\(artRef.canonicalUrl)")
                 if artRef.captureState == "pending" {
                     let prio = Self.offerArticleTitleKeywords.contains(where: { artRef.title.contains($0) }) ? 1 : 0
-                    pendingArticles.append((artRef.articleId, prio))
+                    pendingArticles.append((artRef.articleId, prio, artRef.title))
                 }
             }
         }
 
-        guard !blocks.isEmpty || !assetHashes.isEmpty else { return nil }
+        guard !blocks.isEmpty || !assetHashes.isEmpty else {
+            return PreparedMessageOutcome(record: nil, pendingArticles: [], hasPendingImage: hasPendingImage)
+        }
 
         let rawText = blocks.map(\.text).joined(separator: "\n\n")
         let kind: SourceKind = (room.kind == .biz) ? .wxOfficial : .wxGroup
@@ -630,7 +901,7 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             updatedAt: nowISO
         )
 
-        return (record, pendingArticles)
+        return PreparedMessageOutcome(record: record, pendingArticles: pendingArticles, hasPendingImage: hasPendingImage)
     }
 
     /// Checks tracked `pending` articles subject to exponential backoff and 7-day TTL,
@@ -709,21 +980,50 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
             }
             if article.captureState == "complete" || article.captureState == "partial" {
                 let plain = Self.extractPlainText(fromSafeHTML: article.safeHtml)
-                if !plain.isEmpty, let existing = try sourceRepo.fetchSource(id: item.sourceId) {
+                guard let existing = try sourceRepo.fetchSource(id: item.sourceId) else {
+                    continue
+                }
+                let resolvedTitle = article.title ?? item.title ?? ""
+                let isOfficial = item.isOfficial ?? (existing.kind == .wxOfficial)
+                var posterHashes: [String] = []
+                if let attachmentStore,
+                   existing.assetHashes.count < Self.maxArticlePosterImagesPerSource,
+                   Self.shouldExtractArticlePosters(
+                       plainText: plain,
+                       title: resolvedTitle,
+                       isOfficial: isOfficial,
+                       articleCountInMessage: max(1, existing.evidenceBlocks.count)
+                   ) {
+                    let budget = min(
+                        Self.maxArticlePosterImagesPerArticle,
+                        Self.maxArticlePosterImagesPerSource - existing.assetHashes.count
+                    )
+                    let shas = Self.extractArticleBlobSHA256s(fromSafeHTML: article.safeHtml)
+                    posterHashes = await downloadArticlePosterBlobs(
+                        shas: shas,
+                        config: config,
+                        store: attachmentStore,
+                        maxCount: budget
+                    )
+                }
+                if !plain.isEmpty || !posterHashes.isEmpty {
                     var blocks = existing.evidenceBlocks
-                    let header = [article.title, article.canonicalUrl].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
-                    let enriched = "\(header)\n\n\(plain)"
-                    blocks.append(SourceBlock(
-                        id: "B\(blocks.count + 1)",
-                        author: article.publisherName ?? existing.senderId ?? "公众号",
-                        quoted: false,
-                        text: enriched
-                    ))
+                    if !plain.isEmpty {
+                        let header = [article.title, article.canonicalUrl].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+                        let enriched = "\(header)\n\n\(plain)"
+                        blocks.append(SourceBlock(
+                            id: "B\(blocks.count + 1)",
+                            author: article.publisherName ?? existing.senderId ?? "公众号",
+                            quoted: false,
+                            text: enriched
+                        ))
+                    }
                     let mergedText = blocks.map(\.text).joined(separator: "\n\n")
                     let revised = try sourceRepo.updateSourceMaterial(
                         sourceId: existing.id,
                         rawText: mergedText,
                         blocks: blocks,
+                        assetHashes: posterHashes.isEmpty ? nil : posterHashes,
                         now: nowISO
                     )
                     updatedSources.append(revised)
@@ -735,6 +1035,150 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
         if remaining != trackers {
             try sourceRepo.writeKV(remaining, key: Self.pendingArticlesKey, now: nowISO)
+        }
+        return updatedSources
+    }
+
+    /// Checks tracked `quality == "thumb"` image messages subject to exponential backoff and 7-day TTL,
+    /// capturing or upgrading the owning `SourceRecord` once `wx-db` upgrades the blob to `original`.
+    public func refreshPendingImages(
+        config: WxDBConfig,
+        sourceRepo: SourceRepository
+    ) async throws -> [SourceRecord] {
+        guard let trackers = try sourceRepo.readKV([PendingImageTracker].self, key: Self.pendingImagesKey),
+              !trackers.isEmpty else {
+            return []
+        }
+
+        let nowDate = nowProvider()
+        let nowTs = Int64(nowDate.timeIntervalSince1970)
+        let nowISO = ISO8601Timestamp.string(from: nowDate)
+
+        var updatedSources: [SourceRecord] = []
+        var remaining: [PendingImageTracker] = []
+        var checksPerformed = 0
+
+        let orderedTrackers = trackers.sorted { $0.firstSeenTs > $1.firstSeenTs }
+        var dueTrackers: [PendingImageTracker] = []
+        for var item in orderedTrackers {
+            if nowTs - item.firstSeenTs >= Self.pendingImageTTLSeconds || item.attempts >= Self.maxPendingImageAttempts {
+                continue
+            }
+            let backoff = Self.backoffSeconds(forAttempt: item.attempts)
+            if checksPerformed >= Self.maxPendingImageChecksPerPoll || (nowTs - item.lastCheckedTs) < backoff {
+                remaining.append(item)
+                continue
+            }
+            checksPerformed += 1
+            item.lastCheckedTs = nowTs
+            item.attempts += 1
+            dueTrackers.append(item)
+        }
+
+        let fetchedRows: [(PendingImageTracker, WebMessageRow?, Bool)] = await withTaskGroup(
+            of: (Int, PendingImageTracker, WebMessageRow?, Bool).self
+        ) { group in
+            var next = 0
+            let maxConcurrent = min(4, dueTrackers.count)
+            func enqueueNext() {
+                guard next < dueTrackers.count else { return }
+                let idx = next
+                let item = dueTrackers[idx]
+                next += 1
+                group.addTask {
+                    do {
+                        let rows = try await self.fetchRoomMessages(
+                            roomId: item.roomId,
+                            queryItems: [
+                                URLQueryItem(name: "after_ts", value: String(max(0, item.sentTs - 1))),
+                                URLQueryItem(name: "after_seq", value: "0"),
+                                URLQueryItem(name: "after_id", value: "0"),
+                                URLQueryItem(name: "limit", value: "50"),
+                            ],
+                            config: config
+                        )
+                        let matched = rows.first { $0.msgKey == item.msgKey }
+                        return (idx, item, matched, true)
+                    } catch {
+                        return (idx, item, nil, false)
+                    }
+                }
+            }
+            for _ in 0..<maxConcurrent { enqueueNext() }
+            var results: [(Int, PendingImageTracker, WebMessageRow?, Bool)] = []
+            results.reserveCapacity(dueTrackers.count)
+            while let row = await group.next() {
+                results.append(row)
+                enqueueNext()
+            }
+            return results.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2, $0.3) }
+        }
+
+        var newlyCapturedRecords: [SourceRecord] = []
+        var newPendingArticles: [PendingArticleSeed] = []
+        for (item, row, fetchedOK) in fetchedRows {
+            guard fetchedOK else {
+                remaining.append(item)
+                continue
+            }
+            guard let row else {
+                continue
+            }
+            if row.recalled {
+                continue
+            }
+            let room = WxDBRoomSelection(roomId: item.roomId, title: item.roomTitle, kind: item.roomKind)
+            let prepared = try await prepareMessageRecord(row, room: room, config: config)
+            if prepared.hasPendingImage {
+                remaining.append(item)
+                continue
+            }
+            guard let record = prepared.record else {
+                continue
+            }
+            if let existing = try sourceRepo.fetchSource(id: record.id) {
+                var mergedBlocks = existing.evidenceBlocks
+                for blk in record.blocks where !mergedBlocks.contains(where: { $0.text == blk.text && $0.quoted == blk.quoted }) {
+                    mergedBlocks.append(SourceBlock(
+                        id: "B\(mergedBlocks.count + 1)",
+                        author: blk.author,
+                        quoted: blk.quoted,
+                        text: blk.text
+                    ))
+                }
+                let mergedText = mergedBlocks.map(\.text).joined(separator: "\n\n")
+                let revised = try sourceRepo.updateSourceMaterial(
+                    sourceId: existing.id,
+                    rawText: mergedText,
+                    blocks: mergedBlocks,
+                    assetHashes: record.assetHashes.isEmpty ? nil : record.assetHashes,
+                    now: nowISO
+                )
+                if revised.revision > existing.revision {
+                    updatedSources.append(revised)
+                }
+            } else {
+                newlyCapturedRecords.append(record)
+                for art in prepared.pendingArticles {
+                    newPendingArticles.append(PendingArticleSeed(
+                        sourceId: record.id,
+                        articleId: art.id,
+                        priority: art.priority,
+                        title: art.title,
+                        isOfficial: room.kind == .biz
+                    ))
+                }
+            }
+        }
+
+        if !newlyCapturedRecords.isEmpty {
+            let saved = try sourceRepo.captureSourcesBatch(newlyCapturedRecords, now: nowISO)
+            updatedSources.append(contentsOf: saved)
+        }
+        try persistPendingArticleTrackers(newPendingArticles, sourceRepo: sourceRepo)
+
+        if remaining != trackers {
+            try sourceRepo.writeKV(remaining, key: Self.pendingImagesKey, now: nowISO)
         }
         return updatedSources
     }
@@ -786,11 +1230,88 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         guard let (data, http) = try? await transport.perform(req),
               (200..<300).contains(http.statusCode),
               !data.isEmpty,
+              VisionPosterAnalyzer.isDecodableImage(data),
               !VisionPosterAnalyzer.isUnreadableThumbnail(data) else {
             return nil
         }
         let ext = Self.fileExtension(mime: http.value(forHTTPHeaderField: "Content-Type") ?? mime, filename: filename)
         guard let ref = try? store.store(data: data, ext: ext, role: .poster, caption: filename) else {
+            return nil
+        }
+        return "\(ref.sha256).\(ref.ext)"
+    }
+
+    private func downloadArticlePosterBlobs(
+        shas: [String],
+        config: WxDBConfig,
+        store: AttachmentStore,
+        maxCount: Int
+    ) async -> [String] {
+        guard !shas.isEmpty, maxCount > 0 else { return [] }
+        let candidates = Array(shas.prefix(40))
+        let downloaded: [(Int, String)] = await withTaskGroup(of: (Int, String?).self) { group in
+            var next = 0
+            let concurrency = min(4, candidates.count)
+            func addNext() {
+                guard next < candidates.count else { return }
+                let idx = next
+                let sha = candidates[idx]
+                next += 1
+                group.addTask {
+                    let stored = await self.downloadArticlePosterIfContent(sha256: sha, config: config, store: store)
+                    return (idx, stored)
+                }
+            }
+            for _ in 0..<concurrency { addNext() }
+            var collected: [(Int, String)] = []
+            while let (idx, hash) = await group.next() {
+                if let hash { collected.append((idx, hash)) }
+                addNext()
+            }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+        var out: [String] = []
+        for (_, h) in downloaded {
+            if !out.contains(h) {
+                out.append(h)
+                if out.count >= maxCount { break }
+            }
+        }
+        return out
+    }
+
+    private func downloadArticlePosterIfContent(
+        sha256: String,
+        config: WxDBConfig,
+        store: AttachmentStore
+    ) async -> String? {
+        let normalizedSha = sha256.lowercased()
+        for candidateExt in ["jpg", "png", "webp", "jpeg"] {
+            if store.exists(sha256: normalizedSha, ext: candidateExt) {
+                let ref = AttachmentRef(sha256: normalizedSha, ext: candidateExt, role: .poster)
+                if let data = try? store.readData(for: ref),
+                   VisionPosterAnalyzer.isArticleContentPoster(data) {
+                    return "\(normalizedSha).\(candidateExt)"
+                }
+                return nil
+            }
+        }
+        guard let url = buildURL(path: "/blob/\(sha256)", queryItems: [URLQueryItem(name: "raw", value: "0")], config: config) else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 20
+        if let token = config.apiToken {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, http) = try? await transport.perform(req),
+              (200..<300).contains(http.statusCode),
+              VisionPosterAnalyzer.isArticleContentPoster(data) else {
+            return nil
+        }
+        let ext = Self.fileExtension(mime: http.value(forHTTPHeaderField: "Content-Type"), filename: nil)
+        guard let ref = try? store.store(data: data, ext: ext, role: .poster) else {
             return nil
         }
         return "\(ref.sha256).\(ref.ext)"
@@ -903,6 +1424,41 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
 
     private static func liveCursorKey(roomId: String) -> String { "wxdb:\(roomId):live_cursor" }
     private static let pendingArticlesKey = "wxdb:pending_articles"
+    private static let pendingImagesKey = "wxdb:pending_images"
+
+    private static let articleBlobSHARegex = try! NSRegularExpression(
+        pattern: #"/blob/([0-9a-fA-F]{64})"#
+    )
+
+    static func shouldExtractArticlePosters(
+        plainText: String,
+        title: String,
+        isOfficial: Bool,
+        articleCountInMessage: Int
+    ) -> Bool {
+        let trimmed = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count < sparseArticlePlainTextThreshold else { return false }
+        let matchesOfferTitle = offerArticleTitleKeywords.contains { title.contains($0) }
+        if matchesOfferTitle { return true }
+        return isOfficial && articleCountInMessage <= 1
+    }
+
+    public static func extractArticleBlobSHA256s(fromSafeHTML html: String) -> [String] {
+        guard !html.isEmpty else { return [] }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        var seen = Set<String>()
+        var out: [String] = []
+        for match in articleBlobSHARegex.matches(in: html, range: range) {
+            let cap = match.range(at: 1)
+            if cap.location != NSNotFound, let r = Range(cap, in: html) {
+                let sha = String(html[r]).lowercased()
+                if seen.insert(sha).inserted {
+                    out.append(sha)
+                }
+            }
+        }
+        return out
+    }
 
     static func backoffSeconds(forAttempt attempt: Int) -> Int64 {
         switch attempt {
@@ -1083,6 +1639,19 @@ public final class WxDBAdapter: SourceAdapter, @unchecked Sendable {
         var lastCheckedTs: Int64
         var attempts: Int
         var priority: Int?
+        var title: String?
+        var isOfficial: Bool?
+    }
+
+    private struct PendingImageTracker: Codable, Equatable, Sendable {
+        let roomId: String
+        let roomTitle: String
+        let roomKind: WxDBRoomKind
+        let msgKey: String
+        let sentTs: Int64
+        let firstSeenTs: Int64
+        var lastCheckedTs: Int64
+        var attempts: Int
     }
 
     private struct StatusResponse: Decodable {

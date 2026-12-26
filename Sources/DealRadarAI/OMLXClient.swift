@@ -617,8 +617,12 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
             "sourceKind: \(kindStr)",
             "receivedAt: \(source.receivedAt)",
             "sender: \(source.senderId ?? source.streamKey)",
-            "parts:",
         ]
+        let urlIssuers = IssuerRegistry.extractOfficialURLIssuers(from: source.rawText)
+        if !urlIssuers.isEmpty {
+            lines.append("urlDomainIssuers: \(urlIssuers.map(\.canonicalName).joined(separator: ", "))")
+        }
+        lines.append("parts:")
         var remaining = maxSourceInputTotalChars
         for b in source.evidenceBlocks {
             guard remaining > 0 else { break }

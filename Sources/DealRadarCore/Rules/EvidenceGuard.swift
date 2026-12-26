@@ -37,6 +37,14 @@ public enum EvidenceGuard {
         "核销码", "待核销", "未核销", "未扣减", "未使用", "待使用",
     ]
 
+    private static let expiryNoticeCues = [
+        "到期", "过期", "清零", "失效",
+    ]
+
+    private static func hasExplicitExpiryCue(in text: String) -> Bool {
+        expiryNoticeCues.contains(where: { text.contains($0) })
+    }
+
     private static let completedUsageRegex = try! NSRegularExpression(
         pattern: "(?:(?:已(?:经)?(?:成功|完成|自动|为您|帮您)?(?:成功|完成)?|已完成|本次(?:已)?|另(?:已)?)(?:核销|扣减|扣除|使用|消耗)|已(?:从|在|于)[^，,。；;！!？?\\n]{1,16}(?:扣减|扣除|核销|使用)|(?:核销|扣减|扣除|使用)(?:成功|完成))"
     )
@@ -405,10 +413,16 @@ public enum EvidenceGuard {
             return .rejected(reason: "negated_or_failed_no_positive_mutation")
         }
 
-        // 4. Airline mileage SMS boundary: flight mileage credit/redemption/balance SMS never mutate airline accounts.
+        // 4. Airline mileage SMS boundary: flight mileage credit/redemption/balance SMS never mutate airline accounts,
+        //    except explicit expiring-mileage notices carrying a concrete expiry date and positive amount.
+        let isExplicitMileageExpiryNotice = item.category == .awardDelivered
+            && fact.expiry != nil
+            && (fact.amount?.minorUnits ?? 0) > 0
+            && Self.hasExplicitExpiryCue(in: blockText)
         if (item.unit == .miles || IssuerRegistry.isAirline(issuer: item.issuer)),
            [.usage, .balanceCheckpoint, .awardDelivered].contains(item.category),
-           item.unit == .miles || item.summary.contains("里程") {
+           item.unit == .miles || item.summary.contains("里程"),
+           !isExplicitMileageExpiryNotice {
             return .rejected(reason: "airline_mileage_sms_excluded")
         }
 
@@ -499,7 +513,8 @@ public enum EvidenceGuard {
                 family = cash ? .recurringClaimRight : .voucherInstance
             }
             let effectiveCode = state == .available ? code : nil
-            let count = cash || effectiveCode != nil ? 1 : max(1, item.quantity ?? 1)
+            let isPointsOrMilesBatch = fact.amount?.unit == .miles || fact.amount?.unit == .points
+            let count = (cash || effectiveCode != nil || isPointsOrMilesBatch) ? 1 : max(1, item.quantity ?? 1)
             let signedAmount: ScaledQuantity? = fact.amount.map { qty in
                 isCashCreditReversal
                     ? ScaledQuantity(minorUnits: -abs(qty.minorUnits), unit: qty.unit)
