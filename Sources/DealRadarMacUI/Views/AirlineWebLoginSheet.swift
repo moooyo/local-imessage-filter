@@ -613,7 +613,7 @@ public struct AirlineWebLoginSheet: View {
 
         autoSaveTask?.cancel()
         autoSaveTask = Task { @MainActor in
-            let settleMs: UInt64 = fromCapturedData ? 600 : 750
+            let settleMs: UInt64 = fromCapturedData ? 1200 : 1200
             try? await Task.sleep(for: .milliseconds(settleMs))
             guard !Task.isCancelled, !didDismissAfterSuccess, !isExtracting else { return }
             await extractAndSync(automatic: true)

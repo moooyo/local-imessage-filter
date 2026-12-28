@@ -643,6 +643,7 @@ struct AirlineMileageSyncTests {
         let memberCenterHTML = """
         <!DOCTYPE html>
         <html><body>
+          <aside><ul><li>预失效里程查询</li></ul></aside>
           <div class="title">个人中心</div>
           <div class="profile">
             <span class="badge">普通卡</span>
@@ -650,9 +651,11 @@ struct AirlineMileageSyncTests {
             <div>未来三个月到期里程 <span>0</span></div>
           </div>
           <div class="circles">
-            <div class="circle"><div>里程数</div><div>3.9%</div><div>1,561 / 40,000</div></div>
-            <div class="circle"><div>航段数</div><div>4.0%</div><div>1.00 / 25.00</div></div>
-            <p>您再飞行 38,439公里定级里程或者 24.00个定级航段，就可在 2026-12 升级为银卡</p>
+            <div class="circle"><div>里程数</div><div><span>3.9</span><span>%</span></div><div>1,561 / 40,000</div></div>
+            <div class="circle"><div>航段数</div><div><span>4.0</span><span>%</span></div><div>1.00 / 25.00</div></div>
+            <p>您再飞行 38,439公里定级里程或者 24.00个定级航段，就可在
+              <select><option>2026-12</option><option>2027-01</option><option>2027-02</option><option>2027-03</option></select>
+              升级为银卡</p>
             <p>中国国航终身白金卡里程：2,165</p>
           </div>
         </body></html>

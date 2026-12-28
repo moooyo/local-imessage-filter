@@ -543,17 +543,39 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: body["mileageBalance"])
             ?? AirlineAdapterParsingHelpers.number(from: body["availableMileage"])
 
-        let qualifyingSegments = AirlineAdapterParsingHelpers.firstNumber(in: body, keys: [
+        let candidateDicts: [[String: Any]] = {
+            var dicts: [[String: Any]] = [body]
+            for value in body.values {
+                if let nested = value as? [String: Any] {
+                    dicts.append(nested)
+                } else if let arr = value as? [[String: Any]], let first = arr.first {
+                    dicts.append(first)
+                }
+            }
+            return dicts
+        }()
+
+        let segmentKeys = [
             "qualifyingSegments", "upgradeSegments", "upgradeSegment", "yearSegment",
             "segmentCount", "eliteSegments", "flightSegments", "flightSegment",
-            "actualSegment", "curSegment", "levelSegment", "relegationSegment", "segments"
-        ])
+            "actualSegment", "curSegment", "levelSegment", "relegationSegment",
+            "statusSegment", "gradeSegment", "baseSegment", "finishSegment",
+            "completedSegment", "actualFlightCount", "segments"
+        ]
+        let qualifyingSegments: Double? = candidateDicts.lazy.compactMap {
+            AirlineAdapterParsingHelpers.firstNumber(in: $0, keys: segmentKeys)
+        }.first
 
-        let qualifyingMiles = AirlineAdapterParsingHelpers.firstNumber(in: body, keys: [
+        let mileKeys = [
             "qualifyingMileage", "qualifyingMiles", "upgradeMileage", "upgradeMile",
             "yearMileage", "eliteMileage", "actualMileage", "curMileage",
-            "levelMileage", "flightMileage", "relegationMileage"
-        ])
+            "levelMileage", "flightMileage", "relegationMileage", "statusMileage",
+            "gradeMileage", "baseMileage", "finishMileage", "completedMileage",
+            "qualifyingKm", "flightKm", "curKm"
+        ]
+        let qualifyingMiles: Double? = candidateDicts.lazy.compactMap {
+            AirlineAdapterParsingHelpers.firstNumber(in: $0, keys: mileKeys)
+        }.first
 
         let memberNumber = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: body["memberNumber"])
@@ -644,8 +666,10 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         referenceDate: Date
     ) -> AirlineAdapterParseResult {
         let lowerHTML = html.lowercased()
-        let isMemberCenter = html.contains("可用里程余额") || html.contains("个人中心")
-        let isPreFailurePage = html.contains("预失效里程") || (endpointURL?.path.lowercased().contains("querymileageprefailure") ?? false)
+        let urlPath = endpointURL?.path.lowercased() ?? ""
+        let isMemberCenter = html.contains("可用里程余额") || urlPath.contains("/app/index/member")
+        let isPreFailurePage = urlPath.contains("querymileageprefailure")
+            || (!isMemberCenter && html.contains("预失效里程"))
         guard isMemberCenter || isPreFailurePage else {
             return .unrecognized
         }
@@ -659,9 +683,9 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             in: plain
         ).flatMap(AirlineAdapterParsingHelpers.number(from:))
 
-        let qualifyingMiles: Double? = {
+        var qualifyingMiles: Double? = {
             if let ratio = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"里程数(?:\s*[\d.]+%?)?\s+([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
+                #"里程数(?:(?!航段数).){0,48}?([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
                 in: plain
             ), let n = AirlineAdapterParsingHelpers.number(from: ratio), n >= 0, n <= 10_000_000 {
                 return n
@@ -675,9 +699,9 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             return nil
         }()
 
-        let qualifyingSegments: Double? = {
+        var qualifyingSegments: Double? = {
             if let ratio = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"航段数(?:\s*[\d.]+%?)?\s+([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
+                #"航段数(?:(?!里程数).){0,48}?([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
                 in: plain
             ), let n = AirlineAdapterParsingHelpers.number(from: ratio), n >= 0, n <= 5_000 {
                 return n
@@ -690,6 +714,31 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             }
             return nil
         }()
+
+        // Fallback when circle labels are drawn in `<canvas>` or split across separate rows above `您再飞行`:
+        // distinguish miles ratio (`1,561 / 40,000`, denominator >= 1,000) from segment ratio (`1.00 / 25.00`, denominator <= 300).
+        if (qualifyingMiles == nil || qualifyingSegments == nil),
+           let start = plain.range(of: "可用里程余额")?.upperBound {
+            let end = plain.range(of: "您再飞行", range: start..<plain.endIndex)?.lowerBound
+                ?? plain.index(start, offsetBy: min(400, plain.distance(from: start, to: plain.endIndex)))
+            let window = String(plain[start..<end])
+            if let ratioRegex = try? NSRegularExpression(pattern: #"([\d,]+(?:\.\d+)?)\s*/\s*([\d,]+(?:\.\d+)?)"#) {
+                let wRange = NSRange(window.startIndex..<window.endIndex, in: window)
+                for match in ratioRegex.matches(in: window, range: wRange) {
+                    guard match.numberOfRanges >= 3,
+                          let numRange = Range(match.range(at: 1), in: window),
+                          let denRange = Range(match.range(at: 2), in: window),
+                          let num = AirlineAdapterParsingHelpers.number(from: String(window[numRange])),
+                          let den = AirlineAdapterParsingHelpers.number(from: String(window[denRange])),
+                          num >= 0, den > 0 else { continue }
+                    if qualifyingMiles == nil && den >= 1_000 && num <= 10_000_000 {
+                        qualifyingMiles = num
+                    } else if qualifyingSegments == nil && den >= 5 && den <= 300 && num <= 5_000 {
+                        qualifyingSegments = num
+                    }
+                }
+            }
+        }
 
         // Inspect only the member card profile block before "可用里程余额" so upgrade hints ("升级为银卡")
         // and "终身白金卡里程" never overwrite the user's current tier badge.
@@ -735,21 +784,29 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         }
 
         if isPreFailurePage {
-            // Parse table rows such as `<tr><td>2027-03</td><td>1,200</td></tr>` or `2027年03月 1200`.
-            let rowPattern = #"(20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?)\s+([\d,]+(?:\.\d+)?)\s*(?:公里|里程)?"#
-            if let regex = try? NSRegularExpression(pattern: rowPattern) {
-                let range = NSRange(plain.startIndex..<plain.endIndex, in: plain)
-                for match in regex.matches(in: plain, range: range) {
-                    guard match.numberOfRanges >= 3,
-                          let dateRange = Range(match.range(at: 1), in: plain),
-                          let milesRange = Range(match.range(at: 2), in: plain) else { continue }
-                    let dateStr = String(plain[dateRange])
+            // Parse only genuine HTML table rows (`<tr>...</tr>`) so `<select><option>` date dropdowns
+            // (e.g. `2026-12` followed by `2027-01`) can never be misread as mileage numbers.
+            let trPattern = #"<tr\b[^>]*>([\s\S]*?)</tr>"#
+            let rowPattern = #"(20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?)\s+([\d,]+(?:\.\d+)?)(?![-/.年])\s*(?:公里|里程)?"#
+            if let trRegex = try? NSRegularExpression(pattern: trPattern, options: [.caseInsensitive]),
+               let rowRegex = try? NSRegularExpression(pattern: rowPattern) {
+                let htmlRange = NSRange(html.startIndex..<html.endIndex, in: html)
+                for trMatch in trRegex.matches(in: html, range: htmlRange) {
+                    guard trMatch.numberOfRanges >= 2,
+                          let rowHTMLRange = Range(trMatch.range(at: 1), in: html) else { continue }
+                    let rowPlain = AirlineAdapterParsingHelpers.stripHTMLToPlainText(String(html[rowHTMLRange]))
+                    let rRange = NSRange(rowPlain.startIndex..<rowPlain.endIndex, in: rowPlain)
+                    guard let match = rowRegex.firstMatch(in: rowPlain, range: rRange),
+                          match.numberOfRanges >= 3,
+                          let dateRange = Range(match.range(at: 1), in: rowPlain),
+                          let milesRange = Range(match.range(at: 2), in: rowPlain) else { continue }
+                    let dateStr = String(rowPlain[dateRange])
                         .replacingOccurrences(of: "年", with: "-")
                         .replacingOccurrences(of: "月", with: "-")
                         .replacingOccurrences(of: "日", with: "")
                         .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
                     if let dt = AirlineJSONParser.parseExpiryDate(dateStr, referenceDate: referenceDate),
-                       let miles = AirlineAdapterParsingHelpers.number(from: String(plain[milesRange])),
+                       let miles = AirlineAdapterParsingHelpers.number(from: String(rowPlain[milesRange])),
                        miles > 0, miles <= 100_000_000 {
                         batches.append(ParsedMileageExpiryBatch(expireDate: dt, milesAmount: miles, note: "国航预失效明细"))
                     }
