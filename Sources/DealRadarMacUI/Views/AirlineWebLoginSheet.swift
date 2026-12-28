@@ -95,7 +95,7 @@ public struct AirlineWebLoginSheet: View {
     @State private var canGoForward: Bool = false
     @State private var capturedRequests: [CapturedAirlineWebRequest] = []
     @State private var livePreview: ParsedMileageSnapshot?
-    @State private var hasDetectedSessionCookie: Bool = false
+    @State private var sawLoginPage: Bool = false
     @State private var isExtracting: Bool = false
     @State private var didCompleteOnboarding: Bool = false
     @State private var statusMessage: String?
@@ -121,8 +121,32 @@ public struct AirlineWebLoginSheet: View {
         return preview.hasUsefulData || preview.expiryBatchesVerified
     }
 
+    private func isLoginOrAuthURL(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        if lower.isEmpty
+            || lower.contains("login")
+            || lower.contains("signin")
+            || lower.contains("sign-in")
+            || lower.contains("passport")
+            || lower.contains("oauth")
+            || lower.contains("/sso")
+            || lower.contains("sso.") {
+            return true
+        }
+        if let url = URL(string: raw),
+           AirlineMileageAdapterRegistry.adapter(for: canonicalIssuer).isAuthExpiredResponse(
+               statusCode: 200,
+               finalURL: url,
+               bodyText: ""
+           ) {
+            return true
+        }
+        return false
+    }
+
     private var hasDetectedLogin: Bool {
-        hasCapturedMileage || hasDetectedSessionCookie || !capturedRequests.isEmpty
+        if hasCapturedMileage { return true }
+        return sawLoginPage && !isLoginOrAuthURL(addressText)
     }
 
     private var isAlreadyOnMileagePage: Bool {
@@ -153,21 +177,20 @@ public struct AirlineWebLoginSheet: View {
                 holder: holder,
                 initialURL: initialURL,
                 onURLChanged: { url in
-                    addressText = url?.absoluteString ?? ""
+                    let raw = url?.absoluteString ?? ""
+                    addressText = raw
+                    if !raw.isEmpty, isLoginOrAuthURL(raw) {
+                        sawLoginPage = true
+                    }
                     if !target.isOnboarding, let url, let uuid = UUID(uuidString: target.entitlementId) {
                         AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
                     }
-                    Task { await refreshLoginDetectionState(currentURL: url) }
                 },
                 onNavigationStateChanged: { loading, progress, back, forward in
-                    let finished = isLoadingPage && !loading
                     isLoadingPage = loading
                     estimatedProgress = progress
                     canGoBack = back
                     canGoForward = forward
-                    if finished {
-                        Task { await refreshLoginDetectionState(currentURL: holder.webView?.url) }
-                    }
                 },
                 onCapturedRequest: { req in
                     appendCapturedRequest(req)
@@ -187,14 +210,14 @@ public struct AirlineWebLoginSheet: View {
             Divider().overlay(DRColor.line)
             footerBar
         }
-        .frame(width: 960, height: 700)
+        .frame(width: 920, height: 620)
         .drOpaqueSheetSurface()
         .task {
             guard !hasLoadedInitialURL else { return }
             hasLoadedInitialURL = true
             let preferred: URL?
             if target.isOnboarding {
-                preferred = preset?.portalURL ?? preset?.mileagePageURL
+                preferred = preset?.mileagePageURL ?? preset?.portalURL
             } else {
                 let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
                 preferred = await AirlineWebScraper.preferredTargetURL(
@@ -511,30 +534,6 @@ public struct AirlineWebLoginSheet: View {
 
     // MARK: - Actions
 
-    private func refreshLoginDetectionState(currentURL: URL?) async {
-        guard !hasDetectedSessionCookie, let webView = holder.webView else { return }
-        if let url = currentURL {
-            let lowered = url.absoluteString.lowercased()
-            if lowered.contains("login") || lowered.contains("signin") || lowered.contains("passport") {
-                return
-            }
-        }
-        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-        let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: canonicalIssuer)
-        let sessionCookieHints = ["sso", "token", "auth", "session", "jsessionid", "uid", "member", "ticket", "jwt", "login"]
-        let matched = cookies.contains { cookie in
-            let dom = cookie.domain.lowercased()
-            let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
-            let matchesRoot = allowedRoots.isEmpty || allowedRoots.contains { cleanDom == $0 || cleanDom.hasSuffix(".\($0)") }
-            guard matchesRoot, !cookie.value.isEmpty else { return false }
-            let name = cookie.name.lowercased()
-            return sessionCookieHints.contains { name.contains($0) }
-        }
-        if matched {
-            hasDetectedSessionCookie = true
-        }
-    }
-
     private func navigateToAddressBar() {
         var raw = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
@@ -654,11 +653,11 @@ public struct AirlineWebLoginSheet: View {
     private func resetSessionAndReload() async {
         capturedRequests.removeAll()
         livePreview = nil
-        hasDetectedSessionCookie = false
+        sawLoginPage = false
         await store.clearAirlineSession(entitlementId: target.entitlementId, issuerName: canonicalIssuer)
         statusMessage = "已清除该账户的本地 Cookie 与钥匙串凭证，请重新登录。"
         isErrorStatus = false
-        if let targetURL = preset?.portalURL ?? preset?.mileagePageURL {
+        if let targetURL = preset?.mileagePageURL ?? preset?.portalURL {
             loadURL(targetURL)
         }
     }
@@ -696,6 +695,7 @@ private struct AirlineLoginWebView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            issuerName: issuerName,
             onURLChanged: onURLChanged,
             onNavigationStateChanged: onNavigationStateChanged,
             onCapturedRequest: onCapturedRequest,
@@ -740,6 +740,7 @@ private struct AirlineLoginWebView: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        private let issuerName: String
         private let onURLChanged: (URL?) -> Void
         private let onNavigationStateChanged: (Bool, Double, Bool, Bool) -> Void
         private let onCapturedRequest: (CapturedAirlineWebRequest) -> Void
@@ -747,11 +748,13 @@ private struct AirlineLoginWebView: NSViewRepresentable {
         private var observations: [NSKeyValueObservation] = []
 
         init(
+            issuerName: String,
             onURLChanged: @escaping (URL?) -> Void,
             onNavigationStateChanged: @escaping (Bool, Double, Bool, Bool) -> Void,
             onCapturedRequest: @escaping (CapturedAirlineWebRequest) -> Void,
             onNavigationError: @escaping (String) -> Void
         ) {
+            self.issuerName = issuerName
             self.onURLChanged = onURLChanged
             self.onNavigationStateChanged = onNavigationStateChanged
             self.onCapturedRequest = onCapturedRequest
@@ -805,6 +808,26 @@ private struct AirlineLoginWebView: NSViewRepresentable {
             onCapturedRequest(req)
         }
 
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if isMainFrame,
+               method == "GET",
+               let url = navigationAction.request.url,
+               let upgradedURL = AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(url, for: issuerName) {
+                var upgradedRequest = navigationAction.request
+                upgradedRequest.url = upgradedURL
+                Task { @MainActor in
+                    webView.load(upgradedRequest)
+                }
+                return .cancel
+            }
+            return .allow
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             onURLChanged(webView.url)
             onNavigationStateChanged(false, 1.0, webView.canGoBack, webView.canGoForward)
@@ -831,7 +854,12 @@ private struct AirlineLoginWebView: NSViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             if navigationAction.targetFrame == nil {
-                webView.load(navigationAction.request)
+                var request = navigationAction.request
+                if let url = request.url,
+                   let upgradedURL = AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(url, for: issuerName) {
+                    request.url = upgradedURL
+                }
+                webView.load(request)
             }
             return nil
         }

@@ -21,6 +21,8 @@ targets:
     platform: macOS
     sources:
       - path: App
+        excludes:
+          - Info.plist
       - path: ../assets/AppIcon.icon
         type: file
         buildPhase: resources
@@ -42,6 +44,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.rewardsfilter
         PRODUCT_NAME: Rewards Filter
+        INFOPLIST_FILE: App/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: Rewards Filter
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.finance

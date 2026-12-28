@@ -109,6 +109,22 @@ public enum AirlineMileageAPIClient {
         }
     }
 
+    /// Upgrades an insecure `http://` airline redirect (common on reverse-proxied airline OAuth callbacks such as
+    /// Air China `302 Location: http://ffp.airchina.com.cn/`) back to `https://` when the host is allowed.
+    public static func upgradingHTTPToHTTPSIfAllowed(_ url: URL, for issuerName: String) -> URL? {
+        guard url.scheme?.lowercased() == "http" else { return nil }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
+        components.scheme = "https"
+        if components.port == 80 {
+            components.port = nil
+        }
+        guard let upgraded = components.url,
+              isAllowedAirlineURL(upgraded, for: issuerName) else {
+            return nil
+        }
+        return upgraded
+    }
+
     /// Parses a single airline JSON (or JSONP) payload using the airline's dedicated adapter first.
     /// Falls back to the generic deterministic JSON parser ONLY when the adapter returns `.unrecognized`
     /// (never when the adapter explicitly rejected a business-error payload with `.ignored`).
@@ -151,6 +167,18 @@ public enum AirlineMileageAPIClient {
         return URLSession(configuration: cfg)
     }()
 
+    private static func isLoginRedirectURL(_ url: URL, adapter: any AirlineMileageAdapter) -> Bool {
+        if adapter.matchesKnownEndpoint(url.absoluteString) {
+            return false
+        }
+        let lower = url.absoluteString.lowercased()
+        if lower.contains("login") || lower.contains("signin") || lower.contains("sign-in")
+            || lower.contains("passport") || lower.contains("oauth") || lower.contains("sso.") {
+            return true
+        }
+        return adapter.isAuthExpiredResponse(statusCode: 302, finalURL: url, bodyText: "")
+    }
+
     /// Per-request redirect handler that preserves rolling `Set-Cookie` headers across hops,
     /// blocks cross-domain redirects outside the airline's allowlist, and halts login-page redirects early.
     private final class AirlineRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
@@ -188,13 +216,13 @@ public enum AirlineMileageAPIClient {
                 }
             }
 
-            guard let targetURL = request.url else {
+            guard let rawTargetURL = request.url else {
                 completionHandler(nil)
                 return
             }
-            let lower = targetURL.absoluteString.lowercased()
-            if lower.contains("login") || lower.contains("signin") || lower.contains("sign-in")
-                || lower.contains("passport") || lower.contains("oauth") || lower.contains("sso.") {
+            let targetURL = AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(rawTargetURL, for: issuerName) ?? rawTargetURL
+            let adapter = AirlineMileageAdapterRegistry.adapter(for: issuerName)
+            if AirlineMileageAPIClient.isLoginRedirectURL(targetURL, adapter: adapter) {
                 state.withLock { $0.redirectedToLogin = true }
                 completionHandler(nil)
                 return
@@ -205,6 +233,7 @@ public enum AirlineMileageAPIClient {
             }
 
             var updated = request
+            updated.url = targetURL
             updated.httpShouldHandleCookies = false
             let cookieHeader = state.withLock { $0.credential.cookieHeader(for: targetURL) }
             if !cookieHeader.isEmpty {
@@ -344,17 +373,16 @@ public enum AirlineMileageAPIClient {
                 continue
             }
             if (300...399).contains(http.statusCode),
-               let location = http.value(forHTTPHeaderField: "Location")?.lowercased(),
-               location.contains("login") || location.contains("signin") || location.contains("sign-in")
-                   || location.contains("passport") || location.contains("oauth") || location.contains("sso.") {
+               let location = http.value(forHTTPHeaderField: "Location"),
+               let locationURL = URL(string: location, relativeTo: http.url ?? url)?.absoluteURL,
+               isLoginRedirectURL(locationURL, adapter: adapter) {
                 authFailureDetected = true
                 continue
             }
             if let respURL = http.url {
                 let wasRedirected = respURL.host?.lowercased() != url.host?.lowercased()
                     || respURL.path.lowercased() != url.path.lowercased()
-                let finalURL = respURL.absoluteString.lowercased()
-                if wasRedirected && (finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("sign-in") || finalURL.contains("passport") || finalURL.contains("oauth")) {
+                if wasRedirected && isLoginRedirectURL(respURL, adapter: adapter) {
                     authFailureDetected = true
                     continue
                 }

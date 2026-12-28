@@ -562,4 +562,71 @@ struct AirlineMileageSyncTests {
             bodyText: ""
         ))
     }
+
+    @Test("HTTP-to-HTTPS redirect upgrade preserves allowed airline paths and rejects untrusted hosts")
+    func upgradesHTTPToHTTPSOnlyForAllowedAirlineHosts() async {
+        // Air China OAuth callback redirects to http://ffp.airchina.com.cn/ — must upgrade to https://.
+        let airChinaRoot = URL(string: "http://ffp.airchina.com.cn/")!
+        #expect(
+            AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(airChinaRoot, for: "中国国航")?.absoluteString
+                == "https://ffp.airchina.com.cn/"
+        )
+
+        let explicitPort80 = URL(string: "http://ffp.airchina.com.cn:80/app/index/member/mileage?tab=1")!
+        #expect(
+            AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(explicitPort80, for: "中国国航")?.absoluteString
+                == "https://ffp.airchina.com.cn/app/index/member/mileage?tab=1"
+        )
+
+        // Already-HTTPS URLs need no rewrite.
+        let alreadyHTTPS = URL(string: "https://ffp.airchina.com.cn/app/index/member/")!
+        #expect(AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(alreadyHTTPS, for: "中国国航") == nil)
+
+        // Unrelated domains must never be upgraded or followed.
+        let untrusted = URL(string: "http://evil.example.com/callback")!
+        #expect(AirlineMileageAPIClient.upgradingHTTPToHTTPSIfAllowed(untrusted, for: "中国国航") == nil)
+
+        // Verify direct URLSession client also upgrades a 302 https -> http same-origin redirect on Air China.
+        let host = "ffp.airchina.com.cn"
+        let seenSchemes = OSAllocatedUnfairLock(initialState: [String]())
+        StubAirlineURLProtocol.register(host: host) { request in
+            let scheme = request.url?.scheme ?? ""
+            seenSchemes.withLock { $0.append(scheme) }
+            if request.url?.path == "/app/index/member/mileage" {
+                return (
+                    302,
+                    ["Location": "http://ffp.airchina.com.cn/apigateway/user/jsonapi/LoginInfo"],
+                    Data()
+                )
+            }
+            let payload = #"{"code":"0","body":{"mileageBlance":"25000","memberNumber":"CA99887766","memberGrade":"Gold"}}"#
+            return (200, ["Content-Type": "application/json"], Data(payload.utf8))
+        }
+        defer { StubAirlineURLProtocol.unregister(host: host) }
+
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [StoredHTTPCookie(name: "SESSION", value: "tok", domain: "ffp.airchina.com.cn")],
+            endpoints: [
+                AirlineCapturedEndpoint(
+                    urlString: "https://ffp.airchina.com.cn/app/index/member/mileage",
+                    method: "GET"
+                )
+            ]
+        )
+        let (outcome, _) = await AirlineMileageAPIClient.refreshDirectly(
+            credential: cred,
+            session: StubAirlineURLProtocol.makeSession(),
+            timeoutSeconds: 5
+        )
+        let schemes = seenSchemes.withLock { $0 }
+        #expect(!schemes.isEmpty)
+        #expect(schemes.allSatisfy { $0 == "https" })
+        if case .success(let snapshot, _, _) = outcome {
+            #expect(snapshot.availableBalance == 25_000)
+            #expect(snapshot.tierName == "金卡")
+        } else {
+            Issue.record("Expected upgraded HTTPS redirect to succeed, got \(outcome)")
+        }
+    }
 }
