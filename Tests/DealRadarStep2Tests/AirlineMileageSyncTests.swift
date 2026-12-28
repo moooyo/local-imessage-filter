@@ -1559,13 +1559,24 @@ struct AirlineMileageSyncTests {
         await loadAndWait("""
         <html><body>
           <iframe class="ifream" id="csErrFrame" style="width:600px;height:420px;"
-            srcdoc="<html><body><div class='el-message' style='width:260px;height:44px;'><p class='el-message__content'>用户名或密码错误</p></div></body></html>">
+            srcdoc="<html><body><div class='el-alert el-alert--error login-form--error' style='width:300px;height:36px;'>抱歉，您输入的用户名或者密码有误!</div></body></html>">
           </iframe>
         </body></html>
         """)
         try? await Task.sleep(for: .milliseconds(120))
         let csErrState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
-        #expect(AirlineWebLoginAutomator.parsePageState(csErrState) == .error("用户名或密码错误"))
+        #expect(AirlineWebLoginAutomator.parsePageState(csErrState) == .error("抱歉，您输入的用户名或者密码有误!"))
+
+        await loadAndWait("""
+        <html><body>
+          <iframe class="ifream" id="csVcodeFrame" style="width:600px;height:420px;"
+            srcdoc="<html><body><div class='login-form__refresh-icon' style='width:24px;height:24px;'>↻</div></body></html>">
+          </iframe>
+        </body></html>
+        """)
+        try? await Task.sleep(for: .milliseconds(120))
+        let csVcodeState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(csVcodeState) == .captcha)
     }
     #endif
 }

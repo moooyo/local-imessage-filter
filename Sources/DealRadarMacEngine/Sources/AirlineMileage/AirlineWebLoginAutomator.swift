@@ -381,7 +381,7 @@ public enum AirlineWebLoginAutomator {
           return false;
         }
         const rect = el.getBoundingClientRect();
-        return rect.width > 32 && rect.height > 20;
+        return rect.width > 8 && rect.height > 8;
       }
 
       function getSearchDocuments() {
@@ -400,8 +400,20 @@ public enum AirlineWebLoginAutomator {
 
       const docs = getSearchDocuments();
 
-      // 1. Check visible CAPTCHA / slider / risk-control overlays (JDCloud, AliyunCaptcha 2.0, NetEase Yidun,
-      //    Tencent tCaptcha, Geetest, China Southern slider/risk-question/multi-card check).
+      // 1. Check visible explicit error banners FIRST (e.g. Element Plus `.el-alert--error`, China Southern `.login-form--error`,
+      //    `.el-form-item__error`) so wrong-password / unregistered / multi-account messages surface immediately.
+      for (const doc of docs) {
+        const explicitAlerts = Array.from(doc.querySelectorAll('.el-alert--error, .login-form--error, .el-form-item__error')).filter(isVisible);
+        for (const node of explicitAlerts) {
+          const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (txt.length >= 3 && txt.length <= 140) {
+            return JSON.stringify({ state: 'error', message: txt });
+          }
+        }
+      }
+
+      // 2. Check visible CAPTCHA / slider / inline image-captcha / risk-control overlays (JDCloud, AliyunCaptcha 2.0,
+      //    NetEase Yidun, Tencent tCaptcha, Geetest, China Southern slider/inline-vcode/risk-question/multi-card).
       const captchaSelectors = [
         '#captcha_modal',
         '.captcha_drop',
@@ -427,6 +439,7 @@ public enum AirlineWebLoginAutomator {
         '.risk-question-pop',
         '.csn-msg-box-mark',
         '.login-form__card-name-tips',
+        '.login-form__refresh-icon',
         'iframe[src*="captcha"]',
         '[id*="captcha"][class*="modal"]',
         '[class*="captcha-modal"]',
@@ -438,7 +451,7 @@ public enum AirlineWebLoginAutomator {
           for (const node of nodes) {
             if (isVisible(node)) {
               const rect = node.getBoundingClientRect();
-              if (rect.width >= 120 && rect.height >= 40) {
+              if (sel === '.login-form__refresh-icon' || (rect.width >= 120 && rect.height >= 40)) {
                 return JSON.stringify({ state: 'captcha' });
               }
             }
@@ -446,19 +459,20 @@ public enum AirlineWebLoginAutomator {
         }
       }
 
-      // 2. Check visible authentication error messages (including Element Plus `.el-message` / `.el-message-box` / `.el-form-item__error`).
+      // 3. Check general visible authentication error messages (including Element Plus `.el-message` / `.el-message-box`).
       const errorPatterns = [
-        /密码错误|登录名或密码|用户名或密码|账号或密码|卡号或密码|账号密码错误/,
-        /账号不存在|用户不存在|会员不存在|会员已停用/,
-        /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|锁定/,
+        /密码错误|登录名或者?密码|用户名或者?密码|账号或者?密码|卡号或者?密码|账号密码错误|密码有误/,
+        /账号不存在|用户不存在|会员不存在|会员已停用|尚未注册/,
+        /对应多个会员账号|对应多个明珠卡号|请选择卡号登录|最大登录次数/,
+        /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|冻结该账号|冻结4小时|锁定/,
         /请先同意|请勾选.*协议|请阅读并同意|请先阅读/,
-        /验证失败|验证码错误|验证码已过期/,
+        /验证失败|验证码错误|验证码有误|验证码已过期|验证码已超时/,
         /密码格式错误|请输入正确的|手机号码格式|登录失败|账户异常|网络繁忙/,
         /incorrect password|invalid password|account is frozen|account does not exist/i
       ];
       for (const doc of docs) {
         const textNodes = Array.from(doc.querySelectorAll(
-          '[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], .el-message, .el-message__content, .el-message-box__message, .el-form-item__error, [role="alert"], #J_ErrorMsg'
+          '[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], .el-message, .el-message__content, .el-message-box__message, [role="alert"], #J_ErrorMsg'
         )).filter(isVisible);
         for (const node of textNodes) {
           const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();

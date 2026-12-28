@@ -919,6 +919,7 @@ public struct AirlineWebLoginSheet: View {
 
         let deadline = Date().addingTimeInterval(20)
         var hasSubmitted = false
+        var submittedAt: Date?
         var sawLoginURL = false
         var fillAttempts = 0
 
@@ -953,7 +954,7 @@ public struct AirlineWebLoginSheet: View {
                 let rawState = try? await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
                 switch AirlineWebLoginAutomator.parsePageState(rawState) {
                 case .captcha:
-                    switchToInteractiveWeb(hint: "官网需要完成人机验证，请在下方完成后自动保存登录态并关闭。")
+                    switchToInteractiveWeb(hint: "官网需要完成人机验证或进一步确认，请在下方完成后自动保存登录态并关闭。")
                     return
                 case .smsCode:
                     switchToInteractiveWeb(hint: "官网需要短信验证码校验，输入验证码（或点右侧一键填入）后将自动保存并关闭。")
@@ -963,6 +964,10 @@ public struct AirlineWebLoginSheet: View {
                     isErrorStatus = true
                     return
                 case .pending:
+                    if let submittedAt, Date().timeIntervalSince(submittedAt) >= 7.0 {
+                        switchToInteractiveWeb(hint: "\(canonicalIssuer)官网需要进一步操作，请在下方页面查看提示或完成验证。")
+                        return
+                    }
                     nativeStatusText = "官网正在校验登录…"
                 }
             } else {
@@ -977,6 +982,7 @@ public struct AirlineWebLoginSheet: View {
                 switch AirlineWebLoginAutomator.parseAutoFillStepResult(rawStep) {
                 case .submitted:
                     hasSubmitted = true
+                    submittedAt = Date()
                     nativeStatusText = "已提交登录，正在校验…"
                 case .switchedToPasswordTab:
                     nativeStatusText = "正在切换至账号密码登录…"
