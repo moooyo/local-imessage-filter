@@ -203,6 +203,26 @@ extension OffscreenSnapshotTests {
             Snapshot("wallet-miles-detail", width: 610, height: 720) {
                 WalletDetailView(store: store, entitlementId: miles.id, contextHoldingId: account.id)
             },
+            Snapshot("wallet-airlines-list", width: 380, height: 500) {
+                AirlineMembershipsListColumnView(
+                    store: store,
+                    scrollbarGutter: 8,
+                    onStartOnboarding: { _ in },
+                    onOpenConnectPicker: {},
+                    onOpenManualCreate: {}
+                )
+                .background(DRColor.listBackground)
+            },
+            Snapshot("wallet-airlines-empty", width: 380, height: 560) {
+                AirlineMembershipsListColumnView(
+                    store: feeStore,
+                    scrollbarGutter: 8,
+                    onStartOnboarding: { _ in },
+                    onOpenConnectPicker: {},
+                    onOpenManualCreate: {}
+                )
+                .background(DRColor.listBackground)
+            },
             Snapshot("wallet-promised-detail", width: 610, height: 560) {
                 WalletDetailView(store: store, entitlementId: promised.id, contextHoldingId: nil)
             },

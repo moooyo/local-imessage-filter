@@ -965,13 +965,33 @@ public struct WalletDetailView: View {
                 } message: {
                     Text(detail.entitlement.title)
                 }
-                .confirmationDialog("移入回收站？", isPresented: $confirmDelete, titleVisibility: .visible) {
-                    Button("移入回收站", role: .destructive) {
-                        performWalletWrite { _ = try store.softDeleteEntitlement(id: detail.id) }
+                .confirmationDialog(
+                    detail.entitlement.family == .pointsMilesAccount ? "移除航司会员账户？" : "移入回收站？",
+                    isPresented: $confirmDelete,
+                    titleVisibility: .visible
+                ) {
+                    if detail.entitlement.family == .pointsMilesAccount {
+                        Button("移入回收站并清除登录态", role: .destructive) {
+                            Task {
+                                do {
+                                    try await store.deleteAirlineAccount(entitlementId: detail.id)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        }
+                    } else {
+                        Button("移入回收站", role: .destructive) {
+                            performWalletWrite { _ = try store.softDeleteEntitlement(id: detail.id) }
+                        }
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("\(detail.entitlement.title) · 将保留 30 天，可在回收站恢复。")
+                    if detail.entitlement.family == .pointsMilesAccount {
+                        Text("\(detail.entitlement.title) · 会籍与里程账户将成对移入回收站（30 天内可恢复），并立即清除本机钥匙串登录凭证。")
+                    } else {
+                        Text("\(detail.entitlement.title) · 将保留 30 天，可在回收站恢复。")
+                    }
                 }
             }
         }
@@ -1519,6 +1539,9 @@ public struct WalletDetailView: View {
         }
 
         VStack(spacing: 0) {
+            if let memberNo = meta.memberNumber, !memberNo.isEmpty {
+                EditorialKVRow("会员号", value: memberNo)
+            }
             EditorialKVRow("会员等级", value: meta.eliteTier ?? "未记录")
             if let tierExpiry = meta.tierExpiresAt {
                 EditorialKVRow("等级有效期", value: walletCivilDateDisplay(tierExpiry))
@@ -1531,6 +1554,85 @@ public struct WalletDetailView: View {
         }
         .padding(.horizontal, 16)
         .drElevatedCard(cornerRadius: 14)
+
+        let earningCards = store.linkedAirlineEarningCards(forIssuer: detail.entitlement.issuer)
+        if !earningCards.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("关联的累积信用卡")
+                    .font(DRFont.bodyStrong)
+                    .foregroundStyle(DRColor.ink)
+                VStack(spacing: 0) {
+                    ForEach(Array(earningCards.enumerated()), id: \.element.id) { idx, card in
+                        Button {
+                            store.openHolding(id: card.holding.id, fromTitle: "航司会籍")
+                        } label: {
+                            HStack(spacing: 10) {
+                                IssuerMarkView(issuer: card.bankName, size: 24, cornerRadius: 6)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(card.bankName) · \(card.cardDisplayTitle)")
+                                        .font(DRFont.bodyStrong)
+                                        .foregroundStyle(DRColor.ink)
+                                        .lineLimit(1)
+                                    Text(card.rateSummary)
+                                        .font(DRFont.footnote)
+                                        .foregroundStyle(DRColor.dim)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: 6)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if idx < earningCards.count - 1 {
+                            Rectangle().fill(DRColor.line).frame(height: 1)
+                        }
+                    }
+                }
+                .drElevatedCard(cornerRadius: 14)
+            }
+        }
+
+        let mergedSMSAlerts = store.supersededSMSMileageAlerts(forIssuer: detail.entitlement.issuer)
+        if !mergedSMSAlerts.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DRColor.good)
+                    Text("已归并 \(mergedSMSAlerts.count) 条短信到期提醒（以官网到期批次为准）")
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.dim)
+                }
+                VStack(spacing: 0) {
+                    ForEach(Array(mergedSMSAlerts.enumerated()), id: \.element.id) { idx, alert in
+                        HStack(spacing: 10) {
+                            Text(alert.title)
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                                .lineLimit(2)
+                            Spacer(minLength: 6)
+                            if let exp = alert.expiresAt {
+                                Text(walletDateDisplay(exp, referenceYear: store.referenceDate.year))
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        if idx < mergedSMSAlerts.count - 1 {
+                            Rectangle().fill(DRColor.line).frame(height: 1)
+                        }
+                    }
+                }
+                .drElevatedCard(cornerRadius: 14)
+            }
+        }
     }
 
     @ViewBuilder

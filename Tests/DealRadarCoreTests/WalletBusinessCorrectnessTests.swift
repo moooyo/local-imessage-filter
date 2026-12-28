@@ -540,4 +540,93 @@ struct WalletBusinessCorrectnessTests {
         #expect(BalanceCalculator.deduplicatedTotalBalance(for: active, unit: .miles).minorUnits == 5_000_000)
         #expect(BalanceCalculator.deduplicatedTotalBalance(for: active, unit: .miles, families: [.allowancePool]).minorUnits == 0)
     }
+
+    @Test("D6: PendingActionPlanner deduplicates SMS mileage expiry alerts once official airline account is verified while keeping real flight coupons")
+    func verifiedOfficialAirlineAccountSupersedesSMSMileageExpiryAlertsInPendingActions() {
+        let tz = TimeZone(identifier: "Asia/Shanghai")!
+        let now = ISO8601Timestamp.date(from: "2026-12-28T06:00:00.000Z")!
+
+        let smsMileageExpiry = EntitlementRecord(
+            id: "sms-csair-302",
+            family: .voucherInstance,
+            issuer: "南航",
+            title: "南航会员卡尾号 7382 有 302 里程即将到期",
+            valueDisplay: "302里程",
+            expiresAt: "2026-12-31",
+            state: .available,
+            createdAt: "2026-12-20T00:00:00.000Z"
+        )
+        let realFlightCoupon = EntitlementRecord(
+            id: "sms-csair-coupon",
+            family: .voucherInstance,
+            issuer: "中国南方航空",
+            title: "中国南方航空 50 元机票优惠券",
+            valueDisplay: "¥50",
+            expiresAt: "2026-12-31",
+            state: .available,
+            createdAt: "2026-12-20T00:00:00.000Z"
+        )
+
+        // Before official verification: both SMS expiry alert and flight coupon appear in Pending Actions.
+        let before = PendingActionPlanner.plan(
+            offers: [],
+            participations: [],
+            entitlements: [smsMileageExpiry, realFlightCoupon],
+            now: now,
+            localTimeZone: tz
+        )
+        let beforeIDs = Set(before.items.map(\.targetRecordID))
+        #expect(beforeIDs.contains(smsMileageExpiry.id))
+        #expect(beforeIDs.contains(realFlightCoupon.id))
+
+        // After official direct-API verification: SMS mileage expiry alert is suppressed while official batch + flight coupon stay.
+        var officialMeta = AirlineMetadata(
+            programName: "明珠俱乐部",
+            lastRefreshedAt: "2026-12-28T05:00:00.000Z",
+            sessionNeedsReauth: false,
+            accountTimeZone: "Asia/Shanghai"
+        )
+        officialMeta.redeemableVerifiedAt = "2026-12-28T05:00:00.000Z"
+        let officialAccount = EntitlementRecord(
+            id: "official-csair",
+            family: .pointsMilesAccount,
+            issuer: "中国南方航空",
+            title: "明珠俱乐部会员账户",
+            valueDisplay: "42850里程",
+            buckets: [
+                EntitlementBucket(
+                    label: "2026-12-31 到期里程",
+                    quantity: ScaledQuantity(minorUnits: 30_200, unit: .miles),
+                    expiresAt: CivilDate(year: 2026, month: 12, day: 31),
+                    kind: .redeemableExpiry
+                )
+            ],
+            airlineMetadata: officialMeta,
+            logs: [
+                EntitlementLogEntry(
+                    id: "ckpt-csair",
+                    kind: .balanceCheckpoint,
+                    deltaMinorUnits: 4_285_000,
+                    unit: .miles,
+                    effectiveAt: "2026-12-28T05:00:00.000Z",
+                    origin: .airlineAPI,
+                    createdAt: "2026-12-28T05:00:00.000Z"
+                )
+            ],
+            state: .available,
+            createdAt: "2026-12-28T05:00:00.000Z"
+        )
+
+        let after = PendingActionPlanner.plan(
+            offers: [],
+            participations: [],
+            entitlements: [smsMileageExpiry, realFlightCoupon, officialAccount],
+            now: now,
+            localTimeZone: tz
+        )
+        let afterIDs = Set(after.items.map(\.targetRecordID))
+        #expect(!afterIDs.contains(smsMileageExpiry.id))
+        #expect(afterIDs.contains(realFlightCoupon.id))
+        #expect(afterIDs.contains(officialAccount.id))
+    }
 }

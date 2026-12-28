@@ -26,6 +26,7 @@ public enum WorkspaceDetailAction: Equatable, Sendable {
     case openAirlineAccount(String, AirlineEventIdentity?)
     case refreshAirline(String)
     case reauthenticateAirline(String)
+    case connectAirline(String?)
 }
 
 /// Shared UI command bus between `.commands` menu shortcuts, toolbar actions, and `MacRootView`.
@@ -88,6 +89,7 @@ public struct MacRootView: View {
     @State private var airlinePopoverAccountId: String?
     @State private var airlinePopoverFocus: AirlineEventIdentity?
     @State private var airlineLoginTarget: AirlineLoginTarget?
+    @State private var showAirlineConnectPicker = false
     @State private var expandedGroups: Set<String> = ["banks", "payments", "airlines"]
     @State private var editingHolding: IdentifiableHolding?
     @State private var travelImportRequest: TravelImportSheetRequest?
@@ -207,6 +209,13 @@ public struct MacRootView: View {
             case .reauthenticateAirline(let entitlementId):
                 ui.pendingDetailAction = nil
                 openAirlineLogin(entitlementId)
+            case .connectAirline(let issuerName):
+                ui.pendingDetailAction = nil
+                if let issuerName, !issuerName.isEmpty {
+                    openAirlineOnboarding(issuerName: issuerName)
+                } else {
+                    showAirlineConnectPicker = true
+                }
             default:
                 break
             }
@@ -299,6 +308,25 @@ public struct MacRootView: View {
         }
         .sheet(item: $airlineLoginTarget) { target in
             AirlineWebLoginSheet(store: store, target: target)
+        }
+        .sheet(isPresented: $showAirlineConnectPicker) {
+            AirlineConnectPickerSheet(
+                store: store,
+                onSelectPreset: { preset, existing in
+                    if let existing {
+                        if existing.entitlement.airlineMetadata.sessionNeedsReauth || !store.hasSavedAirlineCredential(existing.id) {
+                            openAirlineLogin(existing.id)
+                        } else {
+                            store.openAirlineInWallet(entitlementId: existing.id)
+                        }
+                    } else {
+                        openAirlineOnboarding(issuerName: preset.issuerName)
+                    }
+                },
+                onManualFallback: {
+                    ui.manualCreateKind = .account
+                }
+            )
         }
         .sheet(item: $travelImportRequest) { req in
             TravelBenefitImportSheet(store: store, initialKind: req.kind, existingProgram: req.existingProgram)
@@ -885,6 +913,21 @@ public struct MacRootView: View {
                         }
                     }
                     .buttonStyle(DRProminentToolbarButtonStyle())
+                } else if store.walletDisplayMode == .airlines {
+                    if let entitlementId = store.selectedAirlineEntitlementId {
+                        walletSelectionActionBarItems(.entitlement(contextHoldingId: nil, entitlementId: entitlementId))
+                    } else {
+                        Button {
+                            showAirlineConnectPicker = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "airplane")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("连接航司")
+                            }
+                        }
+                        .buttonStyle(DRProminentToolbarButtonStyle())
+                    }
                 } else if let rowId = store.selectedWalletRowId,
                           let selection = parseWalletSelection(rowId) {
                     walletSelectionActionBarItems(selection)
@@ -1043,7 +1086,7 @@ public struct MacRootView: View {
                     }
                 }
                 if ent.family == .pointsMilesAccount {
-                    AddMenuRow(title: "会员账户", systemImage: "person") {
+                    AddMenuRow(title: "会员账户速览", systemImage: "person") {
                         ui.toolbarPanel = nil
                         openAirlineAccount(ent.id)
                     }
@@ -1058,6 +1101,17 @@ public struct MacRootView: View {
                                 triggerAirlineRefresh(ent.id)
                             }
                         }
+                        if AirlineMileageCatalog.preset(for: ent.issuer) != nil {
+                            AddMenuRow(title: "连接同航司另一账号…", systemImage: "person.badge.plus") {
+                                ui.toolbarPanel = nil
+                                openAirlineOnboarding(issuerName: ent.issuer)
+                            }
+                        }
+                    }
+                    menuPopoverDivider
+                    AddMenuRow(title: "移入回收站…", systemImage: "trash", isDestructive: true) {
+                        ui.toolbarPanel = nil
+                        ui.triggerDetailAction(.walletDelete(ent.id))
                     }
                 } else {
                     if canToggleWalletMute(ent) {
@@ -1121,18 +1175,23 @@ public struct MacRootView: View {
             (holding.kind == .account || holding.kind == .membership)
                 && IssuerRegistry.canonicalKey(for: holding.institution) == store.selectedInstitutionKey
         }
+        let selectedPreset = store.selectedInstitutionName.flatMap { AirlineMileageCatalog.preset(for: $0) }
         if accounts.isEmpty && !profiles.isEmpty {
             let menu = Menu {
                 ForEach(profiles, id: \.id) { holding in
-                    Button("登录并启用「\(holding.name)」里程同步…") {
-                        if let created = try? store.ensureAirlineMileageAccount(for: holding) {
-                            openAirlineLogin(created.id)
-                        }
+                    Button("官网登录并同步「\(holding.name)」…") {
+                        openAirlineOnboarding(issuerName: holding.institution, existingHoldingId: holding.id)
                     }
                     Button("编辑「\(holding.name)」资料") { editingHolding = IdentifiableHolding(holding: holding) }
                 }
                 Divider()
-                Button("添加会籍") { ui.manualCreateKind = .account }
+                if let selectedPreset {
+                    Button("连接新账号（官网登录）…") {
+                        openAirlineOnboarding(issuerName: selectedPreset.issuerName)
+                    }
+                } else {
+                    Button("手动添加会籍") { ui.manualCreateKind = .account }
+                }
             } label: {
                 Label("会员账户", systemImage: "person")
                     .labelStyle(.titleAndIcon)
@@ -1161,9 +1220,13 @@ public struct MacRootView: View {
             }
         } else if accounts.isEmpty {
             let btn = Button {
-                ui.manualCreateKind = .account
+                if let selectedPreset {
+                    openAirlineOnboarding(issuerName: selectedPreset.issuerName)
+                } else {
+                    ui.manualCreateKind = .account
+                }
             } label: {
-                Label("添加会籍", systemImage: "plus")
+                Label(selectedPreset != nil ? "官网登录…" : "添加会籍", systemImage: selectedPreset != nil ? "airplane" : "plus")
                     .labelStyle(.titleAndIcon)
             }
             if inToolbar {
@@ -1247,10 +1310,19 @@ public struct MacRootView: View {
     private func openAirlineLogin(_ entitlementId: String) {
         guard let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: nil) else { return }
         showAirlinePopover = false
-        airlineLoginTarget = AirlineLoginTarget(
+        airlineLoginTarget = .existing(
             entitlementId: detail.entitlement.id,
             issuerName: detail.entitlement.issuer,
             accountTitle: detail.entitlement.title
+        )
+    }
+
+    private func openAirlineOnboarding(issuerName: String, existingHoldingId: String? = nil) {
+        showAirlinePopover = false
+        showAirlineConnectPicker = false
+        airlineLoginTarget = .onboarding(
+            issuerName: issuerName,
+            existingHoldingId: existingHoldingId
         )
     }
 
@@ -1346,7 +1418,11 @@ public struct MacRootView: View {
                 ui.toolbarPanel = nil
                 ui.manualCreateKind = .card
             }
-            AddMenuRow(title: "添加账户 / 会籍…") {
+            AddMenuRow(title: "连接航司官网…") {
+                ui.toolbarPanel = nil
+                showAirlineConnectPicker = true
+            }
+            AddMenuRow(title: "手动添加其他会籍…") {
                 ui.toolbarPanel = nil
                 ui.manualCreateKind = .account
             }
@@ -1923,6 +1999,22 @@ public struct MacRootView: View {
                         travelImportRequest = TravelImportSheetRequest(kind: kind, existingProgram: existing)
                     }
                 )
+            } else if store.walletDisplayMode == .airlines {
+                AirlineMembershipsListColumnView(
+                    store: store,
+                    scrollbarGutter: Self.listScrollbarGutter,
+                    onStartOnboarding: { issuerName in
+                        openAirlineOnboarding(issuerName: issuerName)
+                    },
+                    onOpenConnectPicker: {
+                        showAirlineConnectPicker = true
+                    },
+                    onOpenManualCreate: {
+                        ui.manualCreateKind = .account
+                    },
+                    onRefreshAccount: store.runtime != nil ? { triggerAirlineRefresh($0) } : nil,
+                    onReauthenticateAccount: store.runtime != nil ? { openAirlineLogin($0) } : nil
+                )
             } else {
                 let groups = store.filteredWalletCardGroups()
                 if groups.isEmpty {
@@ -2289,6 +2381,35 @@ public struct MacRootView: View {
                     DRColor.paper
                 } else {
                     Text("未选择项目")
+                        .font(DRFont.body)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if store.walletDisplayMode == .airlines {
+                if let entitlementId = store.selectedAirlineEntitlementId,
+                   store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: nil) != nil {
+                    WalletDetailView(
+                        store: store,
+                        entitlementId: entitlementId,
+                        contextHoldingId: nil,
+                        onEditHolding: { holding in
+                            editingHolding = IdentifiableHolding(holding: holding)
+                        },
+                        onOpenAirlineMember: { openAirlineAccount($0) },
+                        onRefreshAirline: store.runtime != nil ? { triggerAirlineRefresh($0) } : nil,
+                        onReauthenticateAirline: store.runtime != nil ? { openAirlineLogin($0) } : nil,
+                        ui: ui
+                    )
+                } else if store.airlineAccounts(forInstitutionKey: store.selectedInstitutionKey).isEmpty {
+                    WorkspaceEmptyStateView(
+                        title: "尚未连接航司会籍",
+                        message: "在左侧选择任一航司登录官网，自动拉取等级、可用里程与分批到期时间线。",
+                        systemImage: "airplane",
+                        actionTitle: "连接航司官网…",
+                        action: { showAirlineConnectPicker = true }
+                    )
+                } else {
+                    Text("未选择航司账户")
                         .font(DRFont.body)
                         .foregroundStyle(DRColor.dim)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

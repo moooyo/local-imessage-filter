@@ -167,6 +167,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     // M6 Wallet & Benefits State
     public var walletDisplayMode: WalletDisplayMode = .byCard
+    public var selectedAirlineEntitlementId: String? = nil
     public var benefitsDisplayMode: BenefitsDisplayMode = .byStatus
     public var selectedWalletStatus: WalletStatusFilter = .current
     public var walletTodoOnly: Bool = false
@@ -587,9 +588,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             institutionKey: selectedInstitutionKey,
             institutionSpace: institutionSpace,
             discoveryScope: discoveryScope,
+            walletDisplayMode: walletDisplayMode,
             selectedOfferId: selectedOfferId,
             selectedTrackedOfferId: selectedTrackedOfferId,
             selectedWalletRowId: selectedWalletRowId,
+            selectedAirlineEntitlementId: selectedAirlineEntitlementId,
             selectedBenefitRowId: selectedBenefitRowId,
             trackingPeriodKey: trackingPeriodKey,
             trackingOccurrence: trackingOccurrence,
@@ -610,9 +613,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             selectedInstitutionKey = snap.institutionKey
             institutionSpace = snap.institutionSpace
             discoveryScope = snap.discoveryScope
+            walletDisplayMode = snap.walletDisplayMode
             selectedOfferId = snap.selectedOfferId
             selectTrackingDetail(snap.selectedTrackedOfferId, periodKey: snap.trackingPeriodKey, occurrence: snap.trackingOccurrence)
             selectedWalletRowId = snap.selectedWalletRowId
+            selectedAirlineEntitlementId = snap.selectedAirlineEntitlementId
             selectedBenefitRowId = snap.selectedBenefitRowId
             globalSearchQuery = snap.globalSearchQuery
         } else if selectedInstitutionKey != nil {
@@ -635,12 +640,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 selectedOfferId = visible.first?.id
             }
         } else if space == .wallet {
-            let groups = filteredWalletCardGroups()
-            if selectedWalletRowId == nil, let firstGroup = groups.first {
-                if let holding = firstGroup.holding, holding.kind == .card {
-                    selectedWalletRowId = "card::\(holding.id)"
-                } else if let firstRow = firstGroup.rows.first {
-                    selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
+            if walletDisplayMode == .airlines {
+                let accounts = airlineAccounts(forInstitutionKey: nil)
+                if let current = selectedAirlineEntitlementId, accounts.contains(where: { $0.id == current }) {
+                    // keep current selection
+                } else {
+                    selectedAirlineEntitlementId = accounts.first?.id
+                }
+            } else {
+                let groups = filteredWalletCardGroups()
+                if selectedWalletRowId == nil, let firstGroup = groups.first {
+                    if let holding = firstGroup.holding, holding.kind == .card {
+                        selectedWalletRowId = "card::\(holding.id)"
+                    } else if let firstRow = firstGroup.rows.first {
+                        selectedWalletRowId = "\(firstGroup.id)::\(firstRow.entitlement.id)"
+                    }
                 }
             }
         } else if space == .benefits {
@@ -706,7 +720,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         trackingOccurrence = occurrence
     }
 
+    public func openAirlineInWallet(entitlementId: String, fromTitle: String? = nil) {
+        pushNavigationSnapshot(title: fromTitle)
+        endGlobalSearch()
+        selectedInstitutionKey = nil
+        selectedSpace = .wallet
+        walletDisplayMode = .airlines
+        selectedAirlineEntitlementId = entitlementId
+    }
+
     public func openEntitlement(id: String, holdingId: String? = nil, fromTitle: String? = nil) {
+        if let ent = entitlements.first(where: { $0.id == id && $0.deletedAt == nil }),
+           ent.family == .pointsMilesAccount {
+            openAirlineInWallet(entitlementId: id, fromTitle: fromTitle)
+            return
+        }
         pushNavigationSnapshot(title: fromTitle)
         endGlobalSearch()
         selectedInstitutionKey = nil
@@ -737,6 +765,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func openHolding(id: String, fromTitle: String? = nil) {
+        if let holding = holdings.first(where: { $0.id == id }),
+           holding.kind != .card,
+           let milesEnt = entitlements.first(where: {
+               $0.family == .pointsMilesAccount && $0.deletedAt == nil && $0.linkedHoldingIds.contains(holding.id)
+           }) {
+            openAirlineInWallet(entitlementId: milesEnt.id, fromTitle: fromTitle)
+            return
+        }
         pushNavigationSnapshot(title: fromTitle)
         endGlobalSearch()
         selectedInstitutionKey = nil
@@ -1683,11 +1719,20 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func filteredWalletCardGroups() -> [WalletHoldingGroup] {
-        let base = walletCardGroups(
+        let rawBase = walletCardGroups(
             statusFilter: .current,
             institutionKey: selectedInstitutionKey,
             unwaivedAnnualFeeOnly: walletUnwaivedAnnualFeeOnly
         )
+        // Dedicated `航司会籍` mode owns airline memberships in the top-level Wallet space (Decision D1).
+        let base: [WalletHoldingGroup] = if selectedInstitutionKey == nil {
+            rawBase.filter { group in
+                guard let holding = group.holding, holding.kind != .card else { return true }
+                return !isAirlineInstitution(holding.institution)
+            }
+        } else {
+            rawBase
+        }
         if walletRepaymentMode && !walletUnwaivedAnnualFeeOnly {
             let today = referenceDate
             return base
@@ -1986,7 +2031,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     public func benefitStatusCount(_ status: WalletStatusFilter, institutionKey: String? = nil) -> Int {
         let resolvedInst = institutionKey ?? selectedInstitutionKey
+        let verifiedAirlineKeys = CalendarPlanner.verifiedOfficialAirlineIssuerKeys(from: entitlements)
         return entitlements.reduce(into: 0) { count, raw in
+            guard raw.family != .pointsMilesAccount else { return }
+            guard !CalendarPlanner.isSupersededSMSMileageExpiry(raw, verifiedAirlineKeys: verifiedAirlineKeys) else { return }
             let ent = effectiveWalletEntitlement(raw)
             guard status.matches(ent.state) else { return }
             if let resolvedInst, !resolvedInst.isEmpty,
@@ -2010,13 +2058,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if let cached = cachedBenefitIssuerGroups, cached.key == cacheKey {
             return cached.value
         }
-        let filteredEntitlements = entitlements.map(effectiveWalletEntitlement).filter { ent in
-            if let statusFilter, !statusFilter.matches(ent.state) { return false }
+        let verifiedAirlineKeys = CalendarPlanner.verifiedOfficialAirlineIssuerKeys(from: entitlements)
+        let filteredEntitlements = entitlements.compactMap { raw -> EntitlementRecord? in
+            guard raw.family != .pointsMilesAccount else { return nil }
+            guard !CalendarPlanner.isSupersededSMSMileageExpiry(raw, verifiedAirlineKeys: verifiedAirlineKeys) else { return nil }
+            let ent = effectiveWalletEntitlement(raw)
+            if let statusFilter, !statusFilter.matches(ent.state) { return nil }
             if let instKey = institutionKey, !instKey.isEmpty,
                !matchesInstitution(ent.issuer, filterKey: instKey) {
-                return false
+                return nil
             }
-            return true
+            return ent
         }
 
         func stateRank(_ state: EntitlementState) -> Int {
@@ -2294,7 +2346,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         var rows: [WalletExpiryRow] = []
 
         // 1. Strictly dated active/pending non-airline entitlements (including per-batch rolling expiry pools)
+        let verifiedAirlineKeys = CalendarPlanner.verifiedOfficialAirlineIssuerKeys(from: entitlements)
         for rawEnt in entitlements where rawEnt.family != .pointsMilesAccount {
+            guard !CalendarPlanner.isSupersededSMSMileageExpiry(rawEnt, verifiedAirlineKeys: verifiedAirlineKeys) else { continue }
             let ent = effectiveWalletEntitlement(rawEnt)
             guard WalletStatusFilter.current.matches(ent.state) else { continue }
             if let instFilter, !instFilter.isEmpty, !matchesInstitution(ent.issuer, filterKey: instFilter) {
@@ -4835,6 +4889,190 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         _ = await runtime.refreshDueAirlineAccounts(forceAll: true)
         await reloadAsync()
         showToast(runtime.lastRuntimeNote)
+    }
+
+    /// Completes login-first airline onboarding (Decision D3/D5): atomically persists the paired
+    /// membership holding and `.pointsMilesAccount` entitlement ONLY when direct API verification
+    /// or the captured login snapshot succeeds; rolls back cleanly on failure so no empty shell remains.
+    @discardableResult
+    public func completeAirlineOnboardingLogin(
+        _ credential: AirlineAuthSessionCredential,
+        fallbackSnapshot: ParsedMileageSnapshot? = nil,
+        issuerName: String,
+        draftEntitlementId: String,
+        existingHoldingId: String? = nil
+    ) async -> (outcome: AirlineDirectAPIRefreshOutcome, entitlementId: String?) {
+        guard let runtime else {
+            let msg = "当前为预览模式，无法保存航司登录态"
+            showToast(msg)
+            return (.failed(msg), nil)
+        }
+
+        let canonical = IssuerRegistry.canonicalName(for: issuerName)
+        let preset = AirlineMileageCatalog.preset(for: canonical)
+        let resolvedProgram = fallbackSnapshot?.programName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? preset?.programName
+            ?? canonical
+
+        let createdPair: (holding: HoldingRecord, entitlement: EntitlementRecord)
+        do {
+            createdPair = try walletRepo.createOrUpdateConnectedAirlineAccount(
+                entitlementId: draftEntitlementId,
+                existingHoldingId: existingHoldingId,
+                issuer: canonical,
+                programName: resolvedProgram,
+                memberNumber: fallbackSnapshot?.memberNumberMasked,
+                eliteTier: fallbackSnapshot?.tierName,
+                accountTimeZone: preset?.timeZoneIdentifier ?? "Asia/Shanghai",
+                now: nextTimestamp()
+            )
+        } catch {
+            let msg = "创建航司会员账户失败：\(error.localizedDescription)"
+            showToast(msg)
+            return (.failed(msg), nil)
+        }
+
+        let outcome = await runtime.saveAirlineCredentialAndRefresh(
+            credential,
+            fallbackSnapshot: fallbackSnapshot,
+            entitlementId: createdPair.entitlement.id
+        )
+
+        if case .success(let snapshot, _, _) = outcome {
+            await reloadAsync()
+            selectedSpace = .wallet
+            selectedInstitutionKey = nil
+            walletDisplayMode = .airlines
+            selectedAirlineEntitlementId = createdPair.entitlement.id
+            let detail = snapshot.summaryNote.isEmpty ? "已同步里程余额" : snapshot.summaryNote
+            showToast("\(canonical)已连接 · \(detail)")
+            return (outcome, createdPair.entitlement.id)
+        }
+
+        // Roll back newly created records so failed onboarding never leaves an empty shell behind,
+        // while keeping WebView cookies intact so the user can navigate to the mileage page and retry.
+        try? walletRepo.rollbackFailedAirlineOnboarding(
+            entitlementId: createdPair.entitlement.id,
+            createdHoldingId: existingHoldingId == nil ? createdPair.holding.id : nil
+        )
+        await runtime.removeSavedAirlineCredentialOnly(entitlementId: createdPair.entitlement.id)
+        await reloadAsync()
+        return (outcome, nil)
+    }
+
+    /// Atomically clears local Keychain/WebKit login state and moves the paired airline membership
+    /// and mileage account to trash (Decision D5).
+    public func deleteAirlineAccount(entitlementId: String) async throws {
+        guard let target = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应航司账户。")
+        }
+        let issuer = IssuerRegistry.canonicalName(for: target.issuer)
+        if let runtime {
+            await runtime.clearAirlineSession(entitlementId: entitlementId, issuerName: issuer)
+        }
+        _ = try walletRepo.deleteConnectedAirlineAccount(entitlementId: entitlementId, now: nextTimestamp())
+        if selectedAirlineEntitlementId == entitlementId {
+            selectedAirlineEntitlementId = nil
+        }
+        await reloadAsync()
+        if selectedAirlineEntitlementId == nil {
+            selectedAirlineEntitlementId = airlineAccounts(forInstitutionKey: nil).first?.id
+        }
+        showToast("已移除\(issuer)会员账户并清除登录态（30 天内可在回收站恢复）")
+    }
+
+    /// Auto-links held bank cards that earn miles for `issuer` (co-brand cards & mileage-earning privileges, Decision D5).
+    public func linkedAirlineEarningCards(forIssuer issuer: String) -> [AirlineEarningCardSummary] {
+        let canonical = IssuerRegistry.canonicalName(for: issuer)
+        let canonicalKey = IssuerRegistry.canonicalKey(for: canonical)
+        guard !canonicalKey.isEmpty else { return [] }
+
+        let activeCards = holdings.filter { $0.active && $0.kind == .card }
+        guard !activeCards.isEmpty else { return [] }
+        let cardsByID = Dictionary(uniqueKeysWithValues: activeCards.map { ($0.id, $0) })
+
+        func matchesAirlineText(_ raw: String) -> Bool {
+            let text = raw.lowercased()
+            switch canonicalKey {
+            case "airchina":
+                if text.contains("深航") || text.contains("深圳航空") { return false }
+                return text.contains("国航") || text.contains("凤凰知音") || text.contains("air china")
+            case "ceair":
+                return text.contains("东航") || text.contains("东方航空") || text.contains("东方万里行") || text.contains("ceair")
+            case "csair":
+                return text.contains("南航") || text.contains("南方航空") || text.contains("明珠") || text.contains("csair")
+            case "juneyaoair":
+                return text.contains("吉祥航空") || text.contains("吉祥里程") || text.contains("吉祥积分") || text.contains("如意俱乐部")
+            case "hnair":
+                return text.contains("海航") || text.contains("海南航空") || text.contains("金鹏")
+            case "xiamenair":
+                return text.contains("厦航") || text.contains("厦门航空") || text.contains("白鹭")
+            case "shenzhenair":
+                return text.contains("深航") || text.contains("深圳航空")
+            case "sichuanair":
+                return text.contains("川航") || text.contains("四川航空") || text.contains("金熊猫")
+            case "springair":
+                return text.contains("春秋航空") || text.contains("绿翼")
+            case "cathaypacific":
+                return text.contains("国泰") || text.contains("亚万") || text.contains("亚洲万里通") || text.contains("cathay")
+            case "ana":
+                return text.contains("全日空") || text.contains("ana里程") || text.contains("ana mileage")
+            default:
+                let presetProgram = AirlineMileageCatalog.preset(for: canonical)?.programName.lowercased() ?? ""
+                return text.contains(canonical.lowercased()) || (!presetProgram.isEmpty && text.contains(presetProgram))
+            }
+        }
+
+        var results: [AirlineEarningCardSummary] = []
+        var matchedCardIDs = Set<String>()
+
+        for ent in entitlements where ent.deletedAt == nil && ent.family != .pointsMilesAccount {
+            guard !ent.linkedHoldingIds.isEmpty else { continue }
+            let combined = "\(ent.title) \(ent.valueDisplay)"
+            guard matchesAirlineText(combined) else { continue }
+            for hid in ent.linkedHoldingIds {
+                guard let card = cardsByID[hid] else { continue }
+                matchedCardIDs.insert(card.id)
+                let tail = card.last4.map { " ··\($0)" } ?? ""
+                let bank = IssuerRegistry.canonicalName(for: card.institution)
+                results.append(AirlineEarningCardSummary(
+                    holding: card,
+                    bankName: bank,
+                    cardDisplayTitle: "\(card.name)\(tail)",
+                    ruleTitle: ent.title,
+                    rateSummary: ent.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? ent.title
+                ))
+            }
+        }
+
+        for card in activeCards where !matchedCardIDs.contains(card.id) {
+            guard matchesAirlineText(card.name) else { continue }
+            let tail = card.last4.map { " ··\($0)" } ?? ""
+            let bank = IssuerRegistry.canonicalName(for: card.institution)
+            results.append(AirlineEarningCardSummary(
+                holding: card,
+                bankName: bank,
+                cardDisplayTitle: "\(card.name)\(tail)",
+                ruleTitle: "联名信用卡",
+                rateSummary: "航司联名卡"
+            ))
+        }
+
+        return results.sorted { lhs, rhs in
+            if lhs.bankName != rhs.bankName { return lhs.bankName < rhs.bankName }
+            return lhs.cardDisplayTitle < rhs.cardDisplayTitle
+        }
+    }
+
+    /// SMS-derived mileage expiry alerts superseded by a verified official account for `issuer` (Decision D6).
+    public func supersededSMSMileageAlerts(forIssuer issuer: String) -> [EntitlementRecord] {
+        let verifiedKeys = CalendarPlanner.verifiedOfficialAirlineIssuerKeys(from: entitlements)
+        let targetKey = IssuerRegistry.canonicalKey(for: issuer)
+        guard !targetKey.isEmpty, verifiedKeys.contains(targetKey) else { return [] }
+        return entitlements.filter { ent in
+            CalendarPlanner.isSupersededSMSMileageExpiry(ent, verifiedAirlineKeys: verifiedKeys)
+                && IssuerRegistry.canonicalKey(for: ent.issuer) == targetKey
+        }
     }
 
     public func recognizeManualInputWithAI(

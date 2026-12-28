@@ -247,6 +247,17 @@ extension WalletRepository {
             }
         }
         try rec.update(db)
+        if rec.family == .pointsMilesAccount {
+            for holdingId in rec.linkedHoldingIds {
+                if var holding = try HoldingRecord.fetchOne(db, key: holdingId),
+                   holding.kind != .card,
+                   !holding.active {
+                    holding.active = true
+                    holding.updatedAt = now
+                    try holding.update(db)
+                }
+            }
+        }
         return rec
     }
 

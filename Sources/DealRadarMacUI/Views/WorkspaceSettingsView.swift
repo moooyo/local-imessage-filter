@@ -34,6 +34,9 @@ public struct WorkspaceSettingsView: View {
             onReauthenticateAirline: { id in
                 returnToWorkspace { ui.triggerDetailAction(.reauthenticateAirline(id)) }
             },
+            onConnectAirline: { issuer in
+                returnToWorkspace { ui.triggerDetailAction(.connectAirline(issuer)) }
+            },
             onOpenReprocess: {
                 returnToWorkspace { ui.showReprocessSheet = true }
             },

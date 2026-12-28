@@ -131,9 +131,10 @@ public enum TrackingDisplayMode: String, CaseIterable, Identifiable, Hashable, S
     }
 }
 
-/// Display mode for Wallet (`我的卡片` / `出行速查`).
+/// Display mode for Wallet (`我的卡片` / `航司会籍` / `出行速查`).
 public enum WalletDisplayMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     case byCard
+    case airlines
     case travelLookup
 
     public var id: String { rawValue }
@@ -141,6 +142,7 @@ public enum WalletDisplayMode: String, CaseIterable, Identifiable, Hashable, Sen
     public var title: String {
         switch self {
         case .byCard: return "我的卡片"
+        case .airlines: return "航司会籍"
         case .travelLookup: return "出行速查"
         }
     }
@@ -257,11 +259,13 @@ public struct NavigationSnapshot: Hashable, Sendable {
     public let institutionKey: String?
     public let institutionSpace: PrimarySpace
     public let discoveryScope: DiscoveryScope
+    public let walletDisplayMode: WalletDisplayMode
     public let selectedOfferId: String?
     public let selectedTrackedOfferId: String?
     let trackingPeriodKey: String?
     let trackingOccurrence: OccurrenceIdentity?
     public let selectedWalletRowId: String?
+    public let selectedAirlineEntitlementId: String?
     public let selectedBenefitRowId: String?
     public let globalSearchQuery: String?
     public let title: String
@@ -271,9 +275,11 @@ public struct NavigationSnapshot: Hashable, Sendable {
         institutionKey: String?,
         institutionSpace: PrimarySpace,
         discoveryScope: DiscoveryScope,
+        walletDisplayMode: WalletDisplayMode = .byCard,
         selectedOfferId: String?,
         selectedTrackedOfferId: String?,
         selectedWalletRowId: String?,
+        selectedAirlineEntitlementId: String? = nil,
         selectedBenefitRowId: String? = nil,
         trackingPeriodKey: String? = nil,
         trackingOccurrence: OccurrenceIdentity? = nil,
@@ -284,11 +290,13 @@ public struct NavigationSnapshot: Hashable, Sendable {
         self.institutionKey = institutionKey
         self.institutionSpace = institutionSpace
         self.discoveryScope = discoveryScope
+        self.walletDisplayMode = walletDisplayMode
         self.selectedOfferId = selectedOfferId
         self.selectedTrackedOfferId = selectedTrackedOfferId
         self.trackingPeriodKey = trackingPeriodKey
         self.trackingOccurrence = trackingOccurrence
         self.selectedWalletRowId = selectedWalletRowId
+        self.selectedAirlineEntitlementId = selectedAirlineEntitlementId
         self.selectedBenefitRowId = selectedBenefitRowId
         self.globalSearchQuery = globalSearchQuery
         self.title = title
@@ -951,6 +959,31 @@ public struct AirlineAccountProjection: Identifiable, Hashable, Sendable {
     public let validityEvents: [AirlineValidityEvent]
 
     public var id: String { entitlement.id }
+}
+
+/// Cross-linked held bank card that earns miles for a specific airline (Decision D5).
+public struct AirlineEarningCardSummary: Identifiable, Hashable, Sendable {
+    public let holding: HoldingRecord
+    public let bankName: String
+    public let cardDisplayTitle: String
+    public let ruleTitle: String
+    public let rateSummary: String
+
+    public var id: String { "\(holding.id)::\(ruleTitle)" }
+
+    public init(
+        holding: HoldingRecord,
+        bankName: String,
+        cardDisplayTitle: String,
+        ruleTitle: String,
+        rateSummary: String
+    ) {
+        self.holding = holding
+        self.bankName = bankName
+        self.cardDisplayTitle = cardDisplayTitle
+        self.ruleTitle = ruleTitle
+        self.rateSummary = rateSummary
+    }
 }
 
 public struct WalletSummaryMetrics: Hashable, Sendable {

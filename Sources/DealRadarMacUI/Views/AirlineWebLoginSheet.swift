@@ -8,18 +8,71 @@ import AppKit
 import WebKit
 #endif
 
-/// Route payload identifying an airline `.pointsMilesAccount` entitlement to sign in or re-authenticate.
+/// Route payload identifying an airline login flow — either re-authenticating an existing
+/// `.pointsMilesAccount` or onboarding a brand-new airline membership via official website login (Decision D3).
 public struct AirlineLoginTarget: Identifiable, Hashable, Sendable {
-    public let entitlementId: String
+    public enum Mode: Hashable, Sendable {
+        case existing(entitlementId: String, accountTitle: String)
+        case onboarding(draftEntitlementId: String, existingHoldingId: String?)
+    }
+
     public let issuerName: String
-    public let accountTitle: String
+    public let mode: Mode
+
+    public var entitlementId: String {
+        switch mode {
+        case .existing(let entitlementId, _): return entitlementId
+        case .onboarding(let draftEntitlementId, _): return draftEntitlementId
+        }
+    }
+
+    public var isOnboarding: Bool {
+        if case .onboarding = mode { return true }
+        return false
+    }
+
+    public var existingHoldingId: String? {
+        if case .onboarding(_, let holdingId) = mode { return holdingId }
+        return nil
+    }
+
+    public var accountTitle: String {
+        switch mode {
+        case .existing(_, let title): return title
+        case .onboarding:
+            return AirlineMileageCatalog.preset(for: issuerName)?.programName ?? issuerName
+        }
+    }
 
     public var id: String { entitlementId }
 
     public init(entitlementId: String, issuerName: String, accountTitle: String) {
-        self.entitlementId = entitlementId
         self.issuerName = issuerName
-        self.accountTitle = accountTitle
+        self.mode = .existing(entitlementId: entitlementId, accountTitle: accountTitle)
+    }
+
+    public static func existing(
+        entitlementId: String,
+        issuerName: String,
+        accountTitle: String
+    ) -> AirlineLoginTarget {
+        AirlineLoginTarget(entitlementId: entitlementId, issuerName: issuerName, accountTitle: accountTitle)
+    }
+
+    public static func onboarding(
+        issuerName: String,
+        existingHoldingId: String? = nil,
+        draftEntitlementId: String = UUID().uuidString
+    ) -> AirlineLoginTarget {
+        AirlineLoginTarget(
+            issuerName: issuerName,
+            mode: .onboarding(draftEntitlementId: draftEntitlementId, existingHoldingId: existingHoldingId)
+        )
+    }
+
+    private init(issuerName: String, mode: Mode) {
+        self.issuerName = issuerName
+        self.mode = mode
     }
 }
 
@@ -27,7 +80,7 @@ public struct AirlineLoginTarget: Identifiable, Hashable, Sendable {
 
 /// Native macOS interactive WebView sheet for signing into an airline portal, passively capturing
 /// authenticated cookies/tokens/official JSON endpoints (across main frame and sub-iframes),
-/// storing them in the Mac Keychain, and immediately verifying a direct API sync.
+/// previewing recognized member data, storing credentials in the Mac Keychain, and verifying direct API sync.
 public struct AirlineWebLoginSheet: View {
     let store: WorkspaceStore
     let target: AirlineLoginTarget
@@ -42,7 +95,9 @@ public struct AirlineWebLoginSheet: View {
     @State private var canGoForward: Bool = false
     @State private var capturedRequests: [CapturedAirlineWebRequest] = []
     @State private var livePreview: ParsedMileageSnapshot?
+    @State private var hasDetectedSessionCookie: Bool = false
     @State private var isExtracting: Bool = false
+    @State private var didCompleteOnboarding: Bool = false
     @State private var statusMessage: String?
     @State private var isErrorStatus: Bool = false
     @State private var initialURL: URL?
@@ -59,6 +114,23 @@ public struct AirlineWebLoginSheet: View {
 
     private var preset: AirlineMileageProgramPreset? {
         AirlineMileageCatalog.preset(for: canonicalIssuer)
+    }
+
+    private var hasCapturedMileage: Bool {
+        guard let preview = livePreview else { return false }
+        return preview.hasUsefulData || preview.expiryBatchesVerified
+    }
+
+    private var hasDetectedLogin: Bool {
+        hasCapturedMileage || hasDetectedSessionCookie || !capturedRequests.isEmpty
+    }
+
+    private var isAlreadyOnMileagePage: Bool {
+        guard let mileageURL = preset?.mileagePageURL,
+              let current = URL(string: addressText) else { return false }
+        let curPath = current.path.lowercased()
+        let targetPath = mileageURL.path.lowercased()
+        return !targetPath.isEmpty && targetPath != "/" && curPath.contains(targetPath)
     }
 
     public var body: some View {
@@ -82,15 +154,20 @@ public struct AirlineWebLoginSheet: View {
                 initialURL: initialURL,
                 onURLChanged: { url in
                     addressText = url?.absoluteString ?? ""
-                    if let url, let uuid = UUID(uuidString: target.entitlementId) {
+                    if !target.isOnboarding, let url, let uuid = UUID(uuidString: target.entitlementId) {
                         AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
                     }
+                    Task { await refreshLoginDetectionState(currentURL: url) }
                 },
                 onNavigationStateChanged: { loading, progress, back, forward in
+                    let finished = isLoadingPage && !loading
                     isLoadingPage = loading
                     estimatedProgress = progress
                     canGoBack = back
                     canGoForward = forward
+                    if finished {
+                        Task { await refreshLoginDetectionState(currentURL: holder.webView?.url) }
+                    }
                 },
                 onCapturedRequest: { req in
                     appendCapturedRequest(req)
@@ -102,20 +179,30 @@ public struct AirlineWebLoginSheet: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if let preview = livePreview, preview.hasUsefulData || preview.expiryBatchesVerified {
+                Divider().overlay(DRColor.good.opacity(0.28))
+                livePreviewBanner(preview)
+            }
+
             Divider().overlay(DRColor.line)
             footerBar
         }
-        .frame(width: 940, height: 680)
+        .frame(width: 960, height: 700)
         .drOpaqueSheetSurface()
         .task {
             guard !hasLoadedInitialURL else { return }
             hasLoadedInitialURL = true
-            let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
-            let preferred = await AirlineWebScraper.preferredTargetURL(
-                for: canonicalIssuer,
-                entitlementId: target.entitlementId,
-                credentialStore: credStore
-            )
+            let preferred: URL?
+            if target.isOnboarding {
+                preferred = preset?.portalURL ?? preset?.mileagePageURL
+            } else {
+                let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
+                preferred = await AirlineWebScraper.preferredTargetURL(
+                    for: canonicalIssuer,
+                    entitlementId: target.entitlementId,
+                    credentialStore: credStore
+                )
+            }
             initialURL = preferred
             if let preferred {
                 addressText = preferred.absoluteString
@@ -127,20 +214,42 @@ public struct AirlineWebLoginSheet: View {
                 isErrorStatus = false
             }
         }
+        .onDisappear {
+            guard target.isOnboarding && !didCompleteOnboarding else { return }
+            let issuer = canonicalIssuer
+            let draftId = target.entitlementId
+            let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
+            Task { @MainActor in
+                await AirlineWebScraper.clearSession(
+                    for: issuer,
+                    entitlementId: draftId,
+                    credentialStore: credStore
+                )
+            }
+        }
     }
 
-    // MARK: - Header & Browser Controls
+    // MARK: - Header, 2-Step Guide & Browser Controls
 
     private var headerBar: some View {
         HStack(spacing: 12) {
             IssuerMarkView(issuer: canonicalIssuer, size: 34, cornerRadius: 9)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(canonicalIssuer) · 官网登录")
-                    .font(DRFont.toolbarTitle)
-                    .foregroundStyle(DRColor.ink)
-                    .lineLimit(1)
-                Text("登录后打开里程 / 积分明细页，再点击右下角「提取并同步」；登录态仅保存在本机钥匙串。")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(target.isOnboarding ? "连接\(canonicalIssuer) · 官网登录" : "\(canonicalIssuer) · 重新登录")
+                        .font(DRFont.toolbarTitle)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(1)
+                    if let prog = preset?.programName {
+                        Text(prog)
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                }
+                Text(target.isOnboarding
+                     ? "登录官网后进入里程明细页，识别结果确认后自动创建会籍；中途取消不会留下空账户。"
+                     : "登录后打开里程 / 积分明细页，确认识别结果后即可刷新凭证；登录态仅保存在本机钥匙串。")
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .lineLimit(1)
@@ -148,22 +257,124 @@ public struct AirlineWebLoginSheet: View {
 
             Spacer(minLength: 8)
 
-            captureStatusPill
+            stepperBadges
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
     }
 
-    @ViewBuilder
-    private var captureStatusPill: some View {
-        if let preview = livePreview, preview.hasUsefulData {
-            let label = preview.summaryNote.isEmpty ? "已检测到里程数据" : "已检测 · \(preview.summaryNote)"
-            SemanticTag(label, tone: .positive)
-        } else if !capturedRequests.isEmpty {
-            SemanticTag("已捕获 \(capturedRequests.count) 个接口", tone: .neutral)
-        } else {
-            SemanticTag("等待登录", tone: .neutral)
+    private var stepperBadges: some View {
+        HStack(spacing: 6) {
+            stepChip(
+                number: "1",
+                title: "登录官网",
+                isDone: hasDetectedLogin,
+                isActive: !hasDetectedLogin
+            )
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(DRColor.dim.opacity(0.6))
+            stepChip(
+                number: "2",
+                title: "捕获里程与到期",
+                isDone: hasCapturedMileage,
+                isActive: hasDetectedLogin && !hasCapturedMileage
+            )
+            if hasDetectedLogin && !hasCapturedMileage,
+               let mileageURL = preset?.mileagePageURL,
+               !isAlreadyOnMileagePage {
+                Button("前往里程页") {
+                    loadURL(mileageURL)
+                }
+                .buttonStyle(.drCompactPrimary)
+                .padding(.leading, 4)
+            }
         }
+    }
+
+    private func stepChip(number: String, title: String, isDone: Bool, isActive: Bool) -> some View {
+        HStack(spacing: 4) {
+            if isDone {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+            } else {
+                Text(number)
+                    .font(.system(size: 10, weight: .bold))
+                    .frame(width: 14, height: 14)
+                    .background(
+                        (isActive ? DRColor.accent : DRColor.dim).opacity(0.18),
+                        in: Circle()
+                    )
+            }
+            Text(title)
+                .font(DRFont.captionStrong)
+        }
+        .foregroundStyle(isDone ? DRColor.good : (isActive ? DRColor.accent : DRColor.dim))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            (isDone ? DRColor.good : (isActive ? DRColor.accent : DRColor.dim)).opacity(0.10),
+            in: Capsule()
+        )
+    }
+
+    private func livePreviewBanner(_ preview: ParsedMileageSnapshot) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(DRColor.good)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("已识别官方账户数据")
+                    .font(DRFont.footnoteStrong)
+                    .foregroundStyle(DRColor.good)
+                Text(formattedLivePreviewSummary(preview))
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.ink)
+                    .monospacedDigit()
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            if !preview.expiryBatchesVerified && preview.expiringBatches.isEmpty,
+               let mileageURL = preset?.mileagePageURL,
+               !isAlreadyOnMileagePage {
+                Button("补抓到期明细") {
+                    loadURL(mileageURL)
+                }
+                .buttonStyle(.drCompactNeutral)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(DRColor.good.opacity(0.08))
+    }
+
+    private func formattedLivePreviewSummary(_ preview: ParsedMileageSnapshot) -> String {
+        var parts: [String] = []
+        if let prog = preview.programName?.trimmingCharacters(in: .whitespacesAndNewlines), !prog.isEmpty {
+            parts.append(prog)
+        } else if let prog = preset?.programName {
+            parts.append(prog)
+        }
+        if let tier = preview.tierName?.trimmingCharacters(in: .whitespacesAndNewlines), !tier.isEmpty {
+            parts.append(tier)
+        }
+        if let num = preview.memberNumberMasked?.trimmingCharacters(in: .whitespacesAndNewlines), !num.isEmpty {
+            parts.append(num)
+        }
+        if let bal = preview.availableBalance {
+            let unit = preset?.unitLabel ?? "里程"
+            let formatted = Int(bal.rounded()).formatted(.number.grouping(.automatic))
+            parts.append("可用 \(formatted) \(unit)")
+        }
+        if !preview.expiringBatches.isEmpty {
+            parts.append("含 \(preview.expiringBatches.count) 笔到期批次")
+        } else if preview.expiryBatchesVerified {
+            parts.append("官网已核验无近期到期")
+        }
+        return parts.isEmpty ? preview.summaryNote : parts.joined(separator: " · ")
     }
 
     private var browserToolbar: some View {
@@ -280,7 +491,7 @@ public struct AirlineWebLoginSheet: View {
                         ProgressView()
                             .controlSize(.small)
                     }
-                    Text(isExtracting ? "同步中…" : "提取并同步")
+                    Text(primaryActionLabel)
                 }
             }
             .buttonStyle(.drPrimary)
@@ -290,7 +501,39 @@ public struct AirlineWebLoginSheet: View {
         .padding(.vertical, 12)
     }
 
+    private var primaryActionLabel: String {
+        if isExtracting { return target.isOnboarding ? "正在添加并同步…" : "同步中…" }
+        if hasCapturedMileage {
+            return target.isOnboarding ? "确认添加并保存" : "保存并完成"
+        }
+        return target.isOnboarding ? "提取并添加会籍" : "提取并同步"
+    }
+
     // MARK: - Actions
+
+    private func refreshLoginDetectionState(currentURL: URL?) async {
+        guard !hasDetectedSessionCookie, let webView = holder.webView else { return }
+        if let url = currentURL {
+            let lowered = url.absoluteString.lowercased()
+            if lowered.contains("login") || lowered.contains("signin") || lowered.contains("passport") {
+                return
+            }
+        }
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: canonicalIssuer)
+        let sessionCookieHints = ["sso", "token", "auth", "session", "jsessionid", "uid", "member", "ticket", "jwt", "login"]
+        let matched = cookies.contains { cookie in
+            let dom = cookie.domain.lowercased()
+            let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
+            let matchesRoot = allowedRoots.isEmpty || allowedRoots.contains { cleanDom == $0 || cleanDom.hasSuffix(".\($0)") }
+            guard matchesRoot, !cookie.value.isEmpty else { return false }
+            let name = cookie.name.lowercased()
+            return sessionCookieHints.contains { name.contains($0) }
+        }
+        if matched {
+            hasDetectedSessionCookie = true
+        }
+    }
 
     private func navigateToAddressBar() {
         var raw = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -354,19 +597,37 @@ public struct AirlineWebLoginSheet: View {
         }
 
         guard cred.hasDirectAPIEndpoints else {
-            statusMessage = "已读取到 Cookie，但尚未捕获里程接口（共截获 \(rawCount) 条请求）；请点上方「里程页」打开积分/里程详情后再点「提取并同步」。"
+            statusMessage = "已读取到 Cookie，但尚未捕获里程接口（共截获 \(rawCount) 条请求）；请点上方「前往里程页 / 里程页」打开积分/里程详情后再试。"
             isErrorStatus = true
             return
         }
 
-        let outcome = await store.saveAirlineCredentialAndRefresh(
-            cred,
-            fallbackSnapshot: liveSnapshot,
-            entitlementId: target.entitlementId
-        )
+        let outcome: AirlineDirectAPIRefreshOutcome
+        if target.isOnboarding {
+            let result = await store.completeAirlineOnboardingLogin(
+                cred,
+                fallbackSnapshot: liveSnapshot,
+                issuerName: canonicalIssuer,
+                draftEntitlementId: target.entitlementId,
+                existingHoldingId: target.existingHoldingId
+            )
+            outcome = result.outcome
+            if result.entitlementId != nil {
+                didCompleteOnboarding = true
+            }
+        } else {
+            outcome = await store.saveAirlineCredentialAndRefresh(
+                cred,
+                fallbackSnapshot: liveSnapshot,
+                entitlementId: target.entitlementId
+            )
+        }
 
         switch outcome {
         case .success:
+            if let url = webView.url, let uuid = UUID(uuidString: target.entitlementId) {
+                AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
+            }
             dismiss()
         case .tokenExpired(let reason), .needsWebLogin(let reason):
             statusMessage = "\(reason)。请确认已在页面进入个人里程页并看到余额后再试。"
@@ -393,6 +654,7 @@ public struct AirlineWebLoginSheet: View {
     private func resetSessionAndReload() async {
         capturedRequests.removeAll()
         livePreview = nil
+        hasDetectedSessionCookie = false
         await store.clearAirlineSession(entitlementId: target.entitlementId, issuerName: canonicalIssuer)
         statusMessage = "已清除该账户的本地 Cookie 与钥匙串凭证，请重新登录。"
         isErrorStatus = false

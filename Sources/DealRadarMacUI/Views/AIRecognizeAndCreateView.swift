@@ -1263,7 +1263,6 @@ public struct ManualCreateSheetView: View {
                             Text("单张券").tag(WalletFamily.voucherInstance)
                             Text("共享点数池").tag(WalletFamily.allowancePool)
                             Text("领取资格").tag(WalletFamily.recurringClaimRight)
-                            Text("积分里程").tag(WalletFamily.pointsMilesAccount)
                         }
                         .labelsHidden()
                     }

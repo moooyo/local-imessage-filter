@@ -71,9 +71,13 @@ public enum CalendarPlanner {
     ) -> [ProjectedWalletEvent] {
         var seenIDs = Set<String>()
         var events: [ProjectedWalletEvent] = []
+        let verifiedAirlineKeys = verifiedOfficialAirlineIssuerKeys(from: entitlements)
 
         for ent in entitlements {
             guard seenIDs.insert(ent.id).inserted, ent.deletedAt == nil else { continue }
+            if isSupersededSMSMileageExpiry(ent, verifiedAirlineKeys: verifiedAirlineKeys) {
+                continue
+            }
 
             // Airline / points-miles accounts project validity exclusively through `planAirlineValidityEvents`
             // from verified expiry batches and qualification cutoffs, never from account-level `expiresAt`.
@@ -617,6 +621,32 @@ public enum CalendarPlanner {
 
     static func isAirlineValidityAccount(_ entitlement: EntitlementRecord) -> Bool {
         entitlement.family == .pointsMilesAccount
+    }
+
+    /// Canonical issuer keys for airlines with at least one active, non-stale `.pointsMilesAccount`
+    /// whose expiry batches have been officially verified via direct API sync.
+    public static func verifiedOfficialAirlineIssuerKeys(from entitlements: [EntitlementRecord]) -> Set<String> {
+        var keys = Set<String>()
+        for ent in entitlements where ent.deletedAt == nil && ent.family == .pointsMilesAccount {
+            let meta = ent.airlineMetadata
+            guard !meta.sessionNeedsReauth, meta.redeemableVerifiedAt != nil else { continue }
+            let key = IssuerRegistry.canonicalKey(for: ent.issuer)
+            if !key.isEmpty {
+                keys.insert(key)
+            }
+        }
+        return keys
+    }
+
+    /// True when an SMS-derived airline mileage-expiry voucher is superseded by a verified official
+    /// direct-API account for the same airline (Decision D6).
+    public static func isSupersededSMSMileageExpiry(
+        _ entitlement: EntitlementRecord,
+        verifiedAirlineKeys: Set<String>
+    ) -> Bool {
+        guard entitlement.isSMSMileageExpiryAlert, !verifiedAirlineKeys.isEmpty else { return false }
+        let key = IssuerRegistry.canonicalKey(for: entitlement.issuer)
+        return !key.isEmpty && verifiedAirlineKeys.contains(key)
     }
 
     static func isActiveExpirableEntitlement(_ entitlement: EntitlementRecord) -> Bool {

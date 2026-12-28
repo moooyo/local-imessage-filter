@@ -17,6 +17,7 @@ public struct SettingsSplitView: View {
     let onOpenOffer: (String) -> Void
     let onOpenEntitlement: ((String) -> Void)?
     let onReauthenticateAirline: ((String) -> Void)?
+    let onConnectAirline: ((String?) -> Void)?
     let onOpenReprocess: (() -> Void)?
     let onOpenOnboarding: (() -> Void)?
     let onOpenAI: (() -> Void)?
@@ -111,6 +112,7 @@ public struct SettingsSplitView: View {
         onOpenOffer: @escaping (String) -> Void,
         onOpenEntitlement: ((String) -> Void)? = nil,
         onReauthenticateAirline: ((String) -> Void)? = nil,
+        onConnectAirline: ((String?) -> Void)? = nil,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
         onOpenAI: (() -> Void)? = nil,
@@ -119,6 +121,7 @@ public struct SettingsSplitView: View {
         self.init(store: store, activeTab: activeTab, initialState: .overview, onOpenOffer: onOpenOffer,
                   onOpenEntitlement: onOpenEntitlement,
                   onReauthenticateAirline: onReauthenticateAirline,
+                  onConnectAirline: onConnectAirline,
                   onOpenReprocess: onOpenReprocess, onOpenOnboarding: onOpenOnboarding,
                   onOpenAI: onOpenAI, onOpenManualCreate: onOpenManualCreate)
     }
@@ -130,6 +133,7 @@ public struct SettingsSplitView: View {
         onOpenOffer: @escaping (String) -> Void,
         onOpenEntitlement: ((String) -> Void)? = nil,
         onReauthenticateAirline: ((String) -> Void)? = nil,
+        onConnectAirline: ((String?) -> Void)? = nil,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
         onOpenAI: (() -> Void)? = nil,
@@ -140,6 +144,7 @@ public struct SettingsSplitView: View {
         self.onOpenOffer = onOpenOffer
         self.onOpenEntitlement = onOpenEntitlement
         self.onReauthenticateAirline = onReauthenticateAirline
+        self.onConnectAirline = onConnectAirline
         self.onOpenReprocess = onOpenReprocess
         self.onOpenOnboarding = onOpenOnboarding
         self.onOpenAI = onOpenAI
@@ -666,53 +671,44 @@ public struct SettingsSplitView: View {
                     isHealthy: !paused
                 )
 
-                if let runtime = store.runtime {
-                    let allAirlines = store.airlineAccounts(forInstitutionKey: nil)
-                    if !allAirlines.isEmpty {
-                        settingsCardDivider
-                        let loggedInCount = allAirlines.filter { runtime.hasSavedAirlineCredential(entitlementId: $0.id) }.count
-                        let intervalHours = runtime.airlineAutoRefreshIntervalHours
-                        let autoEnabled = runtime.airlineAutoRefreshEnabled
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("航司里程直连同步")
-                                    .font(DRFont.bodyStrong)
-                                    .foregroundStyle(DRColor.ink)
-                                Text("已登录 \(loggedInCount)/\(allAirlines.count) 个账户 · \(autoEnabled ? "每 \(intervalHours) 小时自动同步" : "已关闭自动同步")")
-                                    .font(DRFont.footnote)
-                                    .foregroundStyle(DRColor.dim)
-                                    .monospacedDigit()
-                            }
-                            Spacer(minLength: 8)
-                            Menu {
-                                Toggle(
-                                    "开启定时自动同步",
-                                    isOn: Binding(
-                                        get: { runtime.airlineAutoRefreshEnabled },
-                                        set: { runtime.saveAirlineAutoRefreshPreferences(enabled: $0, intervalHours: runtime.airlineAutoRefreshIntervalHours) }
-                                    )
-                                )
-                                Divider()
-                                ForEach([6, 12, 24], id: \.self) { hours in
-                                    Button("每 \(hours) 小时同步\(hours == intervalHours && autoEnabled ? " ✓" : "")") {
-                                        runtime.saveAirlineAutoRefreshPreferences(enabled: true, intervalHours: hours)
-                                    }
-                                }
-                            } label: {
-                                Text("周期")
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-                            Button(runtime.isRefreshingAllAirlines ? "同步中…" : "立即同步") {
-                                Task { await store.refreshAllAirlineAccounts() }
-                            }
-                            .buttonStyle(.drCompactNeutral)
-                            .disabled(runtime.isRefreshingAllAirlines || loggedInCount == 0)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                    }
+                settingsCardDivider
+                let allAirlines = store.airlineAccounts(forInstitutionKey: nil)
+                let staleAirlines = allAirlines.filter(\.entitlement.airlineMetadata.sessionNeedsReauth).count
+                let airlineSummarySubtitle: String = if allAirlines.isEmpty {
+                    "尚未连接航司官网 · 可前往「数据源与模型」直接登录添加"
+                } else if staleAirlines > 0 {
+                    "已连接 \(allAirlines.count) 家航司 · \(staleAirlines) 家需重新登录"
+                } else {
+                    "已连接 \(allAirlines.count) 家航司 · 登录凭证正常"
                 }
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("航司官网直连")
+                            .font(DRFont.bodyStrong)
+                            .foregroundStyle(DRColor.ink)
+                        Text(airlineSummarySubtitle)
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 5) {
+                        let dotColor: Color = allAirlines.isEmpty ? DRColor.dim : (staleAirlines > 0 ? DRColor.gold : DRColor.good)
+                        let stateLabel: String = allAirlines.isEmpty ? "未连接" : (staleAirlines > 0 ? "需续签" : "正常")
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7, height: 7)
+                        Text(stateLabel)
+                            .font(DRFont.footnoteStrong)
+                            .foregroundStyle(dotColor)
+                    }
+                    Button("管理…") {
+                        activeTab = .sources
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
             }
 
             // 2. 数据维护
@@ -1589,6 +1585,9 @@ public struct SettingsSplitView: View {
                     settingsCardDivider
                     wxDBConfigControls(runtime)
                 }
+
+                settingsCardDivider
+                airlineDirectSourceSection
             }
 
             settingsSection("oMLX 本机混合推理") {
@@ -1645,6 +1644,136 @@ public struct SettingsSplitView: View {
                         .buttonStyle(.drCompactNeutral)
                 }
                 .drElevatedCard(cornerRadius: 14)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var airlineDirectSourceSection: some View {
+        let allAirlines = store.airlineAccounts(forInstitutionKey: nil)
+        let runtime = store.runtime
+        let loggedInCount = runtime.map { rt in
+            allAirlines.filter { rt.hasSavedAirlineCredential(entitlementId: $0.id) }.count
+        } ?? 0
+        let staleCount = allAirlines.filter(\.entitlement.airlineMetadata.sessionNeedsReauth).count
+        let autoEnabled = runtime?.airlineAutoRefreshEnabled ?? true
+        let intervalHours = runtime?.airlineAutoRefreshIntervalHours ?? 12
+
+        let subtitle: String = if allAirlines.isEmpty {
+            "内置支持 \(AirlineMileageCatalog.presets.count) 家航司官网直连，凭证仅保存在本机钥匙串"
+        } else if staleCount > 0 {
+            "已连接 \(allAirlines.count) 家（\(staleCount) 家需续签）· \(autoEnabled ? "每 \(intervalHours) 小时自动刷新" : "已关闭自动刷新")"
+        } else {
+            "已连接 \(allAirlines.count) 家航司 · \(autoEnabled ? "每 \(intervalHours) 小时自动刷新" : "已关闭自动刷新")"
+        }
+
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("航司官网直连同步")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                    Text(subtitle)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 8)
+
+                if let runtime, !allAirlines.isEmpty {
+                    Menu {
+                        Toggle(
+                            "开启定时自动同步",
+                            isOn: Binding(
+                                get: { runtime.airlineAutoRefreshEnabled },
+                                set: { runtime.saveAirlineAutoRefreshPreferences(enabled: $0, intervalHours: runtime.airlineAutoRefreshIntervalHours) }
+                            )
+                        )
+                        Divider()
+                        ForEach([6, 12, 24], id: \.self) { hours in
+                            Button("每 \(hours) 小时同步\(hours == intervalHours && autoEnabled ? " ✓" : "")") {
+                                runtime.saveAirlineAutoRefreshPreferences(enabled: true, intervalHours: hours)
+                            }
+                        }
+                    } label: {
+                        Text(autoEnabled ? "每 \(intervalHours) 小时" : "自动同步已关")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Button(runtime.isRefreshingAllAirlines ? "同步中…" : "全部同步") {
+                        Task { await store.refreshAllAirlineAccounts() }
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                    .disabled(runtime.isRefreshingAllAirlines || loggedInCount == 0)
+                }
+
+                if let onConnectAirline {
+                    Button {
+                        onConnectAirline(nil)
+                    } label: {
+                        Label("连接航司…", systemImage: "plus")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .buttonStyle(.drCompactPrimary)
+                } else if allAirlines.isEmpty {
+                    SemanticTag("未连接", tone: .neutral)
+                } else if staleCount > 0 {
+                    SemanticTag("\(staleCount) 家需续签", tone: .warning)
+                } else {
+                    SemanticTag("已连接 \(allAirlines.count) 家", tone: .positive)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            if !allAirlines.isEmpty {
+                ForEach(allAirlines) { acc in
+                    settingsCardDivider
+                    let canonical = IssuerRegistry.canonicalName(for: acc.entitlement.issuer)
+                    let meta = acc.entitlement.airlineMetadata
+                    let hasCred = store.hasSavedAirlineCredential(acc.id)
+                    let detailBits = [meta.programName, meta.eliteTier, meta.memberNumber]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · ")
+
+                    HStack(spacing: 10) {
+                        IssuerMarkView(issuer: canonical, size: 22, cornerRadius: 5)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(canonical)
+                                .font(DRFont.footnoteStrong)
+                                .foregroundStyle(DRColor.ink)
+                            if !detailBits.isEmpty {
+                                Text(detailBits)
+                                    .font(DRFont.caption)
+                                    .foregroundStyle(DRColor.dim)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        if meta.sessionNeedsReauth {
+                            SemanticTag("需重新登录", tone: .warning)
+                        } else if hasCred {
+                            SemanticTag("直连正常", tone: .positive)
+                        } else {
+                            SemanticTag("未登录", tone: .neutral)
+                        }
+                        if let onReauthenticateAirline, meta.sessionNeedsReauth || !hasCred {
+                            Button(meta.sessionNeedsReauth ? "重新登录…" : "登录…") {
+                                onReauthenticateAirline(acc.id)
+                            }
+                            .buttonStyle(.drCompactNeutral)
+                        } else if let onOpenEntitlement {
+                            Button("查看") {
+                                onOpenEntitlement(acc.id)
+                            }
+                            .buttonStyle(.drCompactNeutral)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                }
             }
         }
     }

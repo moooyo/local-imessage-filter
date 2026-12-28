@@ -1367,6 +1367,16 @@ public final class MacEngineRuntime {
         lastRuntimeNote = "已清除\(issuerName)本地登录态与缓存"
     }
 
+    /// Deletes only the Keychain credential for a rolled-back onboarding attempt while preserving
+    /// the interactive WebView cookies so the user can navigate to the mileage page and retry.
+    public func removeSavedAirlineCredentialOnly(entitlementId: String) async {
+        let credStore = self.airlineCredentialStore
+        await Task.detached(priority: .userInitiated) {
+            credStore.delete(entitlementId: entitlementId)
+        }.value
+        savedAirlineCredentialEntitlementIDs.remove(entitlementId)
+    }
+
     @discardableResult
     public func refreshDueAirlineAccounts(forceAll: Bool = false) async -> (refreshed: Int, expired: Int, failed: Int) {
         guard !isRefreshingAllAirlines else { return (0, 0, 0) }

@@ -108,11 +108,11 @@ extension OffscreenSnapshotTests {
             Snapshot("manual-create-entitlement-pool", width: 450, height: 500) {
                 ManualCreateSheetView(store: store, kind: .entitlement, tracksExistingOffer: false, entitlementFamily: .allowancePool)
             },
-            Snapshot("manual-create-entitlement-miles", width: 450, height: 500) {
-                ManualCreateSheetView(store: store, kind: .entitlement, tracksExistingOffer: false, entitlementFamily: .pointsMilesAccount)
-            },
             Snapshot("manual-create-entitlement-claim", width: 450, height: 500) {
                 ManualCreateSheetView(store: store, kind: .entitlement, tracksExistingOffer: false, entitlementFamily: .recurringClaimRight)
+            },
+            Snapshot("airline-connect-picker", width: 640, height: 404) {
+                AirlineConnectPickerSheet(store: store, onSelectPreset: { _, _ in }, onManualFallback: {})
             },
         ] + ManualCreateKind.allCases.map { kind in
             Snapshot("manual-create-\(kind.rawValue)", width: 450, height: 500) {

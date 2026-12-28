@@ -402,6 +402,7 @@ extension WalletRepository {
                     rec.airlineMetadata = metadata
                 }
                 Self.reconcileAirlineCalibrationMetadata(&rec)
+                try Self.syncLinkedAirlineHoldings(for: rec, metadata: metadata, now: observation, in: db)
             } else {
                 if priorMeta.sessionNeedsReauth { return rec }
                 priorMeta.sessionNeedsReauth = true
@@ -410,6 +411,222 @@ extension WalletRepository {
             try rec.update(db)
             return rec
         }
+    }
+
+    /// Atomically creates or links a 1:1 paired airline membership `HoldingRecord` and `.pointsMilesAccount`
+    /// `EntitlementRecord` inside a single SQLite write transaction (Decision D3/D5).
+    @discardableResult
+    public func createOrUpdateConnectedAirlineAccount(
+        entitlementId: String,
+        existingHoldingId: String? = nil,
+        issuer: String,
+        programName: String,
+        memberNumber: String? = nil,
+        eliteTier: String? = nil,
+        accountTimeZone: String = "Asia/Shanghai",
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (holding: HoldingRecord, entitlement: EntitlementRecord) {
+        let canonical = IssuerRegistry.canonicalName(for: issuer)
+        let trimmedProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedProgram = trimmedProgram.isEmpty ? canonical : trimmedProgram
+        let normalizedTail = Self.normalizedMemberTail(memberNumber)
+        let mappedTier = Self.mappedHoldingTier(from: eliteTier)
+
+        return try db.write { db in
+            let holding: HoldingRecord
+            if let existingHoldingId,
+               var found = try HoldingRecord.fetchOne(db, key: existingHoldingId) {
+                found.active = true
+                if let normalizedTail, !normalizedTail.isEmpty {
+                    found.last4 = normalizedTail
+                }
+                if let mappedTier {
+                    found.tier = mappedTier
+                }
+                found.updatedAt = now
+                try found.update(db)
+                holding = found
+            } else {
+                let draft = HoldingRecord(
+                    kind: .membership,
+                    institution: canonical,
+                    name: resolvedProgram,
+                    tier: mappedTier,
+                    last4: normalizedTail,
+                    region: "中国内地",
+                    active: true,
+                    createdAt: now,
+                    updatedAt: now
+                )
+                try draft.insert(db)
+                holding = draft
+            }
+
+            if var existingEnt = try EntitlementRecord.fetchOne(db, key: entitlementId) {
+                existingEnt.deletedAt = nil
+                if !existingEnt.linkedHoldingIds.contains(holding.id) {
+                    existingEnt.linkedHoldingIds = Array(Set(existingEnt.linkedHoldingIds + [holding.id])).sorted()
+                }
+                var meta = existingEnt.airlineMetadata
+                meta.programName = resolvedProgram
+                if let memberNumber = memberNumber?.trimmingCharacters(in: .whitespacesAndNewlines), !memberNumber.isEmpty {
+                    meta.memberNumber = memberNumber
+                }
+                if let eliteTier = eliteTier?.trimmingCharacters(in: .whitespacesAndNewlines), !eliteTier.isEmpty {
+                    meta.eliteTier = eliteTier
+                }
+                meta.accountTimeZone = accountTimeZone
+                existingEnt.airlineMetadata = meta
+                try existingEnt.update(db)
+                return (holding, existingEnt)
+            }
+
+            let meta = AirlineMetadata(
+                programName: resolvedProgram,
+                memberNumber: Self.nonEmpty(memberNumber),
+                eliteTier: Self.nonEmpty(eliteTier),
+                accountTimeZone: accountTimeZone
+            )
+            let entitlement = EntitlementRecord(
+                id: entitlementId,
+                originKey: "airline-account:\(holding.id):\(entitlementId)",
+                family: .pointsMilesAccount,
+                issuer: canonical,
+                title: "\(resolvedProgram)会员账户",
+                valueDisplay: "未刷新",
+                linkedHoldingIds: [holding.id],
+                airlineMetadata: meta,
+                state: .available,
+                createdAt: now
+            )
+            try entitlement.insert(db)
+            return (holding, entitlement)
+        }
+    }
+
+    /// Atomically soft-deletes a `.pointsMilesAccount` entitlement and deactivates any exclusive linked
+    /// airline membership/account holdings so neither half is left orphaned (Decision D5).
+    @discardableResult
+    public func deleteConnectedAirlineAccount(
+        entitlementId: String,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (entitlement: EntitlementRecord, deactivatedHoldingIds: [String]) {
+        try db.write { db in
+            guard var rec = try EntitlementRecord.fetchOne(db, key: entitlementId) else {
+                throw WalletRepositoryError.entitlementNotFound(entitlementId)
+            }
+            guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            rec.deletedAt = now
+            try rec.update(db)
+
+            var deactivated: [String] = []
+            if rec.family == .pointsMilesAccount {
+                for holdingId in rec.linkedHoldingIds {
+                    guard var holding = try HoldingRecord.fetchOne(db, key: holdingId),
+                          holding.kind != .card,
+                          holding.active else { continue }
+                    let otherActiveCount = try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT COUNT(*) FROM entitlements
+                            WHERE deleted_at IS NULL
+                              AND id != ?
+                              AND EXISTS (SELECT 1 FROM json_each(linked_holding_ids_json) WHERE value = ?)
+                        """,
+                        arguments: [rec.id, holdingId]
+                    ) ?? 0
+                    if otherActiveCount == 0 {
+                        holding.active = false
+                        holding.updatedAt = now
+                        try holding.update(db)
+                        deactivated.append(holdingId)
+                    }
+                }
+            }
+            return (rec, deactivated)
+        }
+    }
+
+    /// Hard-deletes a newly created onboarding pair when direct API verification fails and no fallback snapshot exists,
+    /// guaranteeing cancelled or failed onboarding leaves zero empty shells or trash entries.
+    public func rollbackFailedAirlineOnboarding(entitlementId: String, createdHoldingId: String?) throws {
+        try db.write { db in
+            _ = try EntitlementRecord.deleteOne(db, key: entitlementId)
+            if let createdHoldingId {
+                let remaining = try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT COUNT(*) FROM entitlements
+                        WHERE EXISTS (SELECT 1 FROM json_each(linked_holding_ids_json) WHERE value = ?)
+                    """,
+                    arguments: [createdHoldingId]
+                ) ?? 0
+                if remaining == 0 {
+                    _ = try HoldingRecord.deleteOne(db, key: createdHoldingId)
+                }
+            }
+        }
+    }
+
+    private static func syncLinkedAirlineHoldings(
+        for entitlement: EntitlementRecord,
+        metadata: AirlineMetadata,
+        now: String,
+        in db: Database
+    ) throws {
+        let linkedIDs = entitlement.linkedHoldingIds
+        guard !linkedIDs.isEmpty else { return }
+        let normalizedTail = normalizedMemberTail(metadata.memberNumber)
+        let mappedTier = mappedHoldingTier(from: metadata.eliteTier)
+
+        for holdingId in linkedIDs {
+            guard var holding = try HoldingRecord.fetchOne(db, key: holdingId),
+                  holding.kind != .card else { continue }
+            var changed = false
+            if let normalizedTail, !normalizedTail.isEmpty, holding.last4 != normalizedTail {
+                holding.last4 = normalizedTail
+                changed = true
+            }
+            if let mappedTier, holding.tier != mappedTier {
+                holding.tier = mappedTier
+                changed = true
+            }
+            if let program = metadata.programName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !program.isEmpty,
+               holding.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                holding.name = program
+                changed = true
+            }
+            if changed {
+                holding.updatedAt = now
+                try holding.update(db)
+            }
+        }
+    }
+
+    private static func normalizedMemberTail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let alnum = raw.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        guard !alnum.isEmpty else { return nil }
+        return String(alnum.suffix(4))
+    }
+
+    private static func mappedHoldingTier(from rawTier: String?) -> CardTier? {
+        guard let raw = rawTier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else { return nil }
+        if raw.contains("钻石") || raw.contains("终白") || raw.contains("无限") || raw.contains("diamond") {
+            return .infinite
+        }
+        if raw.contains("白金") || raw.contains("铂金") || raw.contains("platinum") {
+            return .platinum
+        }
+        if raw.contains("金") || raw.contains("gold") {
+            return .gold
+        }
+        if raw.contains("银") || raw.contains("普") || raw.contains("明珠") || raw.contains("classic") || raw.contains("silver") || raw.contains("green") {
+            return .classic
+        }
+        return nil
     }
 
     @discardableResult

@@ -787,6 +787,26 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         deletedAt == nil && family == .voucherInstance && state == .available && !isCashCredit
     }
 
+    /// True when this record is an SMS-derived airline mileage/points expiry reminder stored as a
+    /// standalone voucher instance (as opposed to an actual flight discount coupon such as `¥50 机票优惠券`).
+    public var isSMSMileageExpiryAlert: Bool {
+        guard deletedAt == nil, family == .voucherInstance else { return false }
+        guard IssuerRegistry.inferDomain(for: issuer) == .airline else { return false }
+        let combined = "\(title) \(valueDisplay)".lowercased()
+        let mentionsMileageUnit = combined.contains("里程")
+            || combined.contains("里数")
+            || combined.contains("积分")
+            || combined.contains("公里")
+            || combined.contains("miles")
+        guard mentionsMileageUnit else { return false }
+        let mentionsExpiry = combined.contains("到期")
+            || combined.contains("过期")
+            || combined.contains("清零")
+            || combined.contains("失效")
+            || combined.contains("expir")
+        return mentionsExpiry
+    }
+
     // MARK: - Rolling Allowance Pool Batches (Deterministic FIFO Replay)
 
     /// True when an `.allowancePool` tracks points/credits in per-batch rolling expiry buckets.

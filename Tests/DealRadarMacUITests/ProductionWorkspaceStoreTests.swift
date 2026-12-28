@@ -996,4 +996,163 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(updated.redeemableBalance.minorUnits, 3_800_000)
         XCTAssertEqual(updated.entitlement.airlineMetadata.eliteTier, "银卡")
     }
+
+    @MainActor
+    func testAirlineLoginFirstOnboardingAtomicPairRollbackDeleteRestoreCoBrandLinkingAndSMSDedup() async throws {
+        struct StubAirlineClient: AirlineMileageDirectClient {
+            let outcome: AirlineDirectAPIRefreshOutcome
+            func refresh(
+                credential: AirlineAuthSessionCredential,
+                timeoutSeconds: TimeInterval
+            ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
+                (outcome, credential)
+            }
+        }
+
+        // Part 1: Failed onboarding leaves ZERO orphan holding, entitlement, or Keychain credential (D3/D5).
+        let failRoot = try makeTempRoot()
+        let failDefaults = UserDefaults(suiteName: "rf.test.airline.onboard.fail.\(UUID().uuidString)")!
+        let failStore = try WorkspaceStore.production(
+            libraryRoot: failRoot,
+            transport: StubProductionAITransport(discoverJSON: "[]"),
+            airlineClient: StubAirlineClient(outcome: .needsWebLogin(reason: "尚未登录")),
+            notificationClient: StubNotificationClient(),
+            chatDBURL: failRoot.appendingPathComponent("missing-chat.db"),
+            defaults: failDefaults,
+            useSystemKeychain: false
+        )
+        let badCred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [StoredHTTPCookie(name: "sid", value: "expired", domain: ".airchina.com.cn")],
+            endpoints: [AirlineCapturedEndpoint(urlString: "https://ffp.airchina.com.cn/api/memberInfo")]
+        )
+        let failedDraftID = UUID().uuidString
+        let failedResult = await failStore.completeAirlineOnboardingLogin(
+            badCred,
+            fallbackSnapshot: nil,
+            issuerName: "中国国航",
+            draftEntitlementId: failedDraftID
+        )
+        XCTAssertNil(failedResult.entitlementId)
+        XCTAssertTrue(failStore.airlineAccounts(forInstitutionKey: nil).isEmpty)
+        XCTAssertTrue(failStore.holdings.isEmpty)
+        XCTAssertFalse(failStore.hasSavedAirlineCredential(failedDraftID))
+
+        // Part 2: Successful onboarding + D1 routing + D5 tier/last4 sync + co-brand cards + D6 SMS expiry dedup.
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.airline.onboard.ok.\(UUID().uuidString)")!
+        let expiryDate = Calendar(identifier: .gregorian).date(from: DateComponents(
+            timeZone: TimeZone(identifier: "Asia/Shanghai"),
+            year: 2027, month: 1, day: 31
+        ))!
+        let csairSnapshot = ParsedMileageSnapshot(
+            issuerName: "中国南方航空",
+            programName: "明珠俱乐部",
+            tierName: "明珠金卡",
+            memberNumberMasked: "4153****7382",
+            availableBalance: 42_850,
+            qualifyingSegments: 14,
+            qualifyingMiles: 18_200,
+            expiringBatches: [ParsedMileageExpiryBatch(expireDate: expiryDate, milesAmount: 302, note: "2027-01-31 到期里程")],
+            expiryBatchesVerified: true,
+            summaryNote: "余额 42850 公里"
+        )
+        let store = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: StubProductionAITransport(discoverJSON: "[]"),
+            airlineClient: StubAirlineClient(outcome: .success(snapshot: csairSnapshot, endpointCount: 2, elapsedMs: 90)),
+            notificationClient: StubNotificationClient(),
+            chatDBURL: root.appendingPathComponent("missing-chat.db"),
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+
+        // Seed held co-brand bank cards + an SMS mileage expiry voucher + a real airline flight coupon.
+        let citicCSAirCard = try store.createManualHolding(
+            kind: .card, institution: "中信银行", name: "南航尊贵白金卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "5616", region: "中国内地"
+        )
+        _ = try store.createManualEntitlement(
+            issuer: "中信银行", title: "消费自动累积南航里程（10:1）",
+            valueDisplay: "人民币 10:1 · 月上限 1 万", family: .standingPrivilege,
+            holdingId: citicCSAirCard.id, expiresAt: nil, credentialCode: nil, initialPoints: nil
+        )
+        let citicSZCard = try store.createManualHolding(
+            kind: .card, institution: "中信银行", name: "深圳航空联名金卡",
+            network: .unionpay, tier: .gold, cardType: .credit, last4: "3446", region: "中国内地"
+        )
+        _ = try store.createManualEntitlement(
+            issuer: "中信银行", title: "消费自动累积凤凰知音（深航）里程",
+            valueDisplay: "人民币 18:1", family: .standingPrivilege,
+            holdingId: citicSZCard.id, expiresAt: nil, credentialCode: nil, initialPoints: nil
+        )
+        let smsExpiryVoucher = try store.createManualEntitlement(
+            issuer: "南航", title: "南航会员卡尾号 7382 有 302 里程即将到期",
+            valueDisplay: "302里程", family: .voucherInstance,
+            holdingId: nil, expiresAt: "2027-01-31", credentialCode: nil, initialPoints: nil
+        )
+        let realFlightCoupon = try store.createManualEntitlement(
+            issuer: "中国南方航空", title: "南航 50 元机票优惠券",
+            valueDisplay: "¥50", family: .voucherInstance,
+            holdingId: nil, expiresAt: "2027-01-31", credentialCode: nil, initialPoints: nil
+        )
+
+        // Before official sync, SMS expiry reminder IS visible in 权益券 (fallback works!).
+        XCTAssertTrue(store.benefitGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows).contains(where: { $0.entitlement.id == smsExpiryVoucher.id }))
+        XCTAssertTrue(store.walletExpiryRows().contains(where: { $0.entitlementID == smsExpiryVoucher.id }))
+
+        // Complete login-first onboarding for China Southern.
+        let draftID = UUID().uuidString
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国南方航空",
+            cookies: [StoredHTTPCookie(name: "cs_sso", value: "live-tok", domain: ".csair.com")],
+            endpoints: [AirlineCapturedEndpoint(urlString: "https://skypearl.csair.com/api/mileage")]
+        )
+        let onboardResult = await store.completeAirlineOnboardingLogin(
+            cred,
+            fallbackSnapshot: csairSnapshot,
+            issuerName: "中国南方航空",
+            draftEntitlementId: draftID
+        )
+        let createdEntitlementID = try XCTUnwrap(onboardResult.entitlementId)
+        XCTAssertEqual(createdEntitlementID, draftID)
+
+        // D1: Automatically routed into `卡包 → 航司会籍`, and `.byCard` stays pure bank cards!
+        XCTAssertEqual(store.selectedSpace, .wallet)
+        XCTAssertEqual(store.walletDisplayMode, .airlines)
+        XCTAssertEqual(store.selectedAirlineEntitlementId, createdEntitlementID)
+        XCTAssertFalse(store.filteredWalletCardGroups().contains(where: { $0.holding?.kind == .membership }))
+
+        // D5: Paired holding has synced tier (.gold) & member tail ("7382"), plus co-brand cards auto-link cleanly.
+        let syncedAccount = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "csair").first)
+        XCTAssertEqual(syncedAccount.holding?.tier, .gold)
+        XCTAssertEqual(syncedAccount.holding?.last4, "7382")
+        let csairCards = store.linkedAirlineEarningCards(forIssuer: "中国南方航空")
+        XCTAssertEqual(csairCards.map(\.holding.id), [citicCSAirCard.id])
+        // Air China must not cross-match Shenzhen Airlines co-brand card.
+        XCTAssertTrue(store.linkedAirlineEarningCards(forIssuer: "中国国航").isEmpty)
+        XCTAssertEqual(store.linkedAirlineEarningCards(forIssuer: "深圳航空").map(\.holding.id), [citicSZCard.id])
+
+        // D6: SMS mileage-expiry alert is superseded & hidden from 权益券 / expiry timeline, while real flight coupon stays!
+        let benefitIDs = store.benefitGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows).map(\.entitlement.id)
+        XCTAssertFalse(benefitIDs.contains(smsExpiryVoucher.id))
+        XCTAssertFalse(benefitIDs.contains(createdEntitlementID))
+        XCTAssertTrue(benefitIDs.contains(realFlightCoupon.id))
+        XCTAssertFalse(store.walletExpiryRows().contains(where: { $0.entitlementID == smsExpiryVoucher.id }))
+        XCTAssertTrue(store.walletExpiryRows().contains(where: { $0.entitlementID == createdEntitlementID }))
+        XCTAssertEqual(store.supersededSMSMileageAlerts(forIssuer: "中国南方航空").map(\.id), [smsExpiryVoucher.id])
+
+        // D5: Atomic delete removes both entitlement & paired holding + clears credential; restoring revives both!
+        try await store.deleteAirlineAccount(entitlementId: createdEntitlementID)
+        XCTAssertTrue(store.airlineAccounts(forInstitutionKey: "csair").isEmpty)
+        XCTAssertFalse(store.holdings.contains(where: { $0.id == syncedAccount.holding?.id }))
+        XCTAssertFalse(store.hasSavedAirlineCredential(createdEntitlementID))
+        // Once disconnected, SMS expiry alert gracefully falls back to visible again!
+        XCTAssertTrue(store.benefitGroups(statusFilter: .current, institutionKey: nil).flatMap(\.rows).contains(where: { $0.entitlement.id == smsExpiryVoucher.id }))
+
+        // Restore from trash reactivates the paired airline holding.
+        try store.restoreEntitlements(ids: [createdEntitlementID])
+        let restoredAccount = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "csair").first)
+        XCTAssertEqual(restoredAccount.holding?.id, syncedAccount.holding?.id)
+    }
 }
