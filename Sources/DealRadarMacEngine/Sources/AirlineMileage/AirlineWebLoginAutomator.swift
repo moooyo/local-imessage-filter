@@ -180,14 +180,26 @@ public enum AirlineWebLoginAutomator {
             return matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[matches.length - 1];
           }
 
-          // If no password input is visible yet, switch from SMS/QR tab to password tab (including `<label>` like Spring Air).
+          // If no password input is visible yet, switch from SMS/QR tab to password tab (including `<label>` like Spring Air
+          // and Element Plus `#tab-member` "会员登录" tabs like China Southern while strictly excluding "动态密码登录").
           if (!passInput) {
             for (const doc of docs) {
               const pwdTab = pickDeepestMatch(doc, 'button, a, label, span, li, div', el => {
                 const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
                 if (t.length < 2 || t.length > 14) return false;
-                return /(账号密码登录|会员密码登录|密码登录|普通登录|密码登陆|PasswordLogin)/i.test(t)
-                  && !/(忘记|修改|重置|设置|返回短信)/.test(t);
+                if (/(动态密码|短信|手机验证|验证码|忘记|修改|重置|设置|返回短信)/.test(t)) return false;
+                const cls = (el.className || '').toString().toLowerCase();
+                if (cls.includes('is-active') || cls.includes('active')) return false;
+                if (/(账号密码登录|会员密码登录|密码登录|普通登录|密码登陆|PasswordLogin)/i.test(t)) {
+                  return true;
+                }
+                const isTabEl = el.id === 'tab-member'
+                  || el.getAttribute('role') === 'tab'
+                  || cls.includes('tab');
+                if (isTabEl && /^(会员登录|账号登录|卡号登录|密码登录)$/i.test(t)) {
+                  return true;
+                }
+                return false;
               });
               if (pwdTab) {
                 pwdTab.click();
@@ -239,8 +251,12 @@ public enum AirlineWebLoginAutomator {
             return JSON.stringify({ status: 'waiting_for_form' });
           }
 
-          setNativeInputValue(accountInput, USERNAME);
-          setNativeInputValue(passInput, PASSWORD);
+          if (accountInput.value !== USERNAME) {
+            setNativeInputValue(accountInput, USERNAME);
+          }
+          if (passInput.value !== PASSWORD) {
+            setNativeInputValue(passInput, PASSWORD);
+          }
 
           // Automatically check visible "keep login" and "agree to terms / privacy policy" checkboxes in the active form first.
           function tickCheckboxes(root) {
@@ -264,13 +280,21 @@ public enum AirlineWebLoginAutomator {
               }
             }
 
-            const customChecks = Array.from(root.querySelectorAll('[role="checkbox"], [class*="checkbox-wrapper"], [class*="agree"]')).filter(isVisible);
+            // Handle custom non-native checkbox components (Air China custom checkbox, China Eastern `.privay-check`).
+            const customChecks = Array.from(root.querySelectorAll(
+              '[role="checkbox"], [class*="checkbox-wrapper"], [class*="agree"], .privay-check, [class*="privay-check"], [class*="privacy-check"]'
+            )).filter(isVisible);
             for (const el of customChecks) {
               if (el.querySelector('input[type="checkbox"]')) continue;
+              if (el.dataset && el.dataset.dealRadarChecked === '1') continue;
               const cls = (el.className || '').toString().toLowerCase();
-              if (cls.includes('checked') || el.getAttribute('aria-checked') === 'true') continue;
-              const text = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
-              if (/(我已同意|同意|隐私条款|保持登录|记住登录)/i.test(text) && text.length <= 60) {
+              if (cls.includes('checked') || cls.includes('has-check') || cls.includes('active') || cls.includes('select') || el.getAttribute('aria-checked') === 'true') continue;
+              const ownText = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+              const box = (el.parentElement && el.parentElement.closest('.privay-box, [class*="privay"], [class*="privacy"], [class*="agree"], label')) || el.parentElement || el;
+              const boxText = ((box && (box.innerText || box.textContent)) || '').replace(/\\s+/g, '');
+              const text = ownText || boxText;
+              if (/(我已同意|已同意|同意|隐私|协议|条款|保持登录|记住登录)/i.test(text) && text.length <= 80) {
+                if (el.dataset) el.dataset.dealRadarChecked = '1';
                 el.click();
               }
             }
@@ -299,23 +323,32 @@ public enum AirlineWebLoginAutomator {
             return JSON.stringify({ status: 'captcha_required' });
           }
 
-          // Locate and click the primary login submit button (including `input[type="button"]` like Shenzhen `#loginButton`).
+          // Locate and click the primary login submit button (including `input[type="button"]` like Shenzhen `#loginButton`
+          // and styled `<div class="global-login-btn">` like China Eastern SSO).
           function findSubmitButton(root) {
-            const buttons = Array.from(root.querySelectorAll('button, input[type="submit"], input[type="button"], a, div[role="button"], #ctl_signIn')).filter(isVisible);
-            let btn = buttons.find(el => {
+            const selector = 'button, input[type="submit"], input[type="button"], a, div[role="button"], #ctl_signIn, [class*="login-btn"], [class*="submit-btn"], [class*="loginBtn"]';
+            const matches = Array.from(root.querySelectorAll(selector)).filter(el => {
+              if (!isVisible(el)) return false;
               const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
               if (t.length === 0 || t.length > 12) return false;
               return /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i.test(t);
             });
-            if (!btn) {
-              btn = buttons.find(el => (el.type || '').toLowerCase() === 'submit');
+            if (matches.length > 0) {
+              return matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[matches.length - 1];
             }
-            return btn || null;
+            const fallbackSubmit = Array.from(root.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isVisible);
+            return fallbackSubmit || null;
           }
 
           const submitBtn = findSubmitButton(passContainer) || findSubmitButton(activeDoc.body);
           if (!submitBtn) {
             return JSON.stringify({ status: 'manual_required' });
+          }
+
+          // Wait one poll cycle when Vue/React (e.g. China Southern Element Plus) hasn't flushed reactive button unlock yet.
+          const btnCls = (submitBtn.className || '').toString().toLowerCase();
+          if (submitBtn.disabled || btnCls.includes('is-disabled') || submitBtn.getAttribute('aria-disabled') === 'true') {
+            return JSON.stringify({ status: 'waiting_for_form' });
           }
 
           submitBtn.click();

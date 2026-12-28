@@ -1358,11 +1358,12 @@ struct AirlineMileageSyncTests {
         let spAgreed = try await webView.evaluateJavaScript("!!window.__springSubmitted") as? Bool
         #expect(spAgreed == true)
 
-        // 4. China Eastern: portal homepage top-bar login entry click returns `.openedLoginEntry` and AliyunCaptcha popup returns `.captcha`.
+        // 4. China Eastern: portal homepage top-bar `<label id="loginBtn">登录</label>` click returns `.openedLoginEntry`,
+        //    real SSO `.privay-check` custom checkbox + `<div class="global-login-btn">立即登录</div>` submit, and AliyunCaptcha popup returns `.captcha`.
         await loadAndWait("""
         <html><body>
-          <header><a id="topLogin" href="javascript:void(0)" style="display:inline-block;width:80px;height:28px;"
-                     onclick="window.__ceLoginClicked=true;">请登录</a></header>
+          <header><label id="loginBtn" style="display:inline-block;width:80px;height:28px;"
+                     onclick="window.__ceLoginClicked=true;">登录</label></header>
           <div id="aliyunCaptcha-window-popup" style="display:none;width:300px;height:220px;">滑动验证</div>
         </body></html>
         """)
@@ -1376,19 +1377,70 @@ struct AirlineMileageSyncTests {
         let ceState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
         #expect(AirlineWebLoginAutomator.parsePageState(ceState) == .captcha)
 
-        // 5. China Southern: form embedded inside same-origin `<iframe class="ifream">` is autofilled & submitted cleanly.
         await loadAndWait("""
         <html><body>
-          <iframe class="ifream" id="loginFrame" style="width:600px;height:420px;"
-            srcdoc="<form><input id='u' type='text' style='width:180px;height:30px;'><input id='p' type='password' style='width:180px;height:30px;'><button type='button' style='width:100px;height:30px;' onclick='window.parent.__csSubmitted=document.getElementById(&quot;u&quot;).value'>登录</button></form>">
+          <div class="global-form-item-box">
+            <input type="text" placeholder="手机号/证件号/邮箱/12位会员卡号" style="width:240px;height:34px;">
+            <input type="password" placeholder="请输入8-15位长度密码" style="width:240px;height:34px;">
+            <div class="privay-box">
+              <span class="privay-check" style="display:inline-block;width:16px;height:16px;"
+                    onclick="window.__cePrivClicked=true;this.classList.add('checked');"></span>
+              <p>已同意 <span>隐私政策</span></p>
+            </div>
+            <div class="global-form-item-box">
+              <div class="global-login-btn" style="width:240px;height:40px;"
+                   onclick="window.__ceSubmitted=!!window.__cePrivClicked;">立即登录</div>
+            </div>
+          </div>
+        </body></html>
+        """)
+        let ceSSO = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国东方航空", username: "6000123456", password: "CePassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(ceSSO) == .submitted)
+        let ceSSOSubmitted = try await webView.evaluateJavaScript("!!window.__ceSubmitted") as? Bool
+        #expect(ceSSOSubmitted == true)
+
+        // 5. China Southern: same-origin `<iframe id="login-home-iframe" class="ifream">` defaults to `#tab-dynamic` ("动态密码登录")
+        //    -> switches to `#tab-member` ("会员登录", ignoring "动态密码登录") -> fills credentials + ticks Element Plus `el-checkbox`
+        //    -> waits while `is-disabled` clears asynchronously -> submits on next tick!
+        await loadAndWait("""
+        <html><body>
+          <iframe class="ifream" id="login-home-iframe" style="width:600px;height:460px;"
+            srcdoc="<html><body>
+              <div id='tab-dynamic' class='el-tabs__item is-top is-active' style='display:inline-block;width:120px;height:32px;' onclick='window.parent.__csWrongTab=true'>动态密码登录</div>
+              <div id='tab-member' class='el-tabs__item is-top' style='display:inline-block;width:120px;height:32px;' onclick='this.classList.add(&quot;is-active&quot;);document.getElementById(&quot;tab-dynamic&quot;).classList.remove(&quot;is-active&quot;);document.getElementById(&quot;dynBox&quot;).style.display=&quot;none&quot;;document.getElementById(&quot;memBox&quot;).style.display=&quot;block&quot;;'>会员登录</div>
+              <div id='dynBox'><input type='text' placeholder='请输入手机号码' style='width:180px;height:30px;'><input type='text' placeholder='请输入动态密码' style='width:180px;height:30px;'></div>
+              <form id='memBox' style='display:none;'>
+                <input id='u' type='text' placeholder='国内手机号/邮箱/会员号/证件号' style='width:180px;height:30px;'>
+                <input id='p' type='password' placeholder='密码' style='width:180px;height:30px;'>
+                <label class='el-checkbox' style='display:inline-block;width:220px;height:24px;' onclick='const cb=document.getElementById(&quot;cb&quot;);cb.checked=true;setTimeout(()=>{const b=document.getElementById(&quot;csBtn&quot;);b.disabled=false;b.classList.remove(&quot;is-disabled&quot;);},20);'>
+                  <input id='cb' type='checkbox' style='opacity:0;'><span>已阅读并同意 《隐私通知》</span>
+                </label>
+                <button id='csBtn' type='button' disabled class='el-button is-disabled login-form__login-btn' style='width:120px;height:34px;' onclick='window.parent.__csSubmitted=document.getElementById(&quot;u&quot;).value'>登录</button>
+              </form>
+            </body></html>">
           </iframe>
         </body></html>
         """)
         try? await Task.sleep(for: .milliseconds(150))
-        let csStep = try await webView.evaluateJavaScript(
+        let csStep1 = try await webView.evaluateJavaScript(
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国南方航空", username: "123456789012", password: "CsPassword1")
         ) as? String
-        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(csStep) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(csStep1) == .switchedToPasswordTab)
+        let csWrongTab = try await webView.evaluateJavaScript("!!window.__csWrongTab") as? Bool
+        #expect(csWrongTab == false)
+
+        let csStep2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国南方航空", username: "123456789012", password: "CsPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(csStep2) == .waitingForForm)
+
+        try? await Task.sleep(for: .milliseconds(80))
+        let csStep3 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国南方航空", username: "123456789012", password: "CsPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(csStep3) == .submitted)
         let csUser = try await webView.evaluateJavaScript("window.__csSubmitted") as? String
         #expect(csUser == "123456789012")
     }
