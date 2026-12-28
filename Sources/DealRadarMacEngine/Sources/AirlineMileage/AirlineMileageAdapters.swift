@@ -93,6 +93,9 @@ public enum AirlineMileageAdapterRegistry {
             JuneyaoAirMileageAdapter(),
             HainanAirMileageAdapter(),
             XiamenAirMileageAdapter(),
+            ShenzhenAirMileageAdapter(),
+            SichuanAirMileageAdapter(),
+            SpringAirMileageAdapter(),
             CathayPacificMileageAdapter(),
             ANAMileageAdapter()
         ]
@@ -1696,7 +1699,109 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
     }
 }
 
-// MARK: - 9. Generic Fallback Adapter (Custom Airlines)
+// MARK: - 9. Shenzhen Airlines (PhoenixMiles · Shenzhen / sf.shenzhenair.com)
+
+/// Shenzhen Airlines portal adapter (`sf.shenzhenair.com/szffp-web/` + shared PhoenixMiles `ffp.airchina.com.cn`).
+/// Delegates PhoenixMiles JSON payloads to `AirChinaMileageAdapter` while preserving Shenzhen Airlines branding
+/// and allowing generic JSON parsing for `szffp-web` portal responses captured during login.
+public struct ShenzhenAirMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "深圳航空"
+    public let allowedRootDomains = ["shenzhenair.com", "airchina.com.cn", "airchina.com"]
+    public let endpointMatchPatterns = [
+        "/szffp-web/membermanage/",
+        "/szffp-web/mileageoverview/",
+        "memberoverview",
+        "mileoverview",
+        "/jsonapi/logininfo",
+        "/app/memberinfo",
+        "querymileageprefailure"
+    ]
+
+    private let phoenixDelegate = AirChinaMileageAdapter()
+
+    public init() {}
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        if let urlStr = finalURL?.absoluteString.lowercased(),
+           urlStr.contains("/szffp-web/login/") || urlStr.contains("login/intercept") || urlStr.contains("login.airchina") {
+            return true
+        }
+        return phoenixDelegate.isAuthExpiredResponse(statusCode: statusCode, finalURL: finalURL, bodyText: bodyText)
+    }
+
+    public func parseJSONResponse(
+        _ jsonObject: Any,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> AirlineAdapterParseResult {
+        if let host = endpointURL?.host?.lowercased(), host.contains("airchina.com") {
+            switch phoenixDelegate.parseJSONResponse(jsonObject, from: endpointURL, referenceDate: referenceDate) {
+            case .parsed(var snap):
+                snap.issuerName = issuerName
+                snap.programName = "凤凰知音·深航"
+                return .parsed(snap)
+            case .ignored:
+                return .ignored
+            case .unrecognized:
+                return .unrecognized
+            }
+        }
+        return .unrecognized
+    }
+}
+
+// MARK: - 10. Sichuan Airlines (Golden Panda Club / www.sichuanair.com)
+
+/// Sichuan Airlines Golden Panda Club adapter covering `sichuanair.com` and legacy `scal.com.cn` domains.
+/// Uses passive WebView endpoint capture plus generic deterministic JSON parsing for member mileage endpoints.
+public struct SichuanAirMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "四川航空"
+    public let allowedRootDomains = ["sichuanair.com", "scal.com.cn"]
+    public let endpointMatchPatterns = [
+        "mileageinfo",
+        "/3uair/ibe/",
+        "goldenpanda",
+        "panda",
+        "mileage"
+    ]
+
+    public init() {}
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        if let urlStr = finalURL?.absoluteString.lowercased(),
+           urlStr.contains("login.do") || urlStr.contains("homeredirect.do") || urlStr.contains("signouttologin") {
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - 11. Spring Airlines (SpringPass / account.ch.com)
+
+/// Spring Airlines SpringPass (`绿翼会员`) adapter covering `ch.com` (`account.ch.com`, `passport.ch.com`, `www.ch.com`)
+/// and `springairlines.com` domains.
+public struct SpringAirMileageAdapter: AirlineMileageAdapter {
+    public let issuerName = "春秋航空"
+    public let allowedRootDomains = ["ch.com", "springairlines.com"]
+    public let endpointMatchPatterns = [
+        "springpass",
+        "memberrights",
+        "lvyi",
+        "point",
+        "integral"
+    ]
+
+    public init() {}
+
+    public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
+        if let host = finalURL?.host?.lowercased(), host.contains("passport.ch.com") {
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - 12. Generic Fallback Adapter (Custom Airlines)
 
 public struct GenericAirlineMileageAdapter: AirlineMileageAdapter {
     public let issuerName: String

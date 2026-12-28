@@ -101,6 +101,30 @@ public enum AirlineMileageCatalog {
             apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "egretclub/my/egret/info", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
+            issuerName: "深圳航空", programName: "凤凰知音·深航", unitLabel: "公里",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://sf.shenzhenair.com/szffp-web/memberManage/memberOverview",
+            mileagePageURLString: "https://sf.shenzhenair.com/szffp-web/mileageOverview/goMileOverview",
+            keepAliveTip: "采用凤凰知音里程体系：自入账当月起满 36 个自然月月底清零，白金卡期间免过期（以官方里程页为准）。",
+            apiMatchHints: ["szffp-web", "memberoverview", "mileoverview", "membermanage", "mileageoverview", "logininfo", "querymileageprefailure", "mileage", "phoenix", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "四川航空", programName: "金熊猫俱乐部", unitLabel: "公里",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://www.sichuanair.com/",
+            mileagePageURLString: "https://flights.sichuanair.com/3uair/ibe/common/mileageInfo.do",
+            keepAliveTip: "金熊猫里程按批次到期（通常为 36 个月，金卡及以上享豁免）；请以登录后官方里程页显示为准。",
+            apiMatchHints: ["mileageinfo", "3uair", "goldenpanda", "panda", "sichuanair", "mileage", "member", "point", "expire"]
+        ),
+        AirlineMileageProgramPreset(
+            issuerName: "春秋航空", programName: "绿翼会员", unitLabel: "积分",
+            expiryPolicy: .fixedPerBatch, expiryMonths: 36,
+            portalURLString: "https://account.ch.com/CN/MemberRights/NewIndex",
+            mileagePageURLString: "https://account.ch.com/springPass-management",
+            keepAliveTip: "乘机累积的绿翼积分有效期截至第三年年底（12 月 31 日，最长 36 个月）；现金购买的积分无有效期限制。",
+            apiMatchHints: ["springpass", "memberrights", "lvyi", "springairlines", "point", "score", "integral", "member", "expire"]
+        ),
+        AirlineMileageProgramPreset(
             issuerName: "国泰航空", programName: "亚洲万里通", unitLabel: "里数",
             expiryPolicy: .rollingActivity, expiryMonths: 18,
             portalURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",

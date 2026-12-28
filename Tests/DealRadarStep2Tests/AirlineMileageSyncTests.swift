@@ -504,4 +504,62 @@ struct AirlineMileageSyncTests {
         #expect(stale.airlineMetadata.sessionNeedsReauth == true)
         #expect(BalanceCalculator.remainingBalance(from: stale.logs)?.minorUnits == 2_200_000)
     }
+
+    @Test("All registered airlines in IssuerRegistry have valid HTTPS presets and domain/auth adapters (including Shenzhen, Sichuan, and Spring)")
+    func testAllRegisteredAirlinesHavePresetsAndAdapters() throws {
+        let registeredAirlines = IssuerRegistry.allIssuers.filter { $0.domain == .airline }
+        #expect(registeredAirlines.count == 11)
+        for issuer in registeredAirlines {
+            let preset = try #require(AirlineMileageCatalog.preset(for: issuer.canonicalName))
+            #expect(preset.portalURL?.scheme == "https")
+            #expect(preset.mileagePageURL?.scheme == "https")
+            #expect(!preset.programName.isEmpty)
+            #expect(!preset.apiMatchHints.isEmpty)
+
+            let adapter = AirlineMileageAdapterRegistry.adapter(for: issuer.canonicalName)
+            #expect(adapter.issuerName == issuer.canonicalName)
+            #expect(!adapter.allowedRootDomains.isEmpty)
+        }
+
+        // Shenzhen Airlines allows both `shenzhenair.com` and shared PhoenixMiles `airchina.com.cn`,
+        // delegates PhoenixMiles payloads with Shenzhen branding, and catches `/szffp-web/login/intercept`.
+        let szAdapter = AirlineMileageAdapterRegistry.adapter(for: "深航")
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(URL(string: "https://sf.shenzhenair.com/szffp-web/mileageOverview/goMileOverview")!, for: "深圳航空"))
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(URL(string: "https://ffp.airchina.com.cn/apigateway/user/jsonapi/LoginInfo")!, for: "深圳航空"))
+        #expect(szAdapter.isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: URL(string: "https://sf.shenzhenair.com/szffp-web/login/intercept?url=/memberManage/memberOverview"),
+            bodyText: ""
+        ))
+        let szPhoenixSnap = AirlineMileageAPIClient.parseResponsePayload(
+            #"{"code":"0","body":{"mileageBlance":"16800","memberNumber":"ZH00112244","memberGrade":"Silver"}}"#,
+            for: "深圳航空",
+            endpointURL: URL(string: "https://ffp.airchina.com.cn/apigateway/user/jsonapi/LoginInfo"),
+            referenceDate: refDate
+        )
+        #expect(szPhoenixSnap.issuerName == "深圳航空")
+        #expect(szPhoenixSnap.programName == "凤凰知音·深航")
+        #expect(szPhoenixSnap.availableBalance == 16_800)
+        #expect(szPhoenixSnap.tierName == "银卡")
+
+        // Sichuan Airlines allows `sichuanair.com` + `scal.com.cn` and flags `homeRedirect.do` / `login.do`.
+        let scAdapter = AirlineMileageAdapterRegistry.adapter(for: "金熊猫俱乐部")
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(URL(string: "https://flights.sichuanair.com/3uair/ibe/common/mileageInfo.do")!, for: "四川航空"))
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(URL(string: "https://ffp.scal.com.cn/api/member")!, for: "四川航空"))
+        #expect(scAdapter.isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: URL(string: "https://flights.sichuanair.com/3uair/ibe/common/homeRedirect.do"),
+            bodyText: ""
+        ))
+
+        // Spring Airlines allows `ch.com` + `springairlines.com` and flags `passport.ch.com`.
+        let spAdapter = AirlineMileageAdapterRegistry.adapter(for: "绿翼会员")
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(URL(string: "https://account.ch.com/springPass-management")!, for: "春秋航空"))
+        #expect(AirlineMileageAPIClient.isAllowedAirlineURL(URL(string: "https://gds-openapi.springairlines.com/member/points")!, for: "春秋航空"))
+        #expect(spAdapter.isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: URL(string: "https://passport.ch.com/zh_cn/Login/NormalPC"),
+            bodyText: ""
+        ))
+    }
 }
