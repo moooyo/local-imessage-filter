@@ -286,6 +286,8 @@ public enum AirlineWebLoginAutomator {
             )).filter(isVisible);
             for (const el of customChecks) {
               if (el.querySelector('input[type="checkbox"]')) continue;
+              const enclosing = el.closest('label, .agreement, .checkbox-input-box');
+              if (enclosing && enclosing.querySelector('input[type="checkbox"]')) continue;
               if (el.dataset && el.dataset.dealRadarChecked === '1') continue;
               const cls = (el.className || '').toString().toLowerCase();
               if (cls.includes('checked') || cls.includes('has-check') || cls.includes('active') || cls.includes('select') || el.getAttribute('aria-checked') === 'true') continue;
@@ -323,21 +325,30 @@ public enum AirlineWebLoginAutomator {
             return JSON.stringify({ status: 'captcha_required' });
           }
 
-          // Locate and click the primary login submit button (including `input[type="button"]` like Shenzhen `#loginButton`
-          // and styled `<div class="global-login-btn">` like China Eastern SSO).
+          // Locate and click the primary login submit button (excluding header/nav/logo links like Juneyao's
+          // `.h-logo a` "会员登录", and ranking real `<button>` / `.submitBtn` / `.login-btn` controls above `<a>`).
           function findSubmitButton(root) {
-            const selector = 'button, input[type="submit"], input[type="button"], a, div[role="button"], #ctl_signIn, [class*="login-btn"], [class*="submit-btn"], [class*="loginBtn"]';
-            const matches = Array.from(root.querySelectorAll(selector)).filter(el => {
-              if (!isVisible(el)) return false;
-              const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
-              if (t.length === 0 || t.length > 12) return false;
-              return /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i.test(t);
-            });
-            if (matches.length > 0) {
+            const primarySelector = 'button, input[type="submit"], input[type="button"], [class*="submitBtn"], [class*="submit-btn"], [class*="login-btn"], [class*="loginBtn"], #ctl_signIn';
+            const secondarySelector = 'a, div[role="button"]';
+            function matchIn(selector, textRegex) {
+              const matches = Array.from(root.querySelectorAll(selector)).filter(el => {
+                if (!isVisible(el)) return false;
+                if (el.closest('header, .header, nav, [class*="logo"]')) return false;
+                const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
+                if (t.length === 0 || t.length > 12) return false;
+                return textRegex.test(t);
+              });
+              if (matches.length === 0) return null;
               return matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[matches.length - 1];
             }
-            const fallbackSubmit = Array.from(root.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isVisible);
-            return fallbackSubmit || null;
+            const exactLoginRe = /^(登录|立即登录|确认登录|登錄|Login|LogIn|SignIn)$/i;
+            const memberLoginRe = /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i;
+            return matchIn(primarySelector, exactLoginRe)
+              || matchIn(primarySelector, memberLoginRe)
+              || matchIn(secondarySelector, exactLoginRe)
+              || matchIn(secondarySelector, memberLoginRe)
+              || Array.from(root.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isVisible)
+              || null;
           }
 
           const submitBtn = findSubmitButton(passContainer) || findSubmitButton(activeDoc.body);

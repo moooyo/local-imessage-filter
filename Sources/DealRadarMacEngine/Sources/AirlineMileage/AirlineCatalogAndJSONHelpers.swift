@@ -79,8 +79,8 @@ public enum AirlineMileageCatalog {
         AirlineMileageProgramPreset(
             issuerName: "吉祥航空", programName: "吉祥航空会员", unitLabel: "积分",
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
-            portalURLString: "https://www.juneyaoair.com/personalCenter/accountView",
-            mileagePageURLString: "https://www.juneyaoair.com/personalCenter/integral/integralDetail",
+            portalURLString: "https://www.juneyaoair.com/home",
+            mileagePageURLString: "https://www.juneyaoair.com/home",
             keepAliveTip: "积分自入账当月起第 36 个自然月月底失效，1 积分可抵 1 元机票款。",
             apiMatchHints: ["toquerymemberremainscore", "tocatchexpiringscore", "toquerysegmentdetail", "accountleveldetail", "accountbasicinfo", "accountasset", "accountbff", "juneyao", "expire"]
         ),

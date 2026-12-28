@@ -1443,6 +1443,24 @@ struct AirlineMileageSyncTests {
         #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(csStep3) == .submitted)
         let csUser = try await webView.evaluateJavaScript("window.__csSubmitted") as? String
         #expect(csUser == "123456789012")
+
+        // 6. Juneyao Air (`passport.juneyaoair.com`): ignores header `.h-logo a` ("会员登录") and clicks `<button id="accountLoginBtn" class="submitBtn">登录</button>`.
+        await loadAndWait("""
+        <html><body>
+          <div class="header"><div class="h-logo"><a href="/" style="display:inline-block;width:120px;height:36px;" onclick="window.__jyClicked='logo'"><span>会员登录</span></a></div></div>
+          <div class="m-body">
+            <input id="accountName" type="text" placeholder="国内手机号/邮箱地址/会员卡号" style="width:220px;height:34px;">
+            <input id="pwd" type="password" placeholder="6-16位账号密码" style="width:220px;height:34px;">
+            <button id="accountLoginBtn" class="submitBtn" type="button" style="width:220px;height:38px;" onclick="window.__jyClicked='submitBtn'">登录</button>
+          </div>
+        </body></html>
+        """)
+        let jyStep = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "吉祥航空", username: "13800138000", password: "JyPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(jyStep) == .submitted)
+        let jyClicked = try await webView.evaluateJavaScript("window.__jyClicked") as? String
+        #expect(jyClicked == "submitBtn")
     }
     #endif
 }
