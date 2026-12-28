@@ -62,6 +62,7 @@ public struct LiveAirlineMileageDirectClient: AirlineMileageDirectClient {
 /// no API credential exists yet or the airline returns 401/403/session-expired.
 public enum AirlineMileageAPIClient {
     public static let defaultDesktopSafariUserAgent = AirlineAuthSessionCredential.defaultDesktopSafariUserAgent
+    private static let logger = Logger(subsystem: "dev.moooyo.rewardsfilter", category: "AirlineDirectAPI")
 
     /// Allowed safe request header names captured from authenticated WebView XHR/Fetch calls.
     private static let allowedCapturedHeaderNames: Set<String> = [
@@ -69,6 +70,7 @@ public enum AirlineMileageAPIClient {
         "x-access-token", "x-csrf-token", "x-xsrf-token", "csrf-token", "skypearl-csrf",
         "x-requested-with", "accept", "accept-language", "origin", "referer", "content-type",
         "channel", "channelno", "client-type", "clientversion", "versioncode", "blackbox",
+        "site", "language", "languagecode", "currencycode",
         "client_id", "client_secret", "x-api-key",
         "app-id", "appid", "x-channel", "x-client"
     ]
@@ -426,6 +428,7 @@ public enum AirlineMileageAPIClient {
                     credential.mergeResponseCookies(res.intermediateCookies)
                 }
                 if res.redirectedToLogin {
+                    logger.notice("Direct API redirected to login: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public)")
                     authFailureDetected = true
                     continue
                 }
@@ -443,6 +446,7 @@ public enum AirlineMileageAPIClient {
                 }
 
                 if http.statusCode == 401 || http.statusCode == 403 {
+                    logger.notice("Direct API HTTP auth failure: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode)")
                     authFailureDetected = true
                     continue
                 }
@@ -483,6 +487,8 @@ public enum AirlineMileageAPIClient {
                 }
                 if adapter.isAuthExpiredResponse(statusCode: http.statusCode, finalURL: http.url, bodyText: trimmed)
                     || isAuthExpiredJSONResponse(trimmed) {
+                    let diagCode = redactedJSONStatusCode(from: trimmed)
+                    logger.notice("Direct API auth expired: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
                     authFailureDetected = true
                     continue
                 }
@@ -497,6 +503,9 @@ public enum AirlineMileageAPIClient {
                     if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
                         parsedSnapshots.append(parsed)
                         succeededCount += 1
+                    } else {
+                        let diagCode = redactedJSONStatusCode(from: unwrapped)
+                        logger.notice("Direct API yielded no usable data: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
                     }
                 }
             }
@@ -615,6 +624,22 @@ public enum AirlineMileageAPIClient {
         }
 
         return (.expired, initialCredential)
+    }
+
+    /// Extracts only non-sensitive status/result code fields for redacted diagnostic logging.
+    private static func redactedJSONStatusCode(from jsonText: String) -> String {
+        let unwrapped = AirlineJSONParser.unwrapJSONP(jsonText)
+        guard let data = unwrapped.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return "non-json"
+        }
+        var parts: [String] = []
+        for key in ["resultCode", "bizCode", "code", "state", "loginStatus"] {
+            if let val = AirlineAdapterParsingHelpers.string(from: dict[key]) {
+                parts.append("\(key)=\(val)")
+            }
+        }
+        return parts.isEmpty ? "ok-shape" : parts.joined(separator: ",")
     }
 
     /// Detects common Chinese & English airline API auth-failure JSON payloads.

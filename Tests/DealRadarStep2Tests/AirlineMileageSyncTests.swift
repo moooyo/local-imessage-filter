@@ -177,6 +177,67 @@ struct AirlineMileageSyncTests {
         let errSnap = AirlineMileageAPIClient.parseResponsePayload(errorPayload, for: "中国东方航空", referenceDate: refDate)
         #expect(errSnap.availableBalance == nil)
         #expect(adapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"{"resultCode":"A401"}"#))
+        #expect(adapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"{"resultCode":"A500","bizCode":"A5001003","resultMsg":"认证失败"}"#))
+
+        // Verify required Nuxt gateway headers (`Site: zh_MEMBER`, `language`, `languagecode`, `Origin`, `blackbox`),
+        // synthetic Authorization stripping on `/mumember/`, and `ceair.login.token` reflection on `/portal/v3/`.
+        let sanitized = AirlineMileageAPIClient.sanitizeCapturedHeaders([
+            "Site": "zh_MEMBER",
+            "language": "zh",
+            "languagecode": "zh",
+            "currencyCode": "CNY"
+        ])
+        #expect(sanitized["Site"] == "zh_MEMBER")
+        #expect(sanitized["language"] == "zh")
+        #expect(sanitized["languagecode"] == "zh")
+        #expect(sanitized["currencyCode"] == "CNY")
+
+        let ceCred = AirlineAuthSessionCredential(
+            issuerName: "中国东方航空",
+            cookies: [
+                StoredHTTPCookie(name: "com.ceair.cesso", value: "cesso-1", domain: ".ceair.com"),
+                StoredHTTPCookie(name: "ceair.login.token", value: "tok-999", domain: ".ceair.com")
+            ],
+            authHeaders: ["blackbox": "fm-blackbox-xyz", "Authorization": "Bearer synthetic-jwt"]
+        )
+        let mumemberEP = AirlineCapturedEndpoint(urlString: ChinaEasternMileageAdapter.accountSummaryURL, method: "POST")
+        var mumemberReq = URLRequest(url: URL(string: ChinaEasternMileageAdapter.accountSummaryURL)!)
+        mumemberReq.setValue("Bearer synthetic-jwt", forHTTPHeaderField: "Authorization")
+        adapter.decorateRequest(&mumemberReq, endpoint: mumemberEP, credential: ceCred)
+        #expect(mumemberReq.value(forHTTPHeaderField: "Site") == "zh_MEMBER")
+        #expect(mumemberReq.value(forHTTPHeaderField: "language") == "zh")
+        #expect(mumemberReq.value(forHTTPHeaderField: "languagecode") == "zh")
+        #expect(mumemberReq.value(forHTTPHeaderField: "Origin") == "https://www.ceair.com")
+        #expect(mumemberReq.value(forHTTPHeaderField: "blackbox") == "fm-blackbox-xyz")
+        #expect(mumemberReq.value(forHTTPHeaderField: "Authorization") == nil)
+
+        let portalURL = URL(string: "https://www.ceair.com/portal/v3/member/newCheckToken")!
+        let portalEP = AirlineCapturedEndpoint(urlString: portalURL.absoluteString, method: "POST")
+        var portalReq = URLRequest(url: portalURL)
+        adapter.decorateRequest(&portalReq, endpoint: portalEP, credential: ceCred)
+        #expect(portalReq.value(forHTTPHeaderField: "token") == "tok-999")
+        #expect(portalReq.value(forHTTPHeaderField: "languageCode") == "zh")
+        #expect(portalReq.value(forHTTPHeaderField: "currencyCode") == "CNY")
+
+        // Verify `document.cookie` fallback and `fmOptData` -> `blackbox` extraction in `AirlineWebScraper`.
+        let mergedCookies = AirlineWebScraper.mergeDocumentCookies(
+            "com.ceair.cesso=sso-abc; ceair.login.token=tok-def; existing=old",
+            defaultDomain: ".ceair.com",
+            into: [StoredHTTPCookie(name: "existing", value: "keep-httponly", domain: "www.ceair.com", isHTTPOnly: true)]
+        )
+        #expect(mergedCookies.contains { $0.name == "com.ceair.cesso" && $0.value == "sso-abc" })
+        #expect(mergedCookies.contains { $0.name == "ceair.login.token" && $0.value == "tok-def" })
+        #expect(mergedCookies.first(where: { $0.name == "existing" })?.value == "keep-httponly")
+
+        let assembled = AirlineWebScraper.assembleCredential(
+            issuerName: "中国东方航空",
+            finalURL: "https://www.ceair.com/easternmiles/zh/integralDetails.html",
+            storedCookies: mergedCookies,
+            storageTokens: ["fmOptData": "tongdun-device-token-12345"],
+            capturedRequests: [],
+            referenceDate: refDate
+        )
+        #expect(assembled.credential?.authHeaders["blackbox"] == "tongdun-device-token-12345")
     }
 
     @Test("China Southern adapter reflects SKYPEARL-CSRF cookie, parses empty periodDataList as verified, and detects code 11")

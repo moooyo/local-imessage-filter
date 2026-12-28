@@ -804,29 +804,94 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             return n == "ceair.login.token" || n == "com.ceair.cesso"
         }
         guard hasSessionCookie || !credential.authHeaders.isEmpty else { return [] }
+        let baseHeaders = [
+            "Origin": "https://www.ceair.com",
+            "Site": "zh_MEMBER",
+            "language": "zh",
+            "languagecode": "zh"
+        ]
+        var integralHeaders = baseHeaders
+        integralHeaders["Referer"] = "https://www.ceair.com/easternmiles/zh/integralDetails.html"
+        var indexHeaders = baseHeaders
+        indexHeaders["Referer"] = "https://www.ceair.com/easternmiles/zh/index.html"
         return [
             AirlineCapturedEndpoint(
                 urlString: Self.accountSummaryURL,
                 method: "POST",
                 requestBody: "{}",
-                contentType: "application/json;charset=UTF-8",
-                extraHeaders: ["Referer": "https://www.ceair.com/easternmiles/zh/integralDetails.html"]
+                contentType: "application/json;charset=utf-8;",
+                extraHeaders: integralHeaders
             ),
             AirlineCapturedEndpoint(
                 urlString: Self.calculateRetainURL,
                 method: "POST",
                 requestBody: "{}",
-                contentType: "application/json;charset=UTF-8",
-                extraHeaders: ["Referer": "https://www.ceair.com/easternmiles/zh/index.html"]
+                contentType: "application/json;charset=utf-8;",
+                extraHeaders: indexHeaders
             ),
             AirlineCapturedEndpoint(
                 urlString: Self.searchUserURL,
                 method: "POST",
                 requestBody: "{}",
-                contentType: "application/json;charset=UTF-8",
-                extraHeaders: ["Referer": "https://www.ceair.com/easternmiles/zh/index.html"]
+                contentType: "application/json;charset=utf-8;",
+                extraHeaders: indexHeaders
             )
         ]
+    }
+
+    public func decorateRequest(
+        _ request: inout URLRequest,
+        endpoint: AirlineCapturedEndpoint,
+        credential: AirlineAuthSessionCredential
+    ) {
+        let path = request.url?.path.lowercased() ?? ""
+        if request.value(forHTTPHeaderField: "Origin") == nil {
+            request.setValue("https://www.ceair.com", forHTTPHeaderField: "Origin")
+        }
+        if request.value(forHTTPHeaderField: "Referer") == nil {
+            request.setValue("https://www.ceair.com/easternmiles/zh/integralDetails.html", forHTTPHeaderField: "Referer")
+        }
+        if path.contains("/portal/v3/") {
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            }
+            if request.value(forHTTPHeaderField: "languageCode") == nil {
+                request.setValue("zh", forHTTPHeaderField: "languageCode")
+            }
+            if request.value(forHTTPHeaderField: "currencyCode") == nil {
+                request.setValue("CNY", forHTTPHeaderField: "currencyCode")
+            }
+            let existingToken = request.value(forHTTPHeaderField: "token")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if existingToken.isEmpty,
+               let url = request.url,
+               let tokenCookie = credential.cookies.last(where: {
+                   $0.name.caseInsensitiveCompare("ceair.login.token") == .orderedSame && $0.matches(url: url)
+               }) {
+                request.setValue(tokenCookie.value, forHTTPHeaderField: "token")
+            }
+        } else {
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/json;charset=utf-8;", forHTTPHeaderField: "Content-Type")
+            }
+            if request.value(forHTTPHeaderField: "Site") == nil {
+                request.setValue("zh_MEMBER", forHTTPHeaderField: "Site")
+            }
+            if request.value(forHTTPHeaderField: "language") == nil {
+                request.setValue("zh", forHTTPHeaderField: "language")
+            }
+            if request.value(forHTTPHeaderField: "languagecode") == nil {
+                request.setValue("zh", forHTTPHeaderField: "languagecode")
+            }
+            if request.value(forHTTPHeaderField: "blackbox") == nil,
+               let blackbox = credential.authHeaders.first(where: { $0.key.caseInsensitiveCompare("blackbox") == .orderedSame })?.value,
+               !blackbox.isEmpty {
+                request.setValue(blackbox, forHTTPHeaderField: "blackbox")
+            }
+            let endpointHadAuth = endpoint.extraHeaders.keys.contains { $0.caseInsensitiveCompare("Authorization") == .orderedSame }
+            if !endpointHadAuth {
+                request.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
+        }
     }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
@@ -840,6 +905,13 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
         if let rc = AirlineAdapterParsingHelpers.string(from: dict["resultCode"])?.uppercased() {
             if rc == "A401" || rc == "U401" || rc == "401" || rc == "A403" || rc == "U403" || rc == "UNLOGIN" || rc == "NOT_LOGIN" {
                 return true
+            }
+            if rc == "A500" {
+                let biz = AirlineAdapterParsingHelpers.string(from: dict["bizCode"])?.uppercased() ?? ""
+                let msg = AirlineAdapterParsingHelpers.string(from: dict["resultMsg"]) ?? ""
+                if biz == "A5001003" || msg.contains("认证失败") || msg.contains("请重新登录") {
+                    return true
+                }
             }
         }
         return false

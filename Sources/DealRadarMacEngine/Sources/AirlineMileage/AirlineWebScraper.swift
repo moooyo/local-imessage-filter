@@ -358,10 +358,11 @@ public enum AirlineWebScraper {
             }
         }
 
-        // 1. Collect all domain-scoped cookies from the account's isolated WKHTTPCookieStore.
+        // 1. Collect all domain-scoped cookies from the account's isolated WKHTTPCookieStore,
+        //    and supplement with live `document.cookie` pairs to avoid WebKit IPC flush lag right after SSO redirect.
         let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
         let allowedRoots = AirlineMileageAPIClient.allowedRootDomains(for: issuerName)
-        let storedCookies: [StoredHTTPCookie] = allCookies.compactMap { cookie in
+        var storedCookies: [StoredHTTPCookie] = allCookies.compactMap { cookie in
             let dom = cookie.domain.lowercased()
             let cleanDom = dom.hasPrefix(".") ? String(dom.dropFirst()) : dom
             if !allowedRoots.isEmpty {
@@ -372,12 +373,23 @@ public enum AirlineWebScraper {
             }
             return StoredHTTPCookie(from: cookie)
         }
+        if let docCookieString = try? await webView.evaluateJavaScript("document.cookie || ''") as? String,
+           let pageURL = webView.url,
+           AirlineMileageAPIClient.isAllowedAirlineURL(pageURL, for: issuerName),
+           let host = pageURL.host?.lowercased() {
+            let rootDomain = AirlineMileageAdapterRegistry.registrableRootDomain(forHost: host) ?? host
+            storedCookies = Self.mergeDocumentCookies(
+                docCookieString,
+                defaultDomain: ".\(rootDomain)",
+                into: storedCookies
+            )
+        }
 
-        // 2. Inspect localStorage / sessionStorage for standard JWT keys used by Vue/Nuxt airline SPAs.
+        // 2. Inspect localStorage / sessionStorage for standard JWT and device-fingerprint (`fmOptData` / `blackbox`) keys.
         let storageTokens = (try? await webView.evaluateJavaScript("""
         (function() {
           const out = {};
-          const re = /(token|auth|jwt|access|ticket)/i;
+          const re = /(token|auth|jwt|access|ticket|fmoptdata|blackbox)/i;
           for (const store of [window.localStorage, window.sessionStorage]) {
             try {
               if (!store) continue;
@@ -487,6 +499,17 @@ public enum AirlineWebScraper {
                 parsedBatchCount: parsed.expiringBatches.count
             )
             endpointsByKey["\(method) \(req.url)"] = ep
+        }
+
+        // Preserve Tongdun / TrustDecision `fmOptData` as `blackbox` when not yet captured on an XHR header.
+        let hasObservedBlackbox = mergedAuthHeaders.keys.contains { $0.caseInsensitiveCompare("blackbox") == .orderedSame }
+        if !hasObservedBlackbox,
+           let fmData = storageTokens.first(where: {
+               $0.key.caseInsensitiveCompare("fmOptData") == .orderedSame
+                   || $0.key.caseInsensitiveCompare("blackbox") == .orderedSame
+           })?.value.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fmData.isEmpty {
+            mergedAuthHeaders["blackbox"] = fmData
         }
 
         // Only synthesize `Authorization: Bearer` from web storage when no real Authorization header was
@@ -631,6 +654,37 @@ public enum AirlineWebScraper {
         return (merged.hasUsefulData || merged.expiryBatchesVerified || merged.tierName != nil || merged.memberNumber != nil)
             ? merged
             : nil
+    }
+
+    /// Merges live `document.cookie` pairs into `existing` whenever a cookie name has not yet flushed
+    /// from WebKit's WebContent process into `WKHTTPCookieStore.allCookies()`.
+    public nonisolated static func mergeDocumentCookies(
+        _ documentCookie: String,
+        defaultDomain: String,
+        into existing: [StoredHTTPCookie]
+    ) -> [StoredHTTPCookie] {
+        guard !documentCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return existing }
+        var result = existing
+        var existingNames = Set(existing.map { $0.name.lowercased() })
+        for part in documentCookie.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !value.isEmpty else { continue }
+            if existingNames.insert(name.lowercased()).inserted {
+                result.append(StoredHTTPCookie(
+                    name: name,
+                    value: value,
+                    domain: defaultDomain,
+                    path: "/",
+                    expiresDate: nil,
+                    isSecure: false,
+                    isHTTPOnly: false
+                ))
+            }
+        }
+        return result
     }
 
     private nonisolated static func looksLikeJWT(_ raw: String) -> Bool {

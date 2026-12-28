@@ -121,9 +121,15 @@ public struct AirlineAuthSessionCredential: Codable, Hashable, Sendable {
     }
 
     public func cookieHeader(for url: URL, now: Date = Date()) -> String {
+        let matching = cookies
+            .filter { $0.matches(url: url, now: now) }
+            .sorted { lhs, rhs in
+                if lhs.path.count != rhs.path.count { return lhs.path.count < rhs.path.count }
+                return lhs.domain.count < rhs.domain.count
+            }
         var deduped: [String: String] = [:]
         var orderedNames: [String] = []
-        for cookie in cookies where cookie.matches(url: url, now: now) {
+        for cookie in matching {
             if deduped[cookie.name] == nil { orderedNames.append(cookie.name) }
             deduped[cookie.name] = cookie.value
         }
