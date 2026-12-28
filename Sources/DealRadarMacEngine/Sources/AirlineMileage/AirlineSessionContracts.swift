@@ -133,13 +133,19 @@ public struct AirlineAuthSessionCredential: Codable, Hashable, Sendable {
         }.joined(separator: "; ")
     }
 
-    public mutating func mergeResponseCookies(_ incoming: [HTTPCookie]) {
+    public mutating func mergeResponseCookies(_ incoming: [HTTPCookie], now: Date = Date()) {
         guard !incoming.isEmpty else { return }
         for cookie in incoming {
             let stored = StoredHTTPCookie(from: cookie)
+            let isExpiredOrDeleted = stored.value.isEmpty
+                || (stored.expiresDate.map { $0 <= now } ?? false)
             if let idx = cookies.firstIndex(where: { $0.name == stored.name && $0.domain == stored.domain && $0.path == stored.path }) {
-                cookies[idx] = stored
-            } else {
+                if isExpiredOrDeleted {
+                    cookies.remove(at: idx)
+                } else {
+                    cookies[idx] = stored
+                }
+            } else if !isExpiredOrDeleted {
                 cookies.append(stored)
             }
         }
@@ -218,11 +224,32 @@ public enum AirlineDirectAPIRefreshOutcome: Sendable {
     case failed(String)
 }
 
+public enum AirlineSessionKeepAliveOutcome: Equatable, Sendable {
+    case alive
+    case expired
+    case skipped
+    case failed
+}
+
 public protocol AirlineMileageDirectClient: Sendable {
     func refresh(
         credential: AirlineAuthSessionCredential,
         timeoutSeconds: TimeInterval
     ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential)
+
+    func keepAlive(
+        credential: AirlineAuthSessionCredential,
+        timeoutSeconds: TimeInterval
+    ) async -> (outcome: AirlineSessionKeepAliveOutcome, updatedCredential: AirlineAuthSessionCredential)
+}
+
+public extension AirlineMileageDirectClient {
+    func keepAlive(
+        credential: AirlineAuthSessionCredential,
+        timeoutSeconds: TimeInterval
+    ) async -> (outcome: AirlineSessionKeepAliveOutcome, updatedCredential: AirlineAuthSessionCredential) {
+        (.skipped, credential)
+    }
 }
 
 // MARK: - Mac Keychain Store & WalletRepository Bridge
@@ -327,16 +354,10 @@ public final class AirlineMileageRefreshService: Sendable {
 
         let (outcome, updatedCred) = await client.refresh(credential: credential, timeoutSeconds: 20)
 
-        if persistCredential {
-            let shouldPersist: Bool = switch outcome {
-            case .success:
-                true
-            case .tokenExpired, .needsWebLogin, .failed:
-                updatedCred.cookies != credential.cookies
-            }
-            if shouldPersist {
-                try? credentialStore.save(updatedCred, entitlementId: entitlementId)
-            }
+        // Only persist rolling Set-Cookie updates on a verified `.success` so logout/expired
+        // responses (e.g. `Max-Age=0` cookie-clearing headers) never corrupt the saved Keychain session.
+        if persistCredential, case .success = outcome {
+            try? credentialStore.save(updatedCred, entitlementId: entitlementId)
         }
 
         let nowISO = ISO8601Timestamp.string(from: now)
@@ -359,6 +380,37 @@ public final class AirlineMileageRefreshService: Sendable {
         }
 
         return (outcome, updatedCred)
+    }
+
+    /// Sends a lightweight keep-alive probe for short-idle airline sessions (e.g. Air China),
+    /// persisting refreshed rolling cookies on `.alive` and marking `sessionNeedsReauth` on `.expired`.
+    @discardableResult
+    public func keepAliveAccount(
+        entitlementId: String,
+        credential explicitCredential: AirlineAuthSessionCredential? = nil,
+        persistCredential: Bool = true,
+        now: Date = Date()
+    ) async throws -> AirlineSessionKeepAliveOutcome {
+        guard let existing = try walletRepo.fetchEntitlement(id: entitlementId),
+              existing.deletedAt == nil,
+              !existing.airlineMetadata.sessionNeedsReauth else {
+            return .skipped
+        }
+        guard let credential = explicitCredential ?? credentialStore.load(entitlementId: entitlementId) else {
+            return .skipped
+        }
+        let (outcome, updatedCred) = await client.keepAlive(credential: credential, timeoutSeconds: 12)
+        switch outcome {
+        case .alive:
+            if persistCredential, updatedCred.cookies != credential.cookies {
+                try? credentialStore.save(updatedCred, entitlementId: entitlementId)
+            }
+        case .expired:
+            try markSessionNeedsReauth(entitlementId: entitlementId, nowISO: ISO8601Timestamp.string(from: now))
+        case .skipped, .failed:
+            break
+        }
+        return outcome
     }
 
     /// Persists an already-parsed official airline snapshot (for example, captured directly during WebView login)

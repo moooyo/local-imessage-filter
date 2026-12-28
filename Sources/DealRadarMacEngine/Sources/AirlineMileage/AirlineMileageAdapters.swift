@@ -11,6 +11,19 @@ public enum AirlineAdapterParseResult: Sendable {
     case unrecognized
 }
 
+/// Lightweight keep-alive settings for airline portals whose server-side web session expires quickly when idle.
+public struct AirlineSessionKeepAlive: Hashable, Sendable {
+    public let urlString: String
+    public let ssoRenewURLString: String?
+    public let intervalSeconds: TimeInterval
+
+    public init(urlString: String, ssoRenewURLString: String? = nil, intervalSeconds: TimeInterval = 600) {
+        self.urlString = urlString
+        self.ssoRenewURLString = ssoRenewURLString
+        self.intervalSeconds = intervalSeconds
+    }
+}
+
 /// Per-airline direct API adapter defining domain allowlists, known official portal endpoints,
 /// request decoration (e.g. CSRF/channel headers), session-expiry detection, and exact JSON field parsers.
 public protocol AirlineMileageAdapter: Sendable {
@@ -19,6 +32,13 @@ public protocol AirlineMileageAdapter: Sendable {
     /// URL path / query substrings used by the WebView passive capture hook and credential builder
     /// to identify this airline's mileage, balance, profile, and expiry endpoints.
     var endpointMatchPatterns: [String] { get }
+
+    /// Optional lightweight keep-alive probe for short-idle web sessions (e.g. Air China ~15–20 min idle timeout).
+    var sessionKeepAlive: AirlineSessionKeepAlive? { get }
+
+    /// Returns `true` for intermediate silent OAuth2 / SSO handshake URLs that `URLSession` may follow
+    /// to renew a short-lived portal session cookie before declaring the session expired.
+    func allowsSilentSSORedirect(to url: URL) -> Bool
 
     /// Returns known official zero-argument (or standard-body) endpoints that can be queried directly
     /// once the user has an authenticated cookie/token session, even if the user did not manually visit
@@ -53,6 +73,10 @@ public protocol AirlineMileageAdapter: Sendable {
 }
 
 public extension AirlineMileageAdapter {
+    var sessionKeepAlive: AirlineSessionKeepAlive? { nil }
+
+    func allowsSilentSSORedirect(to url: URL) -> Bool { false }
+
     func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] { [] }
 
     func decorateRequest(
@@ -421,6 +445,28 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
 
     public init() {}
 
+    public var sessionKeepAlive: AirlineSessionKeepAlive? {
+        AirlineSessionKeepAlive(
+            urlString: Self.memberInfoURL,
+            ssoRenewURLString: Self.memberCenterURL,
+            intervalSeconds: 600
+        )
+    }
+
+    public func allowsSilentSSORedirect(to url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        if host == "ffp.airchina.com.cn" {
+            return path == "/app/login/member"
+                || path == "/app/login/member/"
+                || path.hasPrefix("/app/login/member/callback")
+        }
+        if host == "login.airchina.com.cn" {
+            return path.hasPrefix("/oauth2/authorize")
+        }
+        return false
+    }
+
     public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
         guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
         let jsonHeaders = [
@@ -441,13 +487,6 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
                 urlString: Self.preFailureURL,
                 method: "GET",
                 extraHeaders: htmlHeaders
-            ),
-            AirlineCapturedEndpoint(
-                urlString: Self.loginInfoURL,
-                method: "POST",
-                requestBody: "{}",
-                contentType: "application/json;charset=UTF-8",
-                extraHeaders: jsonHeaders
             ),
             AirlineCapturedEndpoint(
                 urlString: Self.memberInfoURL,

@@ -175,6 +175,8 @@ public final class MacEngineRuntime {
                 wxDBPollTask = nil
                 airlinePollTask?.cancel()
                 airlinePollTask = nil
+                airlineKeepAliveTask?.cancel()
+                airlineKeepAliveTask = nil
             } else if isStarted {
                 startMessagesMonitoringIfAuthorized()
                 startWxDBPollingIfEnabled()
@@ -207,6 +209,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var cachedWxDBToken: String?
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
     @ObservationIgnored private var airlinePollTask: Task<Void, Never>?
+    @ObservationIgnored private var airlineKeepAliveTask: Task<Void, Never>?
     @ObservationIgnored private var wxDBPollInFlight: Bool = false
     @ObservationIgnored private var messagesPollInFlight: Bool = false
     @ObservationIgnored private var wxDBConsecutiveFailures: Int = 0
@@ -425,6 +428,8 @@ public final class MacEngineRuntime {
         wxDBPollTask = nil
         airlinePollTask?.cancel()
         airlinePollTask = nil
+        airlineKeepAliveTask?.cancel()
+        airlineKeepAliveTask = nil
     }
 
     public func refreshDiagnostics(skipMessagesPermissionCheck: Bool = false) async {
@@ -1223,6 +1228,8 @@ public final class MacEngineRuntime {
     private func startAirlinePollingIfEnabled() {
         airlinePollTask?.cancel()
         airlinePollTask = nil
+        airlineKeepAliveTask?.cancel()
+        airlineKeepAliveTask = nil
         guard airlineAutoRefreshEnabled, !isPaused else { return }
         airlinePollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -1234,6 +1241,49 @@ public final class MacEngineRuntime {
                       self.airlineAutoRefreshEnabled else { continue }
                 _ = await self.refreshDueAirlineAccounts(forceAll: false)
             }
+        }
+        airlineKeepAliveTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                // Lightweight keep-alive every 10 minutes for short-idle airline web sessions (e.g. Air China).
+                try? await Task.sleep(for: .seconds(600))
+                guard !Task.isCancelled,
+                      let self,
+                      !self.isPaused,
+                      self.airlineAutoRefreshEnabled else { continue }
+                await self.keepAliveShortSessionAirlines()
+            }
+        }
+    }
+
+    /// Quietly pings keep-alive endpoints for active, non-expired accounts whose airline adapter
+    /// requires short-idle session renewal (such as Air China's ~15–20 minute portal timeout).
+    public func keepAliveShortSessionAirlines() async {
+        guard !savedAirlineCredentialEntitlementIDs.isEmpty else { return }
+        let wRepo = self.walletRepo
+        let service = self.airlineRefreshService
+        let savedIDs = self.savedAirlineCredentialEntitlementIDs
+
+        let expiredAny: Bool = await Task.detached(priority: .utility) {
+            let active = ((try? wRepo.fetchActiveEntitlements()) ?? []).filter {
+                $0.family == .pointsMilesAccount
+                    && savedIDs.contains($0.id)
+                    && !$0.airlineMetadata.sessionNeedsReauth
+            }
+            var markedExpired = false
+            for ent in active {
+                guard AirlineMileageAdapterRegistry.adapter(for: ent.issuer).sessionKeepAlive != nil else {
+                    continue
+                }
+                if let outcome = try? await service.keepAliveAccount(entitlementId: ent.id),
+                   outcome == .expired {
+                    markedExpired = true
+                }
+            }
+            return markedExpired
+        }.value
+
+        if expiredAny {
+            onDataChanged?()
         }
     }
 

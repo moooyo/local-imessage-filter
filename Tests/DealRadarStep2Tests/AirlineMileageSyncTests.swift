@@ -95,7 +95,8 @@ struct AirlineMileageSyncTests {
             issuerName: "中国国航",
             cookies: [StoredHTTPCookie(name: "JSESSIONID", value: "abc", domain: ".airchina.com.cn")]
         )
-        #expect(adapter.defaultEndpoints(for: cred).count == 4)
+        #expect(adapter.defaultEndpoints(for: cred).count == 3)
+        #expect(!adapter.defaultEndpoints(for: cred).contains { $0.urlString == AirChinaMileageAdapter.loginInfoURL })
 
         let loginInfoJSON = """
         {"code":"0","body":{"mileageBlance":"88500","mileageExpiring":"1200","memberNumber":"CA1234567890","yuanEMemberLabel":1,"qualifyingSegments":"24"}}
@@ -759,5 +760,177 @@ struct AirlineMileageSyncTests {
         } else {
             Issue.record("Expected Air China direct background refresh to succeed, got \(outcome)")
         }
+    }
+
+    @Test("Air China silent OAuth2 SSO renewal succeeds without login prompt, interactive login stops, and expired cookies never overwrite Keychain")
+    func airChinaSilentSSORenewalKeepAliveAndCookiePreservation() async throws {
+        let ffpHost = "ffp.airchina.com.cn"
+        let ssoHost = "login.airchina.com.cn"
+        let memberHTML = """
+        <!DOCTYPE html><html><body>
+          <div class="title">个人中心</div>
+          <span class="badge">普通卡</span>
+          <div>可用里程余额 <span>38,404</span></div>
+          <div>未来三个月到期里程 <span>0</span></div>
+          <div>里程数 3.9% 1,561 / 40,000</div>
+          <div>航段数 4.0% 1.00 / 25.00</div>
+        </body></html>
+        """
+
+        // Scenario 1: `ffp_id_v1=expired` triggers silent OAuth2 handshake -> mints `ffp_id_v1=fresh-2` -> retry succeeds!
+        StubAirlineURLProtocol.register(host: ffpHost) { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            let isFresh = cookie.contains("ffp_id_v1=fresh-2")
+            switch request.url?.path {
+            case "/app/index/member/", "/app/index/member":
+                if isFresh {
+                    return (200, ["Content-Type": "text/html; charset=utf-8"], Data(memberHTML.utf8))
+                }
+                return (303, ["Location": "/app/login/member"], Data())
+            case "/app/login/member":
+                return (
+                    302,
+                    ["Location": "https://login.airchina.com.cn/oauth2/authorize?client_id=ffp_jfpt&response_type=code"],
+                    Data()
+                )
+            case "/app/login/member/callback":
+                return (
+                    302,
+                    [
+                        "Location": "http://ffp.airchina.com.cn/",
+                        "Set-Cookie": "ffp_id_v1=fresh-2; Path=/; HttpOnly"
+                    ],
+                    Data()
+                )
+            case "/app/mileage/member/queryMileagePreFailure":
+                if isFresh {
+                    return (200, ["Content-Type": "text/html; charset=utf-8"], Data("<!DOCTYPE html><html><body><h2>预失效里程查询</h2><p>暂无数据</p></body></html>".utf8))
+                }
+                return (303, ["Location": "/app/login/member"], Data())
+            case "/app/memberInfo":
+                if isFresh {
+                    return (200, ["Content-Type": "application/json"], Data(#"{"isLogin":true}"#.utf8))
+                }
+                return (
+                    200,
+                    [
+                        "Content-Type": "application/json",
+                        "Set-Cookie": "access_token=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:10 GMT; Domain=airchina.com.cn; Path=/"
+                    ],
+                    Data(#"{"isLogin":false}"#.utf8)
+                )
+            default:
+                return (200, ["Content-Type": "text/html; charset=utf-8"], Data("<!DOCTYPE html><html><body>Home</body></html>".utf8))
+            }
+        }
+        StubAirlineURLProtocol.register(host: ssoHost) { request in
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            if cookie.contains("SESSION=sso-alive") {
+                return (
+                    302,
+                    ["Location": "https://ffp.airchina.com.cn/app/login/member/callback?code=abc123"],
+                    Data()
+                )
+            }
+            return (302, ["Location": "https://login.airchina.com.cn/zh-CN/?client_id=ffp_jfpt"], Data())
+        }
+        defer {
+            StubAirlineURLProtocol.unregister(host: ffpHost)
+            StubAirlineURLProtocol.unregister(host: ssoHost)
+        }
+
+        let aliveSSOCred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [
+                StoredHTTPCookie(name: "ffp_id_v1", value: "expired", domain: "ffp.airchina.com.cn", isSecure: false),
+                StoredHTTPCookie(name: "access_token", value: "old-access", domain: ".airchina.com.cn", isSecure: false),
+                StoredHTTPCookie(name: "SESSION", value: "sso-alive", domain: "login.airchina.com.cn", isSecure: true)
+            ]
+        )
+
+        // Direct refresh silently completes OAuth2 renewal, retries with `ffp_id_v1=fresh-2`, and extracts all fields!
+        let (refreshOutcome, renewedCred) = await AirlineMileageAPIClient.refreshDirectly(
+            credential: aliveSSOCred,
+            session: StubAirlineURLProtocol.makeSession(),
+            timeoutSeconds: 5
+        )
+        if case .success(let snap, _, _) = refreshOutcome {
+            #expect(snap.availableBalance == 38_404)
+            #expect(snap.qualifyingMiles == 1_561)
+            #expect(snap.qualifyingSegments == 1.0)
+            #expect(snap.tierName == "普通卡")
+        } else {
+            Issue.record("Expected silent OAuth2 SSO renewal to succeed, got \(refreshOutcome)")
+        }
+        #expect(renewedCred.cookies.contains { $0.name == "ffp_id_v1" && $0.value == "fresh-2" })
+
+        // Keep-alive also silently renews expired `ffp_id_v1` via OAuth2 when SSO is alive.
+        let (kaRenewOutcome, kaRenewedCred) = await AirlineMileageAPIClient.pingKeepAlive(
+            credential: aliveSSOCred,
+            session: StubAirlineURLProtocol.makeSession(),
+            timeoutSeconds: 5
+        )
+        #expect(kaRenewOutcome == .alive)
+        #expect(kaRenewedCred.cookies.contains { $0.name == "ffp_id_v1" && $0.value == "fresh-2" })
+
+        // Scenario 2: Both `ffp_id_v1` and SSO `SESSION` expired -> stops at interactive login page,
+        // returns `.tokenExpired`, and NEVER overwrites saved Keychain cookies with `Max-Age=0` deletion headers!
+        let deadSSOCred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [
+                StoredHTTPCookie(name: "ffp_id_v1", value: "expired", domain: "ffp.airchina.com.cn", isSecure: false),
+                StoredHTTPCookie(name: "access_token", value: "preserved-token", domain: ".airchina.com.cn", isSecure: false),
+                StoredHTTPCookie(name: "SESSION", value: "sso-dead", domain: "login.airchina.com.cn", isSecure: true)
+            ]
+        )
+        let (expiredOutcome, returnedCred) = await AirlineMileageAPIClient.refreshDirectly(
+            credential: deadSSOCred,
+            session: StubAirlineURLProtocol.makeSession(),
+            timeoutSeconds: 5
+        )
+        if case .tokenExpired = expiredOutcome {} else {
+            Issue.record("Expected .tokenExpired when SSO session is dead, got \(expiredOutcome)")
+        }
+        #expect(returnedCred.cookies.contains { $0.name == "access_token" && $0.value == "preserved-token" })
+
+        // Keep-alive reports `.expired` and `AirlineMileageRefreshService.keepAliveAccount` marks `sessionNeedsReauth`
+        // without corrupting the Keychain entry.
+        let db = try DatabaseContainer(inMemory: true)
+        let wallet = WalletRepository(container: db)
+        let credStore = InMemoryAirlineCredentialStore()
+        _ = try wallet.grantEntitlements([
+            EntitlementRecord(
+                id: "air-ca-ka",
+                family: .pointsMilesAccount,
+                issuer: "中国国航",
+                title: "凤凰知音会员账户",
+                valueDisplay: "38404 里程"
+            )
+        ])
+        try credStore.save(deadSSOCred, entitlementId: "air-ca-ka")
+        let sessionClient = LiveStubKeepAliveClient(session: StubAirlineURLProtocol.makeSession())
+        let svc = AirlineMileageRefreshService(walletRepository: wallet, client: sessionClient, credentialStore: credStore)
+        let kaDead = try await svc.keepAliveAccount(entitlementId: "air-ca-ka")
+        #expect(kaDead == .expired)
+        #expect(try wallet.fetchEntitlement(id: "air-ca-ka")?.airlineMetadata.sessionNeedsReauth == true)
+        #expect(credStore.load(entitlementId: "air-ca-ka")?.cookies.contains { $0.name == "access_token" && $0.value == "preserved-token" } == true)
+    }
+}
+
+private struct LiveStubKeepAliveClient: AirlineMileageDirectClient {
+    let session: URLSession
+
+    func refresh(
+        credential: AirlineAuthSessionCredential,
+        timeoutSeconds: TimeInterval
+    ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
+        await AirlineMileageAPIClient.refreshDirectly(credential: credential, session: session, timeoutSeconds: timeoutSeconds)
+    }
+
+    func keepAlive(
+        credential: AirlineAuthSessionCredential,
+        timeoutSeconds: TimeInterval
+    ) async -> (outcome: AirlineSessionKeepAliveOutcome, updatedCredential: AirlineAuthSessionCredential) {
+        await AirlineMileageAPIClient.pingKeepAlive(credential: credential, session: session, timeoutSeconds: timeoutSeconds)
     }
 }
