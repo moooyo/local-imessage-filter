@@ -145,8 +145,18 @@ public enum AirlineMileageAPIClient {
         referenceDate: Date = Date()
     ) -> ParsedMileageSnapshot {
         let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
-        let unwrapped = AirlineJSONParser.unwrapJSONP(rawText)
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let adapter = AirlineMileageAdapterRegistry.adapter(for: canonical)
+        if trimmed.hasPrefix("<!") || trimmed.lowercased().hasPrefix("<html") {
+            if case .parsed(let htmlParsed) = adapter.parseHTMLResponse(trimmed, from: endpointURL, referenceDate: referenceDate) {
+                return htmlParsed
+            }
+            return ParsedMileageSnapshot(
+                issuerName: canonical,
+                programName: AirlineMileageCatalog.preset(for: canonical)?.programName
+            )
+        }
+        let unwrapped = AirlineJSONParser.unwrapJSONP(rawText)
         if let jsonData = unwrapped.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: jsonData) {
             switch adapter.parseJSONResponse(obj, from: endpointURL, referenceDate: referenceDate) {

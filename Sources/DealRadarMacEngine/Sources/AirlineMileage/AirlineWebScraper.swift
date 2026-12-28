@@ -705,6 +705,17 @@ public enum AirlineWebScraper {
             lines.append("    RespSchema: \(respSchema)")
             if idx >= 12 { break }
         }
+
+        let renderedHTML = (try? await webView.evaluateJavaScript(
+            "(document.documentElement && document.documentElement.outerHTML) ? document.documentElement.outerHTML.slice(0, 260000) : ''"
+        ) as? String) ?? ""
+        if let doc = AirlineHTMLDocument(html: renderedHTML) {
+            let domSummary = doc.redactedStructureSummary()
+            if !domSummary.isEmpty {
+                lines.append("DOMStructure (redacted):")
+                lines.append(contentsOf: domSummary)
+            }
+        }
         return lines.joined(separator: "\n")
     }
 }

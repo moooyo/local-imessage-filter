@@ -63,8 +63,14 @@ public protocol AirlineMileageAdapter: Sendable {
         referenceDate: Date
     ) -> AirlineAdapterParseResult
 
-    /// Parses an authenticated server-rendered HTML page (e.g. Air China `/app/index/member/`) when an airline
-    /// embeds qualifying miles, segments, or expiry tables directly in HTML rather than JSON.
+    /// Declarative exact-XPath HTML parsing spec executed against macOS native `XMLDocument` (libxml2).
+    var htmlXPathSpec: AirlineHTMLXPathSpec? { get }
+
+    /// Normalizes a raw tier string extracted via `htmlXPathSpec.tierNameXPaths`.
+    func normalizeHTMLTier(_ rawTier: String) -> String?
+
+    /// Parses an authenticated HTML document (server-rendered page or live rendered `WKWebView` DOM)
+    /// using the adapter's exact `htmlXPathSpec` via `XMLDocument` + XPath.
     func parseHTMLResponse(
         _ html: String,
         from endpointURL: URL?,
@@ -74,6 +80,13 @@ public protocol AirlineMileageAdapter: Sendable {
 
 public extension AirlineMileageAdapter {
     var sessionKeepAlive: AirlineSessionKeepAlive? { nil }
+
+    var htmlXPathSpec: AirlineHTMLXPathSpec? { nil }
+
+    func normalizeHTMLTier(_ rawTier: String) -> String? {
+        let trimmed = rawTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (!trimmed.isEmpty && trimmed.count <= 16) ? trimmed : nil
+    }
 
     func allowsSilentSSORedirect(to url: URL) -> Bool { false }
 
@@ -102,7 +115,15 @@ public extension AirlineMileageAdapter {
         from endpointURL: URL?,
         referenceDate: Date
     ) -> AirlineAdapterParseResult {
-        .unrecognized
+        guard let spec = htmlXPathSpec else { return .unrecognized }
+        return AirlineHTMLXPathEvaluator.parse(
+            html: html,
+            from: endpointURL,
+            spec: spec,
+            issuerName: issuerName,
+            normalizeTier: { normalizeHTMLTier($0) },
+            referenceDate: referenceDate
+        )
     }
 
     func matchesKnownEndpoint(_ urlString: String) -> Bool {
@@ -264,43 +285,6 @@ enum AirlineAdapterParsingHelpers {
         guard digits.count >= 4 else { return nil }
         let allowed = compact.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "*") }
         return allowed ? compact.uppercased() : nil
-    }
-
-    private static let scriptTagRegex = try! NSRegularExpression(pattern: "<script\\b[^>]*>[\\s\\S]*?</script>", options: [.caseInsensitive])
-    private static let styleTagRegex = try! NSRegularExpression(pattern: "<style\\b[^>]*>[\\s\\S]*?</style>", options: [.caseInsensitive])
-    private static let htmlTagRegex = try! NSRegularExpression(pattern: "<[^>]+>", options: [])
-    private static let multiSpaceRegex = try! NSRegularExpression(pattern: "\\s+", options: [])
-
-    static func stripHTMLToPlainText(_ html: String) -> String {
-        var text = html
-        for regex in [scriptTagRegex, styleTagRegex] {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
-        }
-        let tagRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        text = htmlTagRegex.stringByReplacingMatches(in: text, range: tagRange, withTemplate: " ")
-        text = text
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&#160;", with: " ")
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-        let wsRange = NSRange(text.startIndex..<text.endIndex, in: text)
-        return multiSpaceRegex
-            .stringByReplacingMatches(in: text, range: wsRange, withTemplate: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static func firstRegexCapture(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              match.numberOfRanges >= 2,
-              let captureRange = Range(match.range(at: 1), in: text) else {
-            return nil
-        }
-        return String(text[captureRange])
     }
 
     static func endOfCurrentMonth(for date: Date) -> Date? {
@@ -660,181 +644,91 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             : .unrecognized
     }
 
-    public func parseHTMLResponse(
-        _ html: String,
-        from endpointURL: URL?,
-        referenceDate: Date
-    ) -> AirlineAdapterParseResult {
-        let lowerHTML = html.lowercased()
-        let urlPath = endpointURL?.path.lowercased() ?? ""
-        let isMemberCenter = html.contains("可用里程余额") || urlPath.contains("/app/index/member")
-        let isPreFailurePage = urlPath.contains("querymileageprefailure")
-            || (!isMemberCenter && html.contains("预失效里程"))
-        guard isMemberCenter || isPreFailurePage else {
-            return .unrecognized
-        }
-        if lowerHTML.contains("action=\"/app/login") && !html.contains("可用里程余额") && !html.contains("预失效里程") {
-            return .unrecognized
-        }
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        Self.sharedPhoenixXPathSpec(programName: "凤凰知音", defaultExpiryNote: "国航预失效明细", currentMonthNote: "国航本月即将到期")
+    }
 
-        let plain = AirlineAdapterParsingHelpers.stripHTMLToPlainText(html)
-        let balance = AirlineAdapterParsingHelpers.firstRegexCapture(
-            #"可用里程余额\s*[:：]?\s*([\d,]+(?:\.\d+)?)"#,
-            in: plain
-        ).flatMap(AirlineAdapterParsingHelpers.number(from:))
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        mapGrade(rawTier)
+    }
 
-        var qualifyingMiles: Double? = {
-            if let ratio = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"里程数(?:(?!航段数).){0,48}?([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
-                in: plain
-            ), let n = AirlineAdapterParsingHelpers.number(from: ratio), n >= 0, n <= 10_000_000 {
-                return n
-            }
-            if let direct = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"(?:当年|本年|当前|已累计)?定级里程\s*[:：]\s*([\d,]+(?:\.\d+)?)"#,
-                in: plain
-            ), let n = AirlineAdapterParsingHelpers.number(from: direct), n >= 0, n <= 10_000_000 {
-                return n
-            }
-            return nil
-        }()
-
-        var qualifyingSegments: Double? = {
-            if let ratio = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"航段数(?:(?!里程数).){0,48}?([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
-                in: plain
-            ), let n = AirlineAdapterParsingHelpers.number(from: ratio), n >= 0, n <= 5_000 {
-                return n
-            }
-            if let direct = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"(?:当年|本年|当前|已累计)?定级航段\s*[:：]\s*([\d,]+(?:\.\d+)?)"#,
-                in: plain
-            ), let n = AirlineAdapterParsingHelpers.number(from: direct), n >= 0, n <= 5_000 {
-                return n
-            }
-            return nil
-        }()
-
-        // Fallback when circle labels are drawn in `<canvas>` or split across separate rows above `您再飞行`:
-        // distinguish miles ratio (`1,561 / 40,000`, denominator >= 1,000) from segment ratio (`1.00 / 25.00`, denominator <= 300).
-        if (qualifyingMiles == nil || qualifyingSegments == nil),
-           let start = plain.range(of: "可用里程余额")?.upperBound {
-            let end = plain.range(of: "您再飞行", range: start..<plain.endIndex)?.lowerBound
-                ?? plain.index(start, offsetBy: min(400, plain.distance(from: start, to: plain.endIndex)))
-            let window = String(plain[start..<end])
-            if let ratioRegex = try? NSRegularExpression(pattern: #"([\d,]+(?:\.\d+)?)\s*/\s*([\d,]+(?:\.\d+)?)"#) {
-                let wRange = NSRange(window.startIndex..<window.endIndex, in: window)
-                for match in ratioRegex.matches(in: window, range: wRange) {
-                    guard match.numberOfRanges >= 3,
-                          let numRange = Range(match.range(at: 1), in: window),
-                          let denRange = Range(match.range(at: 2), in: window),
-                          let num = AirlineAdapterParsingHelpers.number(from: String(window[numRange])),
-                          let den = AirlineAdapterParsingHelpers.number(from: String(window[denRange])),
-                          num >= 0, den > 0 else { continue }
-                    if qualifyingMiles == nil && den >= 1_000 && num <= 10_000_000 {
-                        qualifyingMiles = num
-                    } else if qualifyingSegments == nil && den >= 5 && den <= 300 && num <= 5_000 {
-                        qualifyingSegments = num
-                    }
-                }
-            }
-        }
-
-        // Inspect only the member card profile block before "可用里程余额" so upgrade hints ("升级为银卡")
-        // and "终身白金卡里程" never overwrite the user's current tier badge.
-        let tierName: String? = {
-            guard let balanceRange = plain.range(of: "可用里程余额") else { return nil }
-            let profileWindow = String(plain[..<balanceRange.lowerBound].suffix(120))
-            for badge in ["终身白金卡", "白金卡", "金卡", "银卡", "普通卡", "普卡"] {
-                if profileWindow.contains(badge) {
-                    return badge == "普卡" ? "普通卡" : badge
-                }
-            }
-            return nil
-        }()
-
-        let memberNumber: String? = {
-            if let explicit = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"(?:会员号|会员卡号|知音卡号|卡号)\s*[:：]?\s*([A-Z]{0,2}\d{8,14})"#,
-                in: plain,
-                options: [.caseInsensitive]
-            ) {
-                return AirlineAdapterParsingHelpers.normalizeMemberNumber(explicit)
-            }
-            if let caCard = AirlineAdapterParsingHelpers.firstRegexCapture(
-                #"\b(CA\d{9,12})\b"#,
-                in: plain,
-                options: [.caseInsensitive]
-            ) {
-                return AirlineAdapterParsingHelpers.normalizeMemberNumber(caCard)
-            }
-            return nil
-        }()
-
-        var batches: [ParsedMileageExpiryBatch] = []
-        var expiryBatchesVerified = false
-
-        if let threeMonthRaw = AirlineAdapterParsingHelpers.firstRegexCapture(
-            #"未来三个月到期里程\s*[:：]?\s*([\d,]+(?:\.\d+)?)"#,
-            in: plain
-        ), let threeMonth = AirlineAdapterParsingHelpers.number(from: threeMonthRaw) {
-            if threeMonth == 0 {
-                expiryBatchesVerified = true
-            }
-        }
-
-        if isPreFailurePage {
-            // Parse only genuine HTML table rows (`<tr>...</tr>`) so `<select><option>` date dropdowns
-            // (e.g. `2026-12` followed by `2027-01`) can never be misread as mileage numbers.
-            let trPattern = #"<tr\b[^>]*>([\s\S]*?)</tr>"#
-            let rowPattern = #"(20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?)\s+([\d,]+(?:\.\d+)?)(?![-/.年])\s*(?:公里|里程)?"#
-            if let trRegex = try? NSRegularExpression(pattern: trPattern, options: [.caseInsensitive]),
-               let rowRegex = try? NSRegularExpression(pattern: rowPattern) {
-                let htmlRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                for trMatch in trRegex.matches(in: html, range: htmlRange) {
-                    guard trMatch.numberOfRanges >= 2,
-                          let rowHTMLRange = Range(trMatch.range(at: 1), in: html) else { continue }
-                    let rowPlain = AirlineAdapterParsingHelpers.stripHTMLToPlainText(String(html[rowHTMLRange]))
-                    let rRange = NSRange(rowPlain.startIndex..<rowPlain.endIndex, in: rowPlain)
-                    guard let match = rowRegex.firstMatch(in: rowPlain, range: rRange),
-                          match.numberOfRanges >= 3,
-                          let dateRange = Range(match.range(at: 1), in: rowPlain),
-                          let milesRange = Range(match.range(at: 2), in: rowPlain) else { continue }
-                    let dateStr = String(rowPlain[dateRange])
-                        .replacingOccurrences(of: "年", with: "-")
-                        .replacingOccurrences(of: "月", with: "-")
-                        .replacingOccurrences(of: "日", with: "")
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-                    if let dt = AirlineJSONParser.parseExpiryDate(dateStr, referenceDate: referenceDate),
-                       let miles = AirlineAdapterParsingHelpers.number(from: String(rowPlain[milesRange])),
-                       miles > 0, miles <= 100_000_000 {
-                        batches.append(ParsedMileageExpiryBatch(expireDate: dt, milesAmount: miles, note: "国航预失效明细"))
-                    }
-                }
-            }
-            if !batches.isEmpty
-                || plain.contains("暂无")
-                || plain.contains("没有预失效")
-                || plain.contains("无预失效")
-                || plain.contains("暂无数据") {
-                expiryBatchesVerified = true
-            }
-        }
-
-        let snap = ParsedMileageSnapshot(
-            issuerName: issuerName,
-            programName: "凤凰知音",
-            tierName: tierName,
-            memberNumber: memberNumber,
-            availableBalance: balance,
-            qualifyingSegments: qualifyingSegments,
-            qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
-            expiryBatchesVerified: expiryBatchesVerified || !batches.isEmpty
+    static func sharedPhoenixXPathSpec(
+        programName: String,
+        defaultExpiryNote: String,
+        currentMonthNote: String,
+        extraPageURLSubstrings: [String] = []
+    ) -> AirlineHTMLXPathSpec {
+        AirlineHTMLXPathSpec(
+            programName: programName,
+            pageURLPathSubstrings: ["/app/index/member", "querymileageprefailure"] + extraPageURLSubstrings,
+            requiredPageXPaths: [
+                "//div[contains(@class,'mileage')]//span[contains(@class,'balance')]",
+                "//*[contains(normalize-space(.), '可用里程余额')]",
+                "//*[self::h1 or self::h2 or self::h3 or self::h4 or self::title][contains(normalize-space(.), '预失效里程')]"
+            ],
+            loginPageXPaths: [
+                "//form[contains(@action, '/app/login')]",
+                "//input[@type='password']"
+            ],
+            balanceXPaths: [
+                .init("//div[contains(@class,'mileage')]//span[contains(@class,'balance')]")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用里程余额")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用里程"),
+            qualifyingMilesXPaths: [
+                .init(
+                    "//*[contains(normalize-space(.), '里程数') and not(.//*[contains(normalize-space(.), '里程数')])]/ancestor-or-self::*[not(contains(normalize-space(.), '航段数'))][position()<=3]/descendant-or-self::*[contains(normalize-space(.), '/') and not(.//*[contains(normalize-space(.), '/')])]",
+                    ratioNumerator: true
+                )
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级里程") + [
+                .init(
+                    "//*[contains(normalize-space(.), '/') and not(.//*[contains(normalize-space(.), '/')]) and not(contains(substring-after(normalize-space(.), '/'), '/')) and number(translate(normalize-space(substring-after(normalize-space(.), '/')), ', ', '')) >= 1000 and number(translate(normalize-space(substring-before(normalize-space(.), '/')), ', ', '')) >= 0]",
+                    ratioNumerator: true
+                )
+            ],
+            qualifyingSegmentsXPaths: [
+                .init(
+                    "//*[contains(normalize-space(.), '航段数') and not(.//*[contains(normalize-space(.), '航段数')])]/ancestor-or-self::*[not(contains(normalize-space(.), '里程数'))][position()<=3]/descendant-or-self::*[contains(normalize-space(.), '/') and not(.//*[contains(normalize-space(.), '/')])]",
+                    ratioNumerator: true
+                )
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段") + [
+                .init(
+                    "//*[contains(normalize-space(.), '/') and not(.//*[contains(normalize-space(.), '/')]) and not(contains(substring-after(normalize-space(.), '/'), '/')) and number(translate(normalize-space(substring-after(normalize-space(.), '/')), ', ', '')) >= 5 and number(translate(normalize-space(substring-after(normalize-space(.), '/')), ', ', '')) <= 300 and number(translate(normalize-space(substring-before(normalize-space(.), '/')), ', ', '')) >= 0 and number(translate(normalize-space(substring-before(normalize-space(.), '/')), ', ', '')) < 1900]",
+                    ratioNumerator: true
+                )
+            ],
+            tierNameXPaths: [
+                .exactLeafBadges(
+                    ["终身白金卡", "白金卡", "金卡", "银卡", "普通卡", "普卡"],
+                    excludingAncestorTexts: ["升级为", "终身白金卡里程"]
+                )
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员等级")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员级别"),
+            memberNumberXPaths: [
+                .init("//*[contains(@class,'crmMemberId')]"),
+                .init("//div[contains(@class,'zypcHomePage_rightNav_personalCenter')]/a[@href='/app/index/member']")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "知音卡号")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员号"),
+            currentMonthExpiringXPaths: [
+                .init("//div[contains(@class,'mileage')]//span[contains(@class,'expire')]")
+            ],
+            currentMonthExpiringNote: currentMonthNote,
+            expiryTableRules: [
+                .headerMatched(
+                    headerKeywords: ["失效", "到期"],
+                    defaultNote: defaultExpiryNote
+                ),
+                AirlineHTMLTableXPathRule(
+                    rowXPath: "//table//tr[count(./td)>=2]",
+                    defaultNote: defaultExpiryNote,
+                    requiredURLPathSubstrings: ["querymileageprefailure"]
+                )
+            ],
+            zeroExpiryNumericXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "未来三个月到期里程"),
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无预失效') or contains(normalize-space(.), '没有预失效')]"
+            ]
         )
-        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberNumber != nil)
-            ? .parsed(snap)
-            : .unrecognized
     }
 
     private func mapGrade(_ raw: String) -> String? {
@@ -1037,6 +931,44 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             : .unrecognized
     }
 
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "东方万里行",
+            pageURLPathSubstrings: ["/easternmiles/"],
+            requiredPageXPaths: [
+                "//*[contains(normalize-space(.), '可用积分') or contains(normalize-space(.), '消费积分') or contains(normalize-space(.), '东方万里行')]"
+            ],
+            loginPageXPaths: [
+                "//form[contains(@action, 'sso.ceair.com') or contains(@action, 'login')]",
+                "//input[@type='password']"
+            ],
+            balanceXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "消费积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "剩余积分"),
+            qualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级里程")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "EQP"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级次数")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "EQS"),
+            tierNameXPaths: [
+                .exactLeafBadges(["终身白金卡", "白金卡", "金卡", "银卡", "普卡", "小飞人卡"], excludingAncestorTexts: ["升级", "保级"])
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员等级"),
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "东方万里行卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "卡号"),
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["到期", "有效期", "失效"], defaultNote: "东航积分到期批次")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        mapTierCode(rawTier)
+    }
+
     private func mapTierCode(_ code: String) -> String? {
         switch code.uppercased() {
         case "LPPLT": return "终身白金卡"
@@ -1197,6 +1129,64 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
             ? .parsed(snap)
             : .unrecognized
+    }
+
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "明珠俱乐部",
+            pageURLPathSubstrings: ["/skypearl/"],
+            requiredPageXPaths: [
+                "//div[contains(@class,'header-mileage-')]",
+                "//table[.//th[contains(@class,'th-expiringAmount')]]"
+            ],
+            loginPageXPaths: [
+                "//input[@type='password']"
+            ],
+            balanceXPaths: [
+                .init("//div[contains(@class,'header-mileage-')][./span[@title='奖励里程' or @title='Bonus mileage' or normalize-space(.)='奖励里程' or normalize-space(.)='可消费里程']]/p")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "奖励里程")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可消费里程"),
+            qualifyingMilesXPaths: [
+                .init("//div[contains(@class,'header-mileage-')][./span[@title='本年度定级里程' or @title='Current Year Qualifying mileage' or normalize-space(.)='本年度定级里程']]/p")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "本年度定级里程")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级里程"),
+            qualifyingSegmentsXPaths: [
+                .init("//div[contains(@class,'header-mileage-')][./span[@title='本年度定级航段' or @title='Current Year Qualifying segment' or normalize-space(.)='本年度定级航段']]/p")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "本年度定级航段")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段"),
+            tierNameXPaths: [
+                .init("//*[contains(@class,'label') and (normalize-space(.)='卡类型' or normalize-space(.)='Card Type')]/following-sibling::span[contains(@class,'value')][1]"),
+                .exactLeafBadges(["终身铂金卡", "铂金卡", "荣耀金卡", "金卡", "银卡", "明珠卡", "小明珠卡"], excludingAncestorTexts: ["升级", "保级"])
+            ],
+            memberNumberXPaths: [
+                .init("//*[normalize-space(.)='卡号' or normalize-space(.)='Card Number']/following-sibling::span[contains(@class,'value')][1]")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "明珠卡号")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号"),
+            expiryTableRules: [
+                AirlineHTMLTableXPathRule(
+                    rowXPath: "//table[.//th[contains(@class,'th-periodEndDate')] and .//th[contains(@class,'th-expiringAmount')]]//tr[count(./td)>=2]",
+                    dateCellXPath: "./td[1]",
+                    milesCellXPath: "./td[2]",
+                    noteCellXPath: "./td[5]",
+                    defaultNote: "南航明珠月度到期"
+                ),
+                .headerMatched(headerKeywords: ["到期日期", "本月到期里程", "到期"], defaultNote: "南航明珠月度到期")
+            ],
+            zeroExpiryNumericXPaths: [
+                .init("//div[contains(@class,'header-mileage-')][./span[contains(@title,'到期') or contains(normalize-space(.),'到期')]]/p")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        let trimmed = rawTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let mapped = mapTier(loyaltyType: nil, tierType: trimmed.uppercased()) {
+            return mapped
+        }
+        return (!trimmed.isEmpty && trimmed.count <= 12) ? trimmed : nil
     }
 
     private func mapTier(loyaltyType: String?, tierType: String?) -> String? {
@@ -1388,6 +1378,40 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             ? .parsed(snap)
             : .unrecognized
     }
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "吉祥航空会员",
+            pageURLPathSubstrings: ["/personalcenter/"],
+            requiredPageXPaths: [
+                "//*[contains(normalize-space(.), '可用积分') or contains(normalize-space(.), '即将到期积分')]"
+            ],
+            loginPageXPaths: [
+                "//input[@type='password']"
+            ],
+            balanceXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "剩余积分"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "有效航段"),
+            tierNameXPaths: [
+                .exactLeafBadges(["白金卡", "金卡", "银卡", "普通会员", "普卡"], excludingAncestorTexts: ["升级", "保级"])
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员等级"),
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "吉祥卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员号"),
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["到期", "失效", "有效期"], defaultNote: "吉祥积分到期批次")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        let trimmed = rawTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 12 else { return nil }
+        return (trimmed.hasSuffix("会员") || trimmed.hasSuffix("卡")) ? trimmed : "\(trimmed)卡"
+    }
 }
 
 // MARK: - 5. Hainan Airlines (Fortune Wings Club / ffp.hnair.com)
@@ -1524,6 +1548,41 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
         return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
             ? .parsed(snap)
             : .unrecognized
+    }
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "金鹏俱乐部",
+            pageURLPathSubstrings: ["/ffpclub/"],
+            requiredPageXPaths: [
+                "//*[@id='m_kylc']",
+                "//*[@id='m_card']",
+                "//*[@id='jfyxq']"
+            ],
+            loginPageXPaths: [
+                "//div[@id='login_div_st' and not(contains(@style,'display: none'))]//input[@type='password']",
+                "//input[@id='login_pwd']"
+            ],
+            balanceXPaths: [
+                .init("//*[@id='m_kylc']")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用积分")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "消费积分"),
+            qualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "升级积分"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "升级航段"),
+            tierNameXPaths: [
+                .init("//*[@id='m_grade']"),
+                .exactLeafBadges(["白金卡", "金卡", "银卡", "金鹏卡", "普卡"], excludingAncestorTexts: ["升级", "保级"])
+            ],
+            memberNumberXPaths: [
+                .init("//*[@id='m_card']")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "金鹏卡号")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号"),
+            rollingExpiryDateXPaths: [
+                .init("//*[@id='jfyxq']")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "积分有效期"),
+            rollingExpiryNote: "金鹏积分滚动到期（任意变动顺延 24 个月）"
+        )
     }
 }
 
@@ -1689,6 +1748,42 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil)
             ? .parsed(snap)
             : .unrecognized
+    }
+
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "白鹭俱乐部",
+            pageURLPathSubstrings: ["/scoredetail", "/myaccount"],
+            requiredPageXPaths: [
+                "//*[contains(normalize-space(.), '白鹭积分') or contains(normalize-space(.), '可用积分')]"
+            ],
+            loginPageXPaths: [
+                "//input[@type='password']"
+            ],
+            balanceXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "白鹭积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "通用积分"),
+            qualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "本年定级积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级积分"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "本年定级航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段"),
+            tierNameXPaths: [
+                .exactLeafBadges(["黑钻卡", "白金卡", "金卡", "银卡", "普卡"], excludingAncestorTexts: ["升级", "保级"])
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员等级"),
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "白鹭卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "卡号"),
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["有效期", "到期", "失效"], defaultNote: "厦航白鹭积分到期批次")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        mapTier(rawTier)
     }
 
     private func mapTier(_ raw: String) -> String? {
@@ -1873,6 +1968,45 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             : .unrecognized
     }
 
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "亚洲万里通",
+            pageURLPathSubstrings: ["/membership/my-account", "/account-overview"],
+            requiredPageXPaths: [
+                "//*[contains(normalize-space(.), '亚洲万里通') or contains(normalize-space(.), 'Asia Miles')]"
+            ],
+            loginPageXPaths: [
+                "//input[@type='password']"
+            ],
+            balanceXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "亚洲万里通里数")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用里数")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Asia Miles"),
+            qualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会籍积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Status Points"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会籍航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Status Sectors"),
+            tierNameXPaths: [
+                .exactLeafBadges(["钻石卡", "金卡", "银卡", "绿卡", "Diamond", "Gold", "Silver", "Green"], excludingAncestorTexts: ["升级", "Upgrade"])
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会籍级别"),
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员号码")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Membership number")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Membership No"),
+            rollingExpiryDateXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "里数有效期")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Expiry date"),
+            rollingExpiryNote: "亚洲万里通 18 个月滚动保活截止日",
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["到期", "Expiry", "Expiration"], defaultNote: "亚洲万里通定期到期里数")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), 'No expiring')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        mapTierCode(rawTier)
+    }
+
     private func mapTierCode(_ code: String) -> String? {
         switch code.uppercased() {
         case "DM", "DIA", "DIAMOND": return "钻石卡"
@@ -2030,6 +2164,44 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             : .unrecognized
     }
 
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "ANA Mileage Club",
+            pageURLPathSubstrings: ["/amc/"],
+            requiredPageXPaths: [
+                "//*[contains(normalize-space(.), '里程余额') or contains(normalize-space(.), 'Mile Balance') or contains(normalize-space(.), '保有マイル')]"
+            ],
+            loginPageXPaths: [
+                "//input[@type='password']"
+            ],
+            balanceXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "里程余额")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "有效里程")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Mile Balance")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "保有マイル"),
+            qualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "优质积分")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Premium Points")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "プレミアムポイント"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "搭乘次数")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "Flight Count"),
+            tierNameXPaths: [
+                .exactLeafBadges(["钻石卡", "白金卡", "铜卡", "SFC 会员", "Diamond", "Platinum", "Bronze"], excludingAncestorTexts: ["升级", "Upgrade"])
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员等级"),
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "客户号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "AMC Number")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "お客様番号"),
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["到期", "有效期限", "有効期限", "Expiration", "Expiry"], defaultNote: "ANA 里程月度到期批次")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), 'No expiring')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        mapStatus(rawTier)
+    }
+
     private func mapStatus(_ raw: String) -> String? {
         let upper = raw.uppercased()
         if upper.contains("DIA") || upper.contains("钻石") { return "钻石卡" }
@@ -2059,9 +2231,39 @@ public struct ShenzhenAirMileageAdapter: AirlineMileageAdapter {
         "querymileageprefailure"
     ]
 
+    public static let memberOverviewURL = "https://sf.shenzhenair.com/szffp-web/memberManage/memberOverview"
+    public static let mileOverviewURL = "https://sf.shenzhenair.com/szffp-web/mileageOverview/goMileOverview"
+
     private let phoenixDelegate = AirChinaMileageAdapter()
 
     public init() {}
+
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirChinaMileageAdapter.sharedPhoenixXPathSpec(
+            programName: "凤凰知音·深航",
+            defaultExpiryNote: "深航凤凰知音预失效明细",
+            currentMonthNote: "深航凤凰知音本月即将到期",
+            extraPageURLSubstrings: ["/szffp-web/membermanage/", "/szffp-web/mileageoverview/"]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        phoenixDelegate.normalizeHTMLTier(rawTier)
+    }
+
+    public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
+        guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
+        let hasShenzhenCookie = credential.cookies.contains { $0.domain.lowercased().contains("shenzhenair.com") }
+        guard hasShenzhenCookie else { return [] }
+        let htmlHeaders = [
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": Self.memberOverviewURL
+        ]
+        return [
+            AirlineCapturedEndpoint(urlString: Self.memberOverviewURL, method: "GET", extraHeaders: htmlHeaders),
+            AirlineCapturedEndpoint(urlString: Self.mileOverviewURL, method: "GET", extraHeaders: htmlHeaders)
+        ]
+    }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
         if let urlStr = finalURL?.absoluteString.lowercased(),
@@ -2090,31 +2292,11 @@ public struct ShenzhenAirMileageAdapter: AirlineMileageAdapter {
         }
         return .unrecognized
     }
-    public func parseHTMLResponse(
-        _ html: String,
-        from endpointURL: URL?,
-        referenceDate: Date
-    ) -> AirlineAdapterParseResult {
-        if let host = endpointURL?.host?.lowercased(), host.contains("airchina.com") {
-            switch phoenixDelegate.parseHTMLResponse(html, from: endpointURL, referenceDate: referenceDate) {
-            case .parsed(var snap):
-                snap.issuerName = issuerName
-                snap.programName = "凤凰知音·深航"
-                return .parsed(snap)
-            case .ignored:
-                return .ignored
-            case .unrecognized:
-                return .unrecognized
-            }
-        }
-        return .unrecognized
-    }
 }
 
 // MARK: - 10. Sichuan Airlines (Golden Panda Club / www.sichuanair.com)
 
 /// Sichuan Airlines Golden Panda Club adapter covering `sichuanair.com` and legacy `scal.com.cn` domains.
-/// Uses passive WebView endpoint capture plus generic deterministic JSON parsing for member mileage endpoints.
 public struct SichuanAirMileageAdapter: AirlineMileageAdapter {
     public let issuerName = "四川航空"
     public let allowedRootDomains = ["sichuanair.com", "scal.com.cn"]
@@ -2126,7 +2308,57 @@ public struct SichuanAirMileageAdapter: AirlineMileageAdapter {
         "mileage"
     ]
 
+    public static let mileageInfoURL = "https://flights.sichuanair.com/3uair/ibe/common/mileageInfo.do"
+
     public init() {}
+
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "金熊猫俱乐部",
+            pageURLPathSubstrings: ["mileageinfo.do", "/3uair/ibe/"],
+            requiredPageXPaths: [
+                "//*[contains(normalize-space(.), '可用里程') or contains(normalize-space(.), '金熊猫')]"
+            ],
+            loginPageXPaths: [
+                "//form[contains(@action, 'login')]",
+                "//input[@type='password']"
+            ],
+            balanceXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "当前可用里程")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用里程")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "有效里程"),
+            qualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级里程")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "升级里程"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "升级航段"),
+            tierNameXPaths: [
+                .exactLeafBadges(["终身白金卡", "白金卡", "金卡", "银卡", "普通卡", "普卡"], excludingAncestorTexts: ["升级", "保级"])
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员级别")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员等级"),
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "金熊猫卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员号"),
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["失效", "到期", "有效期"], defaultNote: "川航金熊猫里程到期批次")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '无预失效')]"
+            ]
+        )
+    }
+
+    public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
+        guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
+        return [
+            AirlineCapturedEndpoint(
+                urlString: Self.mileageInfoURL,
+                method: "GET",
+                extraHeaders: [
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Referer": "https://www.sichuanair.com/"
+                ]
+            )
+        ]
+    }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
         if let urlStr = finalURL?.absoluteString.lowercased(),
@@ -2153,6 +2385,53 @@ public struct SpringAirMileageAdapter: AirlineMileageAdapter {
     ]
 
     public init() {}
+
+    public var htmlXPathSpec: AirlineHTMLXPathSpec? {
+        AirlineHTMLXPathSpec(
+            programName: "绿翼会员",
+            pageURLPathSubstrings: ["/memberrights/", "/springpass"],
+            requiredPageXPaths: [
+                "//*[@id='J_jifen']",
+                "//div[contains(@class,'user-integral')]",
+                "//*[contains(normalize-space(.), '绿翼积分') or contains(normalize-space(.), '可用积分')]"
+            ],
+            loginPageXPaths: [
+                "//form[contains(@action, 'passport.ch.com') or contains(@action, 'login')]",
+                "//input[@type='password']"
+            ],
+            balanceXPaths: [
+                .init("//*[@id='J_jifen']"),
+                .init("//div[contains(@class,'user-integral')]//p")
+            ] + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "可用积分")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "当前积分")
+              + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "绿翼积分"),
+            qualifyingSegmentsXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "定级航段")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "乘机次数"),
+            tierNameXPaths: [
+                .init("//*[@id='J_UserGrade']"),
+                .init("//*[contains(@class,'this-grade') and not(contains(@class,'hide'))]"),
+                .init("//*[@id='J_UserGrade']/@class"),
+                .exactLeafBadges(["绿翼金卡", "绿翼银卡", "金卡", "银卡", "绿翼会员"], excludingAncestorTexts: ["升级", "规则"])
+            ],
+            memberNumberXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员卡号")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "会员号"),
+            expiryTableRules: [
+                .headerMatched(headerKeywords: ["有效期", "到期", "失效"], defaultNote: "春秋绿翼积分到期批次")
+            ],
+            zeroExpiryIndicatorXPaths: [
+                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+            ]
+        )
+    }
+
+    public func normalizeHTMLTier(_ rawTier: String) -> String? {
+        let lower = rawTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        if lower == "gm" || lower.contains("金卡") || lower.contains("gold") { return "金卡" }
+        if lower == "sm" || lower.contains("银卡") || lower.contains("silver") { return "银卡" }
+        if lower == "m" || lower.contains("绿翼") || lower.contains("普通") { return "绿翼会员" }
+        return rawTier.count <= 12 ? rawTier : nil
+    }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
         if let host = finalURL?.host?.lowercased(), host.contains("passport.ch.com") {

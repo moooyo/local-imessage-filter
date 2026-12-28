@@ -970,6 +970,245 @@ struct AirlineMileageSyncTests {
             ) == nil
         )
     }
+
+    @Test("All 11 registered airlines declare valid native XMLDocument XPath specs that compile cleanly and extract real DOM fixtures")
+    func allAirlinesExactXPathSpecsCompileAndParse() throws {
+        // 1. Every registered airline preset must declare an exact XPath spec and EVERY XPath expression must compile in libxml2.
+        let sampleDoc = try #require(AirlineHTMLDocument(html: "<html><body><table><tr><th>到期</th><th>里程</th></tr><tr><td>2027-06-30</td><td>100</td></tr></table></body></html>"))
+        for preset in AirlineMileageCatalog.presets {
+            let adapter = AirlineMileageAdapterRegistry.adapter(for: preset.issuerName)
+            let spec = try #require(adapter.htmlXPathSpec, "Missing htmlXPathSpec for \(preset.issuerName)")
+            #expect(!spec.balanceXPaths.isEmpty, "Empty balanceXPaths for \(preset.issuerName)")
+            for xpath in spec.allXPathExpressions {
+                _ = try sampleDoc.strictNodes(forXPath: xpath)
+            }
+        }
+
+        // 2. Air China: inline `<span class="red">银卡</span>` inside upgrade hint is excluded, homepage Handlebars selectors work,
+        //    and 3-column pre-failure table + redacted DOM summary work cleanly.
+        let airChina = AirChinaMileageAdapter()
+        let acUpgradeHintHTML = """
+        <html><body>
+          <div class="profile"><span class="badge">普通卡</span><div>可用里程余额 <span>38,404</span></div></div>
+          <p>您再飞行 38,439公里定级里程，就可升级为<span class="red">银卡</span></p>
+          <p>中国国航终身白金卡里程：<span>白金卡</span></p>
+        </body></html>
+        """
+        if case .parsed(let snap) = airChina.parseHTMLResponse(acUpgradeHintHTML, from: URL(string: AirChinaMileageAdapter.memberCenterURL), referenceDate: refDate) {
+            #expect(snap.availableBalance == 38_404)
+            #expect(snap.tierName == "普通卡")
+        } else {
+            Issue.record("Expected Air China XPath parse to succeed")
+        }
+
+        let acHomeTemplateHTML = """
+        <html><body>
+          <span class="crmMemberId">CA00126521125532</span>
+          <div class="mileage">里程余额<br><span class="balance">38,404</span><br><span class="expire org">500</span></div>
+        </body></html>
+        """
+        if case .parsed(let snap) = airChina.parseHTMLResponse(acHomeTemplateHTML, from: URL(string: "https://ffp.airchina.com.cn/"), referenceDate: refDate) {
+            #expect(snap.availableBalance == 38_404)
+            #expect(snap.memberNumber == "CA00126521125532")
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 500)
+        } else {
+            Issue.record("Expected Air China Handlebars DOM XPath parse to succeed")
+        }
+
+        let acThreeColTable = """
+        <html><body>
+          <h2>预失效里程查询</h2>
+          <table id="preFailTbl" class="grid">
+            <thead><tr><th>序号</th><th>失效月份</th><th>预失效里程</th></tr></thead>
+            <tbody><tr><td>1</td><td>2027年05月</td><td>2,400 公里</td></tr></tbody>
+          </table>
+        </body></html>
+        """
+        if case .parsed(let snap) = airChina.parseHTMLResponse(acThreeColTable, from: URL(string: AirChinaMileageAdapter.preFailureURL), referenceDate: refDate) {
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 2_400)
+        } else {
+            Issue.record("Expected Air China 3-column pre-failure table XPath parse to succeed")
+        }
+        let diagDoc = try #require(AirlineHTMLDocument(html: acThreeColTable))
+        let domSummary = diagDoc.redactedStructureSummary().joined(separator: "\n")
+        #expect(domSummary.contains("table[0] id=preFailTbl class=grid dataRows=1"))
+        #expect(!domSummary.contains("2,400"))
+
+        // 3. China Southern: production `component.js` & `mileage.js` exact XPaths.
+        let csair = ChinaSouthernMileageAdapter()
+        let csairHTML = """
+        <html><body>
+          <div class="header-mileage-leftDiv"><p>62,800</p><span title="奖励里程">奖励里程</span></div>
+          <div class="header-mileage-leftDiv"><p>18,500</p><span title="本年度定级里程">本年度定级里程</span></div>
+          <div class="header-mileage-leftDiv"><p>12</p><span title="本年度定级航段">本年度定级航段</span></div>
+          <div><p class="label">卡号</p><span class="value">123456789012</span></div>
+          <div><p class="label">卡类型</p><span class="value">金卡</span></div>
+          <table>
+            <tr>
+              <th class="table-th th-title th-periodEndDate">到期日期</th>
+              <th class="table-th th-title th-expiringAmount">本月到期里程</th>
+              <th class="table-th th-title th-expiryAmountCumulative">截止本月</th>
+              <th class="table-th th-title th-cumulativeAmount">累计</th>
+              <th class="table-th th-title th-reason">免过期原因</th>
+            </tr>
+            <tr><td>2027-06-30</td><td>4,500</td><td>4,500</td><td>0</td><td>正常批次</td></tr>
+          </table>
+        </body></html>
+        """
+        if case .parsed(let snap) = csair.parseHTMLResponse(csairHTML, from: URL(string: "https://skypearl.csair.com/skypearl/mileage.html"), referenceDate: refDate) {
+            #expect(snap.availableBalance == 62_800)
+            #expect(snap.qualifyingMiles == 18_500)
+            #expect(snap.qualifyingSegments == 12)
+            #expect(snap.memberNumber == "123456789012")
+            #expect(snap.tierName == "金卡")
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 4_500)
+        } else {
+            Issue.record("Expected China Southern XPath parse to succeed")
+        }
+
+        // 4. Hainan Airlines: production `#m_kylc`, `#m_card`, `#m_grade`, `#jfyxq` exact IDs.
+        let hainan = HainanAirMileageAdapter()
+        let hainanHTML = """
+        <html><body>
+          <span id="m_card">8000123456</span>
+          <span id="m_grade">金卡</span>
+          <span id="m_kylc">51,200</span>
+          <span id="jfyxq">2028-09-30</span>
+        </body></html>
+        """
+        if case .parsed(let snap) = hainan.parseHTMLResponse(hainanHTML, from: URL(string: "https://ffp.hnair.com/FFPClub/cn/home/index.html"), referenceDate: refDate) {
+            #expect(snap.availableBalance == 51_200)
+            #expect(snap.memberNumber == "8000123456")
+            #expect(snap.tierName == "金卡")
+            #expect(snap.expiryBatchesVerified == true)
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiringBatches[0].milesAmount == 51_200)
+        } else {
+            Issue.record("Expected Hainan XPath parse to succeed")
+        }
+
+        // 5. Spring Airlines: production `#J_jifen` + icon-only `<i class="gm" id="J_UserGrade"></i>` attribute XPath.
+        let spring = SpringAirMileageAdapter()
+        let springHTML = """
+        <html><body>
+          <i class="gm" id="J_UserGrade"></i>
+          <div class="user-integral"><div><h2 id="J_jifen_title">绿翼积分</h2><p id="J_jifen">8,320</p></div></div>
+        </body></html>
+        """
+        if case .parsed(let snap) = spring.parseHTMLResponse(springHTML, from: URL(string: "https://account.ch.com/CN/MemberRights/NewIndex"), referenceDate: refDate) {
+            #expect(snap.availableBalance == 8_320)
+            #expect(snap.tierName == "金卡")
+        } else {
+            Issue.record("Expected Spring Airlines XPath parse to succeed")
+        }
+
+        // 6. Remaining airlines (Eastern, Juneyao, Xiamen, Cathay, ANA, Shenzhen szffp-web, Sichuan mileageInfo.do).
+        let remainingCases: [(any AirlineMileageAdapter, String, String, Double, String, Double?)] = [
+            (
+                ChinaEasternMileageAdapter(),
+                "https://www.ceair.com/easternmiles/zh/integralDetails.html",
+                "<html><body><dl><dt>可用积分</dt><dd>24,600</dd><dt>定级里程</dt><dd>9,200</dd><dt>定级次数</dt><dd>6</dd><dt>会员卡号</dt><dd>600012345678</dd></dl><span>银卡</span></body></html>",
+                24_600, "银卡", 9_200
+            ),
+            (
+                JuneyaoAirMileageAdapter(),
+                "https://www.juneyaoair.com/personalCenter/integral/integralDetail",
+                "<html><body><div><span>可用积分</span><span>3,450</span></div><div><span>定级航段</span><span>8</span></div><span>金卡</span></body></html>",
+                3_450, "金卡", nil
+            ),
+            (
+                XiamenAirMileageAdapter(),
+                "https://ffp.xiamenair.com/scoreDetail",
+                "<html><body><div><span>可用积分</span><span>19,800</span></div><div><span>本年定级积分</span><span>5,500</span></div><span>白金卡</span></body></html>",
+                19_800, "白金卡", 5_500
+            ),
+            (
+                CathayPacificMileageAdapter(),
+                "https://www.cathaypacific.com/cx/sc_CN/membership/my-account/account-overview.html",
+                "<html><body><div><span>亚洲万里通里数</span><span>88,000 Asia Miles</span></div><div><span>会籍积分</span><span>420</span></div><div><span>里数有效期</span><span>2028-03-31</span></div><span>金卡</span></body></html>",
+                88_000, "金卡", 420
+            ),
+            (
+                ANAMileageAdapter(),
+                "https://www.ana.co.jp/zh/cn/amc/",
+                "<html><body><div><span>Mile Balance</span><span>45,000 miles</span></div><div><span>Premium Points</span><span>32,000</span></div><span>Platinum</span></body></html>",
+                45_000, "白金卡", 32_000
+            ),
+            (
+                ShenzhenAirMileageAdapter(),
+                ShenzhenAirMileageAdapter.memberOverviewURL,
+                "<html><body><table><tr><th>可用里程</th><td>21,300 公里</td></tr><tr><th>定级里程</th><td>4,100</td></tr><tr><th>知音卡号</th><td>CA0099887766</td></tr></table><span>银卡</span></body></html>",
+                21_300, "银卡", 4_100
+            ),
+            (
+                SichuanAirMileageAdapter(),
+                SichuanAirMileageAdapter.mileageInfoURL,
+                "<html><body><table><tr><th>当前可用里程</th><td>16,700 公里</td></tr><tr><th>定级里程</th><td>3,800</td></tr><tr><th>金熊猫卡号</th><td>3U88776655</td></tr></table><span>金卡</span></body></html>",
+                16_700, "金卡", 3_800
+            ),
+        ]
+        for (adapter, urlStr, html, expectedBalance, expectedTier, expectedQM) in remainingCases {
+            if case .parsed(let snap) = adapter.parseHTMLResponse(html, from: URL(string: urlStr), referenceDate: refDate) {
+                #expect(snap.availableBalance == expectedBalance, "Balance mismatch for \(adapter.issuerName)")
+                #expect(snap.tierName == expectedTier, "Tier mismatch for \(adapter.issuerName)")
+                if let expectedQM {
+                    #expect(snap.qualifyingMiles == expectedQM, "Qualifying miles mismatch for \(adapter.issuerName)")
+                }
+            } else {
+                Issue.record("Expected XPath parse to succeed for \(adapter.issuerName)")
+            }
+        }
+    }
+
+    @Test("WalletRepository.recordAirlineRefresh and calibration keep entitlements.valueDisplay synchronized with miles balance")
+    func airlineRefreshAndCalibrationSyncValueDisplay() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let repo = WalletRepository(container: db)
+        let (_, created) = try repo.createOrUpdateConnectedAirlineAccount(
+            entitlementId: "ac-value-display-test",
+            issuer: "中国国航",
+            programName: "凤凰知音",
+            memberNumber: "126521125532",
+            eliteTier: "普通卡"
+        )
+        #expect(created.valueDisplay == "未刷新")
+
+        let refreshed = try repo.recordAirlineRefresh(
+            basedOn: created,
+            verifiedMetadata: created.airlineMetadata,
+            redeemableBatches: [],
+            availableMiles: ScaledQuantity(minorUnits: 3_840_400, unit: .miles),
+            now: "2026-12-28T13:00:00.000Z"
+        )
+        #expect(refreshed.valueDisplay == "38404里程")
+
+        let calibrated = try repo.recordBalanceCheckpoint(
+            entitlementId: refreshed.id,
+            checkpoint: EntitlementLogEntry(
+                kind: .calibration,
+                deltaMinorUnits: 3_900_000,
+                unit: .miles,
+                effectiveAt: "2026-12-28T13:01:00.000Z",
+                origin: .manualMac,
+                createdAt: "2026-12-28T13:01:00.000Z"
+            ),
+            basedOn: refreshed,
+            now: "2026-12-28T13:01:00.000Z"
+        )
+        #expect(calibrated.valueDisplay == "39000里程")
+
+        let calLog = calibrated.logs.last(where: { $0.kind == .calibration && $0.deletedAt == nil })
+        let calLogId = try #require(calLog?.id)
+        let undone = try repo.softDeleteEntitlementLog(
+            entitlementId: calibrated.id,
+            logId: calLogId,
+            now: "2026-12-28T13:02:00.000Z"
+        )
+        #expect(undone.valueDisplay == "38404里程")
+    }
 }
 
 private struct LiveStubKeepAliveClient: AirlineMileageDirectClient {

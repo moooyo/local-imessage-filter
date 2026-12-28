@@ -1535,6 +1535,24 @@ public struct WalletDetailView: View {
                     }
                     .drElevatedCard(cornerRadius: 14)
                 }
+            } else if meta.redeemableVerifiedAt != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("到期与考核日程")
+                        .font(DRFont.bodyStrong)
+                        .foregroundStyle(DRColor.ink)
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(DRColor.good)
+                        Text("官网已核验 · 近期无即将到期里程")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .drElevatedCard(cornerRadius: 14)
+                }
             }
         }
 

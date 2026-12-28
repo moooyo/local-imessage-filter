@@ -395,6 +395,7 @@ extension WalletRepository {
                         effectiveAt: observation, origin: .airlineAPI, createdAt: observation
                     )
                     rec.ledger = LocalMerge.mergeEntitlementLogs(rec.ledger, [entry])
+                    rec.valueDisplay = quantity.formattedString
                 }
                 rec.airlineMetadata = metadata
                 if rec.hasDisprovedRedeemableExpiryBatches {
@@ -659,6 +660,9 @@ extension WalletRepository {
                 let prior = FieldClock.latest(rec.airlineMetadata.calibratedAt, rec.airlineMetadata.redeemableVerifiedAt)
                 rec.airlineMetadata.calibratedAt = FieldClock.next(now, after: prior)
                 rec.airlineMetadata.redeemableBatchesPendingVerification = true
+                if let updatedBalance = BalanceCalculator.remainingBalance(from: rec.logs) {
+                    rec.valueDisplay = updatedBalance.formattedString
+                }
             }
             try rec.update(db)
             return rec
@@ -686,6 +690,9 @@ extension WalletRepository {
             }
             if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
+                if let updatedBalance = BalanceCalculator.remainingBalance(from: rec.logs) {
+                    rec.valueDisplay = updatedBalance.formattedString
+                }
             } else if rec.usesRollingBatches {
                 let today = CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
                 Self.syncRollingPoolExpiry(&rec, asOf: today)
