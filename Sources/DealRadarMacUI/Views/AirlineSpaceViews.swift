@@ -272,10 +272,17 @@ private struct AirlineMembershipListRowView: View {
         store.isAirlineRefreshing(account.id)
     }
 
-    private var nextRedeemableExpiry: AirlineValidityEvent? {
-        account.validityEvents.first {
+    private static let nearTermExpiryWindowDays = 90
+
+    private var upcomingRedeemableExpiry: (event: AirlineValidityEvent, days: Int)? {
+        guard let event = account.validityEvents.first(where: {
             $0.kind == .redeemableExpiry && $0.localDate >= store.referenceDate
+        }) else {
+            return nil
         }
+        let days = civilDaysBetween(store.referenceDate, event.localDate)
+        guard days <= Self.nearTermExpiryWindowDays else { return nil }
+        return (event, days)
     }
 
     var body: some View {
@@ -376,14 +383,19 @@ private struct AirlineMembershipListRowView: View {
     private var statusBadge: some View {
         if meta.sessionNeedsReauth {
             SemanticTag("需重新登录", tone: .warning)
-        } else if let exp = nextRedeemableExpiry {
-            let days = civilDaysBetween(store.referenceDate, exp.localDate)
+        } else if let upcoming = upcomingRedeemableExpiry {
+            let exp = upcoming.event
+            let days = upcoming.days
             let tone: SemanticTag.Tone = days <= 30 ? .warning : .neutral
             let amountText = exp.redeemableMiles.map {
                 let n = NSDecimalNumber(decimal: $0.decimalValue).doubleValue
                 return "\(Int(n.rounded()).formatted(.number.grouping(.automatic)))"
             } ?? ""
-            let dateText = days <= 30 ? "\(max(days, 0)) 天内到期" : "\(exp.localDate.month)月\(exp.localDate.day)日到期"
+            let verb = exp.isRollingActivityExpiry ? "保活截止" : "到期"
+            let dateLabel = exp.localDate.year != store.referenceDate.year
+                ? "\(exp.localDate.year)年\(exp.localDate.month)月\(exp.localDate.day)日"
+                : "\(exp.localDate.month)月\(exp.localDate.day)日"
+            let dateText = days <= 30 ? "\(max(days, 0)) 天内\(verb)" : "\(dateLabel)\(verb)"
             SemanticTag(amountText.isEmpty ? dateText : "\(amountText) · \(dateText)", tone: tone)
         } else if store.hasSavedAirlineCredential(account.id) {
             SemanticTag("直连正常", tone: .positive)
