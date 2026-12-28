@@ -1307,13 +1307,14 @@ public struct MacRootView: View {
         showAirlinePopover = true
     }
 
-    private func openAirlineLogin(_ entitlementId: String) {
+    private func openAirlineLogin(_ entitlementId: String, initialNotice: String? = nil) {
         guard let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: nil) else { return }
         showAirlinePopover = false
         airlineLoginTarget = .existing(
             entitlementId: detail.entitlement.id,
             issuerName: detail.entitlement.issuer,
-            accountTitle: detail.entitlement.title
+            accountTitle: detail.entitlement.title,
+            initialNotice: initialNotice
         )
     }
 
@@ -1330,8 +1331,8 @@ public struct MacRootView: View {
         Task {
             let outcome = await store.refreshAirlineAccount(entitlementId: entitlementId)
             switch outcome {
-            case .needsWebLogin, .tokenExpired:
-                openAirlineLogin(entitlementId)
+            case .needsWebLogin(let reason), .tokenExpired(let reason):
+                openAirlineLogin(entitlementId, initialNotice: reason)
             case .success, .failed:
                 break
             }

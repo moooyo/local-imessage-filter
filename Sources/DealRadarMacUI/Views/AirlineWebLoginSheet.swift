@@ -18,6 +18,7 @@ public struct AirlineLoginTarget: Identifiable, Hashable, Sendable {
 
     public let issuerName: String
     public let mode: Mode
+    public let initialNotice: String?
 
     public var entitlementId: String {
         switch mode {
@@ -46,46 +47,77 @@ public struct AirlineLoginTarget: Identifiable, Hashable, Sendable {
 
     public var id: String { entitlementId }
 
-    public init(entitlementId: String, issuerName: String, accountTitle: String) {
+    public init(entitlementId: String, issuerName: String, accountTitle: String, initialNotice: String? = nil) {
         self.issuerName = issuerName
         self.mode = .existing(entitlementId: entitlementId, accountTitle: accountTitle)
+        self.initialNotice = initialNotice
     }
 
     public static func existing(
         entitlementId: String,
         issuerName: String,
-        accountTitle: String
+        accountTitle: String,
+        initialNotice: String? = nil
     ) -> AirlineLoginTarget {
-        AirlineLoginTarget(entitlementId: entitlementId, issuerName: issuerName, accountTitle: accountTitle)
+        AirlineLoginTarget(
+            entitlementId: entitlementId,
+            issuerName: issuerName,
+            accountTitle: accountTitle,
+            initialNotice: initialNotice
+        )
     }
 
     public static func onboarding(
         issuerName: String,
         existingHoldingId: String? = nil,
-        draftEntitlementId: String = UUID().uuidString
+        draftEntitlementId: String = UUID().uuidString,
+        initialNotice: String? = nil
     ) -> AirlineLoginTarget {
         AirlineLoginTarget(
             issuerName: issuerName,
-            mode: .onboarding(draftEntitlementId: draftEntitlementId, existingHoldingId: existingHoldingId)
+            mode: .onboarding(draftEntitlementId: draftEntitlementId, existingHoldingId: existingHoldingId),
+            initialNotice: initialNotice
         )
     }
 
-    private init(issuerName: String, mode: Mode) {
+    private init(issuerName: String, mode: Mode, initialNotice: String?) {
         self.issuerName = issuerName
         self.mode = mode
+        self.initialNotice = initialNotice
     }
 }
 
 #if canImport(WebKit) && canImport(AppKit)
 
-/// Native macOS interactive WebView sheet for signing into an airline portal, passively capturing
-/// authenticated cookies/tokens/official JSON endpoints (across main frame and sub-iframes),
-/// previewing recognized member data, storing credentials in the Mac Keychain, and verifying direct API sync.
+/// Native-first hybrid macOS login sheet for airline accounts.
+/// Presents a native macOS account/password form backed by a pre-warmed official `WKWebView`
+/// so password encryption, WAF/device fingerprints, and cookies stay 100% official.
+/// Automatically expands to the interactive WebView only when a portal prompts for a slider CAPTCHA
+/// or SMS 2FA (with 1-click SMS OTP detection from local Mac Messages), or when the user chooses
+/// web/QR login directly.
 public struct AirlineWebLoginSheet: View {
+    private enum PresentationMode {
+        case nativeForm
+        case interactiveWeb
+    }
+
     let store: WorkspaceStore
     let target: AirlineLoginTarget
 
     @Environment(\.dismiss) private var dismiss
+
+    @State private var presentationMode: PresentationMode = .nativeForm
+    @State private var username: String = ""
+    @State private var password: String = ""
+    @State private var rememberCredentials: Bool = true
+    @State private var hasExistingSavedLogin: Bool = false
+    @State private var isSubmittingNativeLogin: Bool = false
+    @State private var userInitiatedSubmission: Bool = false
+    @State private var nativeStatusText: String?
+    @State private var verificationHint: String?
+    @State private var detectedSMSCode: AirlineSMSVerificationCodeMatch?
+    @State private var nativeLoginTask: Task<Void, Never>?
+    @State private var smsPollTask: Task<Void, Never>?
 
     @State private var holder = AirlineWebViewHolder()
     @State private var addressText: String = ""
@@ -161,6 +193,270 @@ public struct AirlineWebLoginSheet: View {
     }
 
     public var body: some View {
+        ZStack {
+            // Keep the official WebView alive with stable view identity at a full 900x600 desktop viewport
+            // even while the compact 460x404 native card is shown, so expanding for a slider CAPTCHA or SMS 2FA
+            // preserves the already-submitted form state with zero reload.
+            interactiveWebContainer
+                .frame(
+                    minWidth: presentationMode == .nativeForm ? 900 : 760,
+                    idealWidth: 900,
+                    maxWidth: presentationMode == .nativeForm ? 900 : 940,
+                    minHeight: presentationMode == .nativeForm ? 600 : 500,
+                    idealHeight: 600,
+                    maxHeight: presentationMode == .nativeForm ? 600 : 640
+                )
+                .opacity(presentationMode == .interactiveWeb ? 1 : 0.001)
+                .allowsHitTesting(presentationMode == .interactiveWeb)
+                .accessibilityHidden(presentationMode != .interactiveWeb)
+
+            if presentationMode == .nativeForm {
+                nativeFormContainer
+                    .frame(width: 460, height: 404)
+                    .transition(.opacity)
+            }
+        }
+        .frame(
+            minWidth: presentationMode == .nativeForm ? 460 : 760,
+            idealWidth: presentationMode == .nativeForm ? 460 : 900,
+            maxWidth: presentationMode == .nativeForm ? 460 : 940,
+            minHeight: presentationMode == .nativeForm ? 404 : 500,
+            idealHeight: presentationMode == .nativeForm ? 404 : 600,
+            maxHeight: presentationMode == .nativeForm ? 404 : 640
+        )
+        .clipped()
+        .drOpaqueSheetSurface()
+        .task {
+            guard !hasLoadedInitialURL else { return }
+            hasLoadedInitialURL = true
+
+            if let notice = target.initialNotice, !notice.isEmpty {
+                statusMessage = notice
+                isErrorStatus = notice.contains("失败") || notice.contains("错误") || notice.contains("冻结")
+            }
+
+            if let saved = await store.loadSavedAirlineLoginAccount(entitlementId: target.entitlementId) {
+                username = saved.username
+                password = saved.password
+                rememberCredentials = true
+                hasExistingSavedLogin = true
+            }
+
+            let preferred: URL?
+            if target.isOnboarding {
+                preferred = preset?.mileagePageURL ?? preset?.portalURL
+            } else {
+                let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
+                preferred = await AirlineWebScraper.preferredTargetURL(
+                    for: canonicalIssuer,
+                    entitlementId: target.entitlementId,
+                    credentialStore: credStore
+                )
+            }
+            initialURL = preferred
+            if let preferred {
+                addressText = preferred.absoluteString
+                if let webView = holder.webView, webView.url == nil {
+                    webView.load(URLRequest(url: preferred))
+                }
+            } else {
+                presentationMode = .interactiveWeb
+                statusMessage = "该航司暂无预设网址，请在上方地址栏输入官网 https:// 地址并回车打开。"
+                isErrorStatus = false
+            }
+        }
+        .onChange(of: presentationMode) { _, mode in
+            if mode == .interactiveWeb {
+                startSMSCodePolling()
+            } else {
+                stopSMSCodePolling()
+            }
+        }
+        .onDisappear {
+            nativeLoginTask?.cancel()
+            nativeLoginTask = nil
+            autoSaveTask?.cancel()
+            autoSaveTask = nil
+            stopSMSCodePolling()
+            guard target.isOnboarding && !didCompleteOnboarding else { return }
+            let issuer = canonicalIssuer
+            let draftId = target.entitlementId
+            let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
+            Task { @MainActor in
+                await AirlineWebScraper.clearSession(
+                    for: issuer,
+                    entitlementId: draftId,
+                    credentialStore: credStore
+                )
+            }
+        }
+    }
+
+    // MARK: - Native Login Card (Default)
+
+    private var nativeFormContainer: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                IssuerMarkView(issuer: canonicalIssuer, size: 40, cornerRadius: 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(target.isOnboarding ? "登录\(canonicalIssuer)" : "重新登录\(canonicalIssuer)")
+                        .font(DRFont.toolbarTitle)
+                        .foregroundStyle(DRColor.ink)
+                    HStack(spacing: 6) {
+                        if let prog = preset?.programName {
+                            Text(prog)
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                            Text("·")
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                        }
+                        Text("官方安全通道 · 仅存本机钥匙串")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Text("账号")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 44, alignment: .leading)
+                    TextField("手机号 / 会员号 / 邮箱", text: $username)
+                        .textFieldStyle(.plain)
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.ink)
+                        .disabled(isSubmittingNativeLogin || isExtracting)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+
+                Rectangle().fill(DRColor.line).frame(height: 1)
+
+                HStack(spacing: 12) {
+                    Text("密码")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 44, alignment: .leading)
+                    SecureField("官网登录密码", text: $password)
+                        .textFieldStyle(.plain)
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.ink)
+                        .disabled(isSubmittingNativeLogin || isExtracting)
+                        .onSubmit {
+                            startNativeLogin()
+                        }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+            }
+            .drElevatedCard(cornerRadius: 12)
+            .padding(.horizontal, 22)
+
+            HStack(spacing: 8) {
+                Toggle("记住账号密码（会话过期时后台自动重登）", isOn: $rememberCredentials)
+                    .toggleStyle(.checkbox)
+                    .font(DRFont.footnote)
+                    .foregroundStyle(DRColor.ink)
+                    .disabled(isSubmittingNativeLogin || isExtracting)
+                Spacer(minLength: 4)
+                if hasExistingSavedLogin {
+                    Button("清除已存密码") {
+                        Task { await clearSavedLoginAccount() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.danger)
+                    .disabled(isSubmittingNativeLogin || isExtracting)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 14)
+
+            Text("使用官方网页前端完成加密登录；若航司触发滑块或短信验证，将自动展开验证画面，通过后立刻保存并关闭。")
+                .font(DRFont.caption)
+                .foregroundStyle(DRColor.dim)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 22)
+                .padding(.top, 8)
+
+            if isSubmittingNativeLogin || isExtracting {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(nativeStatusText ?? statusMessage ?? "正在连接\(canonicalIssuer)官网登录…")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.accent)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 14)
+            } else if let statusMessage {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: isErrorStatus ? "exclamationmark.triangle.fill" : "info.circle")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(isErrorStatus ? DRColor.danger : DRColor.dim)
+                    Text(statusMessage)
+                        .font(DRFont.footnote)
+                        .foregroundStyle(isErrorStatus ? DRColor.danger : DRColor.dim)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 14)
+            }
+
+            Spacer(minLength: 14)
+
+            Divider().overlay(DRColor.line)
+
+            HStack(spacing: 10) {
+                Button("改用官网网页 / 扫码登录…") {
+                    switchToInteractiveWeb(hint: nil)
+                }
+                .buttonStyle(.plain)
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.accent)
+                .disabled(isExtracting)
+
+                Spacer(minLength: 8)
+
+                Button("取消") {
+                    dismiss()
+                }
+                .buttonStyle(.drNeutral)
+                .keyboardShortcut(.cancelAction)
+                .disabled(isExtracting)
+
+                Button {
+                    startNativeLogin()
+                } label: {
+                    Text(isSubmittingNativeLogin || isExtracting ? "登录中…" : "登录并同步")
+                }
+                .buttonStyle(.drPrimary)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || password.isEmpty
+                        || isSubmittingNativeLogin
+                        || isExtracting
+                )
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .background(DRColor.page)
+    }
+
+    // MARK: - Interactive WebView Mode (Verification / QR / Fallback)
+
+    private var interactiveWebContainer: some View {
         VStack(spacing: 0) {
             headerBar
                 .fixedSize(horizontal: false, vertical: true)
@@ -176,6 +472,52 @@ public struct AirlineWebLoginSheet: View {
                     .frame(height: 2)
             } else {
                 Rectangle().fill(DRColor.line).frame(height: 1)
+            }
+
+            if let verificationHint {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.point.up.left.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.accent)
+                    Text(verificationHint)
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .lineLimit(2)
+                    Spacer(minLength: 6)
+                    if let sms = detectedSMSCode {
+                        Button("填入验证码 \(sms.code)") {
+                            Task { await injectDetectedSMSCode(sms.code) }
+                        }
+                        .buttonStyle(.drCompactPrimary)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(DRColor.accent.opacity(0.09))
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                Divider().overlay(DRColor.accent.opacity(0.22))
+            } else if let sms = detectedSMSCode {
+                HStack(spacing: 8) {
+                    Image(systemName: "message.badge.filled.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(DRColor.good)
+                    Text("已从本机短信检测到\(canonicalIssuer)验证码 \(sms.code)")
+                        .font(DRFont.footnoteStrong)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                    Spacer(minLength: 6)
+                    Button("一键填入") {
+                        Task { await injectDetectedSMSCode(sms.code) }
+                    }
+                    .buttonStyle(.drCompactPrimary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(DRColor.good.opacity(0.10))
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                Divider().overlay(DRColor.good.opacity(0.25))
             }
 
             AirlineLoginWebView(
@@ -226,51 +568,9 @@ public struct AirlineWebLoginSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)
         }
-        .frame(minWidth: 760, idealWidth: 900, maxWidth: 940, minHeight: 500, idealHeight: 600, maxHeight: 640)
-        .drOpaqueSheetSurface()
-        .task {
-            guard !hasLoadedInitialURL else { return }
-            hasLoadedInitialURL = true
-            let preferred: URL?
-            if target.isOnboarding {
-                preferred = preset?.mileagePageURL ?? preset?.portalURL
-            } else {
-                let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
-                preferred = await AirlineWebScraper.preferredTargetURL(
-                    for: canonicalIssuer,
-                    entitlementId: target.entitlementId,
-                    credentialStore: credStore
-                )
-            }
-            initialURL = preferred
-            if let preferred {
-                addressText = preferred.absoluteString
-                if let webView = holder.webView, webView.url == nil {
-                    webView.load(URLRequest(url: preferred))
-                }
-            } else {
-                statusMessage = "该航司暂无预设网址，请在上方地址栏输入官网 https:// 地址并回车打开。"
-                isErrorStatus = false
-            }
-        }
-        .onDisappear {
-            autoSaveTask?.cancel()
-            autoSaveTask = nil
-            guard target.isOnboarding && !didCompleteOnboarding else { return }
-            let issuer = canonicalIssuer
-            let draftId = target.entitlementId
-            let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
-            Task { @MainActor in
-                await AirlineWebScraper.clearSession(
-                    for: issuer,
-                    entitlementId: draftId,
-                    credentialStore: credStore
-                )
-            }
-        }
     }
 
-    // MARK: - Header, 2-Step Guide & Browser Controls
+    // MARK: - Header, Stepper & Browser Controls
 
     private var headerBar: some View {
         HStack(spacing: 12) {
@@ -288,9 +588,7 @@ public struct AirlineWebLoginSheet: View {
                             .foregroundStyle(DRColor.dim)
                     }
                 }
-                Text(target.isOnboarding
-                     ? "完成官网登录后自动保存本机登录态并关闭，后续在后台直连同步余额、定级里程、航段与到期明细。"
-                     : "重新登录后自动更新本机钥匙串登录态并在后台刷新；如需切换账号可点右侧菜单清除登录态。")
+                Text("完成官网登录后自动保存本机登录态并关闭，后续在后台直连同步余额、定级里程、航段与到期明细。")
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .lineLimit(1)
@@ -463,32 +761,55 @@ public struct AirlineWebLoginSheet: View {
                 .help(isLoadingPage ? "停止加载" : "刷新页面")
             }
 
-            TextField("https://", text: $addressText)
-                .textFieldStyle(.roundedBorder)
-                .font(DRFont.footnote.monospacedDigit())
+            TextField("https://...", text: $addressText)
+                .textFieldStyle(.plain)
+                .font(DRFont.footnote)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(DRColor.paper, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(DRColor.line, lineWidth: 1)
+                }
                 .onSubmit {
                     navigateToAddressBar()
                 }
+
+            if preset != nil {
+                Button("原生登录") {
+                    nativeLoginTask?.cancel()
+                    isSubmittingNativeLogin = false
+                    verificationHint = nil
+                    presentationMode = .nativeForm
+                }
+                .buttonStyle(.drCompactNeutral)
+                .help("返回原生账号密码登录卡片")
+            }
 
             if let mileageURL = preset?.mileagePageURL {
                 Button("里程页") {
                     loadURL(mileageURL)
                 }
                 .buttonStyle(.drCompactNeutral)
-                .help("跳转到\(canonicalIssuer)里程 / 积分页面")
+                .help("跳转到预设里程/积分明细页")
             }
 
             Menu {
                 if let portalURL = preset?.portalURL {
-                    Button("打开官网首页") {
+                    Button("打开航司首页") {
                         loadURL(portalURL)
                     }
                 }
+                if let url = holder.webView?.url ?? preset?.portalURL {
+                    Button("在默认浏览器打开") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                Divider()
                 Button("复制脱敏接口诊断") {
                     Task { await copyRedactedDiagnostic() }
                 }
-                Divider()
-                Button("清除本地登录态并重登", role: .destructive) {
+                Button("清除本账户登录态并重载", role: .destructive) {
                     Task { await resetSessionAndReload() }
                 }
             } label: {
@@ -555,7 +876,169 @@ public struct AirlineWebLoginSheet: View {
         return target.isOnboarding ? "保存登录态并后台同步" : "保存会话并刷新"
     }
 
-    // MARK: - Actions
+    // MARK: - Native Login Automation Actions
+
+    private func startNativeLogin() {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUser.isEmpty, !password.isEmpty, !isSubmittingNativeLogin, !isExtracting else { return }
+
+        nativeLoginTask?.cancel()
+        statusMessage = nil
+        isErrorStatus = false
+        verificationHint = nil
+        userInitiatedSubmission = true
+        isSubmittingNativeLogin = true
+        nativeStatusText = "正在连接\(canonicalIssuer)官方登录页…"
+
+        let passCopy = password
+        nativeLoginTask = Task { @MainActor in
+            await runNativeLoginFlow(username: trimmedUser, password: passCopy)
+        }
+    }
+
+    private func runNativeLoginFlow(username: String, password: String) async {
+        defer {
+            isSubmittingNativeLogin = false
+            nativeStatusText = nil
+        }
+
+        let waitDeadline = Date().addingTimeInterval(6)
+        while holder.webView == nil && Date() < waitDeadline {
+            try? await Task.sleep(for: .milliseconds(100))
+            if Task.isCancelled { return }
+        }
+        guard let webView = holder.webView else {
+            statusMessage = "官网通道初始化失败，请改用官网网页登录。"
+            isErrorStatus = true
+            return
+        }
+
+        if webView.url == nil, let start = initialURL ?? preset?.mileagePageURL ?? preset?.portalURL {
+            webView.load(URLRequest(url: start))
+        }
+
+        let deadline = Date().addingTimeInterval(20)
+        var hasSubmitted = false
+        var fillAttempts = 0
+
+        while Date() < deadline && !Task.isCancelled && !didDismissAfterSuccess {
+            try? await Task.sleep(for: .milliseconds(420))
+            if Task.isCancelled || didDismissAfterSuccess { return }
+
+            let currentRaw = webView.url?.absoluteString ?? addressText
+            let onLogin = isLoginOrAuthURL(currentRaw)
+
+            let hasLiveData = hasCapturedMileage || livePreview?.memberNumber != nil
+            if !onLogin && !currentRaw.isEmpty && (hasLiveData || (hasSubmitted && !webView.isLoading)) {
+                nativeStatusText = "登录成功，正在保存本机登录态…"
+                try? await Task.sleep(for: .milliseconds(1100))
+                if Task.isCancelled || didDismissAfterSuccess { return }
+                await extractAndSync(automatic: true)
+                return
+            }
+
+            guard !webView.isLoading else {
+                nativeStatusText = hasSubmitted ? "官网正在校验登录…" : "正在加载\(canonicalIssuer)官网登录页…"
+                continue
+            }
+
+            if hasSubmitted {
+                let rawState = try? await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+                switch AirlineWebLoginAutomator.parsePageState(rawState) {
+                case .captcha:
+                    switchToInteractiveWeb(hint: "官网需要完成滑块人机验证，请划完下方验证，通过后将自动保存登录态并关闭。")
+                    return
+                case .smsCode:
+                    switchToInteractiveWeb(hint: "官网需要短信验证码校验，输入验证码（或点右侧一键填入）后将自动保存并关闭。")
+                    return
+                case .error(let msg):
+                    statusMessage = msg
+                    isErrorStatus = true
+                    return
+                case .pending:
+                    nativeStatusText = "官网正在校验登录…"
+                }
+            } else {
+                fillAttempts += 1
+                nativeStatusText = "正在填入凭据并提交…"
+                let script = AirlineWebLoginAutomator.makeAutoFillScript(
+                    issuerName: canonicalIssuer,
+                    username: username,
+                    password: password
+                )
+                let rawStep = try? await webView.evaluateJavaScript(script) as? String
+                switch AirlineWebLoginAutomator.parseAutoFillStepResult(rawStep) {
+                case .submitted:
+                    hasSubmitted = true
+                    nativeStatusText = "已提交登录，正在校验…"
+                case .switchedToPasswordTab:
+                    nativeStatusText = "正在切换至账号密码登录…"
+                case .waitingForForm:
+                    nativeStatusText = "等待登录表单就绪…"
+                case .manualRequired:
+                    if fillAttempts >= 4 {
+                        switchToInteractiveWeb(hint: "\(canonicalIssuer)当前页面需手动操作，请在下方完成登录。")
+                        return
+                    }
+                }
+            }
+        }
+
+        if !didDismissAfterSuccess && !Task.isCancelled {
+            switchToInteractiveWeb(hint: "自动登录等待超时，请在下方官网页面继续完成验证或登录。")
+        }
+    }
+
+    private func switchToInteractiveWeb(hint: String?) {
+        nativeLoginTask?.cancel()
+        isSubmittingNativeLogin = false
+        nativeStatusText = nil
+        verificationHint = hint
+        presentationMode = .interactiveWeb
+    }
+
+    private func clearSavedLoginAccount() async {
+        await store.deleteSavedAirlineLoginAccount(entitlementId: target.entitlementId, issuerName: canonicalIssuer)
+        hasExistingSavedLogin = false
+        password = ""
+        rememberCredentials = false
+    }
+
+    private func startSMSCodePolling() {
+        stopSMSCodePolling()
+        smsPollTask = Task { @MainActor in
+            while !Task.isCancelled && !didDismissAfterSuccess {
+                if let match = await store.latestAirlineSMSVerificationCode(forIssuer: canonicalIssuer) {
+                    if detectedSMSCode?.code != match.code {
+                        detectedSMSCode = match
+                    }
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func stopSMSCodePolling() {
+        smsPollTask?.cancel()
+        smsPollTask = nil
+    }
+
+    private func injectDetectedSMSCode(_ code: String) async {
+        guard let webView = holder.webView else { return }
+        let script = AirlineWebLoginAutomator.makeFillSMSCodeScript(code: code)
+        let ok = (try? await webView.evaluateJavaScript(script) as? Bool) ?? false
+        if ok {
+            statusMessage = "已填入短信验证码 \(code)，请点击页面登录按钮完成验证。"
+            isErrorStatus = false
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+            statusMessage = "未定位到验证码输入框，已将 \(code) 复制到剪贴板，请直接粘贴。"
+            isErrorStatus = false
+        }
+    }
+
+    // MARK: - Browser & Session Extraction Actions
 
     private func navigateToAddressBar() {
         var raw = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -597,26 +1080,40 @@ public struct AirlineWebLoginSheet: View {
 
     private func scheduleAutoSaveIfReady(triggerURL: String?, fromCapturedData: Bool) {
         guard !didDismissAfterSuccess, !isExtracting else { return }
+        if presentationMode == .nativeForm && !userInitiatedSubmission {
+            return
+        }
         let raw = triggerURL ?? addressText
         guard !raw.isEmpty, !isLoginOrAuthURL(raw) else { return }
 
-        // For existing-account re-login, only auto-complete after the user actually passed through a login page
-        // so opening the sheet on a still-valid session lets them clear/switch accounts calmly.
-        if !target.isOnboarding && !sawLoginPage {
+        if !target.isOnboarding && !sawLoginPage && !userInitiatedSubmission {
             return
         }
         if !fromCapturedData {
-            guard sawLoginPage else { return }
+            guard sawLoginPage || userInitiatedSubmission else { return }
             guard lastAutoSaveAttemptURL != raw else { return }
             lastAutoSaveAttemptURL = raw
         }
 
         autoSaveTask?.cancel()
         autoSaveTask = Task { @MainActor in
-            let settleMs: UInt64 = fromCapturedData ? 1200 : 1200
-            try? await Task.sleep(for: .milliseconds(settleMs))
+            try? await Task.sleep(for: .milliseconds(1200))
             guard !Task.isCancelled, !didDismissAfterSuccess, !isExtracting else { return }
             await extractAndSync(automatic: true)
+        }
+    }
+
+    private func persistOrClearLoginAccountCredential(entitlementId: String) async {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rememberCredentials, !trimmedUser.isEmpty, !password.isEmpty {
+            let loginCred = AirlineLoginAccountCredential(
+                issuerName: canonicalIssuer,
+                username: trimmedUser,
+                password: password
+            )
+            await store.saveAirlineLoginAccount(loginCred, entitlementId: entitlementId)
+        } else if !rememberCredentials && hasExistingSavedLogin {
+            await store.deleteSavedAirlineLoginAccount(entitlementId: entitlementId)
         }
     }
 
@@ -669,6 +1166,7 @@ public struct AirlineWebLoginSheet: View {
         }
 
         let outcome: AirlineDirectAPIRefreshOutcome
+        var finalEntitlementId = target.entitlementId
         if target.isOnboarding {
             let result = await store.completeAirlineOnboardingLogin(
                 cred,
@@ -679,8 +1177,9 @@ public struct AirlineWebLoginSheet: View {
                 deferBackgroundRefresh: true
             )
             outcome = result.outcome
-            if result.entitlementId != nil {
+            if let createdId = result.entitlementId {
                 didCompleteOnboarding = true
+                finalEntitlementId = createdId
             }
         } else {
             outcome = await store.saveAirlineCredentialAndRefresh(
@@ -694,7 +1193,9 @@ public struct AirlineWebLoginSheet: View {
         switch outcome {
         case .success:
             didDismissAfterSuccess = true
-            if let url = webView.url, let uuid = UUID(uuidString: target.entitlementId) {
+            nativeLoginTask?.cancel()
+            await persistOrClearLoginAccountCredential(entitlementId: finalEntitlementId)
+            if let url = webView.url, let uuid = UUID(uuidString: finalEntitlementId) {
                 AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
             }
             dismiss()
@@ -729,12 +1230,14 @@ public struct AirlineWebLoginSheet: View {
     }
 
     private func resetSessionAndReload() async {
+        nativeLoginTask?.cancel()
         autoSaveTask?.cancel()
         autoSaveTask = nil
         lastAutoSaveAttemptURL = nil
         capturedRequests.removeAll()
         livePreview = nil
         sawLoginPage = false
+        userInitiatedSubmission = false
         await store.clearAirlineSession(entitlementId: target.entitlementId, issuerName: canonicalIssuer)
         statusMessage = "已清除该账户的本地 Cookie 与钥匙串凭证，请重新登录。"
         isErrorStatus = false

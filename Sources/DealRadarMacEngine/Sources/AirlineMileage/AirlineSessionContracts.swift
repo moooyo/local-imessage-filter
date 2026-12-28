@@ -322,6 +322,96 @@ public enum AirlineKeychainStore {
     }
 }
 
+/// Optional device-local airline website login credentials stored strictly in the Mac Keychain
+/// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) to support native login autofill and
+/// silent background session renewal when an airline's short web session expires.
+public struct AirlineLoginAccountCredential: Codable, Hashable, Sendable {
+    public var issuerName: String
+    public var username: String
+    public var password: String
+    public var updatedAt: Date
+
+    public init(
+        issuerName: String,
+        username: String,
+        password: String,
+        updatedAt: Date = Date()
+    ) {
+        self.issuerName = issuerName
+        self.username = username
+        self.password = password
+        self.updatedAt = updatedAt
+    }
+}
+
+public protocol AirlineLoginAccountStore: Sendable {
+    func save(_ credential: AirlineLoginAccountCredential, entitlementId: String) throws
+    func load(entitlementId: String) -> AirlineLoginAccountCredential?
+    func delete(entitlementId: String)
+}
+
+public struct SystemAirlineLoginAccountKeychainStore: AirlineLoginAccountStore {
+    public init() {}
+
+    public func save(_ credential: AirlineLoginAccountCredential, entitlementId: String) throws {
+        try AirlineLoginKeychainStore.save(credential, entitlementId: entitlementId)
+    }
+
+    public func load(entitlementId: String) -> AirlineLoginAccountCredential? {
+        AirlineLoginKeychainStore.load(entitlementId: entitlementId)
+    }
+
+    public func delete(entitlementId: String) {
+        AirlineLoginKeychainStore.delete(entitlementId: entitlementId)
+    }
+}
+
+public enum AirlineLoginKeychainStore {
+    private static let service = "dev.moooyo.rewardsfilter.airline-login"
+
+    public static func save(_ credential: AirlineLoginAccountCredential, entitlementId: String) throws {
+        let data = try JSONEncoder().encode(credential)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: entitlementId,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "DealRadar.Keychain", code: Int(status))
+        }
+    }
+
+    public static func load(entitlementId: String) -> AirlineLoginAccountCredential? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: entitlementId,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else {
+            return nil
+        }
+        return try? JSONDecoder().decode(AirlineLoginAccountCredential.self, from: data)
+    }
+
+    public static func delete(entitlementId: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: entitlementId,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
 /// Mac-only bridge applying official airline API replay snapshots directly into `WalletRepository`.
 public final class AirlineMileageRefreshService: Sendable {
     private let walletRepo: WalletRepository

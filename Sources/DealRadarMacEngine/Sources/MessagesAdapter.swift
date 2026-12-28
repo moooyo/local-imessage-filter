@@ -371,6 +371,59 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         return Date(timeIntervalSinceReferenceDate: seconds)
     }
 
+    /// Queries the most recent inbound messages from `chat.db` (read-only) for an airline login SMS
+    /// verification code received within `withinSeconds` of `now`.
+    public func latestAirlineVerificationCode(
+        forIssuer issuerName: String,
+        withinSeconds: TimeInterval = 180,
+        now: Date = Date()
+    ) -> AirlineSMSVerificationCodeMatch? {
+        guard FileManager.default.isReadableFile(atPath: chatDBURL.path) else { return nil }
+        let cutoff = now.addingTimeInterval(-max(10, withinSeconds))
+        let match: AirlineSMSVerificationCodeMatch?? = try? withReadOnlyDB { db -> AirlineSMSVerificationCodeMatch? in
+            let sql = """
+                SELECT m.text, m.attributedBody, m.date, COALESCE(h.id, '') AS sender
+                FROM message m
+                LEFT JOIN handle h ON h.ROWID = m.handle_id
+                WHERE m.is_from_me = 0
+                ORDER BY m.ROWID DESC
+                LIMIT 12;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let rawDate = sqlite3_column_int64(stmt, 2)
+                let msgDate = Self.date(fromAppleTimestamp: rawDate)
+                if msgDate < cutoff { continue }
+                let plainText: String = {
+                    if let cText = sqlite3_column_text(stmt, 0) {
+                        let s = String(cString: cText).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty { return s }
+                    }
+                    if let blob = sqlite3_column_blob(stmt, 1) {
+                        let len = Int(sqlite3_column_bytes(stmt, 1))
+                        if len > 0, let decoded = Self.extractText(fromAttributedBody: Data(bytes: blob, count: len)) {
+                            return decoded
+                        }
+                    }
+                    return ""
+                }()
+                guard !plainText.isEmpty else { continue }
+                let sender = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                if let code = AirlineWebLoginAutomator.extractVerificationCode(
+                    fromSMS: plainText,
+                    sender: sender,
+                    issuerName: issuerName
+                ) {
+                    return AirlineSMSVerificationCodeMatch(code: code, sender: sender, receivedAt: msgDate)
+                }
+            }
+            return nil
+        }
+        return match ?? nil
+    }
+
     // MARK: - Private Helpers
 
     private struct RawMessageRow {

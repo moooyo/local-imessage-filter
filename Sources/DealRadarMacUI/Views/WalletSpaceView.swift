@@ -1574,9 +1574,35 @@ public struct WalletDetailView: View {
                 EditorialKVRow("等级有效期", value: walletCivilDateDisplay(tierExpiry))
             }
             EditorialKVRow("定级里程", value: meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新")
-            EditorialKVRow("定级航段", value: meta.qualifyingSegments.map(formattedSegments) ?? "未刷新", showBottomDivider: meta.lastRefreshedAt != nil)
+            let hasSavedAutoLogin = store.hasSavedAirlineLoginAccount(detail.id)
+            EditorialKVRow("定级航段", value: meta.qualifyingSegments.map(formattedSegments) ?? "未刷新", showBottomDivider: meta.lastRefreshedAt != nil || hasSavedAutoLogin)
             if let refreshed = meta.lastRefreshedAt {
-                EditorialKVRow(meta.sessionNeedsReauth ? "上次确认" : "官方刷新", value: walletDateDisplay(refreshed), showBottomDivider: false)
+                EditorialKVRow(meta.sessionNeedsReauth ? "上次确认" : "官方刷新", value: walletDateDisplay(refreshed), showBottomDivider: hasSavedAutoLogin)
+            }
+            if hasSavedAutoLogin {
+                HStack(alignment: .firstTextBaseline, spacing: 14) {
+                    Text("自动登录")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 84, alignment: .leading)
+                    Text("已存本机钥匙串")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.good)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("清除") {
+                        Task {
+                            await store.deleteSavedAirlineLoginAccount(
+                                entitlementId: detail.id,
+                                issuerName: detail.entitlement.issuer
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.dim)
+                    .help("仅清除已保存的账号密码，不影响当前里程记录")
+                }
+                .padding(.vertical, 10)
             }
         }
         .padding(.horizontal, 16)

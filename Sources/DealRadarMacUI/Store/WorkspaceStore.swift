@@ -313,6 +313,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         decisionTransport: (any AIDecisionTransport)? = nil,
         airlineClient: any AirlineMileageDirectClient = LiveAirlineMileageDirectClient(),
         airlineCredentialStore: (any AirlineCredentialStore)? = nil,
+        airlineLoginAccountStore: (any AirlineLoginAccountStore)? = nil,
+        silentReauthExecutor: (@MainActor (String, String, AirlineLoginAccountCredential, any AirlineCredentialStore) async -> AirlineSilentReauthOutcome)? = nil,
         notificationClient: any NotificationCenterClient = LiveNotificationCenterClient(),
         chatDBURL: URL = MessagesAdapter.defaultChatDBURL,
         defaults: UserDefaults = .standard,
@@ -330,6 +332,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             decisionTransport: decisionTransport,
             airlineClient: airlineClient,
             airlineCredentialStore: airlineCredentialStore,
+            airlineLoginAccountStore: airlineLoginAccountStore,
+            silentReauthExecutor: silentReauthExecutor,
             notificationClient: notificationClient,
             chatDBURL: chatDBURL,
             defaults: defaults,
@@ -4828,6 +4832,38 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         runtime?.hasSavedAirlineCredential(entitlementId: entitlementId) ?? false
     }
 
+    public func hasSavedAirlineLoginAccount(_ entitlementId: String) -> Bool {
+        runtime?.hasSavedAirlineLoginAccount(entitlementId: entitlementId) ?? false
+    }
+
+    public func loadSavedAirlineLoginAccount(entitlementId: String) async -> AirlineLoginAccountCredential? {
+        await runtime?.loadSavedAirlineLoginAccount(entitlementId: entitlementId)
+    }
+
+    public func saveAirlineLoginAccount(
+        _ credential: AirlineLoginAccountCredential,
+        entitlementId: String
+    ) async {
+        guard let runtime else { return }
+        do {
+            try await runtime.saveAirlineLoginAccount(credential, entitlementId: entitlementId)
+        } catch {
+            showToast("保存自动登录凭据失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func deleteSavedAirlineLoginAccount(entitlementId: String, issuerName: String? = nil) async {
+        guard let runtime else { return }
+        await runtime.deleteSavedAirlineLoginAccount(entitlementId: entitlementId)
+        if let issuerName {
+            showToast("已清除\(IssuerRegistry.canonicalName(for: issuerName))已保存的自动登录密码")
+        }
+    }
+
+    public func latestAirlineSMSVerificationCode(forIssuer issuerName: String) async -> AirlineSMSVerificationCodeMatch? {
+        await runtime?.latestAirlineSMSVerificationCode(forIssuer: issuerName)
+    }
+
     @discardableResult
     public func refreshAirlineAccount(entitlementId: String) async -> AirlineDirectAPIRefreshOutcome {
         guard let runtime else {
@@ -4975,6 +5011,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let issuer = IssuerRegistry.canonicalName(for: target.issuer)
         if let runtime {
             await runtime.clearAirlineSession(entitlementId: entitlementId, issuerName: issuer)
+            await runtime.deleteSavedAirlineLoginAccount(entitlementId: entitlementId)
         }
         _ = try walletRepo.deleteConnectedAirlineAccount(entitlementId: entitlementId, now: nextTimestamp())
         if selectedAirlineEntitlementId == entitlementId {

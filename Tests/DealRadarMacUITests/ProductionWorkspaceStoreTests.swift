@@ -1155,4 +1155,124 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let restoredAccount = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "csair").first)
         XCTAssertEqual(restoredAccount.holding?.id, syncedAccount.holding?.id)
     }
+
+    @MainActor
+    func testSavedAirlineLoginAccountDrivesSilentBackgroundReauthAndCleansUpOnDelete() async throws {
+        final class FlippingAirlineClient: AirlineMileageDirectClient, @unchecked Sendable {
+            private let lock = NSLock()
+            private var freshSnapshot: ParsedMileageSnapshot
+
+            init(freshSnapshot: ParsedMileageSnapshot) {
+                self.freshSnapshot = freshSnapshot
+            }
+
+            func refresh(
+                credential: AirlineAuthSessionCredential,
+                timeoutSeconds: TimeInterval
+            ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
+                let isFresh = credential.cookies.contains { $0.value == "fresh-session" }
+                if isFresh {
+                    let snap = lock.withLock { freshSnapshot }
+                    return (.success(snapshot: snap, endpointCount: 2, elapsedMs: 65), credential)
+                }
+                return (.tokenExpired(reason: "中国国航 登录态已过期"), credential)
+            }
+        }
+
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.airline.silent.reauth.\(UUID().uuidString)")!
+        let freshSnap = ParsedMileageSnapshot(
+            issuerName: "中国国航",
+            programName: "凤凰知音",
+            tierName: "普通卡",
+            memberNumber: "126521125532",
+            availableBalance: 38_404,
+            qualifyingSegments: 1.0,
+            qualifyingMiles: 1_561,
+            expiringBatches: [],
+            expiryBatchesVerified: true,
+            summaryNote: "余额 38404 · 定级 1561 公里 · 1 航段"
+        )
+
+        var silentCallCount = 0
+        var nextSilentOutcome: AirlineSilentReauthOutcome = .succeeded(
+            credential: AirlineAuthSessionCredential(
+                issuerName: "中国国航",
+                cookies: [StoredHTTPCookie(name: "ffp_id_v1", value: "fresh-session", domain: "ffp.airchina.com.cn")],
+                endpoints: [AirlineCapturedEndpoint(urlString: "https://ffp.airchina.com.cn/app/index/member/")]
+            ),
+            liveSnapshot: freshSnap
+        )
+
+        let store = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: StubProductionAITransport(discoverJSON: "[]"),
+            airlineClient: FlippingAirlineClient(freshSnapshot: freshSnap),
+            silentReauthExecutor: { _, _, _, _ in
+                silentCallCount += 1
+                return nextSilentOutcome
+            },
+            notificationClient: StubNotificationClient(),
+            chatDBURL: root.appendingPathComponent("missing-chat.db"),
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+
+        let entId = UUID().uuidString
+        let initialFreshCred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [StoredHTTPCookie(name: "ffp_id_v1", value: "fresh-session", domain: "ffp.airchina.com.cn")],
+            endpoints: [AirlineCapturedEndpoint(urlString: "https://ffp.airchina.com.cn/app/index/member/")]
+        )
+        let onboard = await store.completeAirlineOnboardingLogin(
+            initialFreshCred,
+            fallbackSnapshot: freshSnap,
+            issuerName: "中国国航",
+            draftEntitlementId: entId
+        )
+        XCTAssertEqual(onboard.entitlementId, entId)
+
+        // Save login credentials to the account login store (device-local Keychain in production).
+        await store.saveAirlineLoginAccount(
+            AirlineLoginAccountCredential(issuerName: "中国国航", username: "126521125532", password: "secret-password"),
+            entitlementId: entId
+        )
+        XCTAssertTrue(store.hasSavedAirlineLoginAccount(entId))
+
+        // Simulate expired session cookie in Keychain -> refreshAirlineAccount silently re-authenticates via saved login!
+        let staleCred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [StoredHTTPCookie(name: "ffp_id_v1", value: "expired-session", domain: "ffp.airchina.com.cn")],
+            endpoints: [AirlineCapturedEndpoint(urlString: "https://ffp.airchina.com.cn/app/index/member/")]
+        )
+        try store.runtime?.airlineCredentialStore.save(staleCred, entitlementId: entId)
+
+        let renewedOutcome = await store.refreshAirlineAccount(entitlementId: entId)
+        XCTAssertEqual(silentCallCount, 1)
+        if case .success(let snap, _, _) = renewedOutcome {
+            XCTAssertEqual(snap.availableBalance, 38_404)
+            XCTAssertEqual(snap.qualifyingMiles, 1_561)
+            XCTAssertEqual(snap.qualifyingSegments, 1.0)
+        } else {
+            XCTFail("Expected silent background re-auth to succeed, got \(renewedOutcome)")
+        }
+
+        // Invalid-password error stops immediately and surfaces error reason for the native login card.
+        try store.runtime?.airlineCredentialStore.save(staleCred, entitlementId: entId)
+        nextSilentOutcome = .invalidCredentials(message: "登录名或密码错误")
+        let badPassOutcome = await store.refreshAirlineAccount(entitlementId: entId)
+        XCTAssertEqual(silentCallCount, 2)
+        if case .tokenExpired(let reason) = badPassOutcome {
+            XCTAssertTrue(reason.contains("登录名或密码错误"))
+        } else {
+            XCTFail("Expected .tokenExpired carrying invalid password message, got \(badPassOutcome)")
+        }
+
+        // Deleting the airline account wipes BOTH session cookies and saved login account credentials.
+        try await store.deleteAirlineAccount(entitlementId: entId)
+        XCTAssertFalse(store.hasSavedAirlineCredential(entId))
+        XCTAssertFalse(store.hasSavedAirlineLoginAccount(entId))
+        let loadedAfterDelete = await store.loadSavedAirlineLoginAccount(entitlementId: entId)
+        XCTAssertNil(loadedAfterDelete)
+    }
 }

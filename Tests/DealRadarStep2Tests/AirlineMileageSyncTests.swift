@@ -918,6 +918,58 @@ struct AirlineMileageSyncTests {
         #expect(try wallet.fetchEntitlement(id: "air-ca-ka")?.airlineMetadata.sessionNeedsReauth == true)
         #expect(credStore.load(entitlementId: "air-ca-ka")?.cookies.contains { $0.name == "access_token" && $0.value == "preserved-token" } == true)
     }
+
+    @Test("AirlineWebLoginAutomator safely escapes credentials, parses DOM states, and extracts airline SMS OTP codes")
+    func airlineWebLoginAutomatorAndSMSOTPExtraction() {
+        // Script safely JSON-encodes special characters (quotes, backslashes, newlines).
+        let script = AirlineWebLoginAutomator.makeAutoFillScript(
+            issuerName: "中国国航",
+            username: "13800138000",
+            password: #"P@ss"word\123"#
+        )
+        #expect(script.contains(#"const USERNAME = "13800138000";"#))
+        #expect(script.contains(#"const PASSWORD = "P@ss\"word\\123";"#))
+
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(#"{"status":"submitted"}"#) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(#"{"status":"switched_to_password_tab"}"#) == .switchedToPasswordTab)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(#"{"status":"manual_required"}"#) == .manualRequired)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(nil) == .waitingForForm)
+
+        #expect(AirlineWebLoginAutomator.parsePageState(#"{"state":"captcha"}"#) == .captcha)
+        #expect(AirlineWebLoginAutomator.parsePageState(#"{"state":"sms_code"}"#) == .smsCode)
+        #expect(AirlineWebLoginAutomator.parsePageState(#"{"state":"error","message":"登录名或密码错误"}"#) == .error("登录名或密码错误"))
+        #expect(AirlineWebLoginAutomator.parsePageState(#"{"state":"pending"}"#) == .pending)
+
+        // Airline SMS OTP extraction matches target airline and ignores unrelated bank/other airline SMS.
+        #expect(
+            AirlineWebLoginAutomator.extractVerificationCode(
+                fromSMS: "【中国国航】您的凤凰知音登录验证码为 482910，5分钟内有效，请勿泄露。",
+                sender: "95583",
+                issuerName: "中国国航"
+            ) == "482910"
+        )
+        #expect(
+            AirlineWebLoginAutomator.extractVerificationCode(
+                fromSMS: "【东方航空】您正在登录东方万里行，验证码：619042（3分钟有效）。",
+                sender: "95530",
+                issuerName: "中国东方航空"
+            ) == "619042"
+        )
+        #expect(
+            AirlineWebLoginAutomator.extractVerificationCode(
+                fromSMS: "【招商银行】您正在登录手机银行，验证码 998811，请勿告知他人。",
+                sender: "95555",
+                issuerName: "中国国航"
+            ) == nil
+        )
+        #expect(
+            AirlineWebLoginAutomator.extractVerificationCode(
+                fromSMS: "【中国国航】您有 38,404 公里可用里程，欢迎乘坐国航航班。",
+                sender: "95583",
+                issuerName: "中国国航"
+            ) == nil
+        )
+    }
 }
 
 private struct LiveStubKeepAliveClient: AirlineMileageDirectClient {
