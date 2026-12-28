@@ -672,7 +672,10 @@ public struct WalletExpiryRowView: View {
 
     private var expiryTitle: String {
         if case .airlineValidity(let event) = row.source {
-            return event.kind == .redeemableExpiry ? "可兑换里程到期" : "定级里程与航段 · 本期考核截止"
+            if event.kind == .redeemableExpiry {
+                return event.isRollingActivityExpiry ? "里程滚动保活截止日" : "可兑换里程到期"
+            }
+            return "定级里程与航段 · 本期考核截止"
         }
         if case .cardAnnualFee = row.source {
             return row.title
@@ -688,9 +691,13 @@ public struct WalletExpiryRowView: View {
 
     private var expirySubtitle: String {
         if case .airlineValidity(let event) = row.source {
-            return event.kind == .redeemableExpiry
-                ? "\(event.accountTitle) · 官方批次"
-                : "\(event.accountTitle) · 合并为 1 项"
+            if event.kind == .redeemableExpiry {
+                if let hint = event.rollingKeepAliveHint {
+                    return "\(event.accountTitle) · \(hint)"
+                }
+                return "\(event.accountTitle) · 官方批次"
+            }
+            return "\(event.accountTitle) · 合并为 1 项"
         }
         if case .cardAnnualFee(let holding, _) = row.source {
             var parts: [String] = []
@@ -1504,6 +1511,8 @@ public struct WalletDetailView: View {
                     Text("到期与考核日程")
                         .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.ink)
+                    let hasCrossYearEvent = events.contains { $0.localDate.year != store.referenceDate.year }
+                    let dateColWidth: CGFloat = hasCrossYearEvent ? 120 : 96
                     VStack(spacing: 0) {
                         ForEach(Array(events.enumerated()), id: \.element.identity.stableID) { idx, ev in
                             HStack(spacing: 12) {
@@ -1512,7 +1521,8 @@ public struct WalletDetailView: View {
                                     .foregroundStyle(DRColor.ink)
                                     .monospacedDigit()
                                     .lineLimit(1)
-                                    .frame(width: 96, alignment: .leading)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(minWidth: dateColWidth, alignment: .leading)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(airlineEventShortTitle(ev))
                                         .font(DRFont.bodyStrong)
@@ -1856,12 +1866,20 @@ public struct WalletDetailView: View {
     }
 
     private func airlineEventShortTitle(_ event: AirlineValidityEvent) -> String {
-        if event.kind == .redeemableExpiry { return "可兑换里程到期" }
+        if event.kind == .redeemableExpiry {
+            return event.isRollingActivityExpiry ? "滚动保活截止日" : "可兑换里程到期"
+        }
         return event.hasEvaluationCutoff ? "本期考核截止" : "定级有效期变动"
     }
 
     private func airlineEventSubtitle(_ event: AirlineValidityEvent) -> String? {
         if event.kind == .redeemableExpiry {
+            if let hint = event.rollingKeepAliveHint {
+                if let miles = event.redeemableMiles {
+                    return "\(formattedGroupedQuantity(miles)) · \(hint)"
+                }
+                return hint
+            }
             return event.redeemableMiles.map { "\(formattedGroupedQuantity($0))到期" }
         }
         let parts = [

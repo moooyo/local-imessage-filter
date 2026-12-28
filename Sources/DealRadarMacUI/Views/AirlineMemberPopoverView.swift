@@ -653,12 +653,20 @@ public struct AirlineMemberPopoverView: View {
     }
 
     private func eventTitle(_ event: AirlineValidityEvent) -> String {
-        if event.kind == .redeemableExpiry { return "可兑换里程到期" }
+        if event.kind == .redeemableExpiry {
+            return event.isRollingActivityExpiry ? "滚动保活截止日" : "可兑换里程到期"
+        }
         return event.hasEvaluationCutoff ? "本期考核截止" : "定级变化"
     }
 
     private func eventDescription(_ event: AirlineValidityEvent, filter: UnitFilter, metadata: AirlineMetadata? = nil) -> String? {
         if event.kind == .redeemableExpiry {
+            if let hint = event.rollingKeepAliveHint {
+                if let miles = event.redeemableMiles {
+                    return "\(formattedGroupedQuantity(miles)) · \(hint)"
+                }
+                return hint
+            }
             return event.redeemableMiles.map { "\(formattedGroupedQuantity($0))到期" }
         }
         let rolls = [

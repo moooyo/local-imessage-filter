@@ -1275,4 +1275,53 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let loadedAfterDelete = await store.loadSavedAirlineLoginAccount(entitlementId: entId)
         XCTAssertNil(loadedAfterDelete)
     }
+
+    func testAirlineValidityEventDetectsRollingActivityExpiryAndKeepAliveHints() throws {
+        let day = CivilDate(year: 2029, month: 12, day: 31)
+        let miles = ScaledQuantity(minorUnits: 804_300, unit: .miles)
+        let checkpoint = EntitlementLogEntry(
+            kind: .balanceCheckpoint,
+            deltaMinorUnits: 804_300,
+            unit: .miles,
+            effectiveAt: "2026-12-28T14:51:00.000Z",
+            origin: .airlineAPI
+        )
+
+        func makeAccount(id: String, issuer: String, program: String, bucketLabel: String) -> EntitlementRecord {
+            var meta = AirlineMetadata(programName: program, accountTimeZone: "Asia/Shanghai")
+            meta.lastRefreshedAt = "2026-12-28T14:51:00.000Z"
+            meta.redeemableVerifiedAt = "2026-12-28T14:51:00.000Z"
+            return EntitlementRecord(
+                id: id,
+                family: .pointsMilesAccount,
+                issuer: issuer,
+                title: "\(program)会员账户",
+                valueDisplay: "8043里程",
+                buckets: [
+                    EntitlementBucket(label: bucketLabel, quantity: miles, expiresAt: day, kind: .redeemableExpiry)
+                ],
+                airlineMetadata: meta,
+                logs: [checkpoint],
+                state: .available
+            )
+        }
+
+        let events = CalendarPlanner.planAirlineValidityEvents(entitlements: [
+            makeAccount(id: "ce", issuer: "中国东方航空", program: "东方万里行", bucketLabel: "东航滚动积分到期（任意变动顺延 36 个月）"),
+            makeAccount(id: "cx", issuer: "国泰航空", program: "亚洲万里通", bucketLabel: "亚洲万里通 18 个月滚动保活截止日"),
+            makeAccount(id: "ca", issuer: "中国国航", program: "凤凰知音", bucketLabel: "国航预失效明细")
+        ])
+
+        let ceRolling = try XCTUnwrap(events.first { $0.entitlementID == "ce" })
+        XCTAssertTrue(ceRolling.isRollingActivityExpiry)
+        XCTAssertEqual(ceRolling.rollingKeepAliveHint, "任意变动顺延 36 个月")
+
+        let cxRolling = try XCTUnwrap(events.first { $0.entitlementID == "cx" })
+        XCTAssertTrue(cxRolling.isRollingActivityExpiry)
+        XCTAssertEqual(cxRolling.rollingKeepAliveHint, "任意变动顺延 18 个月")
+
+        let fixedBatch = try XCTUnwrap(events.first { $0.entitlementID == "ca" })
+        XCTAssertFalse(fixedBatch.isRollingActivityExpiry)
+        XCTAssertNil(fixedBatch.rollingKeepAliveHint)
+    }
 }

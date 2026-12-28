@@ -816,6 +816,35 @@ public func formattedSegments(_ quantity: ScaledQuantity) -> String {
     return "\(number) 航段"
 }
 
+public extension AirlineValidityEvent {
+    /// True when every contributing redeemable expiry bucket represents a rolling activity-extended deadline
+    /// (e.g. China Eastern 36-month, Hainan 24-month, Cathay 18-month rolling expiry) rather than a fixed batch.
+    var isRollingActivityExpiry: Bool {
+        guard kind == .redeemableExpiry, !sourceBuckets.isEmpty else { return false }
+        return sourceBuckets.allSatisfy {
+            $0.label.contains("滚动") || $0.label.contains("顺延") || $0.label.contains("保活")
+        }
+    }
+
+    /// Concise keep-alive hint extracted from the rolling bucket label (e.g. "任意变动顺延 36 个月").
+    var rollingKeepAliveHint: String? {
+        guard isRollingActivityExpiry else { return nil }
+        for bucket in sourceBuckets {
+            if let open = bucket.label.firstIndex(of: "（"),
+               let close = bucket.label.firstIndex(of: "）"),
+               open < close {
+                let inner = String(bucket.label[bucket.label.index(after: open)..<close])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { return inner }
+            }
+            if bucket.label.contains("18 个月") { return "任意变动顺延 18 个月" }
+            if bucket.label.contains("24 个月") { return "任意变动顺延 24 个月" }
+            if bucket.label.contains("36 个月") { return "任意变动顺延 36 个月" }
+        }
+        return "任意变动自动顺延"
+    }
+}
+
 /// Maps internal offer field keys to user-facing Chinese labels (F6).
 public func offerFieldDisplayName(_ fieldKey: String) -> String {
     switch fieldKey {
