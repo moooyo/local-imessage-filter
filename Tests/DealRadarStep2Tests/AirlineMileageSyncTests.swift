@@ -273,6 +273,26 @@ struct AirlineMileageSyncTests {
         #expect(adapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"{"code":"11","msg":"unlogin"}"#))
         let errSnap = AirlineMileageAPIClient.parseResponsePayload(#"{"code":"99","data":{"usefulMileage":1000}}"#, for: "中国南方航空", referenceDate: refDate)
         #expect(errSnap.availableBalance == nil)
+
+        // Unauthenticated `b2c.csair.com/portal/main/user/checkLogin` (`success: false, points: 0.0`) must be rejected
+        // as auth-expired and MUST NEVER fall back to generic JSON parsing with bogus `availableBalance == 0`.
+        let unauthCheckLogin = #"{"success":false,"data":{"isRefresh":false,"isNewMember":false,"points":0.0,"isCheckPassword":false}}"#
+        #expect(adapter.isAuthExpiredResponse(
+            statusCode: 200,
+            finalURL: URL(string: "https://b2c.csair.com/portal/main/user/checkLogin"),
+            bodyText: unauthCheckLogin
+        ))
+        let checkLoginSnap = AirlineMileageAPIClient.parseResponsePayload(
+            unauthCheckLogin,
+            for: "中国南方航空",
+            endpointURL: URL(string: "https://b2c.csair.com/portal/main/user/checkLogin"),
+            referenceDate: refDate
+        )
+        #expect(checkLoginSnap.availableBalance == nil)
+        #expect(!checkLoginSnap.hasUsefulData)
+        // Generic `AirlineJSONParser` also rejects explicit `success: false` payloads globally.
+        let genericSnap = AirlineJSONParser.parseJSONBlobs([unauthCheckLogin], defaultIssuer: "自定义航司", referenceDate: refDate)
+        #expect(genericSnap.availableBalance == nil)
     }
 
     @Test("Juneyao, Hainan, Xiamen, Cathay (cross-endpoint rolling expiry), and ANA adapters parse accurately without false fallback")

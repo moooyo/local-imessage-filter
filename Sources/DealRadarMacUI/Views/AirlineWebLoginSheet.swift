@@ -932,7 +932,9 @@ public struct AirlineWebLoginSheet: View {
                 sawLoginURL = true
             }
 
-            let hasLiveData = hasCapturedMileage || livePreview?.memberNumber != nil
+            let hasLiveData = hasSubmitted
+                ? (hasCapturedMileage || livePreview?.memberNumber != nil)
+                : (livePreview?.memberNumber != nil)
             let returnedToPortal = sawLoginURL && hasSubmitted && !onLogin && !webView.isLoading
             if !onLogin && !currentRaw.isEmpty && (hasLiveData || returnedToPortal) {
                 nativeStatusText = "登录成功，正在保存本机登录态…"

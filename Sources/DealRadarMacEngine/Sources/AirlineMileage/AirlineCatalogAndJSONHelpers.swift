@@ -212,6 +212,14 @@ public enum AirlineJSONParser {
                   let obj = try? JSONSerialization.jsonObject(with: data) else {
                 continue
             }
+            if let root = obj as? [String: Any] {
+                if AirlineAdapterParsingHelpers.bool(from: root["success"]) == false
+                    || AirlineAdapterParsingHelpers.bool(from: root["isLogin"]) == false
+                    || AirlineAdapterParsingHelpers.bool(from: root["login"]) == false
+                    || AirlineAdapterParsingHelpers.bool(from: root["authenticated"]) == false {
+                    continue
+                }
+            }
             extractFromJSONObject(
                 obj,
                 balance: &balance,

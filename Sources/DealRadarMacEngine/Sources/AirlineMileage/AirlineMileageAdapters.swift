@@ -1158,7 +1158,10 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
-        if let code = AirlineAdapterParsingHelpers.string(from: dict["code"]), code == "11" {
+        if let code = AirlineAdapterParsingHelpers.string(from: dict["code"]), code == "11" || code == "12" {
+            return true
+        }
+        if AirlineAdapterParsingHelpers.bool(from: dict["success"]) == false {
             return true
         }
         return false
@@ -1170,6 +1173,12 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         referenceDate: Date
     ) -> AirlineAdapterParseResult {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
+        if AirlineAdapterParsingHelpers.bool(from: root["success"]) == false {
+            return .ignored
+        }
+        if let path = endpointURL?.path.lowercased(), path.contains("checklogin") {
+            return .ignored
+        }
         if let code = AirlineAdapterParsingHelpers.string(from: root["code"]), code != "00" && code != "0" {
             return .ignored
         }
