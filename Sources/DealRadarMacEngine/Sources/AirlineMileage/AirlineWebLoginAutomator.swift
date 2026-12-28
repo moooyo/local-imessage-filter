@@ -4,6 +4,8 @@ import Foundation
 public enum AirlineAutoFillStepStatus: String, Equatable, Sendable {
     case submitted
     case switchedToPasswordTab = "switched_to_password_tab"
+    case openedLoginEntry = "opened_login_entry"
+    case captchaRequired = "captcha_required"
     case waitingForForm = "waiting_for_form"
     case manualRequired = "manual_required"
 }
@@ -38,9 +40,11 @@ public enum AirlineWebLoginAutomator {
         return encoded
     }
 
-    /// Generates a React/Vue-safe DOM autofill script that locates the airline portal's account &
-    /// password fields (switching to the password tab if needed), ticks "keep login" & privacy
-    /// agreement checkboxes, and clicks the login submit button.
+    /// Generates a React/Vue/jQuery-safe DOM autofill script that locates the airline portal's account &
+    /// password fields across top-level document and same-origin iframes (handling fake password placeholders
+    /// like Hainan `#login_pwd_p`, `<label>` tab switches like Spring `#J_AccPwdLogin`, `input[type="button"]`
+    /// submits like Shenzhen `#loginButton`, portal login entry buttons like China Eastern, and inline image
+    /// CAPTCHAs like Hainan `#validCode`), ticks "keep login" & privacy agreement checkboxes, and submits.
     public static func makeAutoFillScript(
         issuerName: String,
         username: String,
@@ -55,7 +59,8 @@ public enum AirlineWebLoginAutomator {
 
           function isVisible(el) {
             if (!el) return false;
-            const style = window.getComputedStyle(el);
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const style = win.getComputedStyle(el);
             if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
               return false;
             }
@@ -63,8 +68,45 @@ public enum AirlineWebLoginAutomator {
             return rect.width > 4 && rect.height > 4;
           }
 
+          function getSearchDocuments() {
+            const docs = [document];
+            const frames = Array.from(document.querySelectorAll('iframe'));
+            for (const frame of frames) {
+              if (!isVisible(frame)) continue;
+              try {
+                if (frame.contentDocument && frame.contentDocument.body) {
+                  docs.push(frame.contentDocument);
+                }
+              } catch (e) {}
+            }
+            return docs;
+          }
+
+          function hasCrossOriginLoginIframe() {
+            const frames = Array.from(document.querySelectorAll('iframe'));
+            for (const frame of frames) {
+              if (!isVisible(frame)) continue;
+              const rect = frame.getBoundingClientRect();
+              if (rect.width < 220 || rect.height < 180) continue;
+              let accessible = false;
+              try {
+                accessible = !!(frame.contentDocument && frame.contentDocument.body);
+              } catch (e) {
+                accessible = false;
+              }
+              if (!accessible) {
+                const src = ((frame.getAttribute('src') || '') + ' ' + (frame.className || '') + ' ' + (frame.id || '')).toLowerCase();
+                if (/(login|sso|auth|passport|ifream|csair|ceair|xiamen|cathay)/.test(src)) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          }
+
           function setNativeInputValue(input, value) {
-            const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+            const win = (input.ownerDocument && input.ownerDocument.defaultView) || window;
+            const proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
             const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value') && Object.getOwnPropertyDescriptor(proto, 'value').set;
             input.focus();
             if (setter) {
@@ -77,39 +119,121 @@ public enum AirlineWebLoginAutomator {
             input.dispatchEvent(new Event('blur', { bubbles: true }));
           }
 
-          function findVisibleInputs() {
-            return Array.from(document.querySelectorAll('input')).filter(el => isVisible(el) && !el.disabled && !el.readOnly);
-          }
-
-          const inputs = findVisibleInputs();
-          const passInput = inputs.find(el => (el.type || '').toLowerCase() === 'password');
-
-          // If no password input is visible yet, try switching from SMS/QR tab to the password-login tab.
-          if (!passInput) {
-            const tabCandidates = Array.from(document.querySelectorAll('button, a, div, span, li')).filter(isVisible);
-            const pwdTab = tabCandidates.find(el => {
-              const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
-              if (t.length < 2 || t.length > 14) return false;
-              return /(账号密码登录|密码登录|普通登录|会员登录|密码登陆|PasswordLogin|MemberLogin)/i.test(t)
-                && !/(忘记|修改|重置|设置)/.test(t);
-            });
-            if (pwdTab) {
-              pwdTab.click();
-              return JSON.stringify({ status: 'switched_to_password_tab' });
+          function revealPlaceholderPasswordInputs(doc) {
+            const fakePwd = doc.querySelector('#login_pwd_p');
+            const realPwd = doc.querySelector('#login_pwd');
+            if (fakePwd && realPwd && isVisible(fakePwd) && !isVisible(realPwd)) {
+              fakePwd.focus();
+              fakePwd.click();
+              if (!isVisible(realPwd)) {
+                fakePwd.style.display = 'none';
+                realPwd.style.display = 'inline-block';
+              }
             }
-            return JSON.stringify({ status: inputs.length === 0 ? 'waiting_for_form' : 'manual_required' });
+            const allHiddenPwds = Array.from(doc.querySelectorAll('input[type="password"]')).filter(el => !isVisible(el) && !el.disabled);
+            for (const hiddenPwd of allHiddenPwds) {
+              const parent = hiddenPwd.parentElement;
+              if (!parent) continue;
+              const decoy = Array.from(parent.querySelectorAll('input[type="text"]')).find(el => {
+                if (!isVisible(el)) return false;
+                const val = (el.value || el.placeholder || '').replace(/\\s+/g, '');
+                const idHint = ((el.id || '') + ' ' + (el.name || '')).toLowerCase();
+                return val === '密码' || val === '请输入密码' || /pwd_p|password.*placeholder/i.test(idHint);
+              });
+              if (decoy) {
+                decoy.focus();
+                decoy.click();
+                if (!isVisible(hiddenPwd)) {
+                  decoy.style.display = 'none';
+                  hiddenPwd.style.display = 'inline-block';
+                }
+              }
+            }
           }
 
-          const accountInput = inputs.find(el => {
+          function findVisibleInputs(doc) {
+            return Array.from(doc.querySelectorAll('input')).filter(el => isVisible(el) && !el.disabled && !el.readOnly);
+          }
+
+          const docs = getSearchDocuments();
+          let activeDoc = null;
+          let passInput = null;
+          let visibleInputs = [];
+          let totalVisibleInputs = 0;
+
+          for (const doc of docs) {
+            revealPlaceholderPasswordInputs(doc);
+            const inputs = findVisibleInputs(doc);
+            totalVisibleInputs += inputs.length;
+            const foundPass = inputs.find(el => (el.type || '').toLowerCase() === 'password');
+            if (foundPass) {
+              activeDoc = doc;
+              passInput = foundPass;
+              visibleInputs = inputs;
+              break;
+            }
+          }
+
+          function pickDeepestMatch(doc, selector, predicate) {
+            const matches = Array.from(doc.querySelectorAll(selector)).filter(el => isVisible(el) && predicate(el));
+            if (matches.length === 0) return null;
+            return matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[matches.length - 1];
+          }
+
+          // If no password input is visible yet, switch from SMS/QR tab to password tab (including `<label>` like Spring Air).
+          if (!passInput) {
+            for (const doc of docs) {
+              const pwdTab = pickDeepestMatch(doc, 'button, a, label, span, li, div', el => {
+                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                if (t.length < 2 || t.length > 14) return false;
+                return /(账号密码登录|会员密码登录|密码登录|普通登录|密码登陆|PasswordLogin)/i.test(t)
+                  && !/(忘记|修改|重置|设置|返回短信)/.test(t);
+              });
+              if (pwdTab) {
+                pwdTab.click();
+                return JSON.stringify({ status: 'switched_to_password_tab' });
+              }
+            }
+
+            // If we are on a public portal homepage (e.g. China Eastern / China Southern) without an inline login form,
+            // click the visible top-bar login entry link/button to enter the official SSO page.
+            for (const doc of docs) {
+              const loginEntry = pickDeepestMatch(doc, 'a, button, label, span, li, div', el => {
+                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                if (t.length < 2 || t.length > 10) return false;
+                return /^(登录|请登录|你好，请登录|立即登录|会员登录|登录\\/注册|SignIn|LogIn)$/i.test(t);
+              });
+              if (loginEntry) {
+                loginEntry.click();
+                return JSON.stringify({ status: 'opened_login_entry' });
+              }
+            }
+
+            if (hasCrossOriginLoginIframe()) {
+              return JSON.stringify({ status: 'manual_required' });
+            }
+            return JSON.stringify({ status: totalVisibleInputs === 0 ? 'waiting_for_form' : 'manual_required' });
+          }
+
+          const passContainer = passInput.closest('form, #login_div_st, [data-target-name="account-login"], [class*="login"], [class*="form"]') || activeDoc.body;
+
+          function isAccountCandidate(el) {
             if (el === passInput) return false;
             const type = (el.type || 'text').toLowerCase();
-            if (!['text', 'tel', 'email', 'number', 'search', ''].includes(type)) return false;
-            const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-            if (/(验证码|verify|captcha|code|sms)/.test(hint) && !/(卡号|会员|手机|account|user|phone|email|card)/.test(hint)) {
+            if (!['text', 'tel', 'email', 'number', ''].includes(type)) return false;
+            const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.className || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.value || '')).toLowerCase();
+            if (/(search|keyword|query|关键字|搜索|站内|search_pt|input_search)/i.test(hint)) {
+              return false;
+            }
+            if (/(验证码|图形验证码|动态码|verify|captcha|validcode|smscode|dynamicpwd|otp)/i.test(hint)
+                && !/(卡号|会员|手机|account|user|phone|email|card|loginname)/i.test(hint)) {
               return false;
             }
             return true;
-          });
+          }
+
+          const scopedInputs = Array.from(passContainer.querySelectorAll('input')).filter(el => isVisible(el) && !el.disabled && !el.readOnly);
+          const accountInput = scopedInputs.find(isAccountCandidate) || visibleInputs.find(isAccountCandidate);
 
           if (!accountInput) {
             return JSON.stringify({ status: 'waiting_for_form' });
@@ -118,48 +242,78 @@ public enum AirlineWebLoginAutomator {
           setNativeInputValue(accountInput, USERNAME);
           setNativeInputValue(passInput, PASSWORD);
 
-          // Automatically check "keep login" and "agree to terms / privacy policy" checkboxes.
-          const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'));
-          for (const cb of checkboxes) {
-            if (cb.checked || cb.disabled) continue;
-            const container = cb.closest('label') || cb.parentElement || cb;
-            const nearby = ((container && (container.innerText || container.textContent)) || '').replace(/\\s+/g, '');
-            const parentNearby = ((container && container.parentElement && (container.parentElement.innerText || container.parentElement.textContent)) || '').replace(/\\s+/g, '');
-            const labelText = nearby || parentNearby;
-            if (/(同意|隐私|协议|条款|保持登录|记住登录|自动登录|agree|privacy|terms|keep)/i.test(labelText)) {
-              if (isVisible(cb)) {
-                cb.click();
-              } else if (container && isVisible(container)) {
-                container.click();
-              } else {
-                cb.checked = true;
-                cb.dispatchEvent(new Event('change', { bubbles: true }));
+          // Automatically check visible "keep login" and "agree to terms / privacy policy" checkboxes in the active form first.
+          function tickCheckboxes(root) {
+            const checkboxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
+            for (const cb of checkboxes) {
+              if (cb.checked || cb.disabled) continue;
+              const container = cb.closest('label') || cb.parentElement || cb;
+              if (!isVisible(cb) && !isVisible(container)) continue;
+              const nearby = ((container && (container.innerText || container.textContent)) || '').replace(/\\s+/g, '');
+              const parentNearby = ((container && container.parentElement && (container.parentElement.innerText || container.parentElement.textContent)) || '').replace(/\\s+/g, '');
+              const labelText = nearby || parentNearby;
+              if (/(同意|隐私|协议|条款|保持登录|记住登录|记住账号|自动登录|agree|privacy|terms|keep)/i.test(labelText)) {
+                if (isVisible(cb)) {
+                  cb.click();
+                } else if (container && isVisible(container)) {
+                  container.click();
+                } else {
+                  cb.checked = true;
+                  cb.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              }
+            }
+
+            const customChecks = Array.from(root.querySelectorAll('[role="checkbox"], [class*="checkbox-wrapper"], [class*="agree"]')).filter(isVisible);
+            for (const el of customChecks) {
+              if (el.querySelector('input[type="checkbox"]')) continue;
+              const cls = (el.className || '').toString().toLowerCase();
+              if (cls.includes('checked') || el.getAttribute('aria-checked') === 'true') continue;
+              const text = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+              if (/(我已同意|同意|隐私条款|保持登录|记住登录)/i.test(text) && text.length <= 60) {
+                el.click();
               }
             }
           }
-
-          // Also handle custom non-native checkbox wrappers (e.g. Air China custom checkbox component).
-          const customChecks = Array.from(document.querySelectorAll('[role="checkbox"], [class*="checkbox-wrapper"], [class*="agree"]')).filter(isVisible);
-          for (const el of customChecks) {
-            if (el.querySelector('input[type="checkbox"]')) continue;
-            const cls = (el.className || '').toString().toLowerCase();
-            if (cls.includes('checked') || el.getAttribute('aria-checked') === 'true') continue;
-            const text = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
-            if (/(我已同意|同意|隐私条款|保持登录|记住登录)/i.test(text) && text.length <= 60) {
-              el.click();
-            }
+          tickCheckboxes(passContainer);
+          if (passContainer !== activeDoc.body) {
+            tickCheckboxes(activeDoc.body);
           }
 
-          // Locate and click the primary login submit button.
-          const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a, div[role="button"]')).filter(isVisible);
-          let submitBtn = buttons.find(el => {
-            const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
-            if (t.length === 0 || t.length > 12) return false;
-            return /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i.test(t);
+          // If an inline image CAPTCHA input (e.g. Hainan `#validCode`, Shenzhen `#captcha`) is already visible and empty,
+          // trigger the image code load (if needed) and hand off with credentials pre-filled instead of submitting an empty code.
+          const inlineCaptchaInput = scopedInputs.find(el => {
+            if (el === accountInput || el === passInput) return false;
+            const hint = ((el.id || '') + ' ' + (el.name || '') + ' ' + (el.placeholder || '')).toLowerCase();
+            if (!/(validcode|captcha|imgcode|checkcode|图形验证码|验证码)/i.test(hint)) return false;
+            const val = (el.value || '').trim();
+            return val.length === 0 || val === '验证码' || val === '图形验证码';
           });
-          if (!submitBtn) {
-            submitBtn = buttons.find(el => (el.type || '').toLowerCase() === 'submit');
+          if (inlineCaptchaInput) {
+            const trigger = passContainer.querySelector('#validCode_h, [onclick*="refreshCode"], [onclick*="getCaptchaCode"]');
+            const img = passContainer.querySelector('#rc, #captchaImg, img[src*="captcha"], img[src*="validCode"]');
+            if (trigger && isVisible(trigger) && (!img || !isVisible(img))) {
+              trigger.click();
+            }
+            inlineCaptchaInput.focus();
+            return JSON.stringify({ status: 'captcha_required' });
           }
+
+          // Locate and click the primary login submit button (including `input[type="button"]` like Shenzhen `#loginButton`).
+          function findSubmitButton(root) {
+            const buttons = Array.from(root.querySelectorAll('button, input[type="submit"], input[type="button"], a, div[role="button"], #ctl_signIn')).filter(isVisible);
+            let btn = buttons.find(el => {
+              const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
+              if (t.length === 0 || t.length > 12) return false;
+              return /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i.test(t);
+            });
+            if (!btn) {
+              btn = buttons.find(el => (el.type || '').toLowerCase() === 'submit');
+            }
+            return btn || null;
+          }
+
+          const submitBtn = findSubmitButton(passContainer) || findSubmitButton(activeDoc.body);
           if (!submitBtn) {
             return JSON.stringify({ status: 'manual_required' });
           }
@@ -170,12 +324,15 @@ public enum AirlineWebLoginAutomator {
         """
     }
 
-    /// Inspects the active login page DOM for CAPTCHA modals, SMS verification prompts, or visible auth errors.
+    /// Inspects the active login page DOM (and same-origin iframes) for CAPTCHA modals/sliders
+    /// (JDCloud, AliyunCaptcha 2.0, NetEase Yidun, Tencent tCaptcha, Geetest, inline image CAPTCHA),
+    /// SMS verification prompts, or visible auth errors.
     public static let inspectPageStateScript: String = """
     (function() {
       function isVisible(el) {
         if (!el) return false;
-        const style = window.getComputedStyle(el);
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const style = win.getComputedStyle(el);
         if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
           return false;
         }
@@ -183,29 +340,57 @@ public enum AirlineWebLoginAutomator {
         return rect.width > 32 && rect.height > 20;
       }
 
-      // 1. Check visible CAPTCHA / slider overlays (JDCloud, Aliyun, NetEase Yidun, Tencent, generic iframe).
+      function getSearchDocuments() {
+        const docs = [document];
+        const frames = Array.from(document.querySelectorAll('iframe'));
+        for (const frame of frames) {
+          if (!isVisible(frame)) continue;
+          try {
+            if (frame.contentDocument && frame.contentDocument.body) {
+              docs.push(frame.contentDocument);
+            }
+          } catch (e) {}
+        }
+        return docs;
+      }
+
+      const docs = getSearchDocuments();
+
+      // 1. Check visible CAPTCHA / slider overlays (JDCloud, AliyunCaptcha 2.0, NetEase Yidun, Tencent tCaptcha, Geetest).
       const captchaSelectors = [
         '#captcha_modal',
         '.captcha_drop',
         '.nc_wrapper',
+        '#nc_1_wrapper',
+        '#aliyunCaptcha-window-popup',
+        '#aliyunCaptcha-sliding-slider',
+        '[id^="aliyunCaptcha"]',
+        '[class*="aliyunCaptcha"]',
         '.yidun_modal',
         '.yidun_popup',
         '.tcaptcha-transform',
         '#tcaptcha_transform_dy',
-        '.geetest_popup_box',
-        'iframe[src*="captcha"]',
         'iframe[src*="tcaptcha"]',
+        'iframe[src*="captcha.qq.com"]',
+        '.geetest_popup_box',
+        '.geetest_panel',
+        '.geetest_holder',
+        '.geetest_widget',
+        '[class*="geetest_box"]',
+        'iframe[src*="captcha"]',
         '[id*="captcha"][class*="modal"]',
         '[class*="captcha-modal"]',
         '[class*="slider-verify"]'
       ];
-      for (const sel of captchaSelectors) {
-        const nodes = document.querySelectorAll(sel);
-        for (const node of nodes) {
-          if (isVisible(node)) {
-            const rect = node.getBoundingClientRect();
-            if (rect.width >= 120 && rect.height >= 60) {
-              return JSON.stringify({ state: 'captcha' });
+      for (const doc of docs) {
+        for (const sel of captchaSelectors) {
+          const nodes = doc.querySelectorAll(sel);
+          for (const node of nodes) {
+            if (isVisible(node)) {
+              const rect = node.getBoundingClientRect();
+              if (rect.width >= 120 && rect.height >= 40) {
+                return JSON.stringify({ state: 'captcha' });
+              }
             }
           }
         }
@@ -221,36 +406,42 @@ public enum AirlineWebLoginAutomator {
         /密码格式错误|请输入正确的|登录失败/,
         /incorrect password|invalid password|account is frozen|account does not exist/i
       ];
-      const textNodes = Array.from(document.querySelectorAll('[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], [role="alert"]')).filter(isVisible);
-      for (const node of textNodes) {
-        const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
-        if (txt.length < 3 || txt.length > 140) continue;
-        for (const re of errorPatterns) {
-          if (re.test(txt)) {
-            return JSON.stringify({ state: 'error', message: txt });
+      for (const doc of docs) {
+        const textNodes = Array.from(doc.querySelectorAll('[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], [role="alert"], #J_ErrorMsg')).filter(isVisible);
+        for (const node of textNodes) {
+          const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (txt.length < 3 || txt.length > 140) continue;
+          for (const re of errorPatterns) {
+            if (re.test(txt)) {
+              return JSON.stringify({ state: 'error', message: txt });
+            }
           }
         }
       }
 
       // 3. Check if an SMS / OTP verification code input is visible (without a password field, or as MFA modal).
-      const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-      const hasPassword = inputs.some(el => (el.type || '').toLowerCase() === 'password');
-      const smsInput = inputs.find(el => {
-        const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-        return /(短信验证码|6位验证码|动态码|手机验证码|验证码|verifycode|smscode|otp)/i.test(hint);
-      });
-      if (smsInput && !hasPassword) {
-        return JSON.stringify({ state: 'sms_code' });
-      }
-      if (smsInput && smsInput.closest('[class*="modal"], [class*="dialog"], [class*="mfa"], [role="dialog"]')) {
-        return JSON.stringify({ state: 'sms_code' });
+      for (const doc of docs) {
+        const inputs = Array.from(doc.querySelectorAll('input')).filter(isVisible);
+        const hasPassword = inputs.some(el => (el.type || '').toLowerCase() === 'password');
+        const smsInput = inputs.find(el => {
+          const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+          return /(短信验证码|6位验证码|动态码|手机验证码|验证码|verifycode|smscode|dynamicpwd|otp)/i.test(hint)
+            && !/(图形验证码|validcode|imgcode)/i.test(hint);
+        });
+        if (smsInput && !hasPassword) {
+          return JSON.stringify({ state: 'sms_code' });
+        }
+        if (smsInput && smsInput.closest('[class*="modal"], [class*="dialog"], [class*="mfa"], [role="dialog"]')) {
+          return JSON.stringify({ state: 'sms_code' });
+        }
       }
 
       return JSON.stringify({ state: 'pending' });
     })();
     """
 
-    /// Generates a React/Vue-safe script to fill a detected SMS verification code into the visible OTP input.
+    /// Generates a React/Vue-safe script to fill a detected SMS verification code into the visible OTP input
+    /// across top-level document and same-origin iframes.
     public static func makeFillSMSCodeScript(code: String) -> String {
         let codeLit = jsonLiteral(code)
         return """
@@ -258,24 +449,35 @@ public enum AirlineWebLoginAutomator {
           const CODE = \(codeLit);
           function isVisible(el) {
             if (!el) return false;
-            const style = window.getComputedStyle(el);
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const style = win.getComputedStyle(el);
             if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
             const r = el.getBoundingClientRect();
             return r.width > 4 && r.height > 4;
           }
-          const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
-          const target = inputs.find(el => {
-            const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-            return /(验证码|动态码|verify|sms|otp|code)/i.test(hint);
-          });
-          if (!target) return false;
-          const proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
-          const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value') && Object.getOwnPropertyDescriptor(proto, 'value').set;
-          target.focus();
-          if (setter) setter.call(target, CODE); else target.value = CODE;
-          target.dispatchEvent(new Event('input', { bubbles: true }));
-          target.dispatchEvent(new Event('change', { bubbles: true }));
-          return true;
+          const docs = [document];
+          for (const frame of Array.from(document.querySelectorAll('iframe'))) {
+            if (!isVisible(frame)) continue;
+            try { if (frame.contentDocument && frame.contentDocument.body) docs.push(frame.contentDocument); } catch (e) {}
+          }
+          for (const doc of docs) {
+            const inputs = Array.from(doc.querySelectorAll('input')).filter(isVisible);
+            const target = inputs.find(el => {
+              const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+              return /(验证码|动态码|verify|sms|dynamicpwd|otp|code)/i.test(hint)
+                && !/(图形验证码|validcode|imgcode)/i.test(hint);
+            });
+            if (!target) continue;
+            const win = (target.ownerDocument && target.ownerDocument.defaultView) || window;
+            const proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
+            const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value') && Object.getOwnPropertyDescriptor(proto, 'value').set;
+            target.focus();
+            if (setter) setter.call(target, CODE); else target.value = CODE;
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            target.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+          }
+          return false;
         })();
         """
     }

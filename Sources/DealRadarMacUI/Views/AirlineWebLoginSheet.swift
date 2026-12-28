@@ -919,6 +919,7 @@ public struct AirlineWebLoginSheet: View {
 
         let deadline = Date().addingTimeInterval(20)
         var hasSubmitted = false
+        var sawLoginURL = false
         var fillAttempts = 0
 
         while Date() < deadline && !Task.isCancelled && !didDismissAfterSuccess {
@@ -927,9 +928,13 @@ public struct AirlineWebLoginSheet: View {
 
             let currentRaw = webView.url?.absoluteString ?? addressText
             let onLogin = isLoginOrAuthURL(currentRaw)
+            if !currentRaw.isEmpty && onLogin {
+                sawLoginURL = true
+            }
 
             let hasLiveData = hasCapturedMileage || livePreview?.memberNumber != nil
-            if !onLogin && !currentRaw.isEmpty && (hasLiveData || (hasSubmitted && !webView.isLoading)) {
+            let returnedToPortal = sawLoginURL && hasSubmitted && !onLogin && !webView.isLoading
+            if !onLogin && !currentRaw.isEmpty && (hasLiveData || returnedToPortal) {
                 nativeStatusText = "登录成功，正在保存本机登录态…"
                 try? await Task.sleep(for: .milliseconds(1100))
                 if Task.isCancelled || didDismissAfterSuccess { return }
@@ -946,7 +951,7 @@ public struct AirlineWebLoginSheet: View {
                 let rawState = try? await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
                 switch AirlineWebLoginAutomator.parsePageState(rawState) {
                 case .captcha:
-                    switchToInteractiveWeb(hint: "官网需要完成滑块人机验证，请划完下方验证，通过后将自动保存登录态并关闭。")
+                    switchToInteractiveWeb(hint: "官网需要完成人机验证，请在下方完成后自动保存登录态并关闭。")
                     return
                 case .smsCode:
                     switchToInteractiveWeb(hint: "官网需要短信验证码校验，输入验证码（或点右侧一键填入）后将自动保存并关闭。")
@@ -973,6 +978,11 @@ public struct AirlineWebLoginSheet: View {
                     nativeStatusText = "已提交登录，正在校验…"
                 case .switchedToPasswordTab:
                     nativeStatusText = "正在切换至账号密码登录…"
+                case .openedLoginEntry:
+                    nativeStatusText = "正在进入官网登录页…"
+                case .captchaRequired:
+                    switchToInteractiveWeb(hint: "已自动填好账号密码，请在下方输入图形验证码或完成人机验证后点击登录。")
+                    return
                 case .waitingForForm:
                     nativeStatusText = "等待登录表单就绪…"
                 case .manualRequired:

@@ -140,6 +140,7 @@ public struct AirlineHTMLXPathSpec: Sendable {
     public let balanceXPaths: [AirlineHTMLFieldXPath]
     public let qualifyingMilesXPaths: [AirlineHTMLFieldXPath]
     public let qualifyingSegmentsXPaths: [AirlineHTMLFieldXPath]
+    public let lifetimeQualifyingMilesXPaths: [AirlineHTMLFieldXPath]
     public let tierNameXPaths: [AirlineHTMLFieldXPath]
     public let memberNumberXPaths: [AirlineHTMLFieldXPath]
 
@@ -161,6 +162,7 @@ public struct AirlineHTMLXPathSpec: Sendable {
         balanceXPaths: [AirlineHTMLFieldXPath],
         qualifyingMilesXPaths: [AirlineHTMLFieldXPath] = [],
         qualifyingSegmentsXPaths: [AirlineHTMLFieldXPath] = [],
+        lifetimeQualifyingMilesXPaths: [AirlineHTMLFieldXPath] = [],
         tierNameXPaths: [AirlineHTMLFieldXPath] = [],
         memberNumberXPaths: [AirlineHTMLFieldXPath] = [],
         rollingExpiryDateXPaths: [AirlineHTMLFieldXPath] = [],
@@ -178,6 +180,7 @@ public struct AirlineHTMLXPathSpec: Sendable {
         self.balanceXPaths = balanceXPaths
         self.qualifyingMilesXPaths = qualifyingMilesXPaths
         self.qualifyingSegmentsXPaths = qualifyingSegmentsXPaths
+        self.lifetimeQualifyingMilesXPaths = lifetimeQualifyingMilesXPaths
         self.tierNameXPaths = tierNameXPaths
         self.memberNumberXPaths = memberNumberXPaths
         self.rollingExpiryDateXPaths = rollingExpiryDateXPaths
@@ -197,6 +200,7 @@ public struct AirlineHTMLXPathSpec: Sendable {
         all.append(contentsOf: balanceXPaths.map(\.xpath))
         all.append(contentsOf: qualifyingMilesXPaths.map(\.xpath))
         all.append(contentsOf: qualifyingSegmentsXPaths.map(\.xpath))
+        all.append(contentsOf: lifetimeQualifyingMilesXPaths.map(\.xpath))
         all.append(contentsOf: tierNameXPaths.map(\.xpath))
         all.append(contentsOf: memberNumberXPaths.map(\.xpath))
         all.append(contentsOf: rollingExpiryDateXPaths.map(\.xpath))
@@ -404,8 +408,21 @@ public enum AirlineHTMLXPathEvaluator {
             }
         }
 
-        let qualifyingMiles = firstNumber(in: doc, rules: spec.qualifyingMilesXPaths, maxValue: 10_000_000)
-        let qualifyingSegments = firstNumber(in: doc, rules: spec.qualifyingSegmentsXPaths, maxValue: 5_000)
+        let (qualifyingMiles, qualifyingMilesTarget) = firstNumberAndTarget(
+            in: doc,
+            rules: spec.qualifyingMilesXPaths,
+            maxValue: 10_000_000
+        )
+        let (qualifyingSegments, qualifyingSegmentsTarget) = firstNumberAndTarget(
+            in: doc,
+            rules: spec.qualifyingSegmentsXPaths,
+            maxValue: 5_000
+        )
+        let lifetimeQualifyingMiles = firstNumber(
+            in: doc,
+            rules: spec.lifetimeQualifyingMilesXPaths,
+            maxValue: 100_000_000
+        )
 
         let tierName: String? = {
             for rule in spec.tierNameXPaths {
@@ -520,7 +537,10 @@ public enum AirlineHTMLXPathEvaluator {
             memberNumber: memberNumber,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
+            qualifyingSegmentsTarget: qualifyingSegmentsTarget,
             qualifyingMiles: qualifyingMiles,
+            qualifyingMilesTarget: qualifyingMilesTarget,
+            lifetimeQualifyingMiles: lifetimeQualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
             expiryBatchesVerified: expiryBatchesVerified || !batches.isEmpty,
             rollingExpiryDate: rollingExpiryDate,
@@ -548,6 +568,14 @@ public enum AirlineHTMLXPathEvaluator {
         rules: [AirlineHTMLFieldXPath],
         maxValue: Double
     ) -> Double? {
+        firstNumberAndTarget(in: doc, rules: rules, maxValue: maxValue).value
+    }
+
+    private static func firstNumberAndTarget(
+        in doc: AirlineHTMLDocument,
+        rules: [AirlineHTMLFieldXPath],
+        maxValue: Double
+    ) -> (value: Double?, target: Double?) {
         for rule in rules {
             for node in doc.nodes(forXPath: rule.xpath) {
                 let text = extractText(from: node, stripPrefix: rule.stripPrefix)
@@ -555,15 +583,16 @@ public enum AirlineHTMLXPathEvaluator {
                 if rule.ratioNumerator {
                     if let ratio = AirlineHTMLDocument.pureRatio(from: text),
                        ratio.numerator >= 0, ratio.numerator <= maxValue {
-                        return ratio.numerator
+                        let target = (ratio.denominator > 0 && ratio.denominator <= maxValue) ? ratio.denominator : nil
+                        return (ratio.numerator, target)
                     }
                 } else if let value = AirlineHTMLDocument.pureNumber(from: text),
                           value >= 0, value <= maxValue {
-                    return value
+                    return (value, nil)
                 }
             }
         }
-        return nil
+        return (nil, nil)
     }
 
     private static func firstDate(

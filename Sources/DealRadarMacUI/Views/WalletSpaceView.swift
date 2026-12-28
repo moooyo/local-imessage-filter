@@ -1591,9 +1591,24 @@ public struct WalletDetailView: View {
             if let tierExpiry = meta.tierExpiresAt {
                 EditorialKVRow("等级有效期", value: walletCivilDateDisplay(tierExpiry))
             }
-            EditorialKVRow("定级里程", value: meta.qualifyingMiles.map(formattedGroupedQuantity) ?? "未刷新")
+            EditorialKVRow(
+                "定级里程",
+                value: formattedQualifyingMilesProgress(meta.qualifyingMiles, target: meta.qualifyingMilesTarget)
+            )
             let hasSavedAutoLogin = store.hasSavedAirlineLoginAccount(detail.id)
-            EditorialKVRow("定级航段", value: meta.qualifyingSegments.map(formattedSegments) ?? "未刷新", showBottomDivider: meta.lastRefreshedAt != nil || hasSavedAutoLogin)
+            let hasLifetimeMiles = meta.lifetimeQualifyingMiles != nil
+            EditorialKVRow(
+                "定级航段",
+                value: formattedQualifyingSegmentsProgress(meta.qualifyingSegments, target: meta.qualifyingSegmentsTarget),
+                showBottomDivider: hasLifetimeMiles || meta.lastRefreshedAt != nil || hasSavedAutoLogin
+            )
+            if let lifetimeMiles = meta.lifetimeQualifyingMiles {
+                EditorialKVRow(
+                    "终身白金里程",
+                    value: formattedGroupedQuantity(lifetimeMiles),
+                    showBottomDivider: meta.lastRefreshedAt != nil || hasSavedAutoLogin
+                )
+            }
             if let refreshed = meta.lastRefreshedAt {
                 EditorialKVRow(meta.sessionNeedsReauth ? "上次确认" : "官方刷新", value: walletDateDisplay(refreshed), showBottomDivider: hasSavedAutoLogin)
             }
@@ -1704,6 +1719,24 @@ public struct WalletDetailView: View {
                 .drElevatedCard(cornerRadius: 14)
             }
         }
+    }
+
+    private func formattedQualifyingMilesProgress(_ current: ScaledQuantity?, target: ScaledQuantity?) -> String {
+        guard let current else { return "未刷新" }
+        if let target, target.minorUnits > 0 {
+            let cur = current.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+            return "\(cur) / \(formattedGroupedQuantity(target))"
+        }
+        return formattedGroupedQuantity(current)
+    }
+
+    private func formattedQualifyingSegmentsProgress(_ current: ScaledQuantity?, target: ScaledQuantity?) -> String {
+        guard let current else { return "未刷新" }
+        if let target, target.minorUnits > 0 {
+            let cur = current.decimalValue.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))
+            return "\(cur) / \(formattedSegments(target))"
+        }
+        return formattedSegments(current)
     }
 
     @ViewBuilder

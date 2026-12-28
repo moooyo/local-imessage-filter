@@ -316,7 +316,10 @@ enum AirlineAdapterParsingHelpers {
     static func mergeSnapshots(_ snapshots: [ParsedMileageSnapshot], issuerName: String) -> ParsedMileageSnapshot {
         var balance: Double?
         var qualifyingSegments: Double?
+        var qualifyingSegmentsTarget: Double?
         var qualifyingMiles: Double?
+        var qualifyingMilesTarget: Double?
+        var lifetimeQualifyingMiles: Double?
         var tierName: String?
         var memberNumber: String?
         var allBatches: [ParsedMileageExpiryBatch] = []
@@ -331,8 +334,17 @@ enum AirlineAdapterParsingHelpers {
             if qualifyingSegments == nil, let seg = snap.qualifyingSegments {
                 qualifyingSegments = seg
             }
+            if qualifyingSegmentsTarget == nil, let segTarget = snap.qualifyingSegmentsTarget {
+                qualifyingSegmentsTarget = segTarget
+            }
             if qualifyingMiles == nil, let qm = snap.qualifyingMiles {
                 qualifyingMiles = qm
+            }
+            if qualifyingMilesTarget == nil, let qmTarget = snap.qualifyingMilesTarget {
+                qualifyingMilesTarget = qmTarget
+            }
+            if lifetimeQualifyingMiles == nil, let lqm = snap.lifetimeQualifyingMiles {
+                lifetimeQualifyingMiles = lqm
             }
             if (tierName ?? "").isEmpty, let t = snap.tierName, !t.isEmpty {
                 tierName = t
@@ -393,7 +405,10 @@ enum AirlineAdapterParsingHelpers {
             memberNumber: memberNumber,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
+            qualifyingSegmentsTarget: qualifyingSegmentsTarget,
             qualifyingMiles: qualifyingMiles,
+            qualifyingMilesTarget: qualifyingMilesTarget,
+            lifetimeQualifyingMiles: lifetimeQualifyingMiles,
             expiringBatches: mergedBatches,
             expiryBatchesVerified: expiryBatchesVerified,
             rollingExpiryDate: rollingExpiryDate,
@@ -561,6 +576,14 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             AirlineAdapterParsingHelpers.firstNumber(in: $0, keys: mileKeys)
         }.first
 
+        let lifetimeKeys = [
+            "lifetimeMileage", "lifeTimeMileage", "lifetimeMiles", "lifeTimeMiles",
+            "lifetimePlatinumMileage", "totalQualifyingMileage"
+        ]
+        let lifetimeQualifyingMiles: Double? = candidateDicts.lazy.compactMap {
+            AirlineAdapterParsingHelpers.firstNumber(in: $0, keys: lifetimeKeys)
+        }.first
+
         let memberNumber = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: body["memberNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: body["cardNo"])
@@ -636,6 +659,7 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
+            lifetimeQualifyingMiles: lifetimeQualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
             expiryBatchesVerified: sawAuthoritativeExpiryArray || !batches.isEmpty
         )
@@ -696,6 +720,8 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
                     ratioNumerator: true
                 )
             ],
+            lifetimeQualifyingMilesXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "中国国航终身白金卡里程")
+                + AirlineHTMLFieldXPath.labelValueGroup(forLabel: "终身白金卡里程"),
             tierNameXPaths: [
                 .exactLeafBadges(
                     ["终身白金卡", "白金卡", "金卡", "银卡", "普通卡", "普卡"],

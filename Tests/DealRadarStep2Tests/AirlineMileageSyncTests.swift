@@ -3,6 +3,9 @@ import DealRadarMacEngine
 import Foundation
 import os
 import Testing
+#if canImport(WebKit)
+import WebKit
+#endif
 
 private final class InMemoryAirlineCredentialStore: AirlineCredentialStore, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: [String: AirlineAuthSessionCredential]())
@@ -668,7 +671,10 @@ struct AirlineMileageSyncTests {
         if case .parsed(let snap) = htmlResult {
             #expect(snap.availableBalance == 38_404)
             #expect(snap.qualifyingMiles == 1_561)
+            #expect(snap.qualifyingMilesTarget == 40_000)
             #expect(snap.qualifyingSegments == 1.0)
+            #expect(snap.qualifyingSegmentsTarget == 25.0)
+            #expect(snap.lifetimeQualifyingMiles == 2_165)
             #expect(snap.tierName == "普通卡")
             #expect(snap.expiryBatchesVerified == true)
             #expect(snap.expiringBatches.isEmpty)
@@ -758,7 +764,10 @@ struct AirlineMileageSyncTests {
             #expect(synced.tierName == "普通卡")
             #expect(synced.availableBalance == 38_404)
             #expect(synced.qualifyingMiles == 1_561)
+            #expect(synced.qualifyingMilesTarget == 40_000)
             #expect(synced.qualifyingSegments == 1.0)
+            #expect(synced.qualifyingSegmentsTarget == 25.0)
+            #expect(synced.lifetimeQualifyingMiles == 2_165)
             #expect(synced.expiryBatchesVerified == true)
         } else {
             Issue.record("Expected Air China direct background refresh to succeed, got \(outcome)")
@@ -1208,7 +1217,182 @@ struct AirlineMileageSyncTests {
             now: "2026-12-28T13:02:00.000Z"
         )
         #expect(undone.valueDisplay == "38404里程")
+
+        // Verify AirlineMileageRefreshService persists qualifying targets and lifetime platinum miles.
+        let svc = AirlineMileageRefreshService(
+            walletRepository: repo,
+            client: ScriptedAirlineClient { cred in (.failed("unused"), cred) },
+            credentialStore: InMemoryAirlineCredentialStore()
+        )
+        try svc.applySnapshot(
+            ParsedMileageSnapshot(
+                issuerName: "中国国航",
+                programName: "凤凰知音",
+                tierName: "普通卡",
+                memberNumber: "126521125532",
+                availableBalance: 38_404,
+                qualifyingSegments: 1.0,
+                qualifyingSegmentsTarget: 25.0,
+                qualifyingMiles: 1_561,
+                qualifyingMilesTarget: 40_000,
+                lifetimeQualifyingMiles: 2_165,
+                expiryBatchesVerified: true
+            ),
+            entitlementId: created.id,
+            now: Date(timeIntervalSince1970: 1_798_463_000)
+        )
+        let persisted = try #require(try repo.fetchEntitlement(id: created.id))
+        #expect(persisted.airlineMetadata.qualifyingMilesTarget?.minorUnits == 4_000_000)
+        #expect(persisted.airlineMetadata.qualifyingSegmentsTarget?.minorUnits == 2_500)
+        #expect(persisted.airlineMetadata.lifetimeQualifyingMiles?.minorUnits == 216_500)
     }
+
+    #if canImport(WebKit)
+    @MainActor
+    @Test("AirlineWebLoginAutomator drives real DOM login structures for Hainan, Shenzhen, Spring, China Eastern, and China Southern in WKWebView")
+    func loginAutomatorHandlesFiveAirlineRealLoginDOMs() async throws {
+        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 700))
+
+        func loadAndWait(_ html: String) async {
+            webView.loadHTMLString(html, baseURL: URL(string: "https://example.test/"))
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if !webView.isLoading {
+                    let ready = (try? await webView.evaluateJavaScript("document.readyState") as? String) ?? ""
+                    if ready == "complete" { break }
+                }
+            }
+        }
+
+        // 1. Hainan Airlines: site search input `#search_pt` ignored, hidden `#login_pwd` revealed via `#login_pwd_p`,
+        //    image captcha trigger `#validCode_h` clicked, credentials pre-filled, returns `.captchaRequired`.
+        await loadAndWait("""
+        <html><body>
+          <input name="search_pt" id="search_pt" type="text" value="请输入关键字" class="input_search" style="width:160px;height:30px;">
+          <div id="login_div_st">
+            <ul>
+              <li><input name="userName" id="userName" type="text" value="卡号/身份证/手机/邮箱" style="width:180px;height:30px;"></li>
+              <li>
+                <input id="login_pwd_p" type="text" value="密码" style="width:180px;height:30px;"
+                       onfocus="this.style.display='none';document.getElementById('login_pwd').style.display='inline-block';">
+                <input name="login_pwd" type="password" id="login_pwd" style="display:none;width:180px;height:30px;">
+              </li>
+              <li>
+                <input name="validCode" id="validCode" type="text" value="验证码" style="width:90px;height:30px;">
+                <a id="validCode_h" href="javascript:void(0)" style="display:inline-block;width:80px;height:24px;"
+                   onclick="window.__codeTriggered=true;document.getElementById('rc').style.display='inline-block';">获取验证码</a>
+                <img id="rc" style="display:none;width:80px;height:39px;">
+              </li>
+            </ul>
+            <a id="ctl_signIn" href="javascript:void(0)" style="display:inline-block;width:120px;height:34px;">登录</a>
+          </div>
+        </body></html>
+        """)
+        let hnRaw = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "海南航空", username: "8000123456", password: "SecretPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(hnRaw) == .captchaRequired)
+        let hnSearch = try await webView.evaluateJavaScript("document.getElementById('search_pt').value") as? String
+        let hnUser = try await webView.evaluateJavaScript("document.getElementById('userName').value") as? String
+        let hnPass = try await webView.evaluateJavaScript("document.getElementById('login_pwd').value") as? String
+        let hnTriggered = try await webView.evaluateJavaScript("!!window.__codeTriggered") as? Bool
+        #expect(hnSearch == "请输入关键字")
+        #expect(hnUser == "8000123456")
+        #expect(hnPass == "SecretPassword1")
+        #expect(hnTriggered == true)
+
+        // 2. Shenzhen Airlines: default SMS tab -> switches to `账号密码登录` -> fills `#loginName`/`#pwd` -> clicks `input[type="button"]#loginButton`.
+        await loadAndWait("""
+        <html><body>
+          <span id="tabSms" style="display:inline-block;width:110px;height:30px;">手机验证码登录</span>
+          <span id="tabPwd" style="display:inline-block;width:110px;height:30px;"
+                onclick="document.getElementById('smsForm').style.display='none';document.getElementById('pwdForm').style.display='block';">账号密码登录</span>
+          <form id="smsForm">
+            <input id="loginMobile" type="text" placeholder="手机号" style="width:180px;height:30px;">
+            <input type="button" id="loginMcodeButton" value="登 录" style="width:100px;height:30px;" onclick="window.__clicked='sms'">
+          </form>
+          <form id="pwdForm" style="display:none;">
+            <input id="loginName" type="text" placeholder="手机号/凤凰知音卡号/身份证号" style="width:180px;height:30px;">
+            <input id="pwd" type="password" placeholder="请输入账户密码" style="width:180px;height:30px;">
+            <label><input type="checkbox" id="remember"> 记住账号</label>
+            <input type="button" id="loginButton" value="登 录" style="width:100px;height:30px;" onclick="window.__clicked='pwd'">
+          </form>
+        </body></html>
+        """)
+        let szStep1 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "深圳航空", username: "13900139000", password: "SzPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(szStep1) == .switchedToPasswordTab)
+        let szStep2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "深圳航空", username: "13900139000", password: "SzPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(szStep2) == .submitted)
+        let szClicked = try await webView.evaluateJavaScript("window.__clicked") as? String
+        #expect(szClicked == "pwd")
+
+        // 3. Spring Airlines: `<label id="J_AccPwdLogin">账号密码登录</label>` switches form, ticks `#isAgreeSpringUserRule`, clicks `#account-submit`.
+        await loadAndWait("""
+        <html><body>
+          <div id="J_SMSValidCodeLogin">
+            <input name="phoneNumberInput" type="text" style="width:180px;height:30px;">
+            <label id="J_AccPwdLogin" style="display:inline-block;width:120px;height:28px;"
+                   onclick="document.getElementById('J_SMSValidCodeLogin').style.display='none';document.getElementById('pwdBox').style.display='block';">账号密码登录</label>
+          </div>
+          <div id="pwdBox" data-target-name="account-login" style="display:none;">
+            <input name="UserNameInput" type="text" style="width:180px;height:30px;">
+            <input name="PasswordInput" type="password" style="width:180px;height:30px;">
+            <label><input type="checkbox" id="isAgreeSpringUserRule"> 我已阅读并同意春秋航空的用户服务协议</label>
+            <a id="account-submit" href="javascript:void(0)" style="display:inline-block;width:100px;height:30px;"
+               onclick="window.__springSubmitted=document.getElementById('isAgreeSpringUserRule').checked;">登录</a>
+          </div>
+        </body></html>
+        """)
+        let spStep1 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "春秋航空", username: "13800138000", password: "SpringPass1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(spStep1) == .switchedToPasswordTab)
+        let spStep2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "春秋航空", username: "13800138000", password: "SpringPass1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(spStep2) == .submitted)
+        let spAgreed = try await webView.evaluateJavaScript("!!window.__springSubmitted") as? Bool
+        #expect(spAgreed == true)
+
+        // 4. China Eastern: portal homepage top-bar login entry click returns `.openedLoginEntry` and AliyunCaptcha popup returns `.captcha`.
+        await loadAndWait("""
+        <html><body>
+          <header><a id="topLogin" href="javascript:void(0)" style="display:inline-block;width:80px;height:28px;"
+                     onclick="window.__ceLoginClicked=true;">请登录</a></header>
+          <div id="aliyunCaptcha-window-popup" style="display:none;width:300px;height:220px;">滑动验证</div>
+        </body></html>
+        """)
+        let ceEntry = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国东方航空", username: "6000123456", password: "CePassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(ceEntry) == .openedLoginEntry)
+        let ceClicked = try await webView.evaluateJavaScript("!!window.__ceLoginClicked") as? Bool
+        #expect(ceClicked == true)
+        _ = try await webView.evaluateJavaScript("document.getElementById('aliyunCaptcha-window-popup').style.display='block';")
+        let ceState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(ceState) == .captcha)
+
+        // 5. China Southern: form embedded inside same-origin `<iframe class="ifream">` is autofilled & submitted cleanly.
+        await loadAndWait("""
+        <html><body>
+          <iframe class="ifream" id="loginFrame" style="width:600px;height:420px;"
+            srcdoc="<form><input id='u' type='text' style='width:180px;height:30px;'><input id='p' type='password' style='width:180px;height:30px;'><button type='button' style='width:100px;height:30px;' onclick='window.parent.__csSubmitted=document.getElementById(&quot;u&quot;).value'>登录</button></form>">
+          </iframe>
+        </body></html>
+        """)
+        try? await Task.sleep(for: .milliseconds(150))
+        let csStep = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国南方航空", username: "123456789012", password: "CsPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(csStep) == .submitted)
+        let csUser = try await webView.evaluateJavaScript("window.__csSubmitted") as? String
+        #expect(csUser == "123456789012")
+    }
+    #endif
 }
 
 private struct LiveStubKeepAliveClient: AirlineMileageDirectClient {

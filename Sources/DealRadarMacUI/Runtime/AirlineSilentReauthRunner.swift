@@ -112,8 +112,10 @@ public enum AirlineSilentReauthRunner {
                 switch AirlineWebLoginAutomator.parseAutoFillStepResult(rawStep) {
                 case .submitted:
                     hasSubmittedForm = true
-                case .switchedToPasswordTab, .waitingForForm:
+                case .switchedToPasswordTab, .openedLoginEntry, .waitingForForm:
                     break
+                case .captchaRequired:
+                    return .needsInteractiveVerification(reason: "\(canonical)需要完成图形或人机验证码，请手动验证一次")
                 case .manualRequired:
                     if fillAttempts >= 4 {
                         return .needsInteractiveVerification(reason: "\(canonical)登录页需要手动操作，请完成登录")

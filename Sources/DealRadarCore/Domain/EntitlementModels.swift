@@ -287,7 +287,10 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     public var memberNumber: String?
     public var eliteTier: String?
     public var qualifyingMiles: ScaledQuantity?
+    public var qualifyingMilesTarget: ScaledQuantity?
     public var qualifyingSegments: ScaledQuantity?
+    public var qualifyingSegmentsTarget: ScaledQuantity?
+    public var lifetimeQualifyingMiles: ScaledQuantity?
     public var lastRefreshedAt: String?
     public var sessionNeedsReauth: Bool
     public var redeemableVerifiedAt: String?
@@ -308,7 +311,10 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
         memberNumber: String? = nil,
         eliteTier: String? = nil,
         qualifyingMiles: ScaledQuantity? = nil,
+        qualifyingMilesTarget: ScaledQuantity? = nil,
         qualifyingSegments: ScaledQuantity? = nil,
+        qualifyingSegmentsTarget: ScaledQuantity? = nil,
+        lifetimeQualifyingMiles: ScaledQuantity? = nil,
         lastRefreshedAt: String? = nil,
         sessionNeedsReauth: Bool = false,
         qualifyingEvaluationCutoff: CivilDate? = nil,
@@ -320,7 +326,10 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
         self.memberNumber = memberNumber
         self.eliteTier = eliteTier
         self.qualifyingMiles = qualifyingMiles
+        self.qualifyingMilesTarget = qualifyingMilesTarget
         self.qualifyingSegments = qualifyingSegments
+        self.qualifyingSegmentsTarget = qualifyingSegmentsTarget
+        self.lifetimeQualifyingMiles = lifetimeQualifyingMiles
         self.lastRefreshedAt = lastRefreshedAt
         self.sessionNeedsReauth = sessionNeedsReauth
         self.qualifyingEvaluationCutoff = qualifyingEvaluationCutoff

@@ -171,7 +171,10 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
     public var memberNumber: String?
     public var availableBalance: Double?
     public var qualifyingSegments: Double?
+    public var qualifyingSegmentsTarget: Double?
     public var qualifyingMiles: Double?
+    public var qualifyingMilesTarget: Double?
+    public var lifetimeQualifyingMiles: Double?
     public var expiringBatches: [ParsedMileageExpiryBatch]
     /// `true` when an official expiry endpoint returned an authoritative batch structure (including an empty list).
     public var expiryBatchesVerified: Bool
@@ -187,7 +190,10 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         memberNumber: String? = nil,
         availableBalance: Double? = nil,
         qualifyingSegments: Double? = nil,
+        qualifyingSegmentsTarget: Double? = nil,
         qualifyingMiles: Double? = nil,
+        qualifyingMilesTarget: Double? = nil,
+        lifetimeQualifyingMiles: Double? = nil,
         expiringBatches: [ParsedMileageExpiryBatch] = [],
         expiryBatchesVerified: Bool = false,
         rollingExpiryDate: Date? = nil,
@@ -200,7 +206,10 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         self.memberNumber = memberNumber
         self.availableBalance = availableBalance
         self.qualifyingSegments = qualifyingSegments.map { max(0, $0) }
+        self.qualifyingSegmentsTarget = qualifyingSegmentsTarget.flatMap { $0 > 0 ? $0 : nil }
         self.qualifyingMiles = qualifyingMiles.map { max(0, $0) }
+        self.qualifyingMilesTarget = qualifyingMilesTarget.flatMap { $0 > 0 ? $0 : nil }
+        self.lifetimeQualifyingMiles = lifetimeQualifyingMiles.map { max(0, $0) }
         self.expiringBatches = expiringBatches
         self.expiryBatchesVerified = expiryBatchesVerified || !expiringBatches.isEmpty
         self.rollingExpiryDate = rollingExpiryDate
@@ -212,6 +221,7 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         availableBalance != nil
             || qualifyingSegments != nil
             || qualifyingMiles != nil
+            || lifetimeQualifyingMiles != nil
             || !expiringBatches.isEmpty
             || rollingExpiryDate != nil
     }
@@ -527,8 +537,17 @@ public final class AirlineMileageRefreshService: Sendable {
             if let qm = snapshot.qualifyingMiles {
                 meta.qualifyingMiles = ScaledQuantity(double: qm, unit: .miles)
             }
+            if let qmTarget = snapshot.qualifyingMilesTarget, qmTarget > 0 {
+                meta.qualifyingMilesTarget = ScaledQuantity(double: qmTarget, unit: .miles)
+            }
             if let qs = snapshot.qualifyingSegments {
                 meta.qualifyingSegments = ScaledQuantity(double: qs, unit: .count)
+            }
+            if let qsTarget = snapshot.qualifyingSegmentsTarget, qsTarget > 0 {
+                meta.qualifyingSegmentsTarget = ScaledQuantity(double: qsTarget, unit: .count)
+            }
+            if let lifetime = snapshot.lifetimeQualifyingMiles {
+                meta.lifetimeQualifyingMiles = ScaledQuantity(double: lifetime, unit: .miles)
             }
             if meta.accountTimeZone == nil {
                 let issuer = snapshot.issuerName ?? existing.issuer
