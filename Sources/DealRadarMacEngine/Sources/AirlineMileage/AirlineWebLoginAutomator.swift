@@ -400,7 +400,8 @@ public enum AirlineWebLoginAutomator {
 
       const docs = getSearchDocuments();
 
-      // 1. Check visible CAPTCHA / slider overlays (JDCloud, AliyunCaptcha 2.0, NetEase Yidun, Tencent tCaptcha, Geetest).
+      // 1. Check visible CAPTCHA / slider / risk-control overlays (JDCloud, AliyunCaptcha 2.0, NetEase Yidun,
+      //    Tencent tCaptcha, Geetest, China Southern slider/risk-question/multi-card check).
       const captchaSelectors = [
         '#captcha_modal',
         '.captcha_drop',
@@ -421,6 +422,11 @@ public enum AirlineWebLoginAutomator {
         '.geetest_holder',
         '.geetest_widget',
         '[class*="geetest_box"]',
+        '.slider-verify-dialog',
+        '.slider-verify-wrap',
+        '.risk-question-pop',
+        '.csn-msg-box-mark',
+        '.login-form__card-name-tips',
         'iframe[src*="captcha"]',
         '[id*="captcha"][class*="modal"]',
         '[class*="captcha-modal"]',
@@ -440,18 +446,20 @@ public enum AirlineWebLoginAutomator {
         }
       }
 
-      // 2. Check visible authentication error messages.
+      // 2. Check visible authentication error messages (including Element Plus `.el-message` / `.el-message-box` / `.el-form-item__error`).
       const errorPatterns = [
-        /密码错误|登录名或密码|用户名或密码|账号或密码|卡号或密码/,
-        /账号不存在|用户不存在|会员不存在/,
+        /密码错误|登录名或密码|用户名或密码|账号或密码|卡号或密码|账号密码错误/,
+        /账号不存在|用户不存在|会员不存在|会员已停用/,
         /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|锁定/,
-        /请先同意|请勾选.*协议|请阅读并同意/,
+        /请先同意|请勾选.*协议|请阅读并同意|请先阅读/,
         /验证失败|验证码错误|验证码已过期/,
-        /密码格式错误|请输入正确的|登录失败/,
+        /密码格式错误|请输入正确的|手机号码格式|登录失败|账户异常|网络繁忙/,
         /incorrect password|invalid password|account is frozen|account does not exist/i
       ];
       for (const doc of docs) {
-        const textNodes = Array.from(doc.querySelectorAll('[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], [role="alert"], #J_ErrorMsg')).filter(isVisible);
+        const textNodes = Array.from(doc.querySelectorAll(
+          '[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], .el-message, .el-message__content, .el-message-box__message, .el-form-item__error, [role="alert"], #J_ErrorMsg'
+        )).filter(isVisible);
         for (const node of textNodes) {
           const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
           if (txt.length < 3 || txt.length > 140) continue;
@@ -463,8 +471,12 @@ public enum AirlineWebLoginAutomator {
         }
       }
 
-      // 3. Check if an SMS / OTP verification code input is visible (without a password field, or as MFA modal).
+      // 3. Check if an SMS / OTP verification code prompt is visible (standalone, MFA dialog, or China Southern `.double-verify`).
       for (const doc of docs) {
+        const doubleVerify = doc.querySelector('.double-verify, .double-verify__form');
+        if (doubleVerify && isVisible(doubleVerify)) {
+          return JSON.stringify({ state: 'sms_code' });
+        }
         const inputs = Array.from(doc.querySelectorAll('input')).filter(isVisible);
         const hasPassword = inputs.some(el => (el.type || '').toLowerCase() === 'password');
         const smsInput = inputs.find(el => {
@@ -475,7 +487,7 @@ public enum AirlineWebLoginAutomator {
         if (smsInput && !hasPassword) {
           return JSON.stringify({ state: 'sms_code' });
         }
-        if (smsInput && smsInput.closest('[class*="modal"], [class*="dialog"], [class*="mfa"], [role="dialog"]')) {
+        if (smsInput && smsInput.closest('[class*="modal"], [class*="dialog"], [class*="mfa"], .double-verify, [role="dialog"]')) {
           return JSON.stringify({ state: 'sms_code' });
         }
       }

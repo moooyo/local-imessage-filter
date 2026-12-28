@@ -1542,6 +1542,30 @@ struct AirlineMileageSyncTests {
         #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(jyStep) == .submitted)
         let jyClicked = try await webView.evaluateJavaScript("window.__jyClicked") as? String
         #expect(jyClicked == "submitBtn")
+
+        // 7. China Southern post-submit modals inside same-origin iframe: `.double-verify` -> `.smsCode`,
+        //    `.risk-question-pop` -> `.captcha`, and Element Plus `.el-message__content` -> `.error`.
+        await loadAndWait("""
+        <html><body>
+          <iframe class="ifream" id="csModalFrame" style="width:600px;height:420px;"
+            srcdoc="<html><body><div class='double-verify' style='width:320px;height:200px;'><div class='double-verify__title'>安全验证</div></div></body></html>">
+          </iframe>
+        </body></html>
+        """)
+        try? await Task.sleep(for: .milliseconds(120))
+        let csDoubleVerify = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(csDoubleVerify) == .smsCode)
+
+        await loadAndWait("""
+        <html><body>
+          <iframe class="ifream" id="csErrFrame" style="width:600px;height:420px;"
+            srcdoc="<html><body><div class='el-message' style='width:260px;height:44px;'><p class='el-message__content'>用户名或密码错误</p></div></body></html>">
+          </iframe>
+        </body></html>
+        """)
+        try? await Task.sleep(for: .milliseconds(120))
+        let csErrState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(csErrState) == .error("用户名或密码错误"))
     }
     #endif
 }

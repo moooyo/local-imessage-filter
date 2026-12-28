@@ -428,7 +428,7 @@ public enum AirlineMileageAPIClient {
                     credential.mergeResponseCookies(res.intermediateCookies)
                 }
                 if res.redirectedToLogin {
-                    logger.notice("Direct API redirected to login: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public)")
+                    logger.error("Direct API redirected to login: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public)")
                     authFailureDetected = true
                     continue
                 }
@@ -446,7 +446,7 @@ public enum AirlineMileageAPIClient {
                 }
 
                 if http.statusCode == 401 || http.statusCode == 403 {
-                    logger.notice("Direct API HTTP auth failure: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode)")
+                    logger.error("Direct API HTTP auth failure: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode)")
                     authFailureDetected = true
                     continue
                 }
@@ -488,7 +488,7 @@ public enum AirlineMileageAPIClient {
                 if adapter.isAuthExpiredResponse(statusCode: http.statusCode, finalURL: http.url, bodyText: trimmed)
                     || isAuthExpiredJSONResponse(trimmed) {
                     let diagCode = redactedJSONStatusCode(from: trimmed)
-                    logger.notice("Direct API auth expired: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
+                    logger.error("Direct API auth expired: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
                     authFailureDetected = true
                     continue
                 }
@@ -505,7 +505,7 @@ public enum AirlineMileageAPIClient {
                         succeededCount += 1
                     } else {
                         let diagCode = redactedJSONStatusCode(from: unwrapped)
-                        logger.notice("Direct API yielded no usable data: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
+                        logger.error("Direct API yielded no usable data: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
                     }
                 }
             }

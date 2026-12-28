@@ -397,9 +397,7 @@ private struct AirlineMembershipListRowView: View {
                 : "\(exp.localDate.month)月\(exp.localDate.day)日"
             let dateText = days <= 30 ? "\(max(days, 0)) 天内\(verb)" : "\(dateLabel)\(verb)"
             SemanticTag(amountText.isEmpty ? dateText : "\(amountText) · \(dateText)", tone: tone)
-        } else if store.hasSavedAirlineCredential(account.id) {
-            SemanticTag("直连正常", tone: .positive)
-        } else {
+        } else if !store.hasSavedAirlineCredential(account.id) {
             SemanticTag("未登录官网", tone: .neutral)
         }
     }
