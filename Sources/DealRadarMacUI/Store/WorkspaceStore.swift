@@ -4853,7 +4853,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func saveAirlineCredentialAndRefresh(
         _ credential: AirlineAuthSessionCredential,
         fallbackSnapshot: ParsedMileageSnapshot? = nil,
-        entitlementId: String
+        entitlementId: String,
+        deferBackgroundRefresh: Bool = false
     ) async -> AirlineDirectAPIRefreshOutcome {
         guard let runtime else {
             let msg = "当前为预览模式，无法保存航司登录态"
@@ -4863,13 +4864,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let outcome = await runtime.saveAirlineCredentialAndRefresh(
             credential,
             fallbackSnapshot: fallbackSnapshot,
-            entitlementId: entitlementId
+            entitlementId: entitlementId,
+            deferBackgroundRefresh: deferBackgroundRefresh
         )
         await reloadAsync()
         switch outcome {
         case .success(let snapshot, _, _):
-            let detail = snapshot.summaryNote.isEmpty ? "已同步里程余额" : snapshot.summaryNote
-            showToast("\(credential.issuerName)登录并同步成功 · \(detail)")
+            let detail = snapshot.summaryNote.isEmpty ? "已保存登录态" : snapshot.summaryNote
+            let suffix = deferBackgroundRefresh ? "（后台继续同步完整数据）" : ""
+            showToast("\(credential.issuerName)登录态已保存\(suffix) · \(detail)")
         case .tokenExpired(let reason), .needsWebLogin(let reason):
             showToast(reason)
         case .failed(let message):
@@ -4900,7 +4903,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         fallbackSnapshot: ParsedMileageSnapshot? = nil,
         issuerName: String,
         draftEntitlementId: String,
-        existingHoldingId: String? = nil
+        existingHoldingId: String? = nil,
+        deferBackgroundRefresh: Bool = false
     ) async -> (outcome: AirlineDirectAPIRefreshOutcome, entitlementId: String?) {
         guard let runtime else {
             let msg = "当前为预览模式，无法保存航司登录态"
@@ -4921,7 +4925,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 existingHoldingId: existingHoldingId,
                 issuer: canonical,
                 programName: resolvedProgram,
-                memberNumber: fallbackSnapshot?.memberNumberMasked,
+                memberNumber: fallbackSnapshot?.memberNumber,
                 eliteTier: fallbackSnapshot?.tierName,
                 accountTimeZone: preset?.timeZoneIdentifier ?? "Asia/Shanghai",
                 now: nextTimestamp()
@@ -4935,7 +4939,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let outcome = await runtime.saveAirlineCredentialAndRefresh(
             credential,
             fallbackSnapshot: fallbackSnapshot,
-            entitlementId: createdPair.entitlement.id
+            entitlementId: createdPair.entitlement.id,
+            deferBackgroundRefresh: deferBackgroundRefresh
         )
 
         if case .success(let snapshot, _, _) = outcome {
@@ -4945,7 +4950,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             walletDisplayMode = .airlines
             selectedAirlineEntitlementId = createdPair.entitlement.id
             let detail = snapshot.summaryNote.isEmpty ? "已同步里程余额" : snapshot.summaryNote
-            showToast("\(canonical)已连接 · \(detail)")
+            let suffix = deferBackgroundRefresh ? " · 后台同步中" : ""
+            showToast("\(canonical)已连接\(suffix) · \(detail)")
             return (outcome, createdPair.entitlement.id)
         }
 

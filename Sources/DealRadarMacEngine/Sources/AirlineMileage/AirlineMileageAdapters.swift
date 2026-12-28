@@ -42,6 +42,14 @@ public protocol AirlineMileageAdapter: Sendable {
         from endpointURL: URL?,
         referenceDate: Date
     ) -> AirlineAdapterParseResult
+
+    /// Parses an authenticated server-rendered HTML page (e.g. Air China `/app/index/member/`) when an airline
+    /// embeds qualifying miles, segments, or expiry tables directly in HTML rather than JSON.
+    func parseHTMLResponse(
+        _ html: String,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> AirlineAdapterParseResult
 }
 
 public extension AirlineMileageAdapter {
@@ -59,6 +67,14 @@ public extension AirlineMileageAdapter {
 
     func parseJSONResponse(
         _ jsonObject: Any,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> AirlineAdapterParseResult {
+        .unrecognized
+    }
+
+    func parseHTMLResponse(
+        _ html: String,
         from endpointURL: URL?,
         referenceDate: Date
     ) -> AirlineAdapterParseResult {
@@ -175,6 +191,15 @@ enum AirlineAdapterParsingHelpers {
         return nil
     }
 
+    static func firstNumber(in dict: [String: Any], keys: [String]) -> Double? {
+        for key in keys {
+            if let value = number(from: dict[key]) {
+                return value
+            }
+        }
+        return nil
+    }
+
     static func string(from value: Any?) -> String? {
         if let s = value as? String {
             let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -204,11 +229,54 @@ enum AirlineAdapterParsingHelpers {
         return nil
     }
 
-    static func maskMemberNumber(_ raw: String?) -> String? {
+    static func normalizeMemberNumber(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let digits = raw.filter(\.isNumber)
+        let compact = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+        guard !compact.isEmpty, compact.count <= 28 else { return nil }
+        let digits = compact.filter(\.isNumber)
         guard digits.count >= 4 else { return nil }
-        return "****\(digits.suffix(4))"
+        let allowed = compact.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "*") }
+        return allowed ? compact.uppercased() : nil
+    }
+
+    private static let scriptTagRegex = try! NSRegularExpression(pattern: "<script\\b[^>]*>[\\s\\S]*?</script>", options: [.caseInsensitive])
+    private static let styleTagRegex = try! NSRegularExpression(pattern: "<style\\b[^>]*>[\\s\\S]*?</style>", options: [.caseInsensitive])
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: "<[^>]+>", options: [])
+    private static let multiSpaceRegex = try! NSRegularExpression(pattern: "\\s+", options: [])
+
+    static func stripHTMLToPlainText(_ html: String) -> String {
+        var text = html
+        for regex in [scriptTagRegex, styleTagRegex] {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: " ")
+        }
+        let tagRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        text = htmlTagRegex.stringByReplacingMatches(in: text, range: tagRange, withTemplate: " ")
+        text = text
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&#160;", with: " ")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+        let wsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        return multiSpaceRegex
+            .stringByReplacingMatches(in: text, range: wsRange, withTemplate: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func firstRegexCapture(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              match.numberOfRanges >= 2,
+              let captureRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[captureRange])
     }
 
     static func endOfCurrentMonth(for date: Date) -> Date? {
@@ -242,7 +310,7 @@ enum AirlineAdapterParsingHelpers {
         var qualifyingSegments: Double?
         var qualifyingMiles: Double?
         var tierName: String?
-        var memberMasked: String?
+        var memberNumber: String?
         var allBatches: [ParsedMileageExpiryBatch] = []
         var expiryBatchesVerified = false
         var rollingExpiryDate: Date?
@@ -261,8 +329,8 @@ enum AirlineAdapterParsingHelpers {
             if (tierName ?? "").isEmpty, let t = snap.tierName, !t.isEmpty {
                 tierName = t
             }
-            if (memberMasked ?? "").isEmpty, let m = snap.memberNumberMasked, !m.isEmpty {
-                memberMasked = m
+            if (memberNumber ?? "").isEmpty, let m = snap.memberNumber, !m.isEmpty {
+                memberNumber = m
             }
             if snap.expiryBatchesVerified || !snap.expiringBatches.isEmpty {
                 expiryBatchesVerified = true
@@ -297,6 +365,9 @@ enum AirlineAdapterParsingHelpers {
         if let balance {
             parts.append("余额 \(Int(balance.rounded()))")
         }
+        if let qualifyingMiles {
+            parts.append("定级 \(Int(qualifyingMiles.rounded())) 公里")
+        }
         if let qualifyingSegments {
             let segStr = abs(qualifyingSegments.rounded() - qualifyingSegments) < 0.05
                 ? "\(Int(qualifyingSegments.rounded()))"
@@ -311,7 +382,7 @@ enum AirlineAdapterParsingHelpers {
             issuerName: issuerName,
             programName: AirlineMileageCatalog.preset(for: issuerName)?.programName,
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberNumber,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -343,6 +414,8 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         "mileage"
     ]
 
+    public static let memberCenterURL = "https://ffp.airchina.com.cn/app/index/member/"
+    public static let preFailureURL = "https://ffp.airchina.com.cn/app/mileage/member/queryMileagePreFailure"
     public static let loginInfoURL = "https://ffp.airchina.com.cn/apigateway/user/jsonapi/LoginInfo"
     public static let memberInfoURL = "https://ffp.airchina.com.cn/app/memberInfo"
 
@@ -350,29 +423,47 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
 
     public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
         guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
-        let headers = [
+        let jsonHeaders = [
             "Accept": "application/json, text/plain, */*",
-            "Referer": "https://ffp.airchina.com.cn/app/index/member/"
+            "Referer": Self.memberCenterURL
+        ]
+        let htmlHeaders = [
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Referer": Self.memberCenterURL
         ]
         return [
+            AirlineCapturedEndpoint(
+                urlString: Self.memberCenterURL,
+                method: "GET",
+                extraHeaders: htmlHeaders
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.preFailureURL,
+                method: "GET",
+                extraHeaders: htmlHeaders
+            ),
             AirlineCapturedEndpoint(
                 urlString: Self.loginInfoURL,
                 method: "POST",
                 requestBody: "{}",
                 contentType: "application/json;charset=UTF-8",
-                extraHeaders: headers
+                extraHeaders: jsonHeaders
             ),
             AirlineCapturedEndpoint(
                 urlString: Self.memberInfoURL,
                 method: "GET",
-                extraHeaders: headers
+                extraHeaders: jsonHeaders
             )
         ]
     }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
-        if let host = finalURL?.host?.lowercased(), host.contains("login.airchina") {
-            return true
+        if let finalURL {
+            let host = finalURL.host?.lowercased() ?? ""
+            let path = finalURL.path.lowercased()
+            if host.contains("login.airchina") || path.contains("/app/login") {
+                return true
+            }
         }
         let unwrapped = AirlineJSONParser.unwrapJSONP(bodyText)
         guard let data = unwrapped.data(using: .utf8),
@@ -413,28 +504,29 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: body["mileageBalance"])
             ?? AirlineAdapterParsingHelpers.number(from: body["availableMileage"])
 
-        let qualifyingSegments = AirlineAdapterParsingHelpers.number(from: body["qualifyingSegments"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["upgradeSegments"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["yearSegment"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["segmentCount"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["eliteSegments"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["flightSegments"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["segments"])
+        let qualifyingSegments = AirlineAdapterParsingHelpers.firstNumber(in: body, keys: [
+            "qualifyingSegments", "upgradeSegments", "upgradeSegment", "yearSegment",
+            "segmentCount", "eliteSegments", "flightSegments", "flightSegment",
+            "actualSegment", "curSegment", "levelSegment", "relegationSegment", "segments"
+        ])
 
-        let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: body["qualifyingMileage"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["upgradeMileage"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["yearMileage"])
-            ?? AirlineAdapterParsingHelpers.number(from: body["eliteMileage"])
+        let qualifyingMiles = AirlineAdapterParsingHelpers.firstNumber(in: body, keys: [
+            "qualifyingMileage", "qualifyingMiles", "upgradeMileage", "upgradeMile",
+            "yearMileage", "eliteMileage", "actualMileage", "curMileage",
+            "levelMileage", "flightMileage", "relegationMileage"
+        ])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberNumber = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: body["memberNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: body["cardNo"])
+                ?? AirlineAdapterParsingHelpers.string(from: body["ffpCardNo"])
         )
 
         var tierName: String?
         if AirlineAdapterParsingHelpers.number(from: body["yuanEMemberLabel"]) == 1 {
             tierName = "终身白金卡"
         } else if let rawGrade = AirlineAdapterParsingHelpers.string(from: body["memberGrade"])
+            ?? AirlineAdapterParsingHelpers.string(from: body["gradeType"])
             ?? AirlineAdapterParsingHelpers.string(from: body["tierName"]) {
             tierName = mapGrade(rawGrade)
         }
@@ -472,8 +564,13 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         }
 
         // `LoginInfo` provides `body.mileageExpiring` for miles expiring at the end of the current month.
+        let expiringThisMonth = AirlineAdapterParsingHelpers.number(from: body["mileageExpiring"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["expiringMileage"])
+        let threeMonthExpiring = AirlineAdapterParsingHelpers.number(from: body["threeMonthExpireMileage"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["futureThreeMonthExpireMileage"])
+            ?? AirlineAdapterParsingHelpers.number(from: body["expireMileageThreeMonth"])
         if batches.isEmpty,
-           let expiringThisMonth = AirlineAdapterParsingHelpers.number(from: body["mileageExpiring"]),
+           let expiringThisMonth,
            expiringThisMonth > 0, expiringThisMonth <= 100_000_000,
            let endOfMonth = AirlineAdapterParsingHelpers.endOfCurrentMonth(for: referenceDate) {
             batches.append(ParsedMileageExpiryBatch(
@@ -482,30 +579,179 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
                 note: "国航本月即将到期"
             ))
         }
+        if threeMonthExpiring == 0 || (expiringThisMonth == 0 && threeMonthExpiring == nil) {
+            sawAuthoritativeExpiryArray = true
+        }
 
         let snap = ParsedMileageSnapshot(
             issuerName: issuerName,
             programName: "凤凰知音",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberNumber,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
             expiryBatchesVerified: sawAuthoritativeExpiryArray || !batches.isEmpty
         )
-        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberNumber != nil)
+            ? .parsed(snap)
+            : .unrecognized
+    }
+
+    public func parseHTMLResponse(
+        _ html: String,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> AirlineAdapterParseResult {
+        let lowerHTML = html.lowercased()
+        let isMemberCenter = html.contains("可用里程余额") || html.contains("个人中心")
+        let isPreFailurePage = html.contains("预失效里程") || (endpointURL?.path.lowercased().contains("querymileageprefailure") ?? false)
+        guard isMemberCenter || isPreFailurePage else {
+            return .unrecognized
+        }
+        if lowerHTML.contains("action=\"/app/login") && !html.contains("可用里程余额") && !html.contains("预失效里程") {
+            return .unrecognized
+        }
+
+        let plain = AirlineAdapterParsingHelpers.stripHTMLToPlainText(html)
+        let balance = AirlineAdapterParsingHelpers.firstRegexCapture(
+            #"可用里程余额\s*[:：]?\s*([\d,]+(?:\.\d+)?)"#,
+            in: plain
+        ).flatMap(AirlineAdapterParsingHelpers.number(from:))
+
+        let qualifyingMiles: Double? = {
+            if let ratio = AirlineAdapterParsingHelpers.firstRegexCapture(
+                #"里程数(?:\s*[\d.]+%?)?\s+([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
+                in: plain
+            ), let n = AirlineAdapterParsingHelpers.number(from: ratio), n >= 0, n <= 10_000_000 {
+                return n
+            }
+            if let direct = AirlineAdapterParsingHelpers.firstRegexCapture(
+                #"(?:当年|本年|当前|已累计)?定级里程\s*[:：]\s*([\d,]+(?:\.\d+)?)"#,
+                in: plain
+            ), let n = AirlineAdapterParsingHelpers.number(from: direct), n >= 0, n <= 10_000_000 {
+                return n
+            }
+            return nil
+        }()
+
+        let qualifyingSegments: Double? = {
+            if let ratio = AirlineAdapterParsingHelpers.firstRegexCapture(
+                #"航段数(?:\s*[\d.]+%?)?\s+([\d,]+(?:\.\d+)?)\s*/\s*[\d,]+(?:\.\d+)?"#,
+                in: plain
+            ), let n = AirlineAdapterParsingHelpers.number(from: ratio), n >= 0, n <= 5_000 {
+                return n
+            }
+            if let direct = AirlineAdapterParsingHelpers.firstRegexCapture(
+                #"(?:当年|本年|当前|已累计)?定级航段\s*[:：]\s*([\d,]+(?:\.\d+)?)"#,
+                in: plain
+            ), let n = AirlineAdapterParsingHelpers.number(from: direct), n >= 0, n <= 5_000 {
+                return n
+            }
+            return nil
+        }()
+
+        // Inspect only the member card profile block before "可用里程余额" so upgrade hints ("升级为银卡")
+        // and "终身白金卡里程" never overwrite the user's current tier badge.
+        let tierName: String? = {
+            guard let balanceRange = plain.range(of: "可用里程余额") else { return nil }
+            let profileWindow = String(plain[..<balanceRange.lowerBound].suffix(120))
+            for badge in ["终身白金卡", "白金卡", "金卡", "银卡", "普通卡", "普卡"] {
+                if profileWindow.contains(badge) {
+                    return badge == "普卡" ? "普通卡" : badge
+                }
+            }
+            return nil
+        }()
+
+        let memberNumber: String? = {
+            if let explicit = AirlineAdapterParsingHelpers.firstRegexCapture(
+                #"(?:会员号|会员卡号|知音卡号|卡号)\s*[:：]?\s*([A-Z]{0,2}\d{8,14})"#,
+                in: plain,
+                options: [.caseInsensitive]
+            ) {
+                return AirlineAdapterParsingHelpers.normalizeMemberNumber(explicit)
+            }
+            if let caCard = AirlineAdapterParsingHelpers.firstRegexCapture(
+                #"\b(CA\d{9,12})\b"#,
+                in: plain,
+                options: [.caseInsensitive]
+            ) {
+                return AirlineAdapterParsingHelpers.normalizeMemberNumber(caCard)
+            }
+            return nil
+        }()
+
+        var batches: [ParsedMileageExpiryBatch] = []
+        var expiryBatchesVerified = false
+
+        if let threeMonthRaw = AirlineAdapterParsingHelpers.firstRegexCapture(
+            #"未来三个月到期里程\s*[:：]?\s*([\d,]+(?:\.\d+)?)"#,
+            in: plain
+        ), let threeMonth = AirlineAdapterParsingHelpers.number(from: threeMonthRaw) {
+            if threeMonth == 0 {
+                expiryBatchesVerified = true
+            }
+        }
+
+        if isPreFailurePage {
+            // Parse table rows such as `<tr><td>2027-03</td><td>1,200</td></tr>` or `2027年03月 1200`.
+            let rowPattern = #"(20\d{2}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?)\s+([\d,]+(?:\.\d+)?)\s*(?:公里|里程)?"#
+            if let regex = try? NSRegularExpression(pattern: rowPattern) {
+                let range = NSRange(plain.startIndex..<plain.endIndex, in: plain)
+                for match in regex.matches(in: plain, range: range) {
+                    guard match.numberOfRanges >= 3,
+                          let dateRange = Range(match.range(at: 1), in: plain),
+                          let milesRange = Range(match.range(at: 2), in: plain) else { continue }
+                    let dateStr = String(plain[dateRange])
+                        .replacingOccurrences(of: "年", with: "-")
+                        .replacingOccurrences(of: "月", with: "-")
+                        .replacingOccurrences(of: "日", with: "")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                    if let dt = AirlineJSONParser.parseExpiryDate(dateStr, referenceDate: referenceDate),
+                       let miles = AirlineAdapterParsingHelpers.number(from: String(plain[milesRange])),
+                       miles > 0, miles <= 100_000_000 {
+                        batches.append(ParsedMileageExpiryBatch(expireDate: dt, milesAmount: miles, note: "国航预失效明细"))
+                    }
+                }
+            }
+            if !batches.isEmpty
+                || plain.contains("暂无")
+                || plain.contains("没有预失效")
+                || plain.contains("无预失效")
+                || plain.contains("暂无数据") {
+                expiryBatchesVerified = true
+            }
+        }
+
+        let snap = ParsedMileageSnapshot(
+            issuerName: issuerName,
+            programName: "凤凰知音",
+            tierName: tierName,
+            memberNumber: memberNumber,
+            availableBalance: balance,
+            qualifyingSegments: qualifyingSegments,
+            qualifyingMiles: qualifyingMiles,
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: expiryBatchesVerified || !batches.isEmpty
+        )
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberNumber != nil)
             ? .parsed(snap)
             : .unrecognized
     }
 
     private func mapGrade(_ raw: String) -> String? {
-        let lower = raw.lowercased()
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.contains("lifetime") || lower.contains("终身") { return "终身白金卡" }
         if lower.contains("platinum") || lower.contains("白金") || lower == "p" || lower == "pt" { return "白金卡" }
         if lower.contains("gold") || lower.contains("金") || lower == "g" { return "金卡" }
         if lower.contains("silver") || lower.contains("银") || lower == "s" { return "银卡" }
-        if lower.contains("member") || lower.contains("card") || lower.contains("普") || lower == "m" || lower == "n" { return "普卡" }
+        if lower.contains("normal") || lower.contains("ordinary") || lower.contains("regular")
+            || lower.contains("common") || lower.contains("basic") || lower.contains("member")
+            || lower.contains("card") || lower.contains("普") || lower == "m" || lower == "n" {
+            return "普通卡"
+        }
         return raw.count <= 12 ? raw : nil
     }
 }
@@ -607,7 +853,7 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
         let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: dataDict["upPoint"])
             ?? AirlineAdapterParsingHelpers.number(from: summary["upPoint"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: dataDict["ffpNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: summary["ffpNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: (dataDict["user"] as? [String: Any])?["ffpNo"])
@@ -683,7 +929,7 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "东方万里行",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -813,7 +1059,7 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: accrual?["currentUpgradeMileage"])
             ?? AirlineAdapterParsingHelpers.number(from: data["currentUpgradeMileage"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: data["memberNo"])
         )
 
@@ -845,7 +1091,7 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "明珠俱乐部",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -1004,7 +1250,7 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: proGrade?["gradingSegment"])
             ?? AirlineAdapterParsingHelpers.number(from: data["gradingSegment"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: data["ffpCardNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: data["cardNo"])
         )
@@ -1036,7 +1282,7 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "吉祥航空会员",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
@@ -1133,7 +1379,7 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: memberDict["upgradePoints"])
             ?? AirlineAdapterParsingHelpers.number(from: memberDict["qualifyingMileage"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: memberDict["CID"])
                 ?? AirlineAdapterParsingHelpers.string(from: memberDict["cid"])
                 ?? AirlineAdapterParsingHelpers.string(from: memberDict["cardNo"])
@@ -1170,7 +1416,7 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "金鹏俱乐部",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -1308,7 +1554,7 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: memberDetail["ratingPoints"])
             ?? AirlineAdapterParsingHelpers.number(from: payload["qualifyingPoints"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: payload["cardNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: memberDetail["cardNo"])
                 ?? AirlineAdapterParsingHelpers.string(from: payload["ffpNo"])
@@ -1337,7 +1583,7 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "白鹭俱乐部",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -1436,7 +1682,7 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.number(from: profile["statusPoints"])
             ?? AirlineAdapterParsingHelpers.number(from: data["statusPoints"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: profile["membershipNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: data["membershipNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: profile["memberNumber"])
@@ -1517,7 +1763,7 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "亚洲万里通",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -1630,7 +1876,7 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
         let qualifyingMiles = AirlineAdapterParsingHelpers.number(from: member["premiumPoints"])
             ?? AirlineAdapterParsingHelpers.number(from: member["premiumPoint"])
 
-        let memberMasked = AirlineAdapterParsingHelpers.maskMemberNumber(
+        let memberMasked = AirlineAdapterParsingHelpers.normalizeMemberNumber(
             AirlineAdapterParsingHelpers.string(from: member["amcNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: member["customerNumber"])
                 ?? AirlineAdapterParsingHelpers.string(from: member["memberNo"])
@@ -1676,7 +1922,7 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             issuerName: issuerName,
             programName: "ANA Mileage Club",
             tierName: tierName,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
@@ -1736,6 +1982,25 @@ public struct ShenzhenAirMileageAdapter: AirlineMileageAdapter {
     ) -> AirlineAdapterParseResult {
         if let host = endpointURL?.host?.lowercased(), host.contains("airchina.com") {
             switch phoenixDelegate.parseJSONResponse(jsonObject, from: endpointURL, referenceDate: referenceDate) {
+            case .parsed(var snap):
+                snap.issuerName = issuerName
+                snap.programName = "凤凰知音·深航"
+                return .parsed(snap)
+            case .ignored:
+                return .ignored
+            case .unrecognized:
+                return .unrecognized
+            }
+        }
+        return .unrecognized
+    }
+    public func parseHTMLResponse(
+        _ html: String,
+        from endpointURL: URL?,
+        referenceDate: Date
+    ) -> AirlineAdapterParseResult {
+        if let host = endpointURL?.host?.lowercased(), host.contains("airchina.com") {
+            switch phoenixDelegate.parseHTMLResponse(html, from: endpointURL, referenceDate: referenceDate) {
             case .parsed(var snap):
                 snap.issuerName = issuerName
                 snap.programName = "凤凰知音·深航"

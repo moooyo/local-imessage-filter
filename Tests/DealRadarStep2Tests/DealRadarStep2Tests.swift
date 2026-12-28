@@ -544,7 +544,7 @@ struct DealRadarStep2Tests {
             issuerName: "中国南方航空",
             programName: "明珠俱乐部",
             tierName: "明珠金卡",
-            memberNumberMasked: "****8899",
+            memberNumber: "CZ00118899",
             availableBalance: 52_000,
             qualifyingSegments: 12.5,
             qualifyingMiles: 41_200,

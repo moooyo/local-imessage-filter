@@ -204,7 +204,7 @@ public enum AirlineJSONParser {
         var qMiles: Double?
         var batches: [ParsedMileageExpiryBatch] = []
         var tier: String?
-        var memberMasked: String?
+        var memberNumber: String?
 
         for blob in blobs {
             let unwrapped = unwrapJSONP(blob)
@@ -220,7 +220,7 @@ public enum AirlineJSONParser {
                 qualifyingMiles: &qMiles,
                 batches: &batches,
                 tierName: &tier,
-                memberMasked: &memberMasked,
+                memberNumber: &memberNumber,
                 referenceDate: referenceDate
             )
         }
@@ -231,7 +231,7 @@ public enum AirlineJSONParser {
             issuerName: defaultIssuer,
             programName: preset?.programName,
             tierName: tier,
-            memberNumberMasked: memberMasked,
+            memberNumber: memberNumber,
             availableBalance: balance,
             qualifyingSegments: qSeg,
             qualifyingMiles: qMiles,
@@ -334,7 +334,7 @@ public enum AirlineJSONParser {
         qualifyingMiles: inout Double?,
         batches: inout [ParsedMileageExpiryBatch],
         tierName: inout String?,
-        memberMasked: inout String?,
+        memberNumber: inout String?,
         referenceDate: Date
     ) {
         if let dict = obj as? [String: Any] {
@@ -401,10 +401,9 @@ public enum AirlineJSONParser {
                        tierNameRegex.firstMatch(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s)) != nil {
                         tierName = s
                     }
-                } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("membernumber") || lk.contains("ffpno") || lk.contains("ffpcardno")) && memberMasked == nil {
-                    if let s = v as? String {
-                        let digits = s.filter(\.isNumber)
-                        if digits.count >= 4 { memberMasked = "****\(digits.suffix(4))" }
+                } else if (lk.contains("cardno") || lk.contains("memberno") || lk.contains("membernumber") || lk.contains("ffpno") || lk.contains("ffpcardno")) && memberNumber == nil {
+                    if let normalized = AirlineAdapterParsingHelpers.normalizeMemberNumber(AirlineAdapterParsingHelpers.string(from: v)) {
+                        memberNumber = normalized
                     }
                 }
             }
@@ -412,11 +411,11 @@ public enum AirlineJSONParser {
                 batches.append(ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取"))
             }
             for (_, v) in dict {
-                extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+                extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberNumber: &memberNumber, referenceDate: referenceDate)
             }
         } else if let arr = obj as? [Any] {
             for item in arr {
-                extractFromJSONObject(item, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberMasked: &memberMasked, referenceDate: referenceDate)
+                extractFromJSONObject(item, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberNumber: &memberNumber, referenceDate: referenceDate)
             }
         }
     }

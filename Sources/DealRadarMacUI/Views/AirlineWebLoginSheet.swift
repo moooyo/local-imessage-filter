@@ -98,6 +98,9 @@ public struct AirlineWebLoginSheet: View {
     @State private var sawLoginPage: Bool = false
     @State private var isExtracting: Bool = false
     @State private var didCompleteOnboarding: Bool = false
+    @State private var didDismissAfterSuccess: Bool = false
+    @State private var autoSaveTask: Task<Void, Never>?
+    @State private var lastAutoSaveAttemptURL: String?
     @State private var statusMessage: String?
     @State private var isErrorStatus: Bool = false
     @State private var initialURL: URL?
@@ -160,8 +163,12 @@ public struct AirlineWebLoginSheet: View {
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             Divider().overlay(DRColor.line)
             browserToolbar
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             if isLoadingPage {
                 ProgressView(value: min(max(estimatedProgress, 0.08), 1.0))
                     .progressViewStyle(.linear)
@@ -186,6 +193,9 @@ public struct AirlineWebLoginSheet: View {
                         AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
                     }
                 },
+                onPageFinished: { url in
+                    scheduleAutoSaveIfReady(triggerURL: url?.absoluteString, fromCapturedData: false)
+                },
                 onNavigationStateChanged: { loading, progress, back, forward in
                     isLoadingPage = loading
                     estimatedProgress = progress
@@ -200,17 +210,23 @@ public struct AirlineWebLoginSheet: View {
                     isErrorStatus = true
                 }
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            .layoutPriority(0)
 
-            if let preview = livePreview, preview.hasUsefulData || preview.expiryBatchesVerified {
+            if let preview = livePreview,
+               preview.hasUsefulData || preview.expiryBatchesVerified || preview.memberNumber != nil {
                 Divider().overlay(DRColor.good.opacity(0.28))
                 livePreviewBanner(preview)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
             }
 
             Divider().overlay(DRColor.line)
             footerBar
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
         }
-        .frame(width: 920, height: 620)
+        .frame(minWidth: 760, idealWidth: 900, maxWidth: 940, minHeight: 500, idealHeight: 600, maxHeight: 640)
         .drOpaqueSheetSurface()
         .task {
             guard !hasLoadedInitialURL else { return }
@@ -238,6 +254,8 @@ public struct AirlineWebLoginSheet: View {
             }
         }
         .onDisappear {
+            autoSaveTask?.cancel()
+            autoSaveTask = nil
             guard target.isOnboarding && !didCompleteOnboarding else { return }
             let issuer = canonicalIssuer
             let draftId = target.entitlementId
@@ -271,8 +289,8 @@ public struct AirlineWebLoginSheet: View {
                     }
                 }
                 Text(target.isOnboarding
-                     ? "登录官网后进入里程明细页，识别结果确认后自动创建会籍；中途取消不会留下空账户。"
-                     : "登录后打开里程 / 积分明细页，确认识别结果后即可刷新凭证；登录态仅保存在本机钥匙串。")
+                     ? "完成官网登录后自动保存本机登录态并关闭，后续在后台直连同步余额、定级里程、航段与到期明细。"
+                     : "重新登录后自动更新本机钥匙串登录态并在后台刷新；如需切换账号可点右侧菜单清除登录态。")
                     .font(DRFont.footnote)
                     .foregroundStyle(DRColor.dim)
                     .lineLimit(1)
@@ -384,13 +402,21 @@ public struct AirlineWebLoginSheet: View {
         if let tier = preview.tierName?.trimmingCharacters(in: .whitespacesAndNewlines), !tier.isEmpty {
             parts.append(tier)
         }
-        if let num = preview.memberNumberMasked?.trimmingCharacters(in: .whitespacesAndNewlines), !num.isEmpty {
+        if let num = preview.memberNumber?.trimmingCharacters(in: .whitespacesAndNewlines), !num.isEmpty {
             parts.append(num)
         }
         if let bal = preview.availableBalance {
             let unit = preset?.unitLabel ?? "里程"
             let formatted = Int(bal.rounded()).formatted(.number.grouping(.automatic))
             parts.append("可用 \(formatted) \(unit)")
+        }
+        if let qm = preview.qualifyingMiles {
+            let formatted = Int(qm.rounded()).formatted(.number.grouping(.automatic))
+            parts.append("定级 \(formatted) 公里")
+        }
+        if let qs = preview.qualifyingSegments {
+            let segStr = abs(qs.rounded() - qs) < 0.05 ? "\(Int(qs.rounded()))" : String(format: "%.1f", qs)
+            parts.append("\(segStr) 航段")
         }
         if !preview.expiringBatches.isEmpty {
             parts.append("含 \(preview.expiringBatches.count) 笔到期批次")
@@ -507,7 +533,7 @@ public struct AirlineWebLoginSheet: View {
             .disabled(isExtracting)
 
             Button {
-                Task { await extractAndSync() }
+                Task { await extractAndSync(automatic: false) }
             } label: {
                 HStack(spacing: 6) {
                     if isExtracting {
@@ -525,11 +551,8 @@ public struct AirlineWebLoginSheet: View {
     }
 
     private var primaryActionLabel: String {
-        if isExtracting { return target.isOnboarding ? "正在添加并同步…" : "同步中…" }
-        if hasCapturedMileage {
-            return target.isOnboarding ? "确认添加并保存" : "保存并完成"
-        }
-        return target.isOnboarding ? "提取并添加会籍" : "提取并同步"
+        if isExtracting { return "正在保存登录态…" }
+        return target.isOnboarding ? "保存登录态并后台同步" : "保存会话并刷新"
     }
 
     // MARK: - Actions
@@ -566,18 +589,53 @@ public struct AirlineWebLoginSheet: View {
                 statusMessage = nil
                 isErrorStatus = false
             }
+            if updatedPreview.hasUsefulData || updatedPreview.memberNumber != nil {
+                scheduleAutoSaveIfReady(triggerURL: holder.webView?.url?.absoluteString ?? addressText, fromCapturedData: true)
+            }
         }
     }
 
-    private func extractAndSync() async {
-        guard let webView = holder.webView else {
-            statusMessage = "登录视图尚未就绪，请稍后重试。"
-            isErrorStatus = true
+    private func scheduleAutoSaveIfReady(triggerURL: String?, fromCapturedData: Bool) {
+        guard !didDismissAfterSuccess, !isExtracting else { return }
+        let raw = triggerURL ?? addressText
+        guard !raw.isEmpty, !isLoginOrAuthURL(raw) else { return }
+
+        // For existing-account re-login, only auto-complete after the user actually passed through a login page
+        // so opening the sheet on a still-valid session lets them clear/switch accounts calmly.
+        if !target.isOnboarding && !sawLoginPage {
             return
         }
+        if !fromCapturedData {
+            guard sawLoginPage else { return }
+            guard lastAutoSaveAttemptURL != raw else { return }
+            lastAutoSaveAttemptURL = raw
+        }
+
+        autoSaveTask?.cancel()
+        autoSaveTask = Task { @MainActor in
+            let settleMs: UInt64 = fromCapturedData ? 600 : 750
+            try? await Task.sleep(for: .milliseconds(settleMs))
+            guard !Task.isCancelled, !didDismissAfterSuccess, !isExtracting else { return }
+            await extractAndSync(automatic: true)
+        }
+    }
+
+    private func extractAndSync(automatic: Bool) async {
+        guard !isExtracting, !didDismissAfterSuccess else { return }
+        guard let webView = holder.webView else {
+            if !automatic {
+                statusMessage = "登录视图尚未就绪，请稍后重试。"
+                isErrorStatus = true
+            }
+            return
+        }
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
         isExtracting = true
         isErrorStatus = false
-        statusMessage = "正在提取本机登录态并直连核验…"
+        statusMessage = automatic
+            ? "已检测到登录成功，正在保存本机登录态并启动后台同步…"
+            : "正在保存本机登录态并直连同步…"
         defer { isExtracting = false }
 
         let credStore = store.runtime?.airlineCredentialStore ?? SystemAirlineKeychainStore()
@@ -590,14 +648,23 @@ public struct AirlineWebLoginSheet: View {
         )
 
         guard let cred else {
-            statusMessage = "尚未检测到\(canonicalIssuer)的登录 Cookie 或 Token，请确认已完成登录后重试。"
-            isErrorStatus = true
+            if automatic {
+                statusMessage = nil
+            } else {
+                statusMessage = "尚未检测到\(canonicalIssuer)的登录 Cookie 或 Token，请确认已完成登录后重试。"
+                isErrorStatus = true
+            }
             return
         }
 
         guard cred.hasDirectAPIEndpoints else {
-            statusMessage = "已读取到 Cookie，但尚未捕获里程接口（共截获 \(rawCount) 条请求）；请点上方「前往里程页 / 里程页」打开积分/里程详情后再试。"
-            isErrorStatus = true
+            if automatic {
+                statusMessage = "已检测到登录态，请点上方「里程页」打开积分/里程页面完成接口学习。"
+                isErrorStatus = false
+            } else {
+                statusMessage = "已读取到 Cookie，但尚未捕获里程接口（共截获 \(rawCount) 条请求）；请点上方「里程页」打开积分/里程详情后再试。"
+                isErrorStatus = true
+            }
             return
         }
 
@@ -608,7 +675,8 @@ public struct AirlineWebLoginSheet: View {
                 fallbackSnapshot: liveSnapshot,
                 issuerName: canonicalIssuer,
                 draftEntitlementId: target.entitlementId,
-                existingHoldingId: target.existingHoldingId
+                existingHoldingId: target.existingHoldingId,
+                deferBackgroundRefresh: true
             )
             outcome = result.outcome
             if result.entitlementId != nil {
@@ -618,22 +686,32 @@ public struct AirlineWebLoginSheet: View {
             outcome = await store.saveAirlineCredentialAndRefresh(
                 cred,
                 fallbackSnapshot: liveSnapshot,
-                entitlementId: target.entitlementId
+                entitlementId: target.entitlementId,
+                deferBackgroundRefresh: true
             )
         }
 
         switch outcome {
         case .success:
+            didDismissAfterSuccess = true
             if let url = webView.url, let uuid = UUID(uuidString: target.entitlementId) {
                 AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
             }
             dismiss()
         case .tokenExpired(let reason), .needsWebLogin(let reason):
-            statusMessage = "\(reason)。请确认已在页面进入个人里程页并看到余额后再试。"
-            isErrorStatus = true
+            if automatic {
+                statusMessage = nil
+            } else {
+                statusMessage = "\(reason)。请确认已完成登录或在页面进入个人里程页后再试。"
+                isErrorStatus = true
+            }
         case .failed(let message):
-            statusMessage = message
-            isErrorStatus = true
+            if automatic {
+                statusMessage = nil
+            } else {
+                statusMessage = message
+                isErrorStatus = true
+            }
         }
     }
 
@@ -651,6 +729,9 @@ public struct AirlineWebLoginSheet: View {
     }
 
     private func resetSessionAndReload() async {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        lastAutoSaveAttemptURL = nil
         capturedRequests.removeAll()
         livePreview = nil
         sawLoginPage = false
@@ -689,6 +770,7 @@ private struct AirlineLoginWebView: NSViewRepresentable {
     let holder: AirlineWebViewHolder
     let initialURL: URL?
     let onURLChanged: (URL?) -> Void
+    let onPageFinished: (URL?) -> Void
     let onNavigationStateChanged: (Bool, Double, Bool, Bool) -> Void
     let onCapturedRequest: (CapturedAirlineWebRequest) -> Void
     let onNavigationError: (String) -> Void
@@ -697,6 +779,7 @@ private struct AirlineLoginWebView: NSViewRepresentable {
         Coordinator(
             issuerName: issuerName,
             onURLChanged: onURLChanged,
+            onPageFinished: onPageFinished,
             onNavigationStateChanged: onNavigationStateChanged,
             onCapturedRequest: onCapturedRequest,
             onNavigationError: onNavigationError
@@ -711,6 +794,10 @@ private struct AirlineLoginWebView: NSViewRepresentable {
             messageHandler: weakProxy
         )
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        webView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        webView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        webView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         webView.customUserAgent = AirlineWebScraper.desktopSafariUserAgent
         webView.allowsBackForwardNavigationGestures = true
         webView.navigationDelegate = context.coordinator
@@ -742,6 +829,7 @@ private struct AirlineLoginWebView: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private let issuerName: String
         private let onURLChanged: (URL?) -> Void
+        private let onPageFinished: (URL?) -> Void
         private let onNavigationStateChanged: (Bool, Double, Bool, Bool) -> Void
         private let onCapturedRequest: (CapturedAirlineWebRequest) -> Void
         private let onNavigationError: (String) -> Void
@@ -750,12 +838,14 @@ private struct AirlineLoginWebView: NSViewRepresentable {
         init(
             issuerName: String,
             onURLChanged: @escaping (URL?) -> Void,
+            onPageFinished: @escaping (URL?) -> Void,
             onNavigationStateChanged: @escaping (Bool, Double, Bool, Bool) -> Void,
             onCapturedRequest: @escaping (CapturedAirlineWebRequest) -> Void,
             onNavigationError: @escaping (String) -> Void
         ) {
             self.issuerName = issuerName
             self.onURLChanged = onURLChanged
+            self.onPageFinished = onPageFinished
             self.onNavigationStateChanged = onNavigationStateChanged
             self.onCapturedRequest = onCapturedRequest
             self.onNavigationError = onNavigationError
@@ -831,6 +921,7 @@ private struct AirlineLoginWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             onURLChanged(webView.url)
             onNavigationStateChanged(false, 1.0, webView.canGoBack, webView.canGoForward)
+            onPageFinished(webView.url)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

@@ -1296,13 +1296,15 @@ public final class MacEngineRuntime {
         }
     }
 
-    /// Saves a newly extracted WebView login credential to Keychain and immediately runs a direct API sync.
-    /// If direct replay fails transiently while the login WebView already captured an official API snapshot,
-    /// commits the captured snapshot so the user's fresh login data is preserved.
+    /// Saves a newly extracted WebView login credential to Keychain and runs direct API sync.
+    /// When `fallbackSnapshot` already contains verified live data from the login page, persists it
+    /// immediately (preserving DOM-captured qualifying miles/segments) and — when `deferBackgroundRefresh`
+    /// is true — lets the login sheet close right away while full direct-API sync completes in the background.
     public func saveAirlineCredentialAndRefresh(
         _ credential: AirlineAuthSessionCredential,
         fallbackSnapshot: ParsedMileageSnapshot? = nil,
-        entitlementId: String
+        entitlementId: String,
+        deferBackgroundRefresh: Bool = false
     ) async -> AirlineDirectAPIRefreshOutcome {
         let credStore = self.airlineCredentialStore
         do {
@@ -1319,14 +1321,11 @@ public final class MacEngineRuntime {
             savedAirlineCredentialEntitlementIDs.insert(entitlementId)
         }
 
-        let outcome = await refreshAirlineAccount(entitlementId: entitlementId, userInitiated: true)
-        if case .success = outcome {
-            return outcome
-        }
-
-        if let fallbackSnapshot, fallbackSnapshot.hasUsefulData || fallbackSnapshot.expiryBatchesVerified {
+        var savedLiveSnapshot = false
+        if let fallbackSnapshot,
+           fallbackSnapshot.hasUsefulData || fallbackSnapshot.expiryBatchesVerified || fallbackSnapshot.memberNumber != nil {
             let service = self.airlineRefreshService
-            let savedFallback: Bool = await Task.detached(priority: .userInitiated) {
+            savedLiveSnapshot = await Task.detached(priority: .userInitiated) {
                 do {
                     try service.applySnapshot(fallbackSnapshot, entitlementId: entitlementId)
                     return true
@@ -1334,17 +1333,37 @@ public final class MacEngineRuntime {
                     return false
                 }
             }.value
-            if savedFallback {
-                let summary = fallbackSnapshot.summaryNote.isEmpty ? "已通过官网登录同步里程" : fallbackSnapshot.summaryNote
-                lastRuntimeNote = "\(credential.issuerName)登录成功：\(summary)"
+            if savedLiveSnapshot && deferBackgroundRefresh {
+                let summary = fallbackSnapshot.summaryNote.isEmpty ? "已保存登录态，正在后台同步" : fallbackSnapshot.summaryNote
+                lastRuntimeNote = "\(credential.issuerName)已连接：\(summary)"
                 onDataChanged?()
                 await reconcileNotifications()
+                Task { @MainActor [weak self] in
+                    _ = await self?.refreshAirlineAccount(entitlementId: entitlementId, userInitiated: false)
+                }
                 return .success(
                     snapshot: fallbackSnapshot,
-                    endpointCount: max(1, credential.endpoints.count),
+                    endpointCount: max(1, credential.effectiveDirectAPIEndpoints.count),
                     elapsedMs: 1
                 )
             }
+        }
+
+        let outcome = await refreshAirlineAccount(entitlementId: entitlementId, userInitiated: true)
+        if case .success = outcome {
+            return outcome
+        }
+
+        if savedLiveSnapshot, let fallbackSnapshot {
+            let summary = fallbackSnapshot.summaryNote.isEmpty ? "已通过官网登录同步里程" : fallbackSnapshot.summaryNote
+            lastRuntimeNote = "\(credential.issuerName)登录成功：\(summary)"
+            onDataChanged?()
+            await reconcileNotifications()
+            return .success(
+                snapshot: fallbackSnapshot,
+                endpointCount: max(1, credential.effectiveDirectAPIEndpoints.count),
+                elapsedMs: 1
+            )
         }
 
         return outcome

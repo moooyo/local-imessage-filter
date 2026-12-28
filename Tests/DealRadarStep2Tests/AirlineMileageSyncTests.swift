@@ -82,7 +82,7 @@ private final class StubAirlineURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Suite("Airline Mileage Adapters, Direct API Client, WebScraper & Refresh Service")
+@Suite("Airline Mileage Adapters, Direct API Client, WebScraper & Refresh Service", .serialized)
 struct AirlineMileageSyncTests {
     private let refDate = CivilDate(year: 2026, month: 12, day: 15).date(in: "Asia/Shanghai", hour: 10, minute: 0)!
 
@@ -95,7 +95,7 @@ struct AirlineMileageSyncTests {
             issuerName: "中国国航",
             cookies: [StoredHTTPCookie(name: "JSESSIONID", value: "abc", domain: ".airchina.com.cn")]
         )
-        #expect(adapter.defaultEndpoints(for: cred).count == 2)
+        #expect(adapter.defaultEndpoints(for: cred).count == 4)
 
         let loginInfoJSON = """
         {"code":"0","body":{"mileageBlance":"88500","mileageExpiring":"1200","memberNumber":"CA1234567890","yuanEMemberLabel":1,"qualifyingSegments":"24"}}
@@ -104,15 +104,21 @@ struct AirlineMileageSyncTests {
         #expect(snap.availableBalance == 88_500)
         #expect(snap.qualifyingSegments == 24)
         #expect(snap.tierName == "终身白金卡")
-        #expect(snap.memberNumberMasked == "****7890")
+        #expect(snap.memberNumber == "CA1234567890")
         #expect(snap.expiringBatches.count == 1)
         #expect(snap.expiringBatches[0].milesAmount == 1_200)
 
-        // Profile-only response without numeric balance is preserved rather than falling back.
+        // Profile-only response without numeric balance preserves full member number and translates "Normal" -> "普通卡".
         let profileOnly = #"{"code":"0","body":{"memberNumber":"0099112233","memberGrade":"Gold"}}"#
         let profileSnap = AirlineMileageAPIClient.parseResponsePayload(profileOnly, for: "中国国航", referenceDate: refDate)
         #expect(profileSnap.tierName == "金卡")
-        #expect(profileSnap.memberNumberMasked == "****2233")
+        #expect(profileSnap.memberNumber == "0099112233")
+
+        let normalGrade = #"{"code":"0","body":{"memberNumber":"CA0012345532","memberGrade":"Normal","mileageBlance":"38404"}}"#
+        let normalSnap = AirlineMileageAPIClient.parseResponsePayload(normalGrade, for: "中国国航", referenceDate: refDate)
+        #expect(normalSnap.tierName == "普通卡")
+        #expect(normalSnap.memberNumber == "CA0012345532")
+        #expect(normalSnap.availableBalance == 38_404)
 
         // Empty preFailureList marks expiryBatchesVerified == true.
         let emptyPreFailure = #"{"code":"0","body":{"preFailureList":[]}}"#
@@ -157,7 +163,7 @@ struct AirlineMileageSyncTests {
         #expect(snap.qualifyingSegments == 18)
         #expect(snap.qualifyingMiles == 26_500)
         #expect(snap.tierName == "白金卡")
-        #expect(snap.memberNumberMasked == "****1234")
+        #expect(snap.memberNumber == "622200001234")
         #expect(snap.expiryBatchesVerified == true)
         #expect(snap.expiringBatches.count == 2)
         #expect(snap.expiringBatches[0].milesAmount == 3_000)
@@ -220,7 +226,7 @@ struct AirlineMileageSyncTests {
         let huSnap = AirlineMileageAPIClient.parseResponsePayload(huJSON, for: "海南航空", referenceDate: refDate)
         #expect(huSnap.availableBalance == 21_500)
         #expect(huSnap.tierName == "金鹏金卡")
-        #expect(huSnap.memberNumberMasked == "****7766")
+        #expect(huSnap.memberNumber == "99887766")
         #expect(huSnap.expiringBatches.count == 1)
         #expect(huSnap.expiringBatches[0].milesAmount == 21_500)
         let huExpired = AirlineMileageAPIClient.parseResponsePayload(#"{"state":0,"data":{"points":99999}}"#, for: "海南航空", referenceDate: refDate)
@@ -471,7 +477,7 @@ struct AirlineMileageSyncTests {
                 issuerName: "全日空",
                 programName: "ANA Mileage Club",
                 tierName: "白金卡",
-                memberNumberMasked: "****4321",
+                memberNumber: "3900114321",
                 availableBalance: 22_000,
                 qualifyingSegments: 20,
                 qualifyingMiles: 55_000,
@@ -627,6 +633,131 @@ struct AirlineMileageSyncTests {
             #expect(snapshot.tierName == "金卡")
         } else {
             Issue.record("Expected upgraded HTTPS redirect to succeed, got \(outcome)")
+        }
+    }
+
+    @Test("Air China HTML member center & pre-failure pages extract qualifying miles, segments, full member number, and reject login HTML")
+    func airChinaParsesMemberCenterHTMLAndMergesWithLoginInfo() async {
+        let adapter = AirChinaMileageAdapter()
+        let memberCenterHTML = """
+        <!DOCTYPE html>
+        <html><body>
+          <div class="title">个人中心</div>
+          <div class="profile">
+            <span class="badge">普通卡</span>
+            <div>可用里程余额 <span>38,404</span></div>
+            <div>未来三个月到期里程 <span>0</span></div>
+          </div>
+          <div class="circles">
+            <div class="circle"><div>里程数</div><div>3.9%</div><div>1,561 / 40,000</div></div>
+            <div class="circle"><div>航段数</div><div>4.0%</div><div>1.00 / 25.00</div></div>
+            <p>您再飞行 38,439公里定级里程或者 24.00个定级航段，就可在 2026-12 升级为银卡</p>
+            <p>中国国航终身白金卡里程：2,165</p>
+          </div>
+        </body></html>
+        """
+        let htmlResult = adapter.parseHTMLResponse(
+            memberCenterHTML,
+            from: URL(string: AirChinaMileageAdapter.memberCenterURL),
+            referenceDate: refDate
+        )
+        if case .parsed(let snap) = htmlResult {
+            #expect(snap.availableBalance == 38_404)
+            #expect(snap.qualifyingMiles == 1_561)
+            #expect(snap.qualifyingSegments == 1.0)
+            #expect(snap.tierName == "普通卡")
+            #expect(snap.expiryBatchesVerified == true)
+            #expect(snap.expiringBatches.isEmpty)
+        } else {
+            Issue.record("Expected Air China member center HTML to parse, got \(htmlResult)")
+        }
+
+        let preFailureHTML = """
+        <!DOCTYPE html>
+        <html><body>
+          <h2>预失效里程查询</h2>
+          <table>
+            <tr><td>2027-03</td><td>1,250</td></tr>
+            <tr><td>2027-04</td><td>600</td></tr>
+          </table>
+        </body></html>
+        """
+        if case .parsed(let preSnap) = adapter.parseHTMLResponse(
+            preFailureHTML,
+            from: URL(string: AirChinaMileageAdapter.preFailureURL),
+            referenceDate: refDate
+        ) {
+            #expect(preSnap.expiryBatchesVerified == true)
+            #expect(preSnap.expiringBatches.count == 2)
+            #expect(preSnap.expiringBatches[0].milesAmount == 1_250)
+            #expect(preSnap.expiringBatches[1].milesAmount == 600)
+        } else {
+            Issue.record("Expected Air China pre-failure HTML to parse")
+        }
+
+        // Unauthenticated login HTML must stay `.unrecognized` so auth expiry detection triggers.
+        let loginHTML = #"<!DOCTYPE html><html><body><form action="/app/login/member">请登录凤凰知音</form></body></html>"#
+        if case .unrecognized = adapter.parseHTMLResponse(loginHTML, from: URL(string: AirChinaMileageAdapter.memberCenterURL), referenceDate: refDate) {
+            // expected
+        } else {
+            Issue.record("Expected login HTML to return .unrecognized")
+        }
+
+        // Live WebView credential assembly merges LoginInfo JSON (full memberNumber + Normal -> 普通卡) with rendered DOM HTML.
+        let loginInfoBody = #"{"code":"0","body":{"mileageBlance":"38404","memberNumber":"CA0012345532","memberGrade":"Normal"}}"#
+        let assembled = AirlineWebScraper.assembleCredential(
+            issuerName: "中国国航",
+            finalURL: AirChinaMileageAdapter.memberCenterURL,
+            storedCookies: [StoredHTTPCookie(name: "JSESSIONID", value: "live", domain: "ffp.airchina.com.cn")],
+            capturedRequests: [
+                CapturedAirlineWebRequest(
+                    url: AirChinaMileageAdapter.loginInfoURL,
+                    method: "POST",
+                    body: "data=%7B%22body%22%3A%7B%7D%7D",
+                    responseText: loginInfoBody
+                )
+            ],
+            pageHTML: memberCenterHTML,
+            referenceDate: refDate
+        )
+        #expect(assembled.credential != nil)
+        #expect(assembled.liveSnapshot?.memberNumber == "CA0012345532")
+        #expect(assembled.liveSnapshot?.tierName == "普通卡")
+        #expect(assembled.liveSnapshot?.availableBalance == 38_404)
+        #expect(assembled.liveSnapshot?.qualifyingMiles == 1_561)
+        #expect(assembled.liveSnapshot?.qualifyingSegments == 1.0)
+        #expect(assembled.liveSnapshot?.expiryBatchesVerified == true)
+
+        // Direct URLSession background refresh also merges LoginInfo JSON + member center HTML seamlessly.
+        let host = "ffp.airchina.com.cn"
+        StubAirlineURLProtocol.register(host: host) { request in
+            switch request.url?.path {
+            case "/app/index/member/", "/app/index/member":
+                return (200, ["Content-Type": "text/html; charset=utf-8"], Data(memberCenterHTML.utf8))
+            case "/app/mileage/member/queryMileagePreFailure":
+                return (200, ["Content-Type": "text/html; charset=utf-8"], Data("<!DOCTYPE html><html><body><h2>预失效里程查询</h2><p>暂无数据</p></body></html>".utf8))
+            case "/apigateway/user/jsonapi/LoginInfo":
+                return (200, ["Content-Type": "application/json"], Data(loginInfoBody.utf8))
+            default:
+                return (200, ["Content-Type": "application/javascript"], Data(#"callback({"isLogin":true,"login":true})"#.utf8))
+            }
+        }
+        defer { StubAirlineURLProtocol.unregister(host: host) }
+
+        let (outcome, _) = await AirlineMileageAPIClient.refreshDirectly(
+            credential: assembled.credential!,
+            session: StubAirlineURLProtocol.makeSession(),
+            timeoutSeconds: 5
+        )
+        if case .success(let synced, _, _) = outcome {
+            #expect(synced.memberNumber == "CA0012345532")
+            #expect(synced.tierName == "普通卡")
+            #expect(synced.availableBalance == 38_404)
+            #expect(synced.qualifyingMiles == 1_561)
+            #expect(synced.qualifyingSegments == 1.0)
+            #expect(synced.expiryBatchesVerified == true)
+        } else {
+            Issue.record("Expected Air China direct background refresh to succeed, got \(outcome)")
         }
     }
 }

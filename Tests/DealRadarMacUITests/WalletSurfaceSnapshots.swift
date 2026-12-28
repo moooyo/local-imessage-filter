@@ -54,7 +54,7 @@ extension OffscreenSnapshotTests {
                                   expiresAt: day.addingDays(25), batchID: "snapshot-miles-january"),
             ],
             airlineMetadata: AirlineMetadata(
-                programName: "凤凰知音", memberNumber: "5678", eliteTier: "金卡",
+                programName: "凤凰知音", memberNumber: "CA0012345678", eliteTier: "金卡",
                 qualifyingMiles: ScaledQuantity(minorUnits: 1_800_000, unit: .miles),
                 qualifyingSegments: ScaledQuantity(minorUnits: 1_250, unit: .count), lastRefreshedAt: timestamp,
                 qualifyingEvaluationCutoff: day.addingDays(13), tierExpiresAt: day.addingDays(105),

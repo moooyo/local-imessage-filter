@@ -394,7 +394,17 @@ public enum AirlineMileageAPIClient {
             }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("<!") || trimmed.lowercased().hasPrefix("<html") {
-                authFailureDetected = true
+                switch adapter.parseHTMLResponse(trimmed, from: http.url ?? url, referenceDate: referenceDate) {
+                case .parsed(let parsed):
+                    if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
+                        parsedSnapshots.append(parsed)
+                        succeededCount += 1
+                    }
+                case .ignored:
+                    break
+                case .unrecognized:
+                    authFailureDetected = true
+                }
                 continue
             }
             if adapter.isAuthExpiredResponse(statusCode: http.statusCode, finalURL: http.url, bodyText: trimmed)
@@ -410,7 +420,7 @@ public enum AirlineMileageAPIClient {
                     endpointURL: url,
                     referenceDate: referenceDate
                 )
-                if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumberMasked != nil {
+                if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
                     parsedSnapshots.append(parsed)
                     succeededCount += 1
                 }

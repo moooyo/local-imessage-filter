@@ -1540,7 +1540,34 @@ public struct WalletDetailView: View {
 
         VStack(spacing: 0) {
             if let memberNo = meta.memberNumber, !memberNo.isEmpty {
-                EditorialKVRow("会员号", value: memberNo)
+                HStack(alignment: .firstTextBaseline, spacing: 14) {
+                    Text("会员号")
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.dim)
+                        .frame(width: 84, alignment: .leading)
+                    Text(memberNo)
+                        .font(DRFont.callout)
+                        .foregroundStyle(DRColor.ink)
+                        .monospacedDigit()
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        #if canImport(AppKit)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(memberNo, forType: .string)
+                        #endif
+                        store.showToast("已复制会员号 \(memberNo)")
+                    } label: {
+                        Label("复制", systemImage: "doc.on.doc")
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制完整会员号")
+                }
+                .padding(.vertical, 10)
+                Rectangle().fill(DRColor.line).frame(height: 1)
             }
             EditorialKVRow("会员等级", value: meta.eliteTier ?? "未记录")
             if let tierExpiry = meta.tierExpiresAt {

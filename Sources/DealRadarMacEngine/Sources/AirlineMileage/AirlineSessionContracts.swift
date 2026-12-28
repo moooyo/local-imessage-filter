@@ -162,7 +162,7 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
     public var issuerName: String?
     public var programName: String?
     public var tierName: String?
-    public var memberNumberMasked: String?
+    public var memberNumber: String?
     public var availableBalance: Double?
     public var qualifyingSegments: Double?
     public var qualifyingMiles: Double?
@@ -178,7 +178,7 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         issuerName: String? = nil,
         programName: String? = nil,
         tierName: String? = nil,
-        memberNumberMasked: String? = nil,
+        memberNumber: String? = nil,
         availableBalance: Double? = nil,
         qualifyingSegments: Double? = nil,
         qualifyingMiles: Double? = nil,
@@ -191,7 +191,7 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         self.issuerName = issuerName
         self.programName = programName
         self.tierName = tierName
-        self.memberNumberMasked = memberNumberMasked
+        self.memberNumber = memberNumber
         self.availableBalance = availableBalance
         self.qualifyingSegments = qualifyingSegments.map { max(0, $0) }
         self.qualifyingMiles = qualifyingMiles.map { max(0, $0) }
@@ -380,7 +380,7 @@ public final class AirlineMileageRefreshService: Sendable {
             guard let existing = try walletRepo.fetchEntitlement(id: entitlementId) else { return }
             var meta = existing.airlineMetadata
             if let prog = snapshot.programName, !prog.isEmpty { meta.programName = prog }
-            if let num = snapshot.memberNumberMasked, !num.isEmpty { meta.memberNumber = num }
+            if let num = snapshot.memberNumber, !num.isEmpty { meta.memberNumber = num }
             if let tier = snapshot.tierName, !tier.isEmpty { meta.eliteTier = tier }
             if let qm = snapshot.qualifyingMiles {
                 meta.qualifyingMiles = ScaledQuantity(double: qm, unit: .miles)

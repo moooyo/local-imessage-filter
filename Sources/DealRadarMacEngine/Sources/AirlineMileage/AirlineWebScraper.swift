@@ -393,6 +393,12 @@ public enum AirlineWebScraper {
         })();
         """) as? [String: String]) ?? [:]
 
+        // 3. Read rendered page HTML so airlines with server-rendered or DOM-rendered member centers
+        //    (e.g. Air China `/app/index/member/` qualifying miles & segments) are captured immediately at login.
+        let renderedHTML = (try? await webView.evaluateJavaScript(
+            "(document.documentElement && document.documentElement.outerHTML) ? document.documentElement.outerHTML.slice(0, 260000) : ''"
+        ) as? String) ?? ""
+
         let keychainKey = entitlementId ?? IssuerRegistry.canonicalName(for: issuerName)
         let existing = await Task.detached(priority: .userInitiated) {
             credentialStore.load(entitlementId: keychainKey)
@@ -408,6 +414,7 @@ public enum AirlineWebScraper {
             storedCookies: storedCookies,
             storageTokens: storageTokens,
             capturedRequests: combinedRequests,
+            pageHTML: renderedHTML,
             existingCredential: existing
         )
         return (assembled.credential, combinedRequests.count, assembled.liveSnapshot)
@@ -421,6 +428,7 @@ public enum AirlineWebScraper {
         storedCookies: [StoredHTTPCookie],
         storageTokens: [String: String] = [:],
         capturedRequests: [CapturedAirlineWebRequest],
+        pageHTML: String? = nil,
         existingCredential: AirlineAuthSessionCredential? = nil,
         referenceDate: Date = Date()
     ) -> (credential: AirlineAuthSessionCredential?, liveSnapshot: ParsedMileageSnapshot?) {
@@ -454,7 +462,7 @@ public enum AirlineWebScraper {
                 referenceDate: referenceDate
             )
             let matchesAdapter = adapter.matchesKnownEndpoint(req.url)
-            let hasProfileData = (parsed.tierName != nil || parsed.memberNumberMasked != nil)
+            let hasProfileData = (parsed.tierName != nil || parsed.memberNumber != nil)
             let isAuthExpired = adapter.isAuthExpiredResponse(statusCode: 200, finalURL: url, bodyText: req.responseText)
                 || AirlineMileageAPIClient.isAuthExpiredJSONResponse(req.responseText)
             guard !isAuthExpired else { continue }
@@ -520,10 +528,18 @@ public enum AirlineWebScraper {
             }
         }
 
+        if let pageHTML, !pageHTML.isEmpty,
+           let pageURL = URL(string: finalURL),
+           AirlineMileageAPIClient.isAllowedAirlineURL(pageURL, for: issuerName) {
+            if case .parsed(let htmlSnapshot) = adapter.parseHTMLResponse(pageHTML, from: pageURL, referenceDate: referenceDate) {
+                parsedSnapshots.append(htmlSnapshot)
+            }
+        }
+
         let mergedLiveSnapshot: ParsedMileageSnapshot? = {
             guard !parsedSnapshots.isEmpty else { return nil }
             let snap = AirlineAdapterParsingHelpers.mergeSnapshots(parsedSnapshots, issuerName: issuerName)
-            return (snap.hasUsefulData || snap.expiryBatchesVerified || snap.tierName != nil || snap.memberNumberMasked != nil) ? snap : nil
+            return (snap.hasUsefulData || snap.expiryBatchesVerified || snap.tierName != nil || snap.memberNumber != nil) ? snap : nil
         }()
 
         guard !storedCookies.isEmpty || !mergedAuthHeaders.isEmpty else {
@@ -606,13 +622,13 @@ public enum AirlineWebScraper {
                 endpointURL: url,
                 referenceDate: referenceDate
             )
-            if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumberMasked != nil {
+            if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
                 snapshots.append(parsed)
             }
         }
         guard !snapshots.isEmpty else { return nil }
         let merged = AirlineAdapterParsingHelpers.mergeSnapshots(snapshots, issuerName: issuerName)
-        return (merged.hasUsefulData || merged.expiryBatchesVerified || merged.tierName != nil || merged.memberNumberMasked != nil)
+        return (merged.hasUsefulData || merged.expiryBatchesVerified || merged.tierName != nil || merged.memberNumber != nil)
             ? merged
             : nil
     }
