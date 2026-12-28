@@ -1,5 +1,6 @@
 import DealRadarCore
 import Foundation
+import os
 
 public extension AirlineAuthSessionCredential {
     /// Returns the deduplicated list of endpoints ready for direct replay: captured endpoints first
@@ -108,8 +109,9 @@ public enum AirlineMileageAPIClient {
         }
     }
 
-    /// Parses a single airline JSON (or JSONP) payload using the airline's dedicated adapter first,
-    /// falling back to the generic deterministic JSON parser when the adapter does not recognize the payload.
+    /// Parses a single airline JSON (or JSONP) payload using the airline's dedicated adapter first.
+    /// Falls back to the generic deterministic JSON parser ONLY when the adapter returns `.unrecognized`
+    /// (never when the adapter explicitly rejected a business-error payload with `.ignored`).
     public static func parseResponsePayload(
         _ rawText: String,
         for issuerName: String,
@@ -120,9 +122,18 @@ public enum AirlineMileageAPIClient {
         let unwrapped = AirlineJSONParser.unwrapJSONP(rawText)
         let adapter = AirlineMileageAdapterRegistry.adapter(for: canonical)
         if let jsonData = unwrapped.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: jsonData),
-           let adapted = adapter.parseJSONResponse(obj, from: endpointURL, referenceDate: referenceDate) {
-            return adapted
+           let obj = try? JSONSerialization.jsonObject(with: jsonData) {
+            switch adapter.parseJSONResponse(obj, from: endpointURL, referenceDate: referenceDate) {
+            case .parsed(let adapted):
+                return adapted
+            case .ignored:
+                return ParsedMileageSnapshot(
+                    issuerName: canonical,
+                    programName: AirlineMileageCatalog.preset(for: canonical)?.programName
+                )
+            case .unrecognized:
+                break
+            }
         }
         return AirlineJSONParser.parseJSONBlobs(
             [unwrapped],
@@ -131,7 +142,6 @@ public enum AirlineMileageAPIClient {
         )
     }
 
-    /// Refreshes mileage balance and expiry batches directly via `URLSession` using the Keychain credential
     /// Dedicated cacheless ephemeral session so airline direct API calls don't pollute `URLSession.shared` disk cache.
     public static let defaultSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -141,6 +151,70 @@ public enum AirlineMileageAPIClient {
         return URLSession(configuration: cfg)
     }()
 
+    /// Per-request redirect handler that preserves rolling `Set-Cookie` headers across hops,
+    /// blocks cross-domain redirects outside the airline's allowlist, and halts login-page redirects early.
+    private final class AirlineRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+        private let issuerName: String
+        private let state: OSAllocatedUnfairLock<(credential: AirlineAuthSessionCredential, cookies: [HTTPCookie], redirectedToLogin: Bool)>
+
+        init(issuerName: String, credential: AirlineAuthSessionCredential) {
+            self.issuerName = issuerName
+            self.state = OSAllocatedUnfairLock(initialState: (credential, [], false))
+        }
+
+        var collectedCookies: [HTTPCookie] {
+            state.withLock { $0.cookies }
+        }
+
+        var redirectedToLogin: Bool {
+            state.withLock { $0.redirectedToLogin }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if let headers = response.allHeaderFields as? [String: String],
+               let respURL = response.url {
+                let incoming = HTTPCookie.cookies(withResponseHeaderFields: headers, for: respURL)
+                if !incoming.isEmpty {
+                    state.withLock { st in
+                        st.cookies.append(contentsOf: incoming)
+                        st.credential.mergeResponseCookies(incoming)
+                    }
+                }
+            }
+
+            guard let targetURL = request.url else {
+                completionHandler(nil)
+                return
+            }
+            let lower = targetURL.absoluteString.lowercased()
+            if lower.contains("login") || lower.contains("signin") || lower.contains("sign-in")
+                || lower.contains("passport") || lower.contains("oauth") || lower.contains("sso.") {
+                state.withLock { $0.redirectedToLogin = true }
+                completionHandler(nil)
+                return
+            }
+            guard AirlineMileageAPIClient.isAllowedAirlineURL(targetURL, for: issuerName) else {
+                completionHandler(nil)
+                return
+            }
+
+            var updated = request
+            updated.httpShouldHandleCookies = false
+            let cookieHeader = state.withLock { $0.credential.cookieHeader(for: targetURL) }
+            if !cookieHeader.isEmpty {
+                updated.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            completionHandler(updated)
+        }
+    }
+
+    /// Refreshes mileage balance and expiry batches directly via `URLSession` using the Keychain credential
     /// and the airline's registered `AirlineMileageAdapter`.
     public static func refreshDirectly(
         credential initialCredential: AirlineAuthSessionCredential,
@@ -195,19 +269,28 @@ public enum AirlineMileageAPIClient {
             let url: URL
             let data: Data?
             let response: HTTPURLResponse?
+            let redirectedToLogin: Bool
+            let intermediateCookies: [HTTPCookie]
             let errorMessage: String?
         }
 
+        let baseCredential = credential
         let fetched: [EndpointFetchResult] = await withTaskGroup(of: EndpointFetchResult.self) { group in
             for item in preparedRequests {
                 group.addTask {
+                    let redirectDelegate = AirlineRedirectDelegate(
+                        issuerName: issuerName,
+                        credential: baseCredential
+                    )
                     do {
-                        let (data, response) = try await session.data(for: item.request)
+                        let (data, response) = try await session.data(for: item.request, delegate: redirectDelegate)
                         return EndpointFetchResult(
                             index: item.index,
                             url: item.url,
                             data: data,
                             response: response as? HTTPURLResponse,
+                            redirectedToLogin: redirectDelegate.redirectedToLogin,
+                            intermediateCookies: redirectDelegate.collectedCookies,
                             errorMessage: nil
                         )
                     } catch {
@@ -216,6 +299,8 @@ public enum AirlineMileageAPIClient {
                             url: item.url,
                             data: nil,
                             response: nil,
+                            redirectedToLogin: redirectDelegate.redirectedToLogin,
+                            intermediateCookies: redirectDelegate.collectedCookies,
                             errorMessage: error.localizedDescription
                         )
                     }
@@ -234,6 +319,13 @@ public enum AirlineMileageAPIClient {
 
         for res in fetched {
             let url = res.url
+            if !res.intermediateCookies.isEmpty {
+                credential.mergeResponseCookies(res.intermediateCookies)
+            }
+            if res.redirectedToLogin {
+                authFailureDetected = true
+                continue
+            }
             if let errMsg = res.errorMessage {
                 lastErrorMessage = errMsg
                 continue
@@ -251,11 +343,18 @@ public enum AirlineMileageAPIClient {
                 authFailureDetected = true
                 continue
             }
+            if (300...399).contains(http.statusCode),
+               let location = http.value(forHTTPHeaderField: "Location")?.lowercased(),
+               location.contains("login") || location.contains("signin") || location.contains("sign-in")
+                   || location.contains("passport") || location.contains("oauth") || location.contains("sso.") {
+                authFailureDetected = true
+                continue
+            }
             if let respURL = http.url {
                 let wasRedirected = respURL.host?.lowercased() != url.host?.lowercased()
                     || respURL.path.lowercased() != url.path.lowercased()
                 let finalURL = respURL.absoluteString.lowercased()
-                if wasRedirected && (finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("passport") || finalURL.contains("oauth")) {
+                if wasRedirected && (finalURL.contains("login") || finalURL.contains("signin") || finalURL.contains("sign-in") || finalURL.contains("passport") || finalURL.contains("oauth")) {
                     authFailureDetected = true
                     continue
                 }
@@ -283,8 +382,10 @@ public enum AirlineMileageAPIClient {
                     endpointURL: url,
                     referenceDate: referenceDate
                 )
-                parsedSnapshots.append(parsed)
-                succeededCount += 1
+                if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumberMasked != nil {
+                    parsedSnapshots.append(parsed)
+                    succeededCount += 1
+                }
             }
         }
 
@@ -292,7 +393,11 @@ public enum AirlineMileageAPIClient {
 
         if !parsedSnapshots.isEmpty {
             let snapshot = AirlineAdapterParsingHelpers.mergeSnapshots(parsedSnapshots, issuerName: issuerName)
-            if snapshot.hasUsefulData {
+            // Do not silently swallow an auth failure if either spendable balance or verified expiry details are missing.
+            if authFailureDetected && (snapshot.availableBalance == nil || !snapshot.expiryBatchesVerified) {
+                return (.tokenExpired(reason: "\(issuerName) 部分接口鉴权已失效，请重新登录续签"), credential)
+            }
+            if snapshot.hasUsefulData || snapshot.expiryBatchesVerified {
                 credential.lastDirectRefreshAt = Date()
                 return (.success(snapshot: snapshot, endpointCount: succeededCount, elapsedMs: elapsedMs), credential)
             }

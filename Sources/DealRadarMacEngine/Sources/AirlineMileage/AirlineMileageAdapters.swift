@@ -1,6 +1,16 @@
 import DealRadarCore
 import Foundation
 
+/// Structured result returned by an airline adapter when parsing an API JSON payload.
+public enum AirlineAdapterParseResult: Sendable {
+    /// The adapter recognized the payload and produced a normalized snapshot (including authoritative empty expiry lists).
+    case parsed(ParsedMileageSnapshot)
+    /// The adapter recognized the payload as an error/non-success business response; do NOT fall back to generic parsing.
+    case ignored
+    /// The payload shape is unknown to this adapter; callers may fall back to the generic JSON parser.
+    case unrecognized
+}
+
 /// Per-airline direct API adapter defining domain allowlists, known official portal endpoints,
 /// request decoration (e.g. CSRF/channel headers), session-expiry detection, and exact JSON field parsers.
 public protocol AirlineMileageAdapter: Sendable {
@@ -27,12 +37,11 @@ public protocol AirlineMileageAdapter: Sendable {
     func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool
 
     /// Parses a JSON object returned by one of this airline's official endpoints into a normalized snapshot.
-    /// Returns `nil` if the payload is not recognized by this adapter (allowing fallback to the generic parser).
     func parseJSONResponse(
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot?
+    ) -> AirlineAdapterParseResult
 }
 
 public extension AirlineMileageAdapter {
@@ -52,8 +61,8 @@ public extension AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        nil
+    ) -> AirlineAdapterParseResult {
+        .unrecognized
     }
 
     func matchesKnownEndpoint(_ urlString: String) -> Bool {
@@ -224,7 +233,7 @@ enum AirlineAdapterParsingHelpers {
 
     /// Merges multiple per-endpoint snapshots collected in a single refresh cycle.
     /// Preserves the first non-nil authoritative balance, qualifying segments/miles, tier, and masked card number,
-    /// and unions expiry batches deduplicated by calendar day.
+    /// resolves cross-endpoint rolling expiry dates against merged balance, and unions expiry batches by calendar day.
     static func mergeSnapshots(_ snapshots: [ParsedMileageSnapshot], issuerName: String) -> ParsedMileageSnapshot {
         var balance: Double?
         var qualifyingSegments: Double?
@@ -232,6 +241,9 @@ enum AirlineAdapterParsingHelpers {
         var tierName: String?
         var memberMasked: String?
         var allBatches: [ParsedMileageExpiryBatch] = []
+        var expiryBatchesVerified = false
+        var rollingExpiryDate: Date?
+        var rollingExpiryNote: String?
 
         for snap in snapshots {
             if balance == nil, let b = snap.availableBalance {
@@ -249,7 +261,32 @@ enum AirlineAdapterParsingHelpers {
             if (memberMasked ?? "").isEmpty, let m = snap.memberNumberMasked, !m.isEmpty {
                 memberMasked = m
             }
+            if snap.expiryBatchesVerified || !snap.expiringBatches.isEmpty {
+                expiryBatchesVerified = true
+            }
+            if rollingExpiryDate == nil, let rd = snap.rollingExpiryDate {
+                rollingExpiryDate = rd
+                rollingExpiryNote = snap.rollingExpiryNote
+            }
             allBatches.append(contentsOf: snap.expiringBatches)
+        }
+
+        if let rollingDate = rollingExpiryDate,
+           let balance, balance > 0, balance <= 100_000_000 {
+            let cal = AirlineJSONParser.isoCalendar()
+            let rollingComps = cal.dateComponents([.year, .month, .day], from: rollingDate)
+            let alreadyCovered = allBatches.contains { batch in
+                let c = cal.dateComponents([.year, .month, .day], from: batch.expireDate)
+                return c.year == rollingComps.year && c.month == rollingComps.month && c.day == rollingComps.day
+            }
+            if !alreadyCovered {
+                allBatches.append(ParsedMileageExpiryBatch(
+                    expireDate: rollingDate,
+                    milesAmount: balance,
+                    note: rollingExpiryNote ?? "滚动保活到期截止日"
+                ))
+            }
+            expiryBatchesVerified = true
         }
 
         let mergedBatches = mergeBatches(allBatches)
@@ -276,6 +313,9 @@ enum AirlineAdapterParsingHelpers {
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
             expiringBatches: mergedBatches,
+            expiryBatchesVerified: expiryBatchesVerified,
+            rollingExpiryDate: rollingExpiryDate,
+            rollingExpiryNote: rollingExpiryNote,
             summaryNote: parts.joined(separator: " · ")
         )
     }
@@ -300,7 +340,32 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         "mileage"
     ]
 
+    public static let loginInfoURL = "https://ffp.airchina.com.cn/apigateway/user/jsonapi/LoginInfo"
+    public static let memberInfoURL = "https://ffp.airchina.com.cn/app/memberInfo"
+
     public init() {}
+
+    public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
+        guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
+        let headers = [
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://ffp.airchina.com.cn/app/index/member/"
+        ]
+        return [
+            AirlineCapturedEndpoint(
+                urlString: Self.loginInfoURL,
+                method: "POST",
+                requestBody: "{}",
+                contentType: "application/json;charset=UTF-8",
+                extraHeaders: headers
+            ),
+            AirlineCapturedEndpoint(
+                urlString: Self.memberInfoURL,
+                method: "GET",
+                extraHeaders: headers
+            )
+        ]
+    }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
         if let host = finalURL?.host?.lowercased(), host.contains("login.airchina") {
@@ -324,8 +389,19 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
+        if let isLogin = AirlineAdapterParsingHelpers.bool(from: root["isLogin"]), !isLogin {
+            return .ignored
+        }
+        if let login = AirlineAdapterParsingHelpers.bool(from: root["login"]), !login {
+            return .ignored
+        }
+        if let code = AirlineAdapterParsingHelpers.string(from: root["code"])?.uppercased(),
+           code != "0" && code != "00" && code != "0000" && code != "200" && code != "SUCCESS" {
+            return .ignored
+        }
+
         let body = (root["body"] as? [String: Any])
             ?? (root["data"] as? [String: Any])
             ?? root
@@ -361,16 +437,22 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         }
 
         var batches: [ParsedMileageExpiryBatch] = []
+        var sawAuthoritativeExpiryArray = false
         // Pre-failure monthly breakdown arrays if captured from `queryMileagePreFailure`
-        let listCandidates = [
+        let authoritativeExpiryCandidates = [
             body["preFailureList"],
-            body["expireList"],
+            body["expireList"]
+        ]
+        let listCandidates = authoritativeExpiryCandidates + [
             body["mileageList"],
             body["list"],
             root["rows"]
         ]
-        for candidate in listCandidates {
+        for (idx, candidate) in listCandidates.enumerated() {
             if let rows = candidate as? [[String: Any]] {
+                if idx < authoritativeExpiryCandidates.count {
+                    sawAuthoritativeExpiryArray = true
+                }
                 for row in rows {
                     let date = AirlineJSONParser.parseExpiryDate(
                         fromValue: row["expireDate"] ?? row["failureDate"] ?? row["invalidDate"] ?? row["endDate"] ?? row["month"] ?? row["expireMonth"],
@@ -406,9 +488,12 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: sawAuthoritativeExpiryArray || !batches.isEmpty
         )
-        return snap.hasUsefulData ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 
     private func mapGrade(_ raw: String) -> String? {
@@ -499,11 +584,11 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let rc = AirlineAdapterParsingHelpers.string(from: root["resultCode"]),
            rc != "A200" && rc != "U200" && rc != "200" && rc != "0" {
-            return nil
+            return .ignored
         }
         let dataDict = (root["data"] as? [String: Any]) ?? root
         let summary = (dataDict["accountSummaryRes"] as? [String: Any]) ?? dataDict
@@ -549,7 +634,9 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
         }
 
         var hadOldPointDetails = false
+        var sawExpiryStructure = false
         if let details = summary["pointDetails"] as? [[String: Any]] {
+            sawExpiryStructure = true
             for item in details {
                 let flag = AirlineAdapterParsingHelpers.string(from: item["pointFlag"])?.uppercased() ?? ""
                 let type = AirlineAdapterParsingHelpers.string(from: item["pointType"])?.uppercased() ?? ""
@@ -566,6 +653,7 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
         }
 
         if let summaryDetails = summary["pointSummaryDetails"] as? [[String: Any]] {
+            sawExpiryStructure = true
             for item in summaryDetails {
                 let flag = AirlineAdapterParsingHelpers.string(from: item["pointFlag"])?.uppercased() ?? ""
                 let type = AirlineAdapterParsingHelpers.string(from: item["pointType"])?.uppercased() ?? ""
@@ -596,9 +684,12 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: batches
+            expiringBatches: batches,
+            expiryBatchesVerified: sawExpiryStructure
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 
     private func mapTierCode(_ code: String) -> String? {
@@ -702,12 +793,12 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let code = AirlineAdapterParsingHelpers.string(from: root["code"]), code != "00" && code != "0" {
-            return nil
+            return .ignored
         }
-        guard let data = root["data"] as? [String: Any] else { return nil }
+        guard let data = root["data"] as? [String: Any] else { return .unrecognized }
 
         let accrual = data["memberAccrualInfo"] as? [String: Any]
         let balance = AirlineAdapterParsingHelpers.number(from: accrual?["usefulMileage"])
@@ -729,7 +820,9 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         let tierName = mapTier(loyaltyType: loyaltyType, tierType: tierType)
 
         var batches: [ParsedMileageExpiryBatch] = []
+        var sawExpiryStructure = false
         if let periodList = data["periodDataList"] as? [[String: Any]] {
+            sawExpiryStructure = true
             for item in periodList {
                 guard let expDate = AirlineJSONParser.parseExpiryDate(
                     fromValue: item["periodEndDate"] ?? item["expireDate"],
@@ -753,9 +846,12 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: sawExpiryStructure
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 
     private func mapTier(loyaltyType: String?, tierType: String?) -> String? {
@@ -887,13 +983,13 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let code = AirlineAdapterParsingHelpers.string(from: root["code"])?.uppercased(),
            code != "SUCCESS" && code != "0" && code != "200" {
-            return nil
+            return .ignored
         }
-        guard let data = root["data"] as? [String: Any] else { return nil }
+        guard let data = root["data"] as? [String: Any] else { return .unrecognized }
 
         // Prefer `usablePoint` from `toQueryMemberRemainScore` over `score` from `accountAsset`, never `freezePoint`.
         let balance = AirlineAdapterParsingHelpers.number(from: data["usablePoint"])
@@ -917,7 +1013,9 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
         }
 
         var batches: [ParsedMileageExpiryBatch] = []
+        var sawExpiryStructure = false
         if let records = data["expiringRecords"] as? [[String: Any]] {
+            sawExpiryStructure = true
             for row in records {
                 guard let expDate = AirlineJSONParser.parseExpiryDate(
                     fromValue: row["expireDate"] ?? row["endDate"],
@@ -938,9 +1036,12 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             memberNumberMasked: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: sawExpiryStructure
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 }
 
@@ -996,10 +1097,10 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let state = AirlineAdapterParsingHelpers.number(from: root["state"]), Int(state) != 1 {
-            return nil
+            return .ignored
         }
 
         // `loadUserLogin` embeds `member` as a JSON-encoded string (`jQuery.parseJSON(data.member)`).
@@ -1039,16 +1140,27 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.string(from: memberDict["tierName"])
 
         var batches: [ParsedMileageExpiryBatch] = []
+        var rollingExpiryDate: Date?
+        var rollingExpiryNote: String?
+        var expiryVerified = false
+        let rollingNote = "金鹏积分滚动到期（任意变动顺延 24 个月）"
         if let expDate = AirlineJSONParser.parseExpiryDate(
             fromValue: memberDict["expDate"] ?? memberDict["expireDate"],
             referenceDate: referenceDate
-        ),
-        let balance, balance > 0, balance <= 100_000_000 {
-            batches.append(ParsedMileageExpiryBatch(
-                expireDate: expDate,
-                milesAmount: balance,
-                note: "金鹏积分滚动到期（任意变动顺延 24 个月）"
-            ))
+        ) {
+            expiryVerified = true
+            if let balance, balance > 0, balance <= 100_000_000 {
+                batches.append(ParsedMileageExpiryBatch(
+                    expireDate: expDate,
+                    milesAmount: balance,
+                    note: rollingNote
+                ))
+            } else if balance == nil {
+                rollingExpiryDate = expDate
+                rollingExpiryNote = rollingNote
+            }
+        } else if balance == 0 {
+            expiryVerified = true
         }
 
         let snap = ParsedMileageSnapshot(
@@ -1059,9 +1171,14 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: batches
+            expiringBatches: batches,
+            expiryBatchesVerified: expiryVerified,
+            rollingExpiryDate: rollingExpiryDate,
+            rollingExpiryNote: rollingExpiryNote
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 }
 
@@ -1139,14 +1256,15 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let code = AirlineAdapterParsingHelpers.number(from: root["code"]).map(Int.init),
            code != 0 && code != 200 {
-            return nil
+            return .ignored
         }
 
         // Case A: `queryPointValidDateList` returns `result: [{ validDate, balance }]` — do NOT confuse row `balance` with total balance!
+        // Always return `.parsed(..., expiryBatchesVerified: true)` even when empty so we never fall back to generic parsing.
         if let validList = root["result"] as? [[String: Any]] {
             var batches: [ParsedMileageExpiryBatch] = []
             for row in validList {
@@ -1158,12 +1276,12 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
                 amt > 0, amt <= 100_000_000 else { continue }
                 batches.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: amt, note: "厦航白鹭积分到期批次"))
             }
-            guard !batches.isEmpty else { return nil }
-            return ParsedMileageSnapshot(
+            return .parsed(ParsedMileageSnapshot(
                 issuerName: issuerName,
                 programName: "白鹭俱乐部",
-                expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
-            )
+                expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+                expiryBatchesVerified: true
+            ))
         }
 
         // Case B: `queryAnnualCumulative`, `egretClub/my/egret/info`, `user/mem/info`, or `FfpClub/getOutline`.
@@ -1220,9 +1338,12 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: !batches.isEmpty
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 
     private func mapTier(_ raw: String) -> String? {
@@ -1287,8 +1408,11 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
+        if let errors = root["errors"] as? [[String: Any]], !errors.isEmpty, root["data"] == nil {
+            return .ignored
+        }
         let data = (root["data"] as? [String: Any]) ?? root
         let profile = (data["profile"] as? [String: Any])
             ?? (data["memberProfile"] as? [String: Any])
@@ -1322,9 +1446,13 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
         let tierName = rawTier.flatMap(mapTierCode)
 
         var batches: [ParsedMileageExpiryBatch] = []
+        var sawExpiryStructure = false
+        var rollingExpiryDate: Date?
+        var rollingExpiryNote: String?
 
         // 1. Parse `awardMilesExpiryInfo` (both paired-key dictionary and array-of-objects formats).
         if let expiryDict = data["awardMilesExpiryInfo"] as? [String: Any] {
+            sawExpiryStructure = true
             var datesByPrefix: [String: Date] = [:]
             var milesByPrefix: [String: Double] = [:]
             for (k, v) in expiryDict {
@@ -1346,6 +1474,7 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
                 }
             }
         } else if let expiryArr = data["awardMilesExpiryInfo"] as? [[String: Any]] {
+            sawExpiryStructure = true
             for row in expiryArr {
                 guard let d = AirlineJSONParser.parseExpiryDate(
                     fromValue: row["expiryDate"] ?? row["expireDate"],
@@ -1358,18 +1487,26 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
         }
 
         // 2. Parse 18-month activity-based rolling expiry bucket (`activityBucketInfo`).
-        if let bucket = data["activityBucketInfo"] as? [String: Any],
-           let expDate = AirlineJSONParser.parseExpiryDate(
-               fromValue: bucket["expiryDate"],
-               referenceDate: referenceDate
-           ) {
-            let bucketMiles = AirlineAdapterParsingHelpers.number(from: bucket["expiryMiles"]) ?? balance
-            if let bucketMiles, bucketMiles > 0, bucketMiles <= 100_000_000 {
-                batches.append(ParsedMileageExpiryBatch(
-                    expireDate: expDate,
-                    milesAmount: bucketMiles,
-                    note: "亚洲万里通 18 个月滚动保活截止日"
-                ))
+        //    When `milesDetails` omits `asiaMiles` and `expiryMiles`, preserve `rollingExpiryDate` so
+        //    `mergeSnapshots` pairs it with `asiaMiles` from `memberProfile`.
+        if let bucket = data["activityBucketInfo"] as? [String: Any] {
+            sawExpiryStructure = true
+            if let expDate = AirlineJSONParser.parseExpiryDate(
+                fromValue: bucket["expiryDate"],
+                referenceDate: referenceDate
+            ) {
+                let note = "亚洲万里通 18 个月滚动保活截止日"
+                let bucketMiles = AirlineAdapterParsingHelpers.number(from: bucket["expiryMiles"]) ?? balance
+                if let bucketMiles, bucketMiles > 0, bucketMiles <= 100_000_000 {
+                    batches.append(ParsedMileageExpiryBatch(
+                        expireDate: expDate,
+                        milesAmount: bucketMiles,
+                        note: note
+                    ))
+                } else if bucketMiles == nil {
+                    rollingExpiryDate = expDate
+                    rollingExpiryNote = note
+                }
             }
         }
 
@@ -1381,9 +1518,14 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: sawExpiryStructure,
+            rollingExpiryDate: rollingExpiryDate,
+            rollingExpiryNote: rollingExpiryNote
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 
     private func mapTierCode(_ code: String) -> String? {
@@ -1416,7 +1558,23 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
         "mile"
     ]
 
+    public static let memberURL = "https://www.ana.co.jp/amcmember/api/v1/member"
+
     public init() {}
+
+    public func defaultEndpoints(for credential: AirlineAuthSessionCredential) -> [AirlineCapturedEndpoint] {
+        guard !credential.cookies.isEmpty || !credential.authHeaders.isEmpty else { return [] }
+        return [
+            AirlineCapturedEndpoint(
+                urlString: Self.memberURL,
+                method: "GET",
+                extraHeaders: [
+                    "Accept": "application/json",
+                    "Referer": "https://www.ana.co.jp/zh/cn/amc/"
+                ]
+            )
+        ]
+    }
 
     public func isAuthExpiredResponse(statusCode: Int, finalURL: URL?, bodyText: String) -> Bool {
         if let urlStr = finalURL?.absoluteString.lowercased(),
@@ -1440,8 +1598,15 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
         _ jsonObject: Any,
         from endpointURL: URL?,
         referenceDate: Date
-    ) -> ParsedMileageSnapshot? {
-        guard let root = jsonObject as? [String: Any] else { return nil }
+    ) -> AirlineAdapterParseResult {
+        guard let root = jsonObject as? [String: Any] else { return .unrecognized }
+        let loginState = (AirlineAdapterParsingHelpers.string(from: root["loginStatus"])
+            ?? AirlineAdapterParsingHelpers.string(from: root["loginState"])
+            ?? AirlineAdapterParsingHelpers.string(from: (root["data"] as? [String: Any])?["loginStatus"]))?.uppercased()
+        if loginState == "3" || loginState == "0" || loginState == "NOT_LOGIN" {
+            return .ignored
+        }
+
         let data = (root["data"] as? [String: Any]) ?? root
         let member = (data["member"] as? [String: Any])
             ?? (data["memberInfo"] as? [String: Any])
@@ -1477,6 +1642,7 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
         let tierName = rawTier.flatMap(mapStatus)
 
         var batches: [ParsedMileageExpiryBatch] = []
+        var sawExpiryStructure = false
         let expiryLists = [
             member["expiringMilesList"],
             member["expirationList"],
@@ -1488,6 +1654,7 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
         ]
         for candidate in expiryLists {
             if let rows = candidate as? [[String: Any]] {
+                sawExpiryStructure = true
                 for row in rows {
                     guard let date = AirlineJSONParser.parseExpiryDate(
                         fromValue: row["expireDate"] ?? row["expiryDate"] ?? row["expirationDate"] ?? row["expireMonth"] ?? row["month"],
@@ -1510,9 +1677,12 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches)
+            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiryBatchesVerified: sawExpiryStructure
         )
-        return (snap.hasUsefulData || tierName != nil || memberMasked != nil) ? snap : nil
+        return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
+            ? .parsed(snap)
+            : .unrecognized
     }
 
     private func mapStatus(_ raw: String) -> String? {

@@ -31,6 +31,9 @@ public struct WorkspaceSettingsView: View {
             onOpenEntitlement: { id in
                 returnToWorkspace { store.openEntitlement(id: id, fromTitle: "设置") }
             },
+            onReauthenticateAirline: { id in
+                returnToWorkspace { ui.triggerDetailAction(.reauthenticateAirline(id)) }
+            },
             onOpenReprocess: {
                 returnToWorkspace { ui.showReprocessSheet = true }
             },

@@ -842,4 +842,158 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(merged.evidence.count, 1)
         XCTAssertTrue(merged.evidence[0].note.contains("掌上生活 App 报名"))
     }
+
+    @MainActor
+    func testCreatingAirlineHoldingAutoCreatesMileageAccountAndSyncsEndToEndThroughRuntime() async throws {
+        struct StubAirlineDirectClient: AirlineMileageDirectClient {
+            let outcome: AirlineDirectAPIRefreshOutcome
+            func refresh(
+                credential: AirlineAuthSessionCredential,
+                timeoutSeconds: TimeInterval
+            ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
+                var updated = credential
+                if case .success = outcome {
+                    updated.lastDirectRefreshAt = Date()
+                }
+                return (outcome, updated)
+            }
+        }
+
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.airline.\(UUID().uuidString)")!
+        let fakeChatDB = root.appendingPathComponent("nonexistent-chat.db")
+        let expDate = try XCTUnwrap(CivilDate(year: 2027, month: 4, day: 30).date(in: "Asia/Shanghai", hour: 23, minute: 59))
+        let snapshot = ParsedMileageSnapshot(
+            issuerName: "中国南方航空",
+            programName: "明珠俱乐部",
+            tierName: "金卡",
+            memberNumberMasked: "****5678",
+            availableBalance: 64_500,
+            qualifyingSegments: 22.5,
+            qualifyingMiles: 43_000,
+            expiringBatches: [ParsedMileageExpiryBatch(expireDate: expDate, milesAmount: 3_200, note: "南航明珠月度到期")],
+            expiryBatchesVerified: true,
+            summaryNote: "余额 64500 · 22.5 航段 · 1 批到期明细"
+        )
+
+        let store = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: StubProductionAITransport(discoverJSON: "[]"),
+            airlineClient: StubAirlineDirectClient(outcome: .success(snapshot: snapshot, endpointCount: 2, elapsedMs: 120)),
+            notificationClient: StubNotificationClient(),
+            chatDBURL: fakeChatDB,
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+
+        // 1. Creating an airline `.account` holding automatically creates a linked `.pointsMilesAccount` entitlement.
+        let holding = try store.createManualHolding(
+            kind: .account,
+            institution: "南航",
+            name: "明珠俱乐部",
+            network: nil,
+            tier: nil,
+            cardType: nil,
+            last4: "5678",
+            region: "中国内地"
+        )
+        let accounts = store.airlineAccounts(forInstitutionKey: "csair")
+        XCTAssertEqual(accounts.count, 1)
+        let account = try XCTUnwrap(accounts.first)
+        XCTAssertEqual(account.holding?.id, holding.id)
+        XCTAssertEqual(account.entitlement.airlineMetadata.programName, "明珠俱乐部")
+        XCTAssertFalse(store.hasSavedAirlineCredential(account.id))
+
+        // 2. Saving a WebView login credential immediately runs direct API refresh and updates projections.
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国南方航空",
+            cookies: [StoredHTTPCookie(name: "cs1246643sso", value: "tok-live", domain: ".csair.com")]
+        )
+        let outcome = await store.saveAirlineCredentialAndRefresh(cred, entitlementId: account.id)
+        if case .success(let synced, _, _) = outcome {
+            XCTAssertEqual(synced.availableBalance, 64_500)
+        } else {
+            XCTFail("Expected .success outcome, got \(outcome)")
+        }
+
+        XCTAssertTrue(store.hasSavedAirlineCredential(account.id))
+        let refreshed = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "csair").first)
+        XCTAssertEqual(refreshed.redeemableBalance.minorUnits, 6_450_000)
+        XCTAssertEqual(refreshed.entitlement.airlineMetadata.eliteTier, "金卡")
+        XCTAssertEqual(refreshed.entitlement.airlineMetadata.qualifyingSegments?.minorUnits, 2_250)
+        XCTAssertEqual(refreshed.validityEvents.count, 1)
+        XCTAssertEqual(refreshed.validityEvents[0].localDate, CivilDate(year: 2027, month: 4, day: 30))
+
+        // 3. Scheduled due-check skips recently refreshed accounts, while `forceAll: true` refreshes them.
+        let dueResult = await store.runtime?.refreshDueAirlineAccounts(forceAll: false)
+        XCTAssertEqual(dueResult?.refreshed, 0)
+        let forcedResult = await store.runtime?.refreshDueAirlineAccounts(forceAll: true)
+        XCTAssertEqual(forcedResult?.refreshed, 1)
+
+        // 4. Clearing the session removes the saved credential cache.
+        await store.clearAirlineSession(entitlementId: account.id, issuerName: "中国南方航空")
+        XCTAssertFalse(store.hasSavedAirlineCredential(account.id))
+    }
+
+    @MainActor
+    func testAirlineLoginFallbackSnapshotPersistsWhenDirectReplayFailsTransiently() async throws {
+        struct FailingAirlineDirectClient: AirlineMileageDirectClient {
+            func refresh(
+                credential: AirlineAuthSessionCredential,
+                timeoutSeconds: TimeInterval
+            ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
+                (.failed("临时限流"), credential)
+            }
+        }
+
+        let root = try makeTempRoot()
+        let defaults = UserDefaults(suiteName: "rf.test.airline.fallback.\(UUID().uuidString)")!
+        let fakeChatDB = root.appendingPathComponent("nonexistent-chat.db")
+
+        let store = try WorkspaceStore.production(
+            libraryRoot: root,
+            transport: StubProductionAITransport(discoverJSON: "[]"),
+            airlineClient: FailingAirlineDirectClient(),
+            notificationClient: StubNotificationClient(),
+            chatDBURL: fakeChatDB,
+            defaults: defaults,
+            useSystemKeychain: false
+        )
+
+        _ = try store.createManualHolding(
+            kind: .account,
+            institution: "国泰航空",
+            name: "亚洲万里通",
+            network: nil,
+            tier: nil,
+            cardType: nil,
+            last4: "9012",
+            region: "香港"
+        )
+        let account = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "cathaypacific").first)
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "国泰航空",
+            cookies: [StoredHTTPCookie(name: "cx_session", value: "live", domain: ".cathaypacific.com")],
+            endpoints: [AirlineCapturedEndpoint(urlString: "https://www.cathaypacific.com/mpo/memberProfile")]
+        )
+        let fallback = ParsedMileageSnapshot(
+            issuerName: "国泰航空",
+            programName: "亚洲万里通",
+            tierName: "银卡",
+            availableBalance: 38_000,
+            expiryBatchesVerified: true,
+            summaryNote: "余额 38000"
+        )
+
+        let outcome = await store.saveAirlineCredentialAndRefresh(cred, fallbackSnapshot: fallback, entitlementId: account.id)
+        if case .success(let snap, _, _) = outcome {
+            XCTAssertEqual(snap.availableBalance, 38_000)
+        } else {
+            XCTFail("Expected fallback snapshot to succeed, got \(outcome)")
+        }
+
+        let updated = try XCTUnwrap(store.airlineAccounts(forInstitutionKey: "cathaypacific").first)
+        XCTAssertEqual(updated.redeemableBalance.minorUnits, 3_800_000)
+        XCTAssertEqual(updated.entitlement.airlineMetadata.eliteTier, "银卡")
+    }
 }

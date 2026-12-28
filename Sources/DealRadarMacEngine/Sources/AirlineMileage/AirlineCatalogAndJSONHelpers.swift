@@ -20,6 +20,7 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
     public let mileagePageURLString: String
     public let keepAliveTip: String
     public let apiMatchHints: [String]
+    public let timeZoneIdentifier: String
 
     public var portalURL: URL? { URL(string: portalURLString) }
     public var mileagePageURL: URL? { URL(string: mileagePageURLString) }
@@ -33,7 +34,8 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
         portalURLString: String,
         mileagePageURLString: String,
         keepAliveTip: String,
-        apiMatchHints: [String] = []
+        apiMatchHints: [String] = [],
+        timeZoneIdentifier: String = "Asia/Shanghai"
     ) {
         self.issuerName = issuerName
         self.programName = programName
@@ -44,6 +46,7 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
         self.mileagePageURLString = mileagePageURLString
         self.keepAliveTip = keepAliveTip
         self.apiMatchHints = apiMatchHints
+        self.timeZoneIdentifier = timeZoneIdentifier
     }
 }
 
@@ -111,7 +114,8 @@ public enum AirlineMileageCatalog {
             portalURLString: "https://www.ana.co.jp/zh/cn/amc/",
             mileagePageURLString: "https://www.ana.co.jp/zh/cn/amc/",
             keepAliveTip: "固定 36 个月（入账后第 36 个月月底）失效。",
-            apiMatchHints: ["amcmember/api/v1/member", "amcmember", "amcprofile", "amc", "mileage", "expire", "balance"]
+            apiMatchHints: ["amcmember/api/v1/member", "amcmember", "amcprofile", "amc", "mileage", "expire", "balance"],
+            timeZoneIdentifier: "Asia/Tokyo"
         ),
     ]
 

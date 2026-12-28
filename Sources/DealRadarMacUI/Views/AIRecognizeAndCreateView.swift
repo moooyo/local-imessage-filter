@@ -1693,11 +1693,7 @@ public struct ManualCreateSheetView: View {
                     region: region.isEmpty ? nil : region,
                     annualFee: builtAnnualFee
                 )
-                if kind == .card {
-                    store.openHolding(id: createdHolding.id, fromTitle: "新增卡片")
-                } else {
-                    store.openSpace(.wallet)
-                }
+                store.openHolding(id: createdHolding.id, fromTitle: kind == .card ? "新增卡片" : "新增账户")
             }
             dismiss()
         } catch {

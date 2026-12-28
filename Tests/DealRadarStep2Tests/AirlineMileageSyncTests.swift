@@ -1,0 +1,507 @@
+import DealRadarCore
+import DealRadarMacEngine
+import Foundation
+import os
+import Testing
+
+private final class InMemoryAirlineCredentialStore: AirlineCredentialStore, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: [String: AirlineAuthSessionCredential]())
+
+    func save(_ credential: AirlineAuthSessionCredential, entitlementId: String) throws {
+        lock.withLock { $0[entitlementId] = credential }
+    }
+
+    func load(entitlementId: String) -> AirlineAuthSessionCredential? {
+        lock.withLock { $0[entitlementId] }
+    }
+
+    func delete(entitlementId: String) {
+        lock.withLock { _ = $0.removeValue(forKey: entitlementId) }
+    }
+}
+
+private struct ScriptedAirlineClient: AirlineMileageDirectClient {
+    let handler: @Sendable (AirlineAuthSessionCredential) -> (AirlineDirectAPIRefreshOutcome, AirlineAuthSessionCredential)
+
+    func refresh(
+        credential: AirlineAuthSessionCredential,
+        timeoutSeconds: TimeInterval
+    ) async -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
+        handler(credential)
+    }
+}
+
+private final class StubAirlineURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Responder = @Sendable (URLRequest) -> (statusCode: Int, headers: [String: String], body: Data)
+    private static let responders = OSAllocatedUnfairLock(initialState: [String: Responder]())
+
+    static func register(host: String, responder: @escaping Responder) {
+        responders.withLock { $0[host.lowercased()] = responder }
+    }
+
+    static func unregister(host: String) {
+        responders.withLock { _ = $0.removeValue(forKey: host.lowercased()) }
+    }
+
+    static func makeSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.protocolClasses = [StubAirlineURLProtocol.self]
+        return URLSession(configuration: cfg)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host?.lowercased(),
+              let responder = Self.responders.withLock({ $0[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let result = responder(request)
+        if (300...399).contains(result.statusCode),
+           let loc = result.headers.first(where: { $0.key.caseInsensitiveCompare("Location") == .orderedSame })?.value,
+           let redirectURL = URL(string: loc, relativeTo: url)?.absoluteURL,
+           let response = HTTPURLResponse(url: url, statusCode: result.statusCode, httpVersion: "HTTP/1.1", headerFields: result.headers) {
+            var nextReq = URLRequest(url: redirectURL)
+            nextReq.httpMethod = "GET"
+            client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: result.body)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        if let response = HTTPURLResponse(url: url, statusCode: result.statusCode, httpVersion: "HTTP/1.1", headerFields: result.headers) {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
+        client?.urlProtocol(self, didLoad: result.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@Suite("Airline Mileage Adapters, Direct API Client, WebScraper & Refresh Service")
+struct AirlineMileageSyncTests {
+    private let refDate = CivilDate(year: 2026, month: 12, day: 15).date(in: "Asia/Shanghai", hour: 10, minute: 0)!
+
+    // MARK: - 1. All 8 Airline Adapters
+
+    @Test("Air China adapter parses LoginInfo, preserves profile-only payload, rejects error codes, and provides defaultEndpoints")
+    func testAirChinaAdapter() {
+        let adapter = AirChinaMileageAdapter()
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国国航",
+            cookies: [StoredHTTPCookie(name: "JSESSIONID", value: "abc", domain: ".airchina.com.cn")]
+        )
+        #expect(adapter.defaultEndpoints(for: cred).count == 2)
+
+        let loginInfoJSON = """
+        {"code":"0","body":{"mileageBlance":"88500","mileageExpiring":"1200","memberNumber":"CA1234567890","yuanEMemberLabel":1,"qualifyingSegments":"24"}}
+        """
+        let snap = AirlineMileageAPIClient.parseResponsePayload(loginInfoJSON, for: "中国国航", referenceDate: refDate)
+        #expect(snap.availableBalance == 88_500)
+        #expect(snap.qualifyingSegments == 24)
+        #expect(snap.tierName == "终身白金卡")
+        #expect(snap.memberNumberMasked == "****7890")
+        #expect(snap.expiringBatches.count == 1)
+        #expect(snap.expiringBatches[0].milesAmount == 1_200)
+
+        // Profile-only response without numeric balance is preserved rather than falling back.
+        let profileOnly = #"{"code":"0","body":{"memberNumber":"0099112233","memberGrade":"Gold"}}"#
+        let profileSnap = AirlineMileageAPIClient.parseResponsePayload(profileOnly, for: "中国国航", referenceDate: refDate)
+        #expect(profileSnap.tierName == "金卡")
+        #expect(profileSnap.memberNumberMasked == "****2233")
+
+        // Empty preFailureList marks expiryBatchesVerified == true.
+        let emptyPreFailure = #"{"code":"0","body":{"preFailureList":[]}}"#
+        let emptySnap = AirlineMileageAPIClient.parseResponsePayload(emptyPreFailure, for: "中国国航", referenceDate: refDate)
+        #expect(emptySnap.expiryBatchesVerified == true)
+        #expect(emptySnap.expiringBatches.isEmpty)
+
+        // Business error payload must NOT fall back to generic parser.
+        let errorPayload = #"{"code":"5001","body":{"balance":999999}}"#
+        let errSnap = AirlineMileageAPIClient.parseResponsePayload(errorPayload, for: "中国国航", referenceDate: refDate)
+        #expect(errSnap.availableBalance == nil)
+        #expect(adapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"cb({"isLogin":false})"#))
+    }
+
+    @Test("China Eastern adapter parses remainConumsePoint, excludes BUYPNT, avoids OLD double count, and rejects business errors")
+    func testChinaEasternAdapter() {
+        let adapter = ChinaEasternMileageAdapter()
+        let payload = """
+        {
+          "resultCode": "A200",
+          "data": {
+            "ffpNo": "622200001234",
+            "ucPoint": 18,
+            "upPoint": 26500,
+            "accountSummaryRes": {
+              "remainConumsePoint": 45200,
+              "tierCode": "PLT",
+              "pointDetails": [
+                {"pointFlag": "OLD", "pointType": "AIR", "pointExpiryDate": "2027-03-31", "points": 3000}
+              ],
+              "pointSummaryDetails": [
+                {"pointFlag": "OLD", "pointType": "AIR", "pointExpiryDate": "2027-03-31", "points": 3000},
+                {"pointFlag": "NEW", "pointType": "AIR", "pointExpiryDate": "2029-12-31", "points": 42200},
+                {"pointFlag": "NEW", "pointType": "BUYPNT", "pointExpiryDate": "2099-12-31", "points": 5000}
+              ]
+            }
+          }
+        }
+        """
+        let snap = AirlineMileageAPIClient.parseResponsePayload(payload, for: "东航", referenceDate: refDate)
+        #expect(snap.availableBalance == 45_200)
+        #expect(snap.qualifyingSegments == 18)
+        #expect(snap.qualifyingMiles == 26_500)
+        #expect(snap.tierName == "白金卡")
+        #expect(snap.memberNumberMasked == "****1234")
+        #expect(snap.expiryBatchesVerified == true)
+        #expect(snap.expiringBatches.count == 2)
+        #expect(snap.expiringBatches[0].milesAmount == 3_000)
+        #expect(snap.expiringBatches[1].milesAmount == 42_200)
+
+        let errorPayload = #"{"resultCode":"A500","data":{"availablePoint":88888}}"#
+        let errSnap = AirlineMileageAPIClient.parseResponsePayload(errorPayload, for: "中国东方航空", referenceDate: refDate)
+        #expect(errSnap.availableBalance == nil)
+        #expect(adapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"{"resultCode":"A401"}"#))
+    }
+
+    @Test("China Southern adapter reflects SKYPEARL-CSRF cookie, parses empty periodDataList as verified, and detects code 11")
+    func testChinaSouthernAdapter() {
+        let adapter = ChinaSouthernMileageAdapter()
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国南方航空",
+            cookies: [
+                StoredHTTPCookie(name: "cs1246643sso", value: "tok", domain: ".csair.com"),
+                StoredHTTPCookie(name: "SKYPEARL-CSRF", value: "csrf-xyz", domain: "skypearl.csair.com")
+            ]
+        )
+        let endpoints = adapter.defaultEndpoints(for: cred)
+        #expect(endpoints.count == 2)
+        var req = URLRequest(url: URL(string: ChinaSouthernMileageAdapter.topURL)!)
+        adapter.decorateRequest(&req, endpoint: endpoints[0], credential: cred)
+        #expect(req.value(forHTTPHeaderField: "SKYPEARL-CSRF") == "csrf-xyz")
+
+        let topJSON = """
+        {"code":"00","data":{"memberNo":"CZ00112299","tierType":"JK","memberAccrualInfo":{"usefulMileage":63000,"currentUpgradeSegment":32.5,"currentUpgradeMileage":51000}}}
+        """
+        let topSnap = AirlineMileageAPIClient.parseResponsePayload(topJSON, for: "中国南方航空", referenceDate: refDate)
+        #expect(topSnap.availableBalance == 63_000)
+        #expect(topSnap.qualifyingSegments == 32.5)
+        #expect(topSnap.qualifyingMiles == 51_000)
+        #expect(topSnap.tierName == "金卡")
+
+        let emptyExpiry = #"{"code":"00","data":{"periodDataList":[]}}"#
+        let emptySnap = AirlineMileageAPIClient.parseResponsePayload(emptyExpiry, for: "中国南方航空", referenceDate: refDate)
+        #expect(emptySnap.expiryBatchesVerified == true)
+        #expect(emptySnap.expiringBatches.isEmpty)
+
+        #expect(adapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"{"code":"11","msg":"unlogin"}"#))
+        let errSnap = AirlineMileageAPIClient.parseResponsePayload(#"{"code":"99","data":{"usefulMileage":1000}}"#, for: "中国南方航空", referenceDate: refDate)
+        #expect(errSnap.availableBalance == nil)
+    }
+
+    @Test("Juneyao, Hainan, Xiamen, Cathay (cross-endpoint rolling expiry), and ANA adapters parse accurately without false fallback")
+    func testRemainingFiveAdapters() {
+        // 4. Juneyao Air
+        let hoJSON = #"{"code":"SUCCESS","data":{"usablePoint":1280,"freezePoint":500,"expiringRecords":[]}}"#
+        let hoSnap = AirlineMileageAPIClient.parseResponsePayload(hoJSON, for: "吉祥航空", referenceDate: refDate)
+        #expect(hoSnap.availableBalance == 1_280)
+        #expect(hoSnap.expiryBatchesVerified == true)
+        #expect(hoSnap.expiringBatches.isEmpty)
+        let hoErr = AirlineMileageAPIClient.parseResponsePayload(#"{"code":"BIZ_ERR","data":{"usablePoint":9999}}"#, for: "吉祥航空", referenceDate: refDate)
+        #expect(hoErr.availableBalance == nil)
+
+        // 5. Hainan Airlines (JSON-encoded string inside `member`)
+        let huJSON = #"{"state":1,"member":"{\"CID\":\"99887766\",\"grade\":\"金鹏金卡\",\"points\":\"21500\",\"expDate\":\"2028-06-30\"}"}"#
+        let huSnap = AirlineMileageAPIClient.parseResponsePayload(huJSON, for: "海南航空", referenceDate: refDate)
+        #expect(huSnap.availableBalance == 21_500)
+        #expect(huSnap.tierName == "金鹏金卡")
+        #expect(huSnap.memberNumberMasked == "****7766")
+        #expect(huSnap.expiringBatches.count == 1)
+        #expect(huSnap.expiringBatches[0].milesAmount == 21_500)
+        let huExpired = AirlineMileageAPIClient.parseResponsePayload(#"{"state":0,"data":{"points":99999}}"#, for: "海南航空", referenceDate: refDate)
+        #expect(huExpired.availableBalance == nil)
+
+        // 6. Xiamen Air (empty `queryPointValidDateList` must NOT fall back and must mark verified)
+        let mfEmpty = #"{"code":0,"result":[]}"#
+        let mfEmptySnap = AirlineMileageAPIClient.parseResponsePayload(mfEmpty, for: "厦门航空", referenceDate: refDate)
+        #expect(mfEmptySnap.availableBalance == nil)
+        #expect(mfEmptySnap.expiryBatchesVerified == true)
+        #expect(mfEmptySnap.expiringBatches.isEmpty)
+
+        let mfList = #"{"code":0,"result":[{"validDate":"2027-05-31","balance":4200}]}"#
+        let mfListSnap = AirlineMileageAPIClient.parseResponsePayload(mfList, for: "厦门航空", referenceDate: refDate)
+        #expect(mfListSnap.availableBalance == nil) // Must not confuse row balance with total balance!
+        #expect(mfListSnap.expiringBatches.count == 1)
+        #expect(mfListSnap.expiringBatches[0].milesAmount == 4_200)
+
+        // 7. Cathay Pacific: cross-endpoint rolling expiry merges `activityBucketInfo.expiryDate` with `memberProfile.asiaMiles`
+        let cxProfile = #"{"data":{"profile":{"asiaMiles":95000,"clubPoints":620,"qualifyingSectors":16,"membershipNumber":"1765432100","tierCode":"GO"}}}"#
+        let cxDetails = #"{"data":{"awardMilesExpiryInfo":{},"activityBucketInfo":{"expiryDate":"2028-04-30"}}}"#
+        let cxSnap1 = AirlineMileageAPIClient.parseResponsePayload(cxProfile, for: "国泰航空", referenceDate: refDate)
+        #expect(cxSnap1.availableBalance == 95_000)
+        #expect(cxSnap1.expiringBatches.isEmpty)
+        let cxSnap2 = AirlineMileageAPIClient.parseResponsePayload(cxDetails, for: "国泰航空", referenceDate: refDate)
+        #expect(cxSnap2.rollingExpiryDate != nil)
+        #expect(cxSnap2.expiryBatchesVerified == true)
+        let cxMerged = AirlineWebScraper.previewSnapshot(
+            from: [
+                CapturedAirlineWebRequest(url: "https://www.cathaypacific.com/mpo/memberProfile", responseText: cxProfile),
+                CapturedAirlineWebRequest(url: "https://www.cathaypacific.com/mpo/milesDetails", responseText: cxDetails),
+            ],
+            issuerName: "国泰航空",
+            referenceDate: refDate
+        )
+        #expect(cxMerged?.availableBalance == 95_000)
+        #expect(cxMerged?.qualifyingMiles == 620)
+        #expect(cxMerged?.tierName == "金卡")
+        #expect(cxMerged?.expiringBatches.count == 1)
+        #expect(cxMerged?.expiringBatches[0].milesAmount == 95_000)
+
+        // 8. ANA
+        let anaAdapter = ANAMileageAdapter()
+        let anaCred = AirlineAuthSessionCredential(
+            issuerName: "全日空",
+            cookies: [StoredHTTPCookie(name: "amc_sid", value: "tok", domain: ".ana.co.jp")]
+        )
+        #expect(anaAdapter.defaultEndpoints(for: anaCred).count == 1)
+        let anaJSON = #"{"loginStatus":"1","data":{"member":{"mileBalance":54000,"premiumPoints":82000,"flightCount":40,"amcNumber":"3900112233","serviceStatus":"DIA","expiringMilesList":[{"expireMonth":"2027-08","expireMiles":6500}]}}}"#
+        let anaSnap = AirlineMileageAPIClient.parseResponsePayload(anaJSON, for: "全日空", referenceDate: refDate)
+        #expect(anaSnap.availableBalance == 54_000)
+        #expect(anaSnap.qualifyingMiles == 82_000)
+        #expect(anaSnap.qualifyingSegments == 40)
+        #expect(anaSnap.tierName == "钻石卡")
+        #expect(anaSnap.expiringBatches.count == 1)
+        #expect(anaSnap.expiringBatches[0].milesAmount == 6_500)
+        let anaLoggedOut = AirlineMileageAPIClient.parseResponsePayload(#"{"loginStatus":"3","data":{"member":{"mileBalance":99999}}}"#, for: "全日空", referenceDate: refDate)
+        #expect(anaLoggedOut.availableBalance == nil)
+        #expect(anaAdapter.isAuthExpiredResponse(statusCode: 200, finalURL: nil, bodyText: #"{"loginStatus":"3"}"#))
+    }
+
+    // MARK: - 2. Direct API Client (Multi-Endpoint Auth Guard, Rolling Cookies & Redirect Handling)
+
+    @Test("AirlineMileageAPIClient captures rolling Set-Cookie, blocks login redirects, and never swallows partial auth failure")
+    func testDirectAPIClientBehavior() async {
+        let session = StubAirlineURLProtocol.makeSession()
+        let host = "skypearl.csair.com"
+        defer { StubAirlineURLProtocol.unregister(host: host) }
+
+        // Scenario A: Success across both endpoints + rolling Set-Cookie captured
+        StubAirlineURLProtocol.register(host: host) { req in
+            let path = req.url?.path ?? ""
+            if path.contains("/common/top") {
+                let body = #"{"code":"00","data":{"memberNo":"CZ00001234","tierType":"JK","memberAccrualInfo":{"usefulMileage":48000}}}"#
+                return (200, ["Set-Cookie": "SKYPEARL-CSRF=fresh-csrf-2; Path=/; Secure"], Data(body.utf8))
+            }
+            let body = #"{"code":"00","data":{"periodDataList":[{"periodEndDate":"2027-06-30","expiringAmount":2500}]}}"#
+            return (200, [:], Data(body.utf8))
+        }
+
+        let cred = AirlineAuthSessionCredential(
+            issuerName: "中国南方航空",
+            cookies: [
+                StoredHTTPCookie(name: "cs1246643sso", value: "session-1", domain: ".csair.com"),
+                StoredHTTPCookie(name: "SKYPEARL-CSRF", value: "old-csrf-1", domain: "skypearl.csair.com")
+            ]
+        )
+        let (okOutcome, updatedCred) = await AirlineMileageAPIClient.refreshDirectly(credential: cred, session: session, timeoutSeconds: 5)
+        if case .success(let snap, let count, _) = okOutcome {
+            #expect(count == 2)
+            #expect(snap.availableBalance == 48_000)
+            #expect(snap.expiringBatches.count == 1)
+            #expect(snap.expiryBatchesVerified == true)
+        } else {
+            Issue.record("Expected .success, got \(okOutcome)")
+        }
+        #expect(updatedCred.lastDirectRefreshAt != nil)
+        #expect(updatedCred.cookies.contains { $0.name == "SKYPEARL-CSRF" && $0.value == "fresh-csrf-2" })
+        #expect(!AirlineMileageAPIClient.isDueForScheduledRefresh(credential: updatedCred, intervalHours: 12))
+
+        // Scenario B: Balance returns 200 but expiry endpoint returns 401 -> must report .tokenExpired, not swallow!
+        StubAirlineURLProtocol.register(host: host) { req in
+            if (req.url?.path ?? "").contains("/common/top") {
+                let body = #"{"code":"00","data":{"memberAccrualInfo":{"usefulMileage":48000}}}"#
+                return (200, [:], Data(body.utf8))
+            }
+            return (401, [:], Data(#"{"code":"11"}"#.utf8))
+        }
+        let (partialOutcome, _) = await AirlineMileageAPIClient.refreshDirectly(credential: cred, session: session, timeoutSeconds: 5)
+        if case .tokenExpired = partialOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .tokenExpired on partial auth failure, got \(partialOutcome)")
+        }
+
+        // Scenario C: 302 redirect to login page is stopped and reported as .tokenExpired
+        StubAirlineURLProtocol.register(host: host) { _ in
+            (302, ["Location": "https://skypearl.csair.com/skypearl/login.html"], Data())
+        }
+        let (redirectOutcome, _) = await AirlineMileageAPIClient.refreshDirectly(credential: cred, session: session, timeoutSeconds: 5)
+        if case .tokenExpired = redirectOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .tokenExpired on login redirect, got \(redirectOutcome)")
+        }
+    }
+
+    // MARK: - 3. WebScraper Isolation, JSON XHR Hook & Credential Assembly
+
+    @Test("AirlineWebScraper isolates dataStores per entitlementId, hooks responseType json, and avoids stale or non-JWT auth headers")
+    @MainActor
+    func testWebScraperCaptureAndAssembly() {
+        let script = AirlineWebScraper.passiveCaptureUserScriptSource(for: "中国东方航空")
+        #expect(script.contains("this.responseType === 'json'"))
+        #expect(script.contains(AirlineWebScraper.captureMessageHandlerName))
+
+        let dsA = AirlineWebScraper.dataStore(for: "中国国航", entitlementId: "ent-A")
+        let dsB = AirlineWebScraper.dataStore(for: "中国国航", entitlementId: "ent-B")
+        #expect(dsA.identifier != dsB.identifier)
+
+        // Non-JWT analytics token in localStorage must NOT be turned into `Authorization: Bearer`.
+        let stalePrior = AirlineAuthSessionCredential(
+            issuerName: "中国东方航空",
+            cookies: [StoredHTTPCookie(name: "ceair.login.token", value: "expired", domain: ".ceair.com")],
+            authHeaders: ["Authorization": "Bearer expired-old-token"],
+            endpoints: [
+                AirlineCapturedEndpoint(
+                    urlString: "https://www.ceair.com/mumember/api/memberApi/member/retrieveAccountSummary",
+                    method: "POST",
+                    extraHeaders: ["Authorization": "Bearer expired-old-token", "Referer": "https://www.ceair.com/easternmiles/zh/index.html"]
+                )
+            ]
+        )
+
+        let freshCapture = CapturedAirlineWebRequest(
+            url: ChinaEasternMileageAdapter.accountSummaryURL,
+            method: "POST",
+            headers: ["Content-Type": "application/json"],
+            body: "{}",
+            responseText: #"{"resultCode":"A200","data":{"accountSummaryRes":{"remainConumsePoint":31000,"pointDetails":[]}}}"#
+        )
+        let (cred1, preview1) = AirlineWebScraper.assembleCredential(
+            issuerName: "中国东方航空",
+            finalURL: "https://www.ceair.com/easternmiles/zh/integralDetails.html",
+            storedCookies: [StoredHTTPCookie(name: "ceair.login.token", value: "fresh-cookie", domain: ".ceair.com")],
+            storageTokens: ["token": "random-non-jwt-fingerprint-123456"],
+            capturedRequests: [freshCapture],
+            existingCredential: stalePrior,
+            referenceDate: refDate
+        )
+        #expect(cred1 != nil)
+        #expect(cred1?.authHeaders["Authorization"] == nil)
+        // Preserved old endpoint must have stale Authorization stripped.
+        let preservedOld = cred1?.endpoints.first { $0.urlString.contains("retrieveAccountSummary") }
+        #expect(preservedOld?.extraHeaders["Authorization"] == nil)
+        #expect(preview1?.availableBalance == 31_000)
+
+        // Genuine 3-segment JWT IS synthesized when no Authorization header was seen on traffic.
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        let (cred2, _) = AirlineWebScraper.assembleCredential(
+            issuerName: "国泰航空",
+            finalURL: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account/account-overview.html",
+            storedCookies: [StoredHTTPCookie(name: "cx_session", value: "ok", domain: ".cathaypacific.com")],
+            storageTokens: ["access_token": jwt],
+            capturedRequests: [],
+            referenceDate: refDate
+        )
+        #expect(cred2?.authHeaders["Authorization"] == "Bearer \(jwt)")
+    }
+
+    // MARK: - 4. Refresh Service Persistence, Empty-Batch Clearing & Reauth Boundaries
+
+    @Test("AirlineMileageRefreshService persists updated cookies, clears stale expiry batches on verified empty list, and sets timeZone")
+    func testRefreshServicePersistenceAndEmptyBatchClear() async throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let wallet = WalletRepository(container: db)
+        let credStore = InMemoryAirlineCredentialStore()
+
+        let ent = EntitlementRecord(
+            id: "air-ana",
+            family: .pointsMilesAccount,
+            issuer: "全日空",
+            title: "ANA Mileage Club",
+            valueDisplay: "10000 里程",
+            buckets: [
+                EntitlementBucket(
+                    label: "旧到期批次",
+                    quantity: ScaledQuantity(minorUnits: 500_000, unit: .miles),
+                    expiresAt: CivilDate(year: 2027, month: 1, day: 31)
+                )
+            ]
+        )
+        _ = try wallet.grantEntitlements([ent])
+
+        // Simulate prior manual calibration that left redeemableBatchesPendingVerification == true
+        let base = try #require(try wallet.fetchEntitlement(id: "air-ana"))
+        _ = try wallet.recordBalanceCheckpoint(
+            entitlementId: "air-ana",
+            checkpoint: EntitlementLogEntry(
+                kind: .calibration,
+                deltaMinorUnits: 900_000,
+                unit: .miles,
+                origin: .manualMac
+            ),
+            basedOn: base
+        )
+        #expect(try wallet.fetchEntitlement(id: "air-ana")?.airlineMetadata.redeemableBatchesPendingVerification == true)
+
+        // Never-logged-in account without stored credential returns .needsWebLogin WITHOUT setting sessionNeedsReauth.
+        let noopClient = ScriptedAirlineClient { cred in (.failed("should not run"), cred) }
+        let noCredSvc = AirlineMileageRefreshService(walletRepository: wallet, client: noopClient, credentialStore: credStore)
+        let (noCredOutcome, _) = try await noCredSvc.refreshAccount(entitlementId: "air-ana")
+        if case .needsWebLogin = noCredOutcome {} else { Issue.record("Expected .needsWebLogin") }
+        #expect(try wallet.fetchEntitlement(id: "air-ana")?.airlineMetadata.sessionNeedsReauth == false)
+
+        // Now save credential and return authoritative empty expiry batch list + rolling cookie.
+        let initialCred = AirlineAuthSessionCredential(
+            issuerName: "全日空",
+            cookies: [StoredHTTPCookie(name: "sid", value: "v1", domain: ".ana.co.jp")]
+        )
+        try credStore.save(initialCred, entitlementId: "air-ana")
+
+        let successClient = ScriptedAirlineClient { cred in
+            var next = cred
+            next.cookies = [StoredHTTPCookie(name: "sid", value: "v2-rolled", domain: ".ana.co.jp")]
+            next.lastDirectRefreshAt = Date()
+            let snap = ParsedMileageSnapshot(
+                issuerName: "全日空",
+                programName: "ANA Mileage Club",
+                tierName: "白金卡",
+                memberNumberMasked: "****4321",
+                availableBalance: 22_000,
+                qualifyingSegments: 20,
+                qualifyingMiles: 55_000,
+                expiringBatches: [],
+                expiryBatchesVerified: true
+            )
+            return (.success(snapshot: snap, endpointCount: 1, elapsedMs: 95), next)
+        }
+        let svc = AirlineMileageRefreshService(walletRepository: wallet, client: successClient, credentialStore: credStore)
+        let (outcome, _) = try await svc.refreshAccount(entitlementId: "air-ana")
+        if case .success = outcome {} else { Issue.record("Expected .success, got \(outcome)") }
+
+        // Rolling cookie persisted back to credentialStore!
+        let persisted = try #require(credStore.load(entitlementId: "air-ana"))
+        #expect(persisted.cookies.first?.value == "v2-rolled")
+        #expect(persisted.lastDirectRefreshAt != nil)
+
+        // Old stale expiry bucket cleared and pending verification flag lifted!
+        let refreshed = try #require(try wallet.fetchEntitlement(id: "air-ana"))
+        #expect(refreshed.buckets.isEmpty)
+        #expect(refreshed.airlineMetadata.redeemableBatchesPendingVerification == false)
+        #expect(refreshed.airlineMetadata.accountTimeZone == "Asia/Tokyo")
+        #expect(BalanceCalculator.remainingBalance(from: refreshed.logs)?.minorUnits == 2_200_000)
+
+        // Subsequent token expiry marks sessionNeedsReauth while preserving balance.
+        let expiredClient = ScriptedAirlineClient { cred in (.tokenExpired(reason: "expired"), cred) }
+        let expSvc = AirlineMileageRefreshService(walletRepository: wallet, client: expiredClient, credentialStore: credStore)
+        _ = try await expSvc.refreshAccount(entitlementId: "air-ana")
+        let stale = try #require(try wallet.fetchEntitlement(id: "air-ana"))
+        #expect(stale.airlineMetadata.sessionNeedsReauth == true)
+        #expect(BalanceCalculator.remainingBalance(from: stale.logs)?.minorUnits == 2_200_000)
+    }
+}

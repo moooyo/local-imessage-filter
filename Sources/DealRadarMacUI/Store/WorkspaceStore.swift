@@ -310,6 +310,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         libraryRoot: URL? = nil,
         transport: (any AIInferenceTransport)? = nil,
         decisionTransport: (any AIDecisionTransport)? = nil,
+        airlineClient: any AirlineMileageDirectClient = LiveAirlineMileageDirectClient(),
+        airlineCredentialStore: (any AirlineCredentialStore)? = nil,
         notificationClient: any NotificationCenterClient = LiveNotificationCenterClient(),
         chatDBURL: URL = MessagesAdapter.defaultChatDBURL,
         defaults: UserDefaults = .standard,
@@ -325,6 +327,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             attachmentStore: attachmentStore,
             transport: transport,
             decisionTransport: decisionTransport,
+            airlineClient: airlineClient,
+            airlineCredentialStore: airlineCredentialStore,
             notificationClient: notificationClient,
             chatDBURL: chatDBURL,
             defaults: defaults,
@@ -4306,9 +4310,66 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             updatedAt: now
         )
         let saved = try walletRepo.saveHolding(holding, now: now)
+        if saved.kind != .card && isAirlineInstitution(saved.canonicalInstitution) {
+            _ = try createAirlineMileageEntitlementIfNeeded(for: saved, now: now)
+        }
         reload()
         scheduleNotificationReconcile()
         activeToast = WorkspaceToast(message: "已录入「\(saved.canonicalInstitution) · \(saved.name)」")
+        return saved
+    }
+
+    /// Ensures a non-card airline holding has a linked `.pointsMilesAccount` entitlement so users
+    /// can always open the Airline Member Account popover and run official login/sync.
+    @discardableResult
+    public func ensureAirlineMileageAccount(for holding: HoldingRecord) throws -> EntitlementRecord {
+        if let existing = entitlements.first(where: {
+            $0.family == .pointsMilesAccount && $0.deletedAt == nil && $0.linkedHoldingIds.contains(holding.id)
+        }) {
+            return existing
+        }
+        let now = nextTimestamp()
+        let created = try createAirlineMileageEntitlementIfNeeded(for: holding, now: now)
+        reload()
+        return created
+    }
+
+    private func isAirlineInstitution(_ issuer: String) -> Bool {
+        IssuerRegistry.matchKnownIssuer(rawIssuer: issuer)?.domain == .airline
+            || AirlineMileageCatalog.preset(for: issuer) != nil
+    }
+
+    private func createAirlineMileageEntitlementIfNeeded(
+        for holding: HoldingRecord,
+        now: String
+    ) throws -> EntitlementRecord {
+        let canonical = holding.canonicalInstitution
+        let preset = AirlineMileageCatalog.preset(for: canonical)
+        let programName = preset?.programName ?? holding.name
+        let memberDisplay: String? = holding.last4.flatMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let meta = AirlineMetadata(
+            programName: programName,
+            memberNumber: memberDisplay,
+            accountTimeZone: preset?.timeZoneIdentifier ?? "Asia/Shanghai"
+        )
+        let record = EntitlementRecord(
+            originKey: "airline-account:\(holding.id)",
+            family: .pointsMilesAccount,
+            issuer: canonical,
+            title: "\(programName)会员账户",
+            valueDisplay: "未刷新",
+            linkedHoldingIds: [holding.id],
+            airlineMetadata: meta,
+            state: .available,
+            createdAt: now
+        )
+        let granted = try walletRepo.grantEntitlements([record], now: now)
+        guard let saved = granted.first else {
+            throw WorkspaceWriteError.staleState("创建航司里程账户失败。")
+        }
         return saved
     }
 
@@ -4701,6 +4762,79 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         guard let runtime else { return }
         await runtime.pollWxDBAndProcessPending(userInitiated: true)
         activeToast = WorkspaceToast(message: runtime.lastRuntimeNote)
+    }
+
+    // MARK: - Airline Login & Direct API Sync
+
+    public func isAirlineRefreshing(_ entitlementId: String) -> Bool {
+        runtime?.refreshingAirlineEntitlementIDs.contains(entitlementId) ?? false
+    }
+
+    public func hasSavedAirlineCredential(_ entitlementId: String) -> Bool {
+        runtime?.hasSavedAirlineCredential(entitlementId: entitlementId) ?? false
+    }
+
+    @discardableResult
+    public func refreshAirlineAccount(entitlementId: String) async -> AirlineDirectAPIRefreshOutcome {
+        guard let runtime else {
+            let msg = "当前为预览模式，无法直连航司官网接口"
+            showToast(msg)
+            return .failed(msg)
+        }
+        let outcome = await runtime.refreshAirlineAccount(entitlementId: entitlementId, userInitiated: true)
+        await reloadAsync()
+        switch outcome {
+        case .success(let snapshot, _, _):
+            let detail = snapshot.summaryNote.isEmpty ? "已更新里程余额" : snapshot.summaryNote
+            showToast("\(snapshot.issuerName ?? "航司")同步完成 · \(detail)")
+        case .tokenExpired(let reason), .needsWebLogin(let reason):
+            showToast(reason)
+        case .failed(let message):
+            showToast(message)
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func saveAirlineCredentialAndRefresh(
+        _ credential: AirlineAuthSessionCredential,
+        fallbackSnapshot: ParsedMileageSnapshot? = nil,
+        entitlementId: String
+    ) async -> AirlineDirectAPIRefreshOutcome {
+        guard let runtime else {
+            let msg = "当前为预览模式，无法保存航司登录态"
+            showToast(msg)
+            return .failed(msg)
+        }
+        let outcome = await runtime.saveAirlineCredentialAndRefresh(
+            credential,
+            fallbackSnapshot: fallbackSnapshot,
+            entitlementId: entitlementId
+        )
+        await reloadAsync()
+        switch outcome {
+        case .success(let snapshot, _, _):
+            let detail = snapshot.summaryNote.isEmpty ? "已同步里程余额" : snapshot.summaryNote
+            showToast("\(credential.issuerName)登录并同步成功 · \(detail)")
+        case .tokenExpired(let reason), .needsWebLogin(let reason):
+            showToast(reason)
+        case .failed(let message):
+            showToast(message)
+        }
+        return outcome
+    }
+
+    public func clearAirlineSession(entitlementId: String, issuerName: String) async {
+        guard let runtime else { return }
+        await runtime.clearAirlineSession(entitlementId: entitlementId, issuerName: issuerName)
+        showToast("已清除\(issuerName)本地登录态")
+    }
+
+    public func refreshAllAirlineAccounts() async {
+        guard let runtime else { return }
+        _ = await runtime.refreshDueAirlineAccounts(forceAll: true)
+        await reloadAsync()
+        showToast(runtime.lastRuntimeNote)
     }
 
     public func recognizeManualInputWithAI(

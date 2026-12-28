@@ -796,6 +796,8 @@ public struct WalletDetailView: View {
     let contextHoldingId: String?
     let onEditHolding: ((HoldingRecord) -> Void)?
     let onOpenAirlineMember: ((String) -> Void)?
+    let onRefreshAirline: ((String) -> Void)?
+    let onReauthenticateAirline: ((String) -> Void)?
     let onReturnToCard: (() -> Void)?
     let ui: PreviewUIActions?
     @Environment(\.isCompactDetail) private var envIsCompact
@@ -822,6 +824,8 @@ public struct WalletDetailView: View {
         contextHoldingId: String?,
         onEditHolding: ((HoldingRecord) -> Void)? = nil,
         onOpenAirlineMember: ((String) -> Void)? = nil,
+        onRefreshAirline: ((String) -> Void)? = nil,
+        onReauthenticateAirline: ((String) -> Void)? = nil,
         onReturnToCard: (() -> Void)? = nil,
         ui: PreviewUIActions? = nil
     ) {
@@ -830,6 +834,8 @@ public struct WalletDetailView: View {
         self.contextHoldingId = contextHoldingId
         self.onEditHolding = onEditHolding
         self.onOpenAirlineMember = onOpenAirlineMember
+        self.onRefreshAirline = onRefreshAirline
+        self.onReauthenticateAirline = onReauthenticateAirline
         self.onReturnToCard = onReturnToCard
         self.ui = ui
     }
@@ -1460,7 +1466,10 @@ public struct WalletDetailView: View {
                     .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.gold)
                 Spacer(minLength: 6)
-                if let onOpenAirlineMember {
+                if let onReauthenticateAirline {
+                    Button("重新登录…") { onReauthenticateAirline(detail.id) }
+                        .buttonStyle(.drCompactPrimary)
+                } else if let onOpenAirlineMember {
                     Button("查看账户") { onOpenAirlineMember(detail.id) }
                         .buttonStyle(.drCompactNeutral)
                 }

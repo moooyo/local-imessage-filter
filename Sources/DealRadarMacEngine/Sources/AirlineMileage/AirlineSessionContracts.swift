@@ -167,6 +167,11 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
     public var qualifyingSegments: Double?
     public var qualifyingMiles: Double?
     public var expiringBatches: [ParsedMileageExpiryBatch]
+    /// `true` when an official expiry endpoint returned an authoritative batch structure (including an empty list).
+    public var expiryBatchesVerified: Bool
+    /// Activity-based rolling expiry date captured independently from balance (e.g. Cathay `activityBucketInfo`).
+    public var rollingExpiryDate: Date?
+    public var rollingExpiryNote: String?
     public var summaryNote: String
 
     public init(
@@ -178,6 +183,9 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         qualifyingSegments: Double? = nil,
         qualifyingMiles: Double? = nil,
         expiringBatches: [ParsedMileageExpiryBatch] = [],
+        expiryBatchesVerified: Bool = false,
+        rollingExpiryDate: Date? = nil,
+        rollingExpiryNote: String? = nil,
         summaryNote: String = ""
     ) {
         self.issuerName = issuerName
@@ -188,6 +196,9 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
         self.qualifyingSegments = qualifyingSegments.map { max(0, $0) }
         self.qualifyingMiles = qualifyingMiles.map { max(0, $0) }
         self.expiringBatches = expiringBatches
+        self.expiryBatchesVerified = expiryBatchesVerified || !expiringBatches.isEmpty
+        self.rollingExpiryDate = rollingExpiryDate
+        self.rollingExpiryNote = rollingExpiryNote
         self.summaryNote = summaryNote
     }
 
@@ -196,6 +207,7 @@ public struct ParsedMileageSnapshot: Codable, Hashable, Sendable {
             || qualifyingSegments != nil
             || qualifyingMiles != nil
             || !expiringBatches.isEmpty
+            || rollingExpiryDate != nil
     }
 }
 
@@ -214,6 +226,28 @@ public protocol AirlineMileageDirectClient: Sendable {
 }
 
 // MARK: - Mac Keychain Store & WalletRepository Bridge
+
+public protocol AirlineCredentialStore: Sendable {
+    func save(_ credential: AirlineAuthSessionCredential, entitlementId: String) throws
+    func load(entitlementId: String) -> AirlineAuthSessionCredential?
+    func delete(entitlementId: String)
+}
+
+public struct SystemAirlineKeychainStore: AirlineCredentialStore {
+    public init() {}
+
+    public func save(_ credential: AirlineAuthSessionCredential, entitlementId: String) throws {
+        try AirlineKeychainStore.save(credential, entitlementId: entitlementId)
+    }
+
+    public func load(entitlementId: String) -> AirlineAuthSessionCredential? {
+        AirlineKeychainStore.load(entitlementId: entitlementId)
+    }
+
+    public func delete(entitlementId: String) {
+        AirlineKeychainStore.delete(entitlementId: entitlementId)
+    }
+}
 
 public enum AirlineKeychainStore {
     private static let service = "dev.moooyo.rewardsfilter.airline-session"
@@ -265,30 +299,86 @@ public enum AirlineKeychainStore {
 public final class AirlineMileageRefreshService: Sendable {
     private let walletRepo: WalletRepository
     private let client: any AirlineMileageDirectClient
+    private let credentialStore: any AirlineCredentialStore
 
     public init(
         walletRepository: WalletRepository,
-        client: any AirlineMileageDirectClient = LiveAirlineMileageDirectClient()
+        client: any AirlineMileageDirectClient = LiveAirlineMileageDirectClient(),
+        credentialStore: any AirlineCredentialStore = SystemAirlineKeychainStore()
     ) {
         self.walletRepo = walletRepository
         self.client = client
+        self.credentialStore = credentialStore
     }
 
     public func refreshAccount(
         entitlementId: String,
-        credential: AirlineAuthSessionCredential,
+        credential explicitCredential: AirlineAuthSessionCredential? = nil,
+        persistCredential: Bool = true,
         now: Date = Date()
-    ) async throws -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential) {
-        let (outcome, updatedCred) = await client.refresh(credential: credential, timeoutSeconds: 20)
-        let nowISO = ISO8601Timestamp.string(from: now)
-
-        guard let existing = try walletRepo.fetchEntitlement(id: entitlementId) else {
-            return (outcome, updatedCred)
+    ) async throws -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential?) {
+        let loadedCred = explicitCredential ?? credentialStore.load(entitlementId: entitlementId)
+        guard let credential = loadedCred else {
+            return (
+                .needsWebLogin(reason: "尚未登录该航司官网，请先登录提取凭证"),
+                nil
+            )
         }
-        var meta = existing.airlineMetadata
 
+        let (outcome, updatedCred) = await client.refresh(credential: credential, timeoutSeconds: 20)
+
+        if persistCredential {
+            let shouldPersist: Bool = switch outcome {
+            case .success:
+                true
+            case .tokenExpired, .needsWebLogin, .failed:
+                updatedCred.cookies != credential.cookies
+            }
+            if shouldPersist {
+                try? credentialStore.save(updatedCred, entitlementId: entitlementId)
+            }
+        }
+
+        let nowISO = ISO8601Timestamp.string(from: now)
         switch outcome {
         case .success(let snapshot, _, _):
+            try applySnapshot(snapshot, entitlementId: entitlementId, nowISO: nowISO)
+
+        case .tokenExpired:
+            try markSessionNeedsReauth(entitlementId: entitlementId, nowISO: nowISO)
+
+        case .needsWebLogin:
+            // Only flip `sessionNeedsReauth` when an account previously had an established session or refresh.
+            if let existing = try walletRepo.fetchEntitlement(id: entitlementId),
+               existing.airlineMetadata.lastRefreshedAt != nil || !credential.cookies.isEmpty || !credential.authHeaders.isEmpty {
+                try markSessionNeedsReauth(entitlementId: entitlementId, nowISO: nowISO)
+            }
+
+        case .failed:
+            break
+        }
+
+        return (outcome, updatedCred)
+    }
+
+    /// Persists an already-parsed official airline snapshot (for example, captured directly during WebView login)
+    /// into `WalletRepository`.
+    public func applySnapshot(
+        _ snapshot: ParsedMileageSnapshot,
+        entitlementId: String,
+        now: Date = Date()
+    ) throws {
+        try applySnapshot(snapshot, entitlementId: entitlementId, nowISO: ISO8601Timestamp.string(from: now))
+    }
+
+    private func applySnapshot(
+        _ snapshot: ParsedMileageSnapshot,
+        entitlementId: String,
+        nowISO: String
+    ) throws {
+        for attempt in 0..<2 {
+            guard let existing = try walletRepo.fetchEntitlement(id: entitlementId) else { return }
+            var meta = existing.airlineMetadata
             if let prog = snapshot.programName, !prog.isEmpty { meta.programName = prog }
             if let num = snapshot.memberNumberMasked, !num.isEmpty { meta.memberNumber = num }
             if let tier = snapshot.tierName, !tier.isEmpty { meta.eliteTier = tier }
@@ -298,8 +388,14 @@ public final class AirlineMileageRefreshService: Sendable {
             if let qs = snapshot.qualifyingSegments {
                 meta.qualifyingSegments = ScaledQuantity(double: qs, unit: .count)
             }
+            if meta.accountTimeZone == nil {
+                let issuer = snapshot.issuerName ?? existing.issuer
+                meta.accountTimeZone = AirlineMileageCatalog.preset(for: issuer)?.timeZoneIdentifier ?? "Asia/Shanghai"
+            }
+
+            let tz = meta.accountTimeZone.flatMap(TimeZone.init(identifier:)) ?? AirlineJSONParser.isoCalendar().timeZone
             let buckets: [EntitlementBucket] = snapshot.expiringBatches.map { b in
-                let expCivil = ISO8601Timestamp.civilDate(from: b.expireDate)
+                let expCivil = CalendarPlanner.civilDate(of: b.expireDate, in: tz)
                 let label = b.note.isEmpty ? "\(expCivil.isoString) 到期里程" : b.note
                 return EntitlementBucket(
                     label: label,
@@ -307,21 +403,34 @@ public final class AirlineMileageRefreshService: Sendable {
                     expiresAt: expCivil
                 )
             }
+            // Pass an empty array when an official expiry endpoint authoritatively confirmed 0 expiring batches,
+            // clearing stale buckets and lifting `redeemableBatchesPendingVerification`.
+            let redeemableBatches: [EntitlementBucket]? = (snapshot.expiryBatchesVerified || !buckets.isEmpty) ? buckets : nil
 
-            _ = try walletRepo.recordAirlineRefresh(
-                basedOn: existing, verifiedMetadata: meta,
-                redeemableBatches: buckets.isEmpty ? nil : buckets,
-                availableMiles: snapshot.availableBalance.map { ScaledQuantity(double: $0, unit: .miles) },
-                now: nowISO
-            )
-
-        case .tokenExpired, .needsWebLogin:
-            _ = try walletRepo.recordAirlineRefresh(basedOn: existing, verifiedMetadata: nil, now: nowISO)
-
-        case .failed:
-            break
+            do {
+                _ = try walletRepo.recordAirlineRefresh(
+                    basedOn: existing,
+                    verifiedMetadata: meta,
+                    redeemableBatches: redeemableBatches,
+                    availableMiles: snapshot.availableBalance.map { ScaledQuantity(double: $0, unit: .miles) },
+                    now: nowISO
+                )
+                return
+            } catch WriteConflict.stale where attempt == 0 {
+                continue
+            }
         }
+    }
 
-        return (outcome, updatedCred)
+    private func markSessionNeedsReauth(entitlementId: String, nowISO: String) throws {
+        for attempt in 0..<2 {
+            guard let existing = try walletRepo.fetchEntitlement(id: entitlementId) else { return }
+            do {
+                _ = try walletRepo.recordAirlineRefresh(basedOn: existing, verifiedMetadata: nil, now: nowISO)
+                return
+            } catch WriteConflict.stale where attempt == 0 {
+                continue
+            }
+        }
     }
 }

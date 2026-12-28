@@ -24,6 +24,8 @@ public enum WorkspaceDetailAction: Equatable, Sendable {
     case walletClaim(String)
     case walletDelete(String)
     case openAirlineAccount(String, AirlineEventIdentity?)
+    case refreshAirline(String)
+    case reauthenticateAirline(String)
 }
 
 /// Shared UI command bus between `.commands` menu shortcuts, toolbar actions, and `MacRootView`.
@@ -85,6 +87,7 @@ public struct MacRootView: View {
     @State private var showAirlinePopover = false
     @State private var airlinePopoverAccountId: String?
     @State private var airlinePopoverFocus: AirlineEventIdentity?
+    @State private var airlineLoginTarget: AirlineLoginTarget?
     @State private var expandedGroups: Set<String> = ["banks", "payments", "airlines"]
     @State private var editingHolding: IdentifiableHolding?
     @State private var travelImportRequest: TravelImportSheetRequest?
@@ -194,9 +197,18 @@ public struct MacRootView: View {
             #endif
         }
         .onChange(of: ui.detailActionTrigger) { _, _ in
-            if case .openAirlineAccount(let entitlementId, let focus) = ui.pendingDetailAction {
+            switch ui.pendingDetailAction {
+            case .openAirlineAccount(let entitlementId, let focus):
                 ui.pendingDetailAction = nil
                 openAirlineAccount(entitlementId, focus: focus)
+            case .refreshAirline(let entitlementId):
+                ui.pendingDetailAction = nil
+                triggerAirlineRefresh(entitlementId)
+            case .reauthenticateAirline(let entitlementId):
+                ui.pendingDetailAction = nil
+                openAirlineLogin(entitlementId)
+            default:
+                break
             }
         }
         .onChange(of: ui.focusSearchTrigger) { _, _ in
@@ -284,6 +296,9 @@ public struct MacRootView: View {
         }
         .sheet(item: $editingHolding) { item in
             HoldingProfileEditorSheet(store: store, holding: item.holding)
+        }
+        .sheet(item: $airlineLoginTarget) { target in
+            AirlineWebLoginSheet(store: store, target: target)
         }
         .sheet(item: $travelImportRequest) { req in
             TravelBenefitImportSheet(store: store, initialKind: req.kind, existingProgram: req.existingProgram)
@@ -938,13 +953,39 @@ public struct MacRootView: View {
                     }
 
                 case .pointsMilesAccount:
-                    DRToolbarGlassGroup {
-                        walletToolbarMoreMenu(ent, standalone: true)
+                    if store.runtime != nil {
+                        let isRefreshing = store.isAirlineRefreshing(ent.id)
+                        let hasCred = store.hasSavedAirlineCredential(ent.id)
+                        let isStale = ent.airlineMetadata.sessionNeedsReauth
+                        DRToolbarGlassGroup {
+                            Button("校准里程") {
+                                ui.triggerDetailAction(.walletCalibrate(ent.id))
+                            }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
+                            DRToolbarPillDivider()
+                            walletToolbarMoreMenu(ent)
+                        }
+                        if hasCred && !isStale {
+                            Button(isRefreshing ? "同步中…" : "立即刷新") {
+                                triggerAirlineRefresh(ent.id)
+                            }
+                            .buttonStyle(DRProminentToolbarButtonStyle())
+                            .disabled(isRefreshing)
+                        } else {
+                            Button(isStale ? "重新登录…" : "官网登录…") {
+                                openAirlineLogin(ent.id)
+                            }
+                            .buttonStyle(DRProminentToolbarButtonStyle())
+                        }
+                    } else {
+                        DRToolbarGlassGroup {
+                            walletToolbarMoreMenu(ent, standalone: true)
+                        }
+                        Button("校准里程") {
+                            ui.triggerDetailAction(.walletCalibrate(ent.id))
+                        }
+                        .buttonStyle(DRProminentToolbarButtonStyle())
                     }
-                    Button("校准里程") {
-                        ui.triggerDetailAction(.walletCalibrate(ent.id))
-                    }
-                    .buttonStyle(DRProminentToolbarButtonStyle())
 
                 default:
                     DRToolbarGlassGroup {
@@ -1005,6 +1046,18 @@ public struct MacRootView: View {
                     AddMenuRow(title: "会员账户", systemImage: "person") {
                         ui.toolbarPanel = nil
                         openAirlineAccount(ent.id)
+                    }
+                    if store.runtime != nil {
+                        AddMenuRow(title: "官网登录 / 续签…", systemImage: "key.horizontal") {
+                            ui.toolbarPanel = nil
+                            openAirlineLogin(ent.id)
+                        }
+                        if store.hasSavedAirlineCredential(ent.id) {
+                            AddMenuRow(title: "直连刷新余额", systemImage: "arrow.clockwise") {
+                                ui.toolbarPanel = nil
+                                triggerAirlineRefresh(ent.id)
+                            }
+                        }
                     }
                 } else {
                     if canToggleWalletMute(ent) {
@@ -1071,7 +1124,12 @@ public struct MacRootView: View {
         if accounts.isEmpty && !profiles.isEmpty {
             let menu = Menu {
                 ForEach(profiles, id: \.id) { holding in
-                    Button(holding.name) { editingHolding = IdentifiableHolding(holding: holding) }
+                    Button("登录并启用「\(holding.name)」里程同步…") {
+                        if let created = try? store.ensureAirlineMileageAccount(for: holding) {
+                            openAirlineLogin(created.id)
+                        }
+                    }
+                    Button("编辑「\(holding.name)」资料") { editingHolding = IdentifiableHolding(holding: holding) }
                 }
                 Divider()
                 Button("添加会籍") { ui.manualCreateKind = .account }
@@ -1149,6 +1207,13 @@ public struct MacRootView: View {
                         showAirlinePopover = false
                         editingHolding = IdentifiableHolding(holding: holding)
                     },
+                    onRefresh: store.runtime != nil ? { account in
+                        triggerAirlineRefresh(account.id)
+                    } : nil,
+                    onReauthenticate: store.runtime != nil ? { account in
+                        showAirlinePopover = false
+                        openAirlineLogin(account.id)
+                    } : nil,
                     onClose: { showAirlinePopover = false }
                 )
                 .frame(width: 372)
@@ -1177,6 +1242,28 @@ public struct MacRootView: View {
         airlinePopoverAccountId = entitlementId
         airlinePopoverFocus = focus
         showAirlinePopover = true
+    }
+
+    private func openAirlineLogin(_ entitlementId: String) {
+        guard let detail = store.entitlementDetail(entitlementId: entitlementId, contextHoldingId: nil) else { return }
+        showAirlinePopover = false
+        airlineLoginTarget = AirlineLoginTarget(
+            entitlementId: detail.entitlement.id,
+            issuerName: detail.entitlement.issuer,
+            accountTitle: detail.entitlement.title
+        )
+    }
+
+    private func triggerAirlineRefresh(_ entitlementId: String) {
+        Task {
+            let outcome = await store.refreshAirlineAccount(entitlementId: entitlementId)
+            switch outcome {
+            case .needsWebLogin, .tokenExpired:
+                openAirlineLogin(entitlementId)
+            case .success, .failed:
+                break
+            }
+        }
     }
 
     // MARK: - Global Search (Native .searchable)
@@ -2062,6 +2149,8 @@ public struct MacRootView: View {
                         editingHolding = IdentifiableHolding(holding: holding)
                     },
                     onOpenAirlineMember: { openAirlineAccount($0) },
+                    onRefreshAirline: store.runtime != nil ? { triggerAirlineRefresh($0) } : nil,
+                    onReauthenticateAirline: store.runtime != nil ? { openAirlineLogin($0) } : nil,
                     ui: ui
                 )
             case .offer(let id):
@@ -2088,6 +2177,8 @@ public struct MacRootView: View {
                             editingHolding = IdentifiableHolding(holding: holding)
                         },
                         onOpenAirlineMember: { openAirlineAccount($0) },
+                        onRefreshAirline: store.runtime != nil ? { triggerAirlineRefresh($0) } : nil,
+                        onReauthenticateAirline: store.runtime != nil ? { openAirlineLogin($0) } : nil,
                         ui: ui
                     )
                 } else if let holding = store.holdings.first(where: { $0.id == holdingId }) {
@@ -2232,6 +2323,8 @@ public struct MacRootView: View {
                             editingHolding = IdentifiableHolding(holding: holding)
                         },
                         onOpenAirlineMember: { openAirlineAccount($0) },
+                        onRefreshAirline: store.runtime != nil ? { triggerAirlineRefresh($0) } : nil,
+                        onReauthenticateAirline: store.runtime != nil ? { openAirlineLogin($0) } : nil,
                         onReturnToCard: contextHoldingId.flatMap { cid in
                             guard store.holdings.contains(where: { $0.id == cid && $0.kind == .card }) else { return nil }
                             return {
@@ -2282,6 +2375,8 @@ public struct MacRootView: View {
                             editingHolding = IdentifiableHolding(holding: holding)
                         },
                         onOpenAirlineMember: { openAirlineAccount($0) },
+                        onRefreshAirline: store.runtime != nil ? { triggerAirlineRefresh($0) } : nil,
+                        onReauthenticateAirline: store.runtime != nil ? { openAirlineLogin($0) } : nil,
                         ui: ui
                     )
                 }

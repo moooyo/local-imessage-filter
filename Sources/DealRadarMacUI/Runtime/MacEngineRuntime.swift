@@ -110,8 +110,25 @@ public struct ManualAIRecognitionOutcome: Sendable {
     }
 }
 
-/// Production Mac background runtime bridging `MessagesAdapter`, `WxDBAdapter`, `OMLXClient`,
-/// `PipelineOrchestrator`, `AttachmentStore`, and `NotificationReconciler`.
+/// Thread-safe in-memory airline credential store used in unit tests when `useSystemKeychain == false`.
+private final class InMemoryRuntimeAirlineCredentialStore: AirlineCredentialStore, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: [String: AirlineAuthSessionCredential]())
+
+    func save(_ credential: AirlineAuthSessionCredential, entitlementId: String) throws {
+        lock.withLock { $0[entitlementId] = credential }
+    }
+
+    func load(entitlementId: String) -> AirlineAuthSessionCredential? {
+        lock.withLock { $0[entitlementId] }
+    }
+
+    func delete(entitlementId: String) {
+        lock.withLock { _ = $0.removeValue(forKey: entitlementId) }
+    }
+}
+
+/// Production Mac background runtime bridging `MessagesAdapter`, `WxDBAdapter`, `AirlineMileageRefreshService`,
+/// `OMLXClient`, `PipelineOrchestrator`, `AttachmentStore`, and `NotificationReconciler`.
 @MainActor
 @Observable
 public final class MacEngineRuntime {
@@ -123,6 +140,8 @@ public final class MacEngineRuntime {
         static let wxdbBaseURL = "rf.wxdb.baseURL"
         static let wxdbSelectedRooms = "rf.wxdb.selectedRooms"
         static let paused = "rf.runtime.paused"
+        static let airlineAutoRefreshEnabled = "rf.airline.autoRefreshEnabled"
+        static let airlineAutoRefreshIntervalHours = "rf.airline.autoRefreshIntervalHours"
     }
 
     public static let wxDBAPITokenAccount = "wxdb_api_token"
@@ -138,10 +157,15 @@ public final class MacEngineRuntime {
     public private(set) var isLoadingWxDBRooms: Bool = false
     public private(set) var availableWxDBRooms: [WxDBRoomSummary] = []
     public private(set) var isProcessingQueue: Bool = false
+    public private(set) var refreshingAirlineEntitlementIDs: Set<String> = []
+    public private(set) var isRefreshingAllAirlines: Bool = false
+    public private(set) var savedAirlineCredentialEntitlementIDs: Set<String> = []
     public private(set) var lastRuntimeNote: String = "本机运行就绪"
     public private(set) var hasStoredWxDBToken: Bool = false
     public var aiPreferences: AIRuntimePreferences
     public var wxDBPreferences: WxDBRuntimePreferences
+    public var airlineAutoRefreshEnabled: Bool
+    public var airlineAutoRefreshIntervalHours: Int
     public var isPaused: Bool {
         didSet {
             defaults.set(isPaused, forKey: DefaultsKey.paused)
@@ -149,19 +173,24 @@ public final class MacEngineRuntime {
                 messagesAdapter.stopMonitoring()
                 wxDBPollTask?.cancel()
                 wxDBPollTask = nil
+                airlinePollTask?.cancel()
+                airlinePollTask = nil
             } else if isStarted {
                 startMessagesMonitoringIfAuthorized()
                 startWxDBPollingIfEnabled()
+                startAirlinePollingIfEnabled()
             }
         }
     }
 
     @ObservationIgnored public let attachmentStore: AttachmentStore
+    @ObservationIgnored public let airlineCredentialStore: any AirlineCredentialStore
     @ObservationIgnored private let offerRepo: OfferRepository
     @ObservationIgnored private let walletRepo: WalletRepository
     @ObservationIgnored private let sourceRepo: SourceRepository
     @ObservationIgnored private let messagesAdapter: MessagesAdapter
     @ObservationIgnored private let wxDBAdapter: WxDBAdapter
+    @ObservationIgnored private let airlineRefreshService: AirlineMileageRefreshService
     @ObservationIgnored private let omlxClient: OMLXClient?
     /// Exposes the local oMLX transport for on-demand tasks (e.g. Travel Benefits rule parsing) only when ready.
     public var activeAITransport: (any AIInferenceTransport)? {
@@ -177,6 +206,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var hasLoadedKeychainToken: Bool = false
     @ObservationIgnored private var cachedWxDBToken: String?
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
+    @ObservationIgnored private var airlinePollTask: Task<Void, Never>?
     @ObservationIgnored private var wxDBPollInFlight: Bool = false
     @ObservationIgnored private var messagesPollInFlight: Bool = false
     @ObservationIgnored private var wxDBConsecutiveFailures: Int = 0
@@ -194,6 +224,8 @@ public final class MacEngineRuntime {
         transport: (any AIInferenceTransport)? = nil,
         decisionTransport: (any AIDecisionTransport)? = nil,
         wxDBTransport: any WxDBHTTPTransport = URLSessionWxDBTransport(),
+        airlineClient: any AirlineMileageDirectClient = LiveAirlineMileageDirectClient(),
+        airlineCredentialStore: (any AirlineCredentialStore)? = nil,
         notificationClient: any NotificationCenterClient = LiveNotificationCenterClient(),
         chatDBURL: URL = MessagesAdapter.defaultChatDBURL,
         defaults: UserDefaults = .standard,
@@ -206,6 +238,17 @@ public final class MacEngineRuntime {
         self.sourceRepo = SourceRepository(container: container)
         self.defaults = defaults
         self.useSystemKeychain = useSystemKeychain
+        let resolvedAirlineStore: any AirlineCredentialStore = airlineCredentialStore
+            ?? (useSystemKeychain ? SystemAirlineKeychainStore() : InMemoryRuntimeAirlineCredentialStore())
+        self.airlineCredentialStore = resolvedAirlineStore
+        self.airlineRefreshService = AirlineMileageRefreshService(
+            walletRepository: walletRepo,
+            client: airlineClient,
+            credentialStore: resolvedAirlineStore
+        )
+        self.airlineAutoRefreshEnabled = defaults.object(forKey: DefaultsKey.airlineAutoRefreshEnabled) as? Bool ?? true
+        let storedInterval = defaults.integer(forKey: DefaultsKey.airlineAutoRefreshIntervalHours)
+        self.airlineAutoRefreshIntervalHours = storedInterval > 0 ? max(1, min(48, storedInterval)) : 12
         self.messagesAdapter = MessagesAdapter(
             chatDBURL: chatDBURL,
             sourceRepository: sourceRepo,
@@ -337,9 +380,11 @@ public final class MacEngineRuntime {
         if !isPaused {
             startMessagesMonitoringIfAuthorized()
             startWxDBPollingIfEnabled()
+            startAirlinePollingIfEnabled()
         }
 
         await refreshDiagnostics(skipMessagesPermissionCheck: true)
+        await reloadSavedAirlineCredentialIndex()
         let startedAt = Date()
         if !isPaused {
             // Deterministic zero-AI rescan of stored bank notices for active current-period spend tasks (`4A`).
@@ -361,6 +406,11 @@ public final class MacEngineRuntime {
             if wxDBStatus.isAvailable && !wxDBPreferences.selectedRooms.isEmpty {
                 await pollWxDBAndProcessPending()
             }
+            if airlineAutoRefreshEnabled && !savedAirlineCredentialEntitlementIDs.isEmpty {
+                Task { @MainActor [weak self] in
+                    _ = await self?.refreshDueAirlineAccounts(forceAll: false)
+                }
+            }
         }
         // Avoid a duplicate full-DB notification reconcile if startup queue processing just ran one.
         if lastNotificationReconcileAt == nil || lastNotificationReconcileAt! < startedAt {
@@ -373,6 +423,8 @@ public final class MacEngineRuntime {
         messagesAdapter.stopMonitoring()
         wxDBPollTask?.cancel()
         wxDBPollTask = nil
+        airlinePollTask?.cancel()
+        airlinePollTask = nil
     }
 
     public func refreshDiagnostics(skipMessagesPermissionCheck: Bool = false) async {
@@ -1126,6 +1178,247 @@ public final class MacEngineRuntime {
         } catch {
             return nil
         }
+    }
+
+    // MARK: - Airline Direct API Sync & Scheduled Refresh
+
+    public func hasSavedAirlineCredential(entitlementId: String) -> Bool {
+        savedAirlineCredentialEntitlementIDs.contains(entitlementId)
+    }
+
+    public func saveAirlineAutoRefreshPreferences(enabled: Bool, intervalHours: Int) {
+        let clamped = max(1, min(48, intervalHours))
+        airlineAutoRefreshEnabled = enabled
+        airlineAutoRefreshIntervalHours = clamped
+        defaults.set(enabled, forKey: DefaultsKey.airlineAutoRefreshEnabled)
+        defaults.set(clamped, forKey: DefaultsKey.airlineAutoRefreshIntervalHours)
+        if isStarted && !isPaused {
+            startAirlinePollingIfEnabled()
+        }
+        lastRuntimeNote = enabled ? "已开启航司里程自动同步（每 \(clamped) 小时）" : "已关闭航司里程自动同步"
+    }
+
+    public func reloadSavedAirlineCredentialIndex() async {
+        let wRepo = self.walletRepo
+        let credStore = self.airlineCredentialStore
+        let ids: Set<String> = await Task.detached(priority: .utility) {
+            let entitlements = (try? wRepo.fetchActiveEntitlements()) ?? []
+            let airlineIDs = entitlements
+                .filter { $0.family == .pointsMilesAccount }
+                .map(\.id)
+            guard !airlineIDs.isEmpty else { return [] }
+            var found = Set<String>()
+            for id in airlineIDs {
+                if let cred = credStore.load(entitlementId: id), cred.hasDirectAPIEndpoints {
+                    found.insert(id)
+                }
+            }
+            return found
+        }.value
+        if savedAirlineCredentialEntitlementIDs != ids {
+            savedAirlineCredentialEntitlementIDs = ids
+        }
+    }
+
+    private func startAirlinePollingIfEnabled() {
+        airlinePollTask?.cancel()
+        airlinePollTask = nil
+        guard airlineAutoRefreshEnabled, !isPaused else { return }
+        airlinePollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                // Check hourly for accounts whose per-account interval has elapsed.
+                try? await Task.sleep(for: .seconds(3600))
+                guard !Task.isCancelled,
+                      let self,
+                      !self.isPaused,
+                      self.airlineAutoRefreshEnabled else { continue }
+                _ = await self.refreshDueAirlineAccounts(forceAll: false)
+            }
+        }
+    }
+
+    public func refreshAirlineAccount(
+        entitlementId: String,
+        userInitiated: Bool = true
+    ) async -> AirlineDirectAPIRefreshOutcome {
+        guard !refreshingAirlineEntitlementIDs.contains(entitlementId) else {
+            return .failed("该航司账户正在同步中")
+        }
+        refreshingAirlineEntitlementIDs.insert(entitlementId)
+        defer { refreshingAirlineEntitlementIDs.remove(entitlementId) }
+
+        let service = self.airlineRefreshService
+        let credStore = self.airlineCredentialStore
+        let result: Result<(outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential?), Error> =
+            await Task.detached(priority: userInitiated ? .userInitiated : .utility) {
+                do {
+                    let loaded = credStore.load(entitlementId: entitlementId)
+                    let outcome = try await service.refreshAccount(
+                        entitlementId: entitlementId,
+                        credential: loaded,
+                        persistCredential: true
+                    )
+                    return .success(outcome)
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+
+        switch result {
+        case .success(let (outcome, updatedCred)):
+            if let updatedCred, updatedCred.hasDirectAPIEndpoints {
+                savedAirlineCredentialEntitlementIDs.insert(entitlementId)
+            }
+            switch outcome {
+            case .success(let snapshot, _, _):
+                let summary = snapshot.summaryNote.isEmpty ? "已同步最新里程" : snapshot.summaryNote
+                lastRuntimeNote = "\(snapshot.issuerName ?? "航司")同步成功：\(summary)"
+                onDataChanged?()
+                await reconcileNotifications()
+            case .tokenExpired(let reason):
+                lastRuntimeNote = reason
+                onDataChanged?()
+                await reconcileNotifications()
+            case .needsWebLogin(let reason):
+                lastRuntimeNote = reason
+                onDataChanged?()
+            case .failed(let message):
+                if userInitiated {
+                    lastRuntimeNote = message
+                }
+            }
+            return outcome
+
+        case .failure(let error):
+            let message = "航司里程写入失败：\(error.localizedDescription)"
+            lastRuntimeNote = message
+            return .failed(message)
+        }
+    }
+
+    /// Saves a newly extracted WebView login credential to Keychain and immediately runs a direct API sync.
+    /// If direct replay fails transiently while the login WebView already captured an official API snapshot,
+    /// commits the captured snapshot so the user's fresh login data is preserved.
+    public func saveAirlineCredentialAndRefresh(
+        _ credential: AirlineAuthSessionCredential,
+        fallbackSnapshot: ParsedMileageSnapshot? = nil,
+        entitlementId: String
+    ) async -> AirlineDirectAPIRefreshOutcome {
+        let credStore = self.airlineCredentialStore
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try credStore.save(credential, entitlementId: entitlementId)
+            }.value
+        } catch {
+            let msg = "保存航司登录凭证到钥匙串失败：\(error.localizedDescription)"
+            lastRuntimeNote = msg
+            return .failed(msg)
+        }
+
+        if credential.hasDirectAPIEndpoints {
+            savedAirlineCredentialEntitlementIDs.insert(entitlementId)
+        }
+
+        let outcome = await refreshAirlineAccount(entitlementId: entitlementId, userInitiated: true)
+        if case .success = outcome {
+            return outcome
+        }
+
+        if let fallbackSnapshot, fallbackSnapshot.hasUsefulData || fallbackSnapshot.expiryBatchesVerified {
+            let service = self.airlineRefreshService
+            let savedFallback: Bool = await Task.detached(priority: .userInitiated) {
+                do {
+                    try service.applySnapshot(fallbackSnapshot, entitlementId: entitlementId)
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+            if savedFallback {
+                let summary = fallbackSnapshot.summaryNote.isEmpty ? "已通过官网登录同步里程" : fallbackSnapshot.summaryNote
+                lastRuntimeNote = "\(credential.issuerName)登录成功：\(summary)"
+                onDataChanged?()
+                await reconcileNotifications()
+                return .success(
+                    snapshot: fallbackSnapshot,
+                    endpointCount: max(1, credential.endpoints.count),
+                    elapsedMs: 1
+                )
+            }
+        }
+
+        return outcome
+    }
+
+    public func clearAirlineSession(entitlementId: String, issuerName: String) async {
+        #if canImport(WebKit)
+        await AirlineWebScraper.clearSession(
+            for: issuerName,
+            entitlementId: entitlementId,
+            credentialStore: airlineCredentialStore
+        )
+        #else
+        let credStore = self.airlineCredentialStore
+        await Task.detached(priority: .userInitiated) {
+            credStore.delete(entitlementId: entitlementId)
+        }.value
+        #endif
+        savedAirlineCredentialEntitlementIDs.remove(entitlementId)
+        lastRuntimeNote = "已清除\(issuerName)本地登录态与缓存"
+    }
+
+    @discardableResult
+    public func refreshDueAirlineAccounts(forceAll: Bool = false) async -> (refreshed: Int, expired: Int, failed: Int) {
+        guard !isRefreshingAllAirlines else { return (0, 0, 0) }
+        isRefreshingAllAirlines = true
+        defer { isRefreshingAllAirlines = false }
+
+        let wRepo = self.walletRepo
+        let credStore = self.airlineCredentialStore
+        let interval = self.airlineAutoRefreshIntervalHours
+        let dueEntitlementIDs: [String] = await Task.detached(priority: forceAll ? .userInitiated : .utility) {
+            let entitlements = (try? wRepo.fetchActiveEntitlements()) ?? []
+            let airlineEntitlements = entitlements.filter { $0.family == .pointsMilesAccount }
+            let now = Date()
+            var due: [String] = []
+            for ent in airlineEntitlements {
+                guard let cred = credStore.load(entitlementId: ent.id), cred.hasDirectAPIEndpoints else {
+                    continue
+                }
+                if forceAll || AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: interval, now: now) {
+                    due.append(ent.id)
+                }
+            }
+            return due
+        }.value
+
+        var refreshed = 0
+        var expired = 0
+        var failed = 0
+        for id in dueEntitlementIDs {
+            if Task.isCancelled { break }
+            let outcome = await refreshAirlineAccount(entitlementId: id, userInitiated: forceAll)
+            switch outcome {
+            case .success:
+                refreshed += 1
+            case .tokenExpired, .needsWebLogin:
+                expired += 1
+            case .failed:
+                failed += 1
+            }
+        }
+
+        if forceAll {
+            if dueEntitlementIDs.isEmpty {
+                lastRuntimeNote = "尚无已登录的航司会员账户可同步"
+            } else {
+                var parts: [String] = ["航司同步完成：成功 \(refreshed)"]
+                if expired > 0 { parts.append("需重新登录 \(expired)") }
+                if failed > 0 { parts.append("失败 \(failed)") }
+                lastRuntimeNote = parts.joined(separator: " · ")
+            }
+        }
+        return (refreshed, expired, failed)
     }
 
     // MARK: - macOS System Helpers & Native File Exports

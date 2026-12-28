@@ -30,6 +30,7 @@ public struct AirlineMemberPopoverView: View {
     let institutionKey: String?
     let onOpenInWallet: (String) -> Void
     let onEditHolding: ((HoldingRecord) -> Void)?
+    let onRefresh: ((AirlineAccountProjection) -> Void)?
     let onReauthenticate: ((AirlineAccountProjection) -> Void)?
     let onClose: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -51,6 +52,7 @@ public struct AirlineMemberPopoverView: View {
         initialFocus: AirlineEventIdentity? = nil,
         onOpenInWallet: @escaping (String) -> Void,
         onEditHolding: ((HoldingRecord) -> Void)? = nil,
+        onRefresh: ((AirlineAccountProjection) -> Void)? = nil,
         onReauthenticate: ((AirlineAccountProjection) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -61,6 +63,7 @@ public struct AirlineMemberPopoverView: View {
         _focusedEvent = State(initialValue: initialFocus)
         self.onOpenInWallet = onOpenInWallet
         self.onEditHolding = onEditHolding
+        self.onRefresh = onRefresh
         self.onReauthenticate = onReauthenticate
         self.onClose = onClose
     }
@@ -436,7 +439,10 @@ public struct AirlineMemberPopoverView: View {
     }
 
     private func summaryFooterBar(_ acc: AirlineAccountProjection) -> some View {
-        HStack(spacing: 8) {
+        let isRefreshing = store.isAirlineRefreshing(acc.id)
+        let hasCred = store.hasSavedAirlineCredential(acc.id)
+        let isStale = acc.entitlement.airlineMetadata.sessionNeedsReauth
+        return HStack(spacing: 8) {
             if let holding = acc.holding, let onEditHolding {
                 Button("账户资料") { onEditHolding(holding) }
                     .buttonStyle(.drCompactNeutral)
@@ -452,6 +458,36 @@ public struct AirlineMemberPopoverView: View {
             .buttonStyle(.drCompactNeutral)
 
             Spacer()
+
+            if isRefreshing {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("同步中…")
+                        .font(DRFont.caption)
+                        .foregroundStyle(DRColor.dim)
+                }
+            } else if hasCred && !isStale, let onRefresh {
+                if onReauthenticate != nil {
+                    Button {
+                        triggerReauth(acc)
+                    } label: {
+                        Image(systemName: "key.horizontal")
+                    }
+                    .buttonStyle(.drCompactNeutral)
+                    .help("重新登录官网")
+                    .accessibilityLabel("重新登录官网")
+                }
+                Button("立即刷新") {
+                    onRefresh(acc)
+                }
+                .buttonStyle(.drCompactPrimary)
+            } else if onReauthenticate != nil {
+                Button(isStale ? "重新登录…" : "官网登录…") {
+                    triggerReauth(acc)
+                }
+                .buttonStyle(.drCompactPrimary)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 11)

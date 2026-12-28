@@ -16,6 +16,7 @@ public struct SettingsSplitView: View {
     @Binding var activeTab: SettingsTab
     let onOpenOffer: (String) -> Void
     let onOpenEntitlement: ((String) -> Void)?
+    let onReauthenticateAirline: ((String) -> Void)?
     let onOpenReprocess: (() -> Void)?
     let onOpenOnboarding: (() -> Void)?
     let onOpenAI: (() -> Void)?
@@ -109,6 +110,7 @@ public struct SettingsSplitView: View {
         activeTab: Binding<SettingsTab>,
         onOpenOffer: @escaping (String) -> Void,
         onOpenEntitlement: ((String) -> Void)? = nil,
+        onReauthenticateAirline: ((String) -> Void)? = nil,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
         onOpenAI: (() -> Void)? = nil,
@@ -116,6 +118,7 @@ public struct SettingsSplitView: View {
     ) {
         self.init(store: store, activeTab: activeTab, initialState: .overview, onOpenOffer: onOpenOffer,
                   onOpenEntitlement: onOpenEntitlement,
+                  onReauthenticateAirline: onReauthenticateAirline,
                   onOpenReprocess: onOpenReprocess, onOpenOnboarding: onOpenOnboarding,
                   onOpenAI: onOpenAI, onOpenManualCreate: onOpenManualCreate)
     }
@@ -126,6 +129,7 @@ public struct SettingsSplitView: View {
         initialState: InitialState,
         onOpenOffer: @escaping (String) -> Void,
         onOpenEntitlement: ((String) -> Void)? = nil,
+        onReauthenticateAirline: ((String) -> Void)? = nil,
         onOpenReprocess: (() -> Void)? = nil,
         onOpenOnboarding: (() -> Void)? = nil,
         onOpenAI: (() -> Void)? = nil,
@@ -135,6 +139,7 @@ public struct SettingsSplitView: View {
         self._activeTab = activeTab
         self.onOpenOffer = onOpenOffer
         self.onOpenEntitlement = onOpenEntitlement
+        self.onReauthenticateAirline = onReauthenticateAirline
         self.onOpenReprocess = onOpenReprocess
         self.onOpenOnboarding = onOpenOnboarding
         self.onOpenAI = onOpenAI
@@ -660,6 +665,54 @@ public struct SettingsSplitView: View {
                     status: paused ? "已暂停" : (pendingTotal == 0 ? "空闲" : "处理中"),
                     isHealthy: !paused
                 )
+
+                if let runtime = store.runtime {
+                    let allAirlines = store.airlineAccounts(forInstitutionKey: nil)
+                    if !allAirlines.isEmpty {
+                        settingsCardDivider
+                        let loggedInCount = allAirlines.filter { runtime.hasSavedAirlineCredential(entitlementId: $0.id) }.count
+                        let intervalHours = runtime.airlineAutoRefreshIntervalHours
+                        let autoEnabled = runtime.airlineAutoRefreshEnabled
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("航司里程直连同步")
+                                    .font(DRFont.bodyStrong)
+                                    .foregroundStyle(DRColor.ink)
+                                Text("已登录 \(loggedInCount)/\(allAirlines.count) 个账户 · \(autoEnabled ? "每 \(intervalHours) 小时自动同步" : "已关闭自动同步")")
+                                    .font(DRFont.footnote)
+                                    .foregroundStyle(DRColor.dim)
+                                    .monospacedDigit()
+                            }
+                            Spacer(minLength: 8)
+                            Menu {
+                                Toggle(
+                                    "开启定时自动同步",
+                                    isOn: Binding(
+                                        get: { runtime.airlineAutoRefreshEnabled },
+                                        set: { runtime.saveAirlineAutoRefreshPreferences(enabled: $0, intervalHours: runtime.airlineAutoRefreshIntervalHours) }
+                                    )
+                                )
+                                Divider()
+                                ForEach([6, 12, 24], id: \.self) { hours in
+                                    Button("每 \(hours) 小时同步\(hours == intervalHours && autoEnabled ? " ✓" : "")") {
+                                        runtime.saveAirlineAutoRefreshPreferences(enabled: true, intervalHours: hours)
+                                    }
+                                }
+                            } label: {
+                                Text("周期")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            Button(runtime.isRefreshingAllAirlines ? "同步中…" : "立即同步") {
+                                Task { await store.refreshAllAirlineAccounts() }
+                            }
+                            .buttonStyle(.drCompactNeutral)
+                            .disabled(runtime.isRefreshingAllAirlines || loggedInCount == 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                    }
+                }
             }
 
             // 2. 数据维护
@@ -759,12 +812,13 @@ public struct SettingsSplitView: View {
                             subtitle: acc.entitlement.airlineMetadata.lastRefreshedAt.map { "余额停在 \(chineseShortDate($0))" } ?? "历史快照"
                         ) {
                             Button("重新登录…") {
-                                if let onOpenEntitlement {
+                                if let onReauthenticateAirline {
+                                    onReauthenticateAirline(acc.entitlement.id)
+                                } else if let onOpenEntitlement {
                                     onOpenEntitlement(acc.entitlement.id)
                                 } else {
                                     store.openEntitlement(id: acc.entitlement.id, fromTitle: "设置")
                                 }
-                                store.showToast("已打开\(acc.entitlement.issuer)会员账户，请重新登录以刷新余额")
                             }
                             .buttonStyle(.drCompactPrimary)
                         }
