@@ -1442,8 +1442,10 @@ struct AirlineMileageSyncTests {
             <input name="UserNameInput" type="text" style="width:180px;height:30px;">
             <input name="PasswordInput" type="password" style="width:180px;height:30px;">
             <label><input type="checkbox" id="isAgreeSpringUserRule"> 我已阅读并同意春秋航空的用户服务协议</label>
-            <a id="account-submit" href="javascript:void(0)" style="display:inline-block;width:100px;height:30px;"
-               onclick="window.__springSubmitted=document.getElementById('isAgreeSpringUserRule').checked;">登录</a>
+            <div class="row new-login-btn" style="width:120px;height:34px;" onclick="window.__springWrapperClicked=true;">
+              <a id="account-submit" class="btn" href="javascript:void(0)" style="display:inline-block;width:100px;height:30px;"
+                 onclick="event.stopPropagation();window.__springSubmitted=document.getElementById('isAgreeSpringUserRule').checked;">登录</a>
+            </div>
           </div>
         </body></html>
         """)
@@ -1459,7 +1461,7 @@ struct AirlineMileageSyncTests {
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "春秋航空", username: "13800138000", password: "SpringPass1")
         ) as? String
         #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(spStep3) == .submitted)
-        let spAgreed = try await webView.evaluateJavaScript("!!window.__springSubmitted") as? Bool
+        let spAgreed = try await webView.evaluateJavaScript("!!window.__springSubmitted && !window.__springWrapperClicked") as? Bool
         #expect(spAgreed == true)
 
         // 4. China Eastern: portal homepage top-bar `<label id="loginBtn">登录</label>` click returns `.openedLoginEntry`,
@@ -1669,6 +1671,72 @@ struct AirlineMileageSyncTests {
         _ = try await webView.evaluateJavaScript("document.getElementById('xmErr').style.display='none';document.getElementById('xmSm').style.display='block';")
         let xmSmState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
         #expect(AirlineWebLoginAutomator.parsePageState(xmSmState) == .captcha)
+
+        // 10. Sichuan Airlines SMS-only `login.do`: hands off with `.manualRequired` without clicking `#SMSCodeLoginBtn`.
+        await loadAndWait("""
+        <html><body>
+          <input id="checkMobileNum" name="checkMobileNum" type="text" placeholder="手机号" style="width:200px;height:34px;">
+          <input id="checkcode" name="checkcode" type="text" placeholder="短信验证码" style="width:140px;height:34px;">
+          <a id="SMSCodeLoginBtn" class="btn btn-form" style="display:inline-block;width:120px;height:36px;"
+             onclick="window.__scSmsClicked=true;">登录</a>
+        </body></html>
+        """)
+        let scStep = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "四川航空", username: "13800138000", password: "ScPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(scStep) == .manualRequired)
+        let scSmsClicked = try await webView.evaluateJavaScript("!!window.__scSmsClicked") as? Bool
+        #expect(scSmsClicked == false)
+
+        // 11. ANA (`www.ana.co.jp/zh/cn/`): clicks top-bar `.asw-header-login__button` -> ignores `promotionCode` -> fills
+        //     `#member_no`/`#member_password` + ticks `#persistent_flag` -> clicks modal `<a id="login">登录</a>`.
+        await loadAndWait("""
+        <html><body>
+          <div class="asw-header-login">
+            <a href="javascript:void(0);" class="asw-header-login__button" style="display:inline-block;width:60px;height:28px;"
+               onclick="document.getElementById('anaModal').style.display='block';">登录</a>
+          </div>
+          <input id="be-promo" name="promotionCode" type="text" placeholder="输入促销代码" style="width:200px;height:30px;">
+          <div id="anaModal" style="display:none;">
+            <form>
+              <input id="member_no" name="member_no" type="text" placeholder="例）1234567890" style="width:240px;height:34px;">
+              <input id="member_password" name="member_password" type="password" placeholder="例）Abc123456" style="width:240px;height:34px;">
+              <label><input id="persistent_flag" name="persistent_flag" type="checkbox"> 保持登录状态</label>
+              <a id="login" href="javascript:void(0);" style="display:inline-block;width:120px;height:36px;"
+                 onclick="window.__anaSubmitted=(document.getElementById('member_no').value==='1234567890' && document.getElementById('be-promo').value==='');">登录</a>
+            </form>
+          </div>
+        </body></html>
+        """)
+        let anaStep1 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "全日空", username: "1234567890", password: "AnaPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(anaStep1) == .openedLoginEntry)
+        let anaStep2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "全日空", username: "1234567890", password: "AnaPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(anaStep2) == .waitingForForm)
+        let anaStep3 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "全日空", username: "1234567890", password: "AnaPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(anaStep3) == .submitted)
+        let anaSubmitted = try await webView.evaluateJavaScript("!!window.__anaSubmitted") as? Bool
+        #expect(anaSubmitted == true)
+
+        // 12. Cathay Pacific identifier-first sign-in page: ignores non-clickable `<div>登录</div>` page heading and
+        //     returns `.manualRequired` cleanly instead of looping `.openedLoginEntry`.
+        await loadAndWait("""
+        <html><body>
+          <div class="masterSignIn__title" style="width:120px;height:36px;">登录</div>
+          <input id="mobileCountryCode" type="text" placeholder="+86" style="width:80px;height:34px;">
+          <input name="mobile" type="tel" style="width:200px;height:34px;">
+          <button type="button" style="width:160px;height:36px;">继续</button>
+        </body></html>
+        """)
+        let cxStep = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "国泰航空", username: "1234567890", password: "CxPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(cxStep) == .manualRequired)
     }
     #endif
 }

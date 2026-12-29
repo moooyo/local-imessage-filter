@@ -140,15 +140,15 @@ public enum AirlineMileageCatalog {
             issuerName: "国泰航空", programName: "亚洲万里通", unitLabel: "里数",
             expiryPolicy: .rollingActivity, expiryMonths: 18,
             portalURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
-            mileagePageURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account/account-overview.html",
+            mileagePageURLString: "https://www.cathaypacific.com/cx/sc_CN/membership/my-account.html",
             keepAliveTip: "18 个月滚动有效：每 18 个月有任意一次里数赚取或兑换即可全额续期 18 个月。",
             apiMatchHints: ["milesdetails", "asiamiles", "memberprofile", "cathay", "miles", "balance", "expiry"]
         ),
         AirlineMileageProgramPreset(
             issuerName: "全日空", programName: "ANA Mileage Club", unitLabel: "里程",
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
-            portalURLString: "https://www.ana.co.jp/zh/cn/amc/",
-            mileagePageURLString: "https://www.ana.co.jp/zh/cn/amc/",
+            portalURLString: "https://www.ana.co.jp/zh/cn/",
+            mileagePageURLString: "https://www.ana.co.jp/zh/cn/",
             keepAliveTip: "固定 36 个月（入账后第 36 个月月底）失效。",
             apiMatchHints: ["amcmember/api/v1/member", "amcmember", "amcprofile", "amc", "mileage", "expire", "balance"],
             timeZoneIdentifier: "Asia/Tokyo"

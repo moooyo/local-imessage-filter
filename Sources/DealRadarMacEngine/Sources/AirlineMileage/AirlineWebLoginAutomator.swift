@@ -207,17 +207,38 @@ public enum AirlineWebLoginAutomator {
               }
             }
 
-            // If we are on a public portal homepage (e.g. China Eastern / China Southern) without an inline login form,
-            // click the visible top-bar login entry link/button to enter the official SSO page.
-            for (const doc of docs) {
-              const loginEntry = pickDeepestMatch(doc, 'a, button, label, span, li, div', el => {
-                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
-                if (t.length < 2 || t.length > 10) return false;
-                return /^(登录|请登录|你好，请登录|立即登录|会员登录|登录\\/注册|SignIn|LogIn)$/i.test(t);
-              });
-              if (loginEntry) {
-                loginEntry.click();
-                return JSON.stringify({ status: 'opened_login_entry' });
+            // If an SMS-only login form (e.g. Sichuan Airlines `login.do`) is already visible without any password tab,
+            // hand off to interactive login rather than mistaking the SMS form's submit button for a portal login entry.
+            const hasVisibleSMSLoginForm = docs.some(doc =>
+              findVisibleInputs(doc).some(el => {
+                const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '')).toLowerCase();
+                return /(短信验证码|手机验证码|动态密码|checkcode|smscode|dynamicpwd|otp)/i.test(hint);
+              })
+            );
+            if (hasVisibleSMSLoginForm) {
+              return JSON.stringify({ status: 'manual_required' });
+            }
+
+            // If we are on a public portal homepage (e.g. China Eastern / China Southern / ANA) without an inline login form,
+            // click the visible top-bar login entry link/button to enter the official SSO page or login modal.
+            // Skip this fallback when already on a dedicated sign-in page (e.g. Cathay `sign-in.html` two-step identifier
+            // page) and ignore non-clickable heading `<div>`/`<span>` labels whose text happens to be "登录".
+            const alreadyOnSignInPage = /(sign-in|signin|login|oauth2\\/authorize)/i.test(location.pathname || '');
+            if (!alreadyOnSignInPage) {
+              for (const doc of docs) {
+                const loginEntry = pickDeepestMatch(doc, 'a, button, label, span, li, div', el => {
+                  const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                  if (t.length < 2 || t.length > 10) return false;
+                  if (!/^(登录|请登录|你好，请登录|立即登录|会员登录|登录\\/注册|SignIn|LogIn)$/i.test(t)) return false;
+                  if (['A', 'BUTTON', 'LABEL'].includes(el.tagName) || el.getAttribute('role') === 'button') return true;
+                  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                  const st = win.getComputedStyle(el);
+                  return !!(st && st.cursor === 'pointer');
+                });
+                if (loginEntry) {
+                  loginEntry.click();
+                  return JSON.stringify({ status: 'opened_login_entry' });
+                }
               }
             }
 
@@ -234,7 +255,7 @@ public enum AirlineWebLoginAutomator {
             const type = (el.type || 'text').toLowerCase();
             if (!['text', 'tel', 'email', 'number', ''].includes(type)) return false;
             const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.className || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.value || '')).toLowerCase();
-            if (/(search|keyword|query|关键字|搜索|站内|search_pt|input_search)/i.test(hint)) {
+            if (/(search|keyword|query|关键字|搜索|站内|search_pt|input_search|promotion|promo|coupon|促销|优惠码)/i.test(hint)) {
               return false;
             }
             if (/(验证码|图形验证码|动态码|verify|captcha|validcode|smscode|dynamicpwd|otp)/i.test(hint)
@@ -370,14 +391,25 @@ public enum AirlineWebLoginAutomator {
             function matchIn(selector, textRegex, extraFilter) {
               const matches = Array.from(root.querySelectorAll(selector)).filter(el => {
                 if (!isVisible(el)) return false;
-                if (el.closest('header, .header, nav, [class*="logo"]')) return false;
+                if (el.closest('header, .header, nav, [class*="logo"], [class*="header-login"]')) return false;
                 if (extraFilter && !extraFilter(el)) return false;
                 const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
                 if (t.length === 0 || t.length > 12) return false;
                 return textRegex.test(t);
               });
               if (matches.length === 0) return null;
-              return matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[matches.length - 1];
+              const picked = matches.find(el => !matches.some(other => other !== el && el.contains(other))) || matches[matches.length - 1];
+              // Unwrap container divs (e.g. Spring Air `<div class="row new-login-btn"><a id="account-submit">登录</a></div>`)
+              // to their inner clickable button/anchor when present.
+              if (picked && !['BUTTON', 'A', 'INPUT'].includes(picked.tagName)) {
+                const inner = Array.from(picked.querySelectorAll('button, a, input[type="submit"], input[type="button"]')).find(ch => {
+                  if (!isVisible(ch)) return false;
+                  const ct = (ch.innerText || ch.value || ch.textContent || '').replace(/\\s+/g, '');
+                  return ct.length > 0 && ct.length <= 12 && textRegex.test(ct);
+                });
+                if (inner) return inner;
+              }
+              return picked;
             }
             const exactLoginRe = /^(登录|立即登录|确认登录|登錄|Login|LogIn|SignIn)$/i;
             const memberLoginRe = /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i;
