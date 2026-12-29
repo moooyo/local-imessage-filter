@@ -1326,6 +1326,21 @@ struct AirlineMileageSyncTests {
         #expect(persisted.airlineMetadata.qualifyingMilesTarget?.minorUnits == 4_000_000)
         #expect(persisted.airlineMetadata.qualifyingSegmentsTarget?.minorUnits == 2_500)
         #expect(persisted.airlineMetadata.lifetimeQualifyingMiles?.minorUnits == 216_500)
+        #expect(persisted.airlineMetadata.memberNumber == "126521125532")
+
+        // A later masked snapshot (`1265****5532`) must NEVER overwrite an already-saved full unmasked member number.
+        try svc.applySnapshot(
+            ParsedMileageSnapshot(
+                issuerName: "中国国航",
+                memberNumber: "1265****5532",
+                availableBalance: 38_404,
+                expiryBatchesVerified: true
+            ),
+            entitlementId: created.id,
+            now: Date(timeIntervalSince1970: 1_798_463_100)
+        )
+        let afterMasked = try #require(try repo.fetchEntitlement(id: created.id))
+        #expect(afterMasked.airlineMetadata.memberNumber == "126521125532")
     }
 
     #if canImport(WebKit)
@@ -1577,6 +1592,31 @@ struct AirlineMileageSyncTests {
         try? await Task.sleep(for: .milliseconds(120))
         let csVcodeState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
         #expect(AirlineWebLoginAutomator.parsePageState(csVcodeState) == .captcha)
+
+        // 8. Air China CSS-module React SSO (`login.airchina.com.cn`): ticks hashed-class `保持登录状态` & `我已同意`
+        //    inline boxes and clicks hashed-class `<div style="cursor:pointer">登录</div>`.
+        await loadAndWait("""
+        <html><body>
+          <div>
+            <input type="text" placeholder="手机号/身份证/邮箱/凤凰知音卡号" class="NxMPp5k1aOTnATRUIV6o" style="width:260px;height:36px;">
+            <input type="password" placeholder="密码" class="NxMPp5k1aOTnATRUIV6o" style="width:260px;height:36px;">
+            <div style="display:inline-block;" onclick="window.__acKeep=true;this.querySelector('.tick').style.display='block';">
+              <div style="display:inline-block;width:14px;height:14px;"><div class="tick" style="display:none;"></div></div>保持登录状态
+            </div>
+            <div style="display:inline-block;" onclick="window.__acAgree=true;this.querySelector('.tick').style.display='block';">
+              <div style="display:inline-block;width:14px;height:14px;"><div class="tick" style="display:none;"></div></div>我已同意
+            </div>
+            <div class="GVMkbk1_1riOMoJ2R7Qg" style="cursor:pointer;width:360px;height:48px;"
+                 onclick="window.__acSubmitted=(!!window.__acKeep && !!window.__acAgree);">登录</div>
+          </div>
+        </body></html>
+        """)
+        let acStep = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国国航", username: "13800138000", password: "AcPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(acStep) == .submitted)
+        let acSubmitted = try await webView.evaluateJavaScript("!!window.__acSubmitted") as? Bool
+        #expect(acSubmitted == true)
     }
     #endif
 }

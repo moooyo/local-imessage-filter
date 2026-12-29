@@ -349,8 +349,11 @@ enum AirlineAdapterParsingHelpers {
             if (tierName ?? "").isEmpty, let t = snap.tierName, !t.isEmpty {
                 tierName = t
             }
-            if (memberNumber ?? "").isEmpty, let m = snap.memberNumber, !m.isEmpty {
-                memberNumber = m
+            if let m = snap.memberNumber, !m.isEmpty {
+                let existingUnmasked = memberNumber.map { !$0.isEmpty && !$0.contains("*") } ?? false
+                if (memberNumber ?? "").isEmpty || (!existingUnmasked && !m.contains("*")) {
+                    memberNumber = m
+                }
             }
             if snap.expiryBatchesVerified || !snap.expiringBatches.isEmpty {
                 expiryBatchesVerified = true

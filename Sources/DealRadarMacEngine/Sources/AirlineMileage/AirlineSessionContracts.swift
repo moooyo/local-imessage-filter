@@ -538,7 +538,12 @@ public final class AirlineMileageRefreshService: Sendable {
             guard let existing = try walletRepo.fetchEntitlement(id: entitlementId) else { return }
             var meta = existing.airlineMetadata
             if let prog = snapshot.programName, !prog.isEmpty { meta.programName = prog }
-            if let num = snapshot.memberNumber, !num.isEmpty { meta.memberNumber = num }
+            if let num = snapshot.memberNumber, !num.isEmpty {
+                let existingUnmasked = meta.memberNumber.map { !$0.isEmpty && !$0.contains("*") } ?? false
+                if !(existingUnmasked && num.contains("*")) {
+                    meta.memberNumber = num
+                }
+            }
             if let tier = snapshot.tierName, !tier.isEmpty { meta.eliteTier = tier }
             if let qm = snapshot.qualifyingMiles {
                 meta.qualifyingMiles = ScaledQuantity(double: qm, unit: .miles)

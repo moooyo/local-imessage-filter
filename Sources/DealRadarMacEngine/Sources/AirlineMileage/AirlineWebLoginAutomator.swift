@@ -300,6 +300,29 @@ public enum AirlineWebLoginAutomator {
                 el.click();
               }
             }
+
+            // Handle CSS-module custom checkboxes with hashed class names (e.g. Air China React login:
+            // `<div style="display:inline-block"><div><div style="display:none"></div></div>保持登录状态</div>`).
+            const labelBoxes = Array.from(root.querySelectorAll('div, span')).filter(el => {
+              if (!isVisible(el)) return false;
+              if (el.querySelector('input[type="checkbox"]')) return false;
+              if (el.dataset && el.dataset.dealRadarChecked === '1') return false;
+              const own = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+              if (!/^(保持登录状态|记住登录状态|我已同意|已阅读并同意)$/i.test(own)) return false;
+              const firstChild = el.firstElementChild;
+              if (!firstChild || !isVisible(firstChild)) return false;
+              const fr = firstChild.getBoundingClientRect();
+              if (fr.width < 8 || fr.width > 28 || fr.height < 8 || fr.height > 28) return false;
+              const hasHiddenTick = Array.from(firstChild.querySelectorAll('*')).some(ch => {
+                const win = (ch.ownerDocument && ch.ownerDocument.defaultView) || window;
+                return win.getComputedStyle(ch).display === 'none';
+              });
+              return hasHiddenTick;
+            });
+            for (const el of labelBoxes) {
+              if (el.dataset) el.dataset.dealRadarChecked = '1';
+              el.click();
+            }
           }
           tickCheckboxes(passContainer);
           if (passContainer !== activeDoc.body) {
@@ -326,14 +349,16 @@ public enum AirlineWebLoginAutomator {
           }
 
           // Locate and click the primary login submit button (excluding header/nav/logo links like Juneyao's
-          // `.h-logo a` "会员登录", and ranking real `<button>` / `.submitBtn` / `.login-btn` controls above `<a>`).
+          // `.h-logo a` "会员登录", ranking real `<button>` / `.submitBtn` / `.login-btn` controls above `<a>`,
+          // and supporting CSS-module clickable `<div>` submit buttons like Air China's hashed-class React button).
           function findSubmitButton(root) {
             const primarySelector = 'button, input[type="submit"], input[type="button"], [class*="submitBtn"], [class*="submit-btn"], [class*="login-btn"], [class*="loginBtn"], #ctl_signIn';
             const secondarySelector = 'a, div[role="button"]';
-            function matchIn(selector, textRegex) {
+            function matchIn(selector, textRegex, extraFilter) {
               const matches = Array.from(root.querySelectorAll(selector)).filter(el => {
                 if (!isVisible(el)) return false;
                 if (el.closest('header, .header, nav, [class*="logo"]')) return false;
+                if (extraFilter && !extraFilter(el)) return false;
                 const t = (el.innerText || el.value || el.textContent || '').replace(/\\s+/g, '');
                 if (t.length === 0 || t.length > 12) return false;
                 return textRegex.test(t);
@@ -343,10 +368,17 @@ public enum AirlineWebLoginAutomator {
             }
             const exactLoginRe = /^(登录|立即登录|确认登录|登錄|Login|LogIn|SignIn)$/i;
             const memberLoginRe = /^(登录|立即登录|会员登录|确认登录|登錄|Login|LogIn|SignIn)$/i;
+            const clickableDivFilter = el => {
+              const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              const style = win.getComputedStyle(el);
+              const rect = el.getBoundingClientRect();
+              return style && style.cursor === 'pointer' && rect.width >= 80 && rect.height >= 28;
+            };
             return matchIn(primarySelector, exactLoginRe)
               || matchIn(primarySelector, memberLoginRe)
               || matchIn(secondarySelector, exactLoginRe)
               || matchIn(secondarySelector, memberLoginRe)
+              || matchIn('div, span', exactLoginRe, clickableDivFilter)
               || Array.from(root.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isVisible)
               || null;
           }
