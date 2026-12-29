@@ -1656,6 +1656,19 @@ struct AirlineMileageSyncTests {
         _ = try await webView.evaluateJavaScript("document.getElementById('acErr').style.display='none';document.getElementById('acMfa').style.display='block';")
         let acMfaState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
         #expect(AirlineWebLoginAutomator.parsePageState(acMfaState) == .smsCode)
+
+        // 9. XiamenAir `.alert-msg` password-error phrasing (`密码输入错误，剩余3次机会`) and Shumei captcha overlay.
+        await loadAndWait("""
+        <html><body>
+          <div id="xmErr" class="alert-msg" style="width:290px;height:30px;">密码输入错误，剩余3次机会</div>
+          <div id="xmSm" class="sm-pop-inner" style="display:none;width:300px;height:200px;">滑动拼图验证</div>
+        </body></html>
+        """)
+        let xmErrState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(xmErrState) == .error("密码输入错误，剩余3次机会"))
+        _ = try await webView.evaluateJavaScript("document.getElementById('xmErr').style.display='none';document.getElementById('xmSm').style.display='block';")
+        let xmSmState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(xmSmState) == .captcha)
     }
     #endif
 }

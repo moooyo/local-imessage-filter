@@ -481,6 +481,8 @@ public enum AirlineWebLoginAutomator {
         '.geetest_holder',
         '.geetest_widget',
         '[class*="geetest_box"]',
+        '[class*="shumei"]',
+        '.sm-pop-inner',
         '.slider-verify-dialog',
         '.slider-verify-wrap',
         '.risk-question-pop',
@@ -509,7 +511,7 @@ public enum AirlineWebLoginAutomator {
       // 3. Check general visible authentication error messages (including Element Plus `.el-message` / `.el-message-box`
       //    and CSS-module hashed error leaves such as Air China's Preact SSO validation/popover nodes).
       const errorPatterns = [
-        /密码错误|密码与登录名不匹配|登录名有误|登录名或者?密码|用户名或者?密码|账号或者?密码|卡号或者?密码|账号密码错误|密码有误/,
+        /密码(?:输入)?错误|密码与登录名不匹配|登录名有误|登录名或者?密码|用户名或者?密码|账号或者?密码|卡号或者?密码|账号密码错误|密码有误/,
         /账号不存在|账户不存在|用户不存在|会员不存在|会员已停用|尚未注册/,
         /对应多个会员账号|对应多个明珠卡号|请选择卡号登录|最大登录次数/,
         /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|已被锁定|被锁定|账号锁定|账户锁定|冻结该账号|冻结4小时/,
