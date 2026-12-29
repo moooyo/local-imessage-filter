@@ -79,7 +79,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://ffp.airchina.com.cn/",
             mileagePageURLString: "https://ffp.airchina.com.cn/app/index/member/",
-            keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期（国航与深航共用同一凤凰知音账户）。",
+            keepAliveTip: "自乘机/消费当月起 36 个月有效，到期自动作废；仅年度卓越终身白金卡可按月主动申请延期至第 13 个月月底（普通白金/终白无自动免过期；国航与深航共用账户）。",
             apiMatchHints: ["logininfo", "memberinfo", "querymileageprefailure", "apigateway", "mileage", "phoenix", "ffp", "expire"]
         ),
         AirlineMileageProgramPreset(
@@ -95,7 +95,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://skypearl.csair.com/skypearl/home.html?lang=zh",
             mileagePageURLString: "https://skypearl.csair.com/skypearl/mileage.html?lang=zh",
-            keepAliveTip: "自入账当月起满 36 个月月底失效；明珠金/铂金卡期间免过期。",
+            keepAliveTip: "自入账当月起满 36 个月月底失效；银/金/铂金卡享里程保护（级别期及到期后 12 个月内不失效）；金/铂金卡期内飞 CZ/OQ 784 票本机票累积里程终身有效。",
             apiMatchHints: ["common/top", "mileage/manage/query", "skypearl", "mileage", "expire", "csair"]
         ),
         AirlineMileageProgramPreset(
@@ -119,7 +119,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://ffp.xiamenair.com/",
             mileagePageURLString: "https://ffp.xiamenair.com/scoreDetail",
-            keepAliveTip: "积分自入账之日起第 36 个自然月月底失效。",
+            keepAliveTip: "有效期至第 4 个连续公历年的 12 月 31 日；黑钻卡期内乘 MF/NS/RY 航班累积的乘机积分延长 1 年（至第 5 个公历年 12 月 31 日）。",
             apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "egretclub/my/egret/info", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
@@ -128,7 +128,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://sf.shenzhenair.com/szffp-web/memberManage/memberOverview",
             mileagePageURLString: "https://sf.shenzhenair.com/szffp-web/mileageOverview/goMileOverview",
-            keepAliveTip: "采用凤凰知音里程体系：自入账当月起满 36 个自然月月底清零，白金卡期间免过期（以官方里程页为准）。",
+            keepAliveTip: "采用凤凰知音里程体系：自乘机/消费当月起 36 个月有效；仅年度卓越终身白金卡可按月主动申请延期至第 13 个月月底（普通白金/终白无自动免过期）。",
             apiMatchHints: ["szffp-web", "memberoverview", "mileoverview", "membermanage", "mileageoverview", "logininfo", "querymileageprefailure", "mileage", "phoenix", "expire"],
             showInPicker: false
         ),
@@ -137,7 +137,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://www.sichuanair.com/",
             mileagePageURLString: "https://flights.sichuanair.com/3uair/ibe/common/mileageInfo.do",
-            keepAliveTip: "金熊猫里程按批次到期（通常为 36 个月，金卡及以上享豁免）；请以登录后官方里程页显示为准。",
+            keepAliveTip: "飞行/级别里程有效期 36 个月（失效当月最后一天 23:59 作废）；金卡、白金卡有效期内不失效，终身白金卡终身不失效（银卡无豁免）。",
             apiMatchHints: ["mileageinfo", "3uair", "goldenpanda", "panda", "sichuanair", "mileage", "member", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
@@ -161,7 +161,7 @@ public enum AirlineMileageCatalog {
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://www.ana.co.jp/zh/cn/",
             mileagePageURLString: "https://www.ana.co.jp/zh/cn/",
-            keepAliveTip: "固定 36 个月（入账后第 36 个月月底）失效。",
+            keepAliveTip: "固定 36 个月（日本时间失效）；钻石卡有效期内里程不失效；百万里程会员（ANA 集团承运累计满 100 万英里）终身无有效期。",
             apiMatchHints: ["amcmember/api/v1/member", "amcmember", "amcprofile", "amc", "mileage", "expire", "balance"],
             timeZoneIdentifier: "Asia/Tokyo"
         ),

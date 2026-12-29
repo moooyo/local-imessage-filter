@@ -258,7 +258,7 @@ extension OffscreenSnapshotTests {
                                          onOpenInWallet: { _ in }, onEditHolding: { _ in })
                     .background(DRColor.sheetBackground)
             },
-            Snapshot("airline-member-validity", width: 380, height: 480) {
+            Snapshot("airline-member-validity", width: 380, height: 516) {
                 AirlineMemberPopoverView(store: store, institutionKey: airlineKey, accountId: miles.id,
                                          initialFocus: qualification.identity, onOpenInWallet: { _ in })
                     .background(DRColor.sheetBackground)

@@ -2119,7 +2119,7 @@ public struct WalletCardDetailView: View {
                         Text(verbatim: trimmedValue)
                             .font(DRFont.footnote)
                             .foregroundStyle(DRColor.dim)
-                            .lineLimit(2)
+                            .lineLimit(4)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 

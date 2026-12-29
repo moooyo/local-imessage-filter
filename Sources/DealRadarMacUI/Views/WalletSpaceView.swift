@@ -1691,7 +1691,8 @@ public struct WalletDetailView: View {
                                     Text(card.rateSummary)
                                         .font(DRFont.footnote)
                                         .foregroundStyle(DRColor.dim)
-                                        .lineLimit(2)
+                                        .lineLimit(4)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 6)
                                 Image(systemName: "chevron.right")

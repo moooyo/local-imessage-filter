@@ -1280,7 +1280,7 @@ public struct MacRootView: View {
                     onClose: { showAirlinePopover = false }
                 )
                 .frame(width: 372)
-                .frame(minHeight: 260, idealHeight: 336, maxHeight: 500)
+                .frame(minHeight: 260, idealHeight: 336, maxHeight: 520)
             }
             if inToolbar {
                 btn
