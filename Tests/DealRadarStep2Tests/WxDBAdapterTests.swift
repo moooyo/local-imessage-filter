@@ -339,7 +339,7 @@ struct WxDBAdapterTests {
         }
 
         let adapter = WxDBAdapter(
-            config: WxDBConfig(baseURL: URL(string: "https://wxdb.bf16.dev/")!, apiToken: "tok"),
+            config: WxDBConfig(baseURL: URL(string: "https://wxdb.zshrc.dev/")!, apiToken: "tok"),
             transport: transport
         )
         let received = ISO8601Timestamp.string(from: Date(timeIntervalSince1970: 1766000000))
@@ -353,7 +353,7 @@ struct WxDBAdapterTests {
             rawText: "招行周五满减"
         )
         let exactURL = await adapter.resolveContextWebURL(for: hitSource)
-        #expect(exactURL?.absoluteString == "https://wxdb.bf16.dev/chat/room_hit%40chatroom?around=987654")
+        #expect(exactURL?.absoluteString == "https://wxdb.zshrc.dev/chat/room_hit%40chatroom?around=987654")
 
         let missSource = SourceRecord(
             id: "src-2",
@@ -364,7 +364,7 @@ struct WxDBAdapterTests {
             rawText: "离线回退"
         )
         let fallbackURL = await adapter.resolveContextWebURL(for: missSource)
-        #expect(fallbackURL?.absoluteString == "https://wxdb.bf16.dev/chat/room_offline%40chatroom")
+        #expect(fallbackURL?.absoluteString == "https://wxdb.zshrc.dev/chat/room_offline%40chatroom")
 
         // Non-wxdb sources return nil.
         let smsSource = SourceRecord(
