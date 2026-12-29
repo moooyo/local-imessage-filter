@@ -1129,8 +1129,8 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         XCTAssertEqual(syncedAccount.holding?.last4, "7382")
         let csairCards = store.linkedAirlineEarningCards(forIssuer: "中国南方航空")
         XCTAssertEqual(csairCards.map(\.holding.id), [citicCSAirCard.id])
-        // Air China must not cross-match Shenzhen Airlines co-brand card.
-        XCTAssertTrue(store.linkedAirlineEarningCards(forIssuer: "中国国航").isEmpty)
+        // Air China & Shenzhen Airlines share PhoenixMiles, so Shenzhen co-brand cards unify under PhoenixMiles (`中国国航`).
+        XCTAssertEqual(store.linkedAirlineEarningCards(forIssuer: "中国国航").map(\.holding.id), [citicSZCard.id])
         XCTAssertEqual(store.linkedAirlineEarningCards(forIssuer: "深圳航空").map(\.holding.id), [citicSZCard.id])
 
         // D6: SMS mileage-expiry alert is superseded & hidden from 权益券 / expiry timeline, while real flight coupon stays!
@@ -1323,5 +1323,36 @@ final class ProductionWorkspaceStoreTests: XCTestCase {
         let fixedBatch = try XCTUnwrap(events.first { $0.entitlementID == "ca" })
         XCTAssertFalse(fixedBatch.isRollingActivityExpiry)
         XCTAssertNil(fixedBatch.rollingKeepAliveHint)
+    }
+
+    func testPhoenixMilesDisplayNameAndShenzhenCoBrandCardAutoLinking() throws {
+        XCTAssertEqual(AirlineMileageCatalog.displayName(for: "中国国航"), "凤凰知音")
+        XCTAssertEqual(AirlineMileageCatalog.preset(for: "中国国航")?.displaySubtitle, "国航 · 深航")
+        XCTAssertFalse(AirlineMileageCatalog.pickerPresets.contains { $0.issuerName == "深圳航空" })
+
+        let container = try DatabaseContainer(inMemory: true)
+        let repo = WalletRepository(container: container)
+        let now = "2026-12-29T05:00:00.000Z"
+        _ = try repo.saveHolding(HoldingRecord(
+            id: "card-citic-szair", kind: .card, institution: "中信银行",
+            name: "深航联名卡30周年特别版（金卡）", last4: "1073",
+            createdAt: now, updatedAt: now
+        ), now: now)
+        _ = try repo.grantEntitlements([
+            EntitlementRecord(
+                id: "priv-citic-szair",
+                family: .standingPrivilege,
+                issuer: "中信银行",
+                title: "消费自动累积凤凰知音（深航）里程",
+                valueDisplay: "人民币 18:1",
+                linkedHoldingIds: ["card-citic-szair"],
+                state: .available,
+                createdAt: now
+            )
+        ], now: now)
+
+        let store = WorkspaceStore(container: container, fixedReferenceDate: CivilDate(year: 2026, month: 12, day: 29))
+        let linked = store.linkedAirlineEarningCards(forIssuer: "中国国航")
+        XCTAssertEqual(linked.map(\.holding.id), ["card-citic-szair"])
     }
 }

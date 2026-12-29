@@ -1660,7 +1660,7 @@ public struct SettingsSplitView: View {
         let intervalHours = runtime?.airlineAutoRefreshIntervalHours ?? 12
 
         let subtitle: String = if allAirlines.isEmpty {
-            "内置支持 \(AirlineMileageCatalog.presets.count) 家航司官网直连，凭证仅保存在本机钥匙串"
+            "内置支持 \(AirlineMileageCatalog.pickerPresets.count) 家航司常旅客官网直连，凭证仅保存在本机钥匙串"
         } else if staleCount > 0 {
             "已连接 \(allAirlines.count) 家（\(staleCount) 家需续签）· \(autoEnabled ? "每 \(intervalHours) 小时自动刷新" : "已关闭自动刷新")"
         } else {
@@ -1731,9 +1731,14 @@ public struct SettingsSplitView: View {
                 ForEach(allAirlines) { acc in
                     settingsCardDivider
                     let canonical = IssuerRegistry.canonicalName(for: acc.entitlement.issuer)
+                    let displayTitle = AirlineMileageCatalog.displayName(for: canonical)
+                    let presetSub = AirlineMileageCatalog.preset(for: canonical)?.displaySubtitle
                     let meta = acc.entitlement.airlineMetadata
                     let hasCred = store.hasSavedAirlineCredential(acc.id)
-                    let detailBits = [meta.programName, meta.eliteTier, meta.memberNumber]
+                    let leadingSub = (presetSub != nil && presetSub != displayTitle)
+                        ? presetSub
+                        : (meta.programName != displayTitle ? meta.programName : nil)
+                    let detailBits = [leadingSub, meta.eliteTier, meta.memberNumber]
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                         .joined(separator: " · ")
@@ -1741,7 +1746,7 @@ public struct SettingsSplitView: View {
                     HStack(spacing: 10) {
                         IssuerMarkView(issuer: canonical, size: 22, cornerRadius: 5)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(canonical)
+                            Text(displayTitle)
                                 .font(DRFont.footnoteStrong)
                                 .foregroundStyle(DRColor.ink)
                             if !detailBits.isEmpty {

@@ -5038,8 +5038,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             let text = raw.lowercased()
             switch canonicalKey {
             case "airchina":
-                if text.contains("深航") || text.contains("深圳航空") { return false }
                 return text.contains("国航") || text.contains("凤凰知音") || text.contains("air china")
+                    || text.contains("深航") || text.contains("深圳航空")
             case "ceair":
                 return text.contains("东航") || text.contains("东方航空") || text.contains("东方万里行") || text.contains("ceair")
             case "csair":
@@ -5112,9 +5112,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let verifiedKeys = CalendarPlanner.verifiedOfficialAirlineIssuerKeys(from: entitlements)
         let targetKey = IssuerRegistry.canonicalKey(for: issuer)
         guard !targetKey.isEmpty, verifiedKeys.contains(targetKey) else { return [] }
+        let matchedKeys: Set<String> = (targetKey == "airchina" || targetKey == "shenzhenair")
+            ? ["airchina", "shenzhenair"]
+            : [targetKey]
         return entitlements.filter { ent in
             CalendarPlanner.isSupersededSMSMileageExpiry(ent, verifiedAirlineKeys: verifiedKeys)
-                && IssuerRegistry.canonicalKey(for: ent.issuer) == targetKey
+                && matchedKeys.contains(IssuerRegistry.canonicalKey(for: ent.issuer))
         }
     }
 

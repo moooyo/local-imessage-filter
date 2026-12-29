@@ -633,6 +633,12 @@ public enum CalendarPlanner {
             let key = IssuerRegistry.canonicalKey(for: ent.issuer)
             if !key.isEmpty {
                 keys.insert(key)
+                // Air China and Shenzhen Airlines share the unified PhoenixMiles mileage pool.
+                if key == "airchina" {
+                    keys.insert("shenzhenair")
+                } else if key == "shenzhenair" {
+                    keys.insert("airchina")
+                }
             }
         }
         return keys

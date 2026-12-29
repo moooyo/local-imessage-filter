@@ -157,18 +157,18 @@ public struct AirlineMembershipsListColumnView: View {
                     columns: [GridItem(.adaptive(minimum: 142), spacing: 8)],
                     spacing: 8
                 ) {
-                    ForEach(AirlineMileageCatalog.presets) { preset in
+                    ForEach(AirlineMileageCatalog.pickerPresets) { preset in
                         Button {
                             onStartOnboarding(preset.issuerName)
                         } label: {
                             HStack(spacing: 9) {
                                 IssuerMarkView(issuer: preset.issuerName, size: 28, cornerRadius: 7)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(preset.issuerName)
+                                    Text(preset.displayName)
                                         .font(DRFont.footnoteStrong)
                                         .foregroundStyle(DRColor.ink)
                                         .lineLimit(1)
-                                    Text(preset.programName)
+                                    Text(preset.displaySubtitle)
                                         .font(DRFont.caption)
                                         .foregroundStyle(DRColor.dim)
                                         .lineLimit(1)
@@ -224,7 +224,7 @@ public struct AirlineMembershipsListColumnView: View {
                     .buttonStyle(.plain)
                 }
 
-                Text("内置支持 \(AirlineMileageCatalog.presets.count) 家航司官网直连，凭证仅保存在本机 Mac 钥匙串。")
+                Text("内置支持 \(AirlineMileageCatalog.pickerPresets.count) 家航司常旅客官网直连，凭证仅保存在本机 Mac 钥匙串。")
                     .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
             }
@@ -285,10 +285,18 @@ private struct AirlineMembershipListRowView: View {
         return (event, days)
     }
 
+    private var displayTitle: String {
+        preset?.displayName ?? canonicalIssuer
+    }
+
     var body: some View {
         let subtitleParts: [String] = {
             var list: [String] = []
-            if let prog = meta.programName ?? preset?.programName { list.append(prog) }
+            if let sub = preset?.displaySubtitle, !sub.isEmpty, sub != displayTitle {
+                list.append(sub)
+            } else if let prog = meta.programName ?? preset?.programName, prog != displayTitle {
+                list.append(prog)
+            }
             if let tier = meta.eliteTier, !tier.isEmpty { list.append(tier) }
             if let member = meta.memberNumber, !member.isEmpty { list.append(member) }
             return list
@@ -299,7 +307,7 @@ private struct AirlineMembershipListRowView: View {
                 HStack(spacing: 10) {
                     IssuerMarkView(issuer: canonicalIssuer, size: 30, cornerRadius: 8)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(canonicalIssuer)
+                        Text(displayTitle)
                             .font(DRFont.bodyStrong)
                             .foregroundStyle(DRColor.ink)
                             .lineLimit(1)
@@ -478,7 +486,7 @@ public struct AirlineConnectPickerSheet: View {
                     columns: [GridItem(.adaptive(minimum: 185), spacing: 10)],
                     spacing: 10
                 ) {
-                    ForEach(AirlineMileageCatalog.presets) { preset in
+                    ForEach(AirlineMileageCatalog.pickerPresets) { preset in
                         let key = IssuerRegistry.canonicalKey(for: preset.issuerName)
                         let existing = existingByKey[key]
                         Button {
@@ -488,11 +496,11 @@ public struct AirlineConnectPickerSheet: View {
                             HStack(spacing: 10) {
                                 IssuerMarkView(issuer: preset.issuerName, size: 32, cornerRadius: 8)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(preset.issuerName)
+                                    Text(preset.displayName)
                                         .font(DRFont.bodyStrong)
                                         .foregroundStyle(DRColor.ink)
                                         .lineLimit(1)
-                                    Text(preset.programName)
+                                    Text(preset.displaySubtitle)
                                         .font(DRFont.caption)
                                         .foregroundStyle(DRColor.dim)
                                         .lineLimit(1)

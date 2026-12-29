@@ -1,4 +1,5 @@
 import DealRadarCore
+import DealRadarMacEngine
 import SwiftUI
 
 /// Card-focused filter bar for `卡包 → 我的卡片` (`全部` / `本月待办 N` / `待完成 N` / `查还款 N` / `查年费 N`).
@@ -1047,6 +1048,17 @@ public struct WalletDetailView: View {
                     } else {
                         store.openInstitution(IssuerRegistry.canonicalKey(for: ent.issuer))
                     }
+                },
+                leading: {
+                    IssuerMarkView(issuer: ent.issuer, size: 40, cornerRadius: 10)
+                }
+            )
+        } else if ent.family == .pointsMilesAccount {
+            RecordIdentityHeaderView(
+                issuer: AirlineMileageCatalog.displayName(for: ent.issuer),
+                subtitle: walletFamilyDisplay(ent.family),
+                onTapIssuer: {
+                    store.openInstitution(IssuerRegistry.canonicalKey(for: ent.issuer))
                 },
                 leading: {
                     IssuerMarkView(issuer: ent.issuer, size: 40, cornerRadius: 10)

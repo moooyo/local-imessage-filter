@@ -12,6 +12,8 @@ public enum MileageExpiryPolicy: String, Codable, CaseIterable, Identifiable, Se
 public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
     public var id: String { issuerName }
     public let issuerName: String
+    public let displayName: String
+    public let displaySubtitle: String
     public let programName: String
     public let unitLabel: String
     public let expiryPolicy: MileageExpiryPolicy
@@ -21,12 +23,15 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
     public let keepAliveTip: String
     public let apiMatchHints: [String]
     public let timeZoneIdentifier: String
+    public let showInPicker: Bool
 
     public var portalURL: URL? { URL(string: portalURLString) }
     public var mileagePageURL: URL? { URL(string: mileagePageURLString) }
 
     public init(
         issuerName: String,
+        displayName: String? = nil,
+        displaySubtitle: String? = nil,
         programName: String,
         unitLabel: String = "里程",
         expiryPolicy: MileageExpiryPolicy,
@@ -35,9 +40,12 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
         mileagePageURLString: String,
         keepAliveTip: String,
         apiMatchHints: [String] = [],
-        timeZoneIdentifier: String = "Asia/Shanghai"
+        timeZoneIdentifier: String = "Asia/Shanghai",
+        showInPicker: Bool = true
     ) {
         self.issuerName = issuerName
+        self.displayName = displayName ?? issuerName
+        self.displaySubtitle = displaySubtitle ?? programName
         self.programName = programName
         self.unitLabel = unitLabel
         self.expiryPolicy = expiryPolicy
@@ -47,17 +55,19 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
         self.keepAliveTip = keepAliveTip
         self.apiMatchHints = apiMatchHints
         self.timeZoneIdentifier = timeZoneIdentifier
+        self.showInPicker = showInPicker
     }
 }
 
 public enum AirlineMileageCatalog {
     public static let presets: [AirlineMileageProgramPreset] = [
         AirlineMileageProgramPreset(
-            issuerName: "中国国航", programName: "凤凰知音", unitLabel: "公里",
+            issuerName: "中国国航", displayName: "凤凰知音", displaySubtitle: "国航 · 深航",
+            programName: "凤凰知音", unitLabel: "公里",
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://ffp.airchina.com.cn/",
             mileagePageURLString: "https://ffp.airchina.com.cn/app/index/member/",
-            keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期。",
+            keepAliveTip: "自入账当月起满 36 个自然月月底清零；白金卡期间免过期（国航与深航共用同一凤凰知音账户）。",
             apiMatchHints: ["logininfo", "memberinfo", "querymileageprefailure", "apigateway", "mileage", "phoenix", "ffp", "expire"]
         ),
         AirlineMileageProgramPreset(
@@ -101,12 +111,14 @@ public enum AirlineMileageCatalog {
             apiMatchHints: ["queryannualcumulative", "querypointvaliddatelist", "egretclub/my/egret/info", "ffpclub/getoutline", "user/mem/info", "egret", "point", "expire"]
         ),
         AirlineMileageProgramPreset(
-            issuerName: "深圳航空", programName: "凤凰知音·深航", unitLabel: "公里",
+            issuerName: "深圳航空", displayName: "凤凰知音", displaySubtitle: "国航 · 深航",
+            programName: "凤凰知音·深航", unitLabel: "公里",
             expiryPolicy: .fixedPerBatch, expiryMonths: 36,
             portalURLString: "https://sf.shenzhenair.com/szffp-web/memberManage/memberOverview",
             mileagePageURLString: "https://sf.shenzhenair.com/szffp-web/mileageOverview/goMileOverview",
             keepAliveTip: "采用凤凰知音里程体系：自入账当月起满 36 个自然月月底清零，白金卡期间免过期（以官方里程页为准）。",
-            apiMatchHints: ["szffp-web", "memberoverview", "mileoverview", "membermanage", "mileageoverview", "logininfo", "querymileageprefailure", "mileage", "phoenix", "expire"]
+            apiMatchHints: ["szffp-web", "memberoverview", "mileoverview", "membermanage", "mileageoverview", "logininfo", "querymileageprefailure", "mileage", "phoenix", "expire"],
+            showInPicker: false
         ),
         AirlineMileageProgramPreset(
             issuerName: "四川航空", programName: "金熊猫俱乐部", unitLabel: "公里",
@@ -143,9 +155,18 @@ public enum AirlineMileageCatalog {
         ),
     ]
 
+    /// Distinct loyalty programs shown in onboarding & quick-connect pickers (unifying Air China & Shenzhen under PhoenixMiles).
+    public static var pickerPresets: [AirlineMileageProgramPreset] {
+        presets.filter(\.showInPicker)
+    }
+
     public static func preset(for issuerName: String) -> AirlineMileageProgramPreset? {
         let canonical = IssuerRegistry.canonicalName(for: issuerName)
         return presets.first { $0.issuerName == canonical }
+    }
+
+    public static func displayName(for issuerName: String) -> String {
+        preset(for: issuerName)?.displayName ?? IssuerRegistry.canonicalName(for: issuerName)
     }
 }
 

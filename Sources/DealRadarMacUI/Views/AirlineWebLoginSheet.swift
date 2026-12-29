@@ -294,17 +294,21 @@ public struct AirlineWebLoginSheet: View {
 
     // MARK: - Native Login Card (Default)
 
+    private var displayTitle: String {
+        preset?.displayName ?? canonicalIssuer
+    }
+
     private var nativeFormContainer: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 IssuerMarkView(issuer: canonicalIssuer, size: 40, cornerRadius: 10)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(target.isOnboarding ? "登录\(canonicalIssuer)" : "重新登录\(canonicalIssuer)")
+                    Text(target.isOnboarding ? "登录\(displayTitle)" : "重新登录\(displayTitle)")
                         .font(DRFont.toolbarTitle)
                         .foregroundStyle(DRColor.ink)
                     HStack(spacing: 6) {
-                        if let prog = preset?.programName {
-                            Text(prog)
+                        if let sub = preset?.displaySubtitle, !sub.isEmpty, sub != displayTitle {
+                            Text(sub)
                                 .font(DRFont.footnote)
                                 .foregroundStyle(DRColor.dim)
                             Text("·")
@@ -578,12 +582,12 @@ public struct AirlineWebLoginSheet: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(target.isOnboarding ? "连接\(canonicalIssuer) · 官网登录" : "\(canonicalIssuer) · 重新登录")
+                    Text(target.isOnboarding ? "连接\(displayTitle) · 官网登录" : "\(displayTitle) · 重新登录")
                         .font(DRFont.toolbarTitle)
                         .foregroundStyle(DRColor.ink)
                         .lineLimit(1)
-                    if let prog = preset?.programName {
-                        Text(prog)
+                    if let sub = preset?.displaySubtitle, !sub.isEmpty, sub != displayTitle {
+                        Text(sub)
                             .font(DRFont.captionStrong)
                             .foregroundStyle(DRColor.dim)
                     }
