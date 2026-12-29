@@ -28,6 +28,18 @@ public struct AirlineMileageProgramPreset: Identifiable, Hashable, Sendable {
     public var portalURL: URL? { URL(string: portalURLString) }
     public var mileagePageURL: URL? { URL(string: mileagePageURLString) }
 
+    /// Concise badge summarizing the program's mileage expiry policy (e.g. `滚动有效 · 36 个月` or `按批次到期 · 36 个月`).
+    public var expiryPolicyBadgeText: String {
+        switch expiryPolicy {
+        case .rollingActivity:
+            return "滚动有效 · \(expiryMonths) 个月"
+        case .fixedPerBatch:
+            return "按批次到期 · \(expiryMonths) 个月"
+        case .neverExpires:
+            return "永久有效"
+        }
+    }
+
     public init(
         issuerName: String,
         displayName: String? = nil,

@@ -1,4 +1,5 @@
 import DealRadarCore
+import DealRadarMacEngine
 import SwiftUI
 
 /// Two-level Airline Member Account Popover with native Liquid Glass chrome, grouped mileage numbers,
@@ -86,6 +87,20 @@ public struct AirlineMemberPopoverView: View {
                     summaryFooterBar(acc)
                         .transition(reduceMotion ? .identity : .opacity)
                 } else {
+                    Picker("到期类别", selection: $unitFilter) {
+                        ForEach(UnitFilter.allCases, id: \.self) { unit in
+                            Text(unit.rawValue).tag(unit)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("到期类别")
+                    .onChange(of: unitFilter) { _, _ in focusedEvent = nil }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 8)
+
                     ScrollViewReader { proxy in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 12) {
@@ -101,7 +116,7 @@ public struct AirlineMemberPopoverView: View {
                         .id(acc.id + ".validity")
                         .onAppear {
                             if let focusedEvent {
-                                proxy.scrollTo(focusedEvent.localDate, anchor: .top)
+                                proxy.scrollTo(focusedEvent.localDate, anchor: .center)
                             }
                         }
                     }
@@ -499,16 +514,6 @@ public struct AirlineMemberPopoverView: View {
     @ViewBuilder
     private func validityBody(_ acc: AirlineAccountProjection) -> some View {
         let meta = acc.entitlement.airlineMetadata
-        Picker("到期类别", selection: $unitFilter) {
-            ForEach(UnitFilter.allCases, id: \.self) { unit in
-                Text(unit.rawValue).tag(unit)
-            }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(maxWidth: .infinity)
-        .accessibilityLabel("到期类别")
-        .onChange(of: unitFilter) { _, _ in focusedEvent = nil }
 
         if meta.sessionNeedsReauth {
             HStack(spacing: 10) {
@@ -563,6 +568,36 @@ public struct AirlineMemberPopoverView: View {
                         .foregroundStyle(DRColor.dim)
                 }
             }
+        }
+
+        if (unitFilter == .all || unitFilter == .redeemable),
+           let preset = AirlineMileageCatalog.preset(for: acc.entitlement.issuer) {
+            let isRolling = preset.expiryPolicy == .rollingActivity
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("到期规则")
+                        .font(DRFont.captionStrong)
+                        .foregroundStyle(DRColor.dim)
+                    Text(preset.expiryPolicyBadgeText)
+                        .font(DRFont.micro.weight(.semibold))
+                        .foregroundStyle(isRolling ? DRColor.good : DRColor.dim)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (isRolling ? DRColor.good.opacity(0.12) : DRColor.line.opacity(0.65)),
+                            in: Capsule()
+                        )
+                    Spacer(minLength: 0)
+                }
+                Text(preset.keepAliveTip)
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .drElevatedCard(cornerRadius: 11)
         }
     }
 

@@ -1497,6 +1497,7 @@ public struct WalletDetailView: View {
     @ViewBuilder
     private func airlineBody(_ detail: EntitlementDetailProjection) -> some View {
         let meta = detail.entitlement.airlineMetadata
+        let preset = AirlineMileageCatalog.preset(for: detail.entitlement.issuer)
         if meta.sessionNeedsReauth {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1515,64 +1516,70 @@ public struct WalletDetailView: View {
             }
             .padding(14)
             .background(DRColor.sand, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if let preset {
+                airlineExpiryRuleRow(preset)
+                    .drElevatedCard(cornerRadius: 14)
+            }
         } else {
             let events = store.airlineAccounts(forInstitutionKey: IssuerRegistry.canonicalKey(for: detail.entitlement.issuer))
                 .first(where: { $0.id == detail.id })?.validityEvents ?? []
-            if !events.isEmpty {
+            if !events.isEmpty || meta.redeemableVerifiedAt != nil || preset != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("到期与考核日程")
                         .font(DRFont.bodyStrong)
                         .foregroundStyle(DRColor.ink)
-                    let hasCrossYearEvent = events.contains { $0.localDate.year != store.referenceDate.year }
-                    let dateColWidth: CGFloat = hasCrossYearEvent ? 120 : 96
                     VStack(spacing: 0) {
-                        ForEach(Array(events.enumerated()), id: \.element.identity.stableID) { idx, ev in
-                            HStack(spacing: 12) {
-                                Text(walletCivilDateDisplay(ev.localDate, referenceYear: store.referenceDate.year))
-                                    .font(DRFont.footnoteStrong)
-                                    .foregroundStyle(DRColor.ink)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .frame(minWidth: dateColWidth, alignment: .leading)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(airlineEventShortTitle(ev))
-                                        .font(DRFont.bodyStrong)
+                        if !events.isEmpty {
+                            let hasCrossYearEvent = events.contains { $0.localDate.year != store.referenceDate.year }
+                            let dateColWidth: CGFloat = hasCrossYearEvent ? 120 : 96
+                            ForEach(Array(events.enumerated()), id: \.element.identity.stableID) { idx, ev in
+                                HStack(spacing: 12) {
+                                    Text(walletCivilDateDisplay(ev.localDate, referenceYear: store.referenceDate.year))
+                                        .font(DRFont.footnoteStrong)
                                         .foregroundStyle(DRColor.ink)
-                                    if let sub = airlineEventSubtitle(ev) {
-                                        Text(sub)
-                                            .font(DRFont.footnote)
-                                            .foregroundStyle(DRColor.dim)
-                                            .monospacedDigit()
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .frame(minWidth: dateColWidth, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(airlineEventShortTitle(ev))
+                                            .font(DRFont.bodyStrong)
+                                            .foregroundStyle(DRColor.ink)
+                                        if let sub = airlineEventSubtitle(ev) {
+                                            Text(sub)
+                                                .font(DRFont.footnote)
+                                                .foregroundStyle(DRColor.dim)
+                                                .monospacedDigit()
+                                        }
                                     }
+                                    Spacer()
                                 }
-                                Spacer()
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                if idx < events.count - 1 {
+                                    Rectangle().fill(DRColor.line).frame(height: 1)
+                                }
+                            }
+                        } else if meta.redeemableVerifiedAt != nil {
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(DRColor.good)
+                                Text("官网已核验 · 近期无即将到期里程")
+                                    .font(DRFont.footnote)
+                                    .foregroundStyle(DRColor.dim)
+                                Spacer(minLength: 0)
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            if idx < events.count - 1 {
+                            .padding(.vertical, 12)
+                        }
+                        if let preset {
+                            if !events.isEmpty || meta.redeemableVerifiedAt != nil {
                                 Rectangle().fill(DRColor.line).frame(height: 1)
                             }
+                            airlineExpiryRuleRow(preset)
                         }
                     }
-                    .drElevatedCard(cornerRadius: 14)
-                }
-            } else if meta.redeemableVerifiedAt != nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("到期与考核日程")
-                        .font(DRFont.bodyStrong)
-                        .foregroundStyle(DRColor.ink)
-                    HStack(spacing: 10) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(DRColor.good)
-                        Text("官网已核验 · 近期无即将到期里程")
-                            .font(DRFont.footnote)
-                            .foregroundStyle(DRColor.dim)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
                     .drElevatedCard(cornerRadius: 14)
                 }
             }
@@ -1741,6 +1748,34 @@ public struct WalletDetailView: View {
                 .drElevatedCard(cornerRadius: 14)
             }
         }
+    }
+
+    private func airlineExpiryRuleRow(_ preset: AirlineMileageProgramPreset) -> some View {
+        let isRolling = preset.expiryPolicy == .rollingActivity
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("到期规则")
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(DRColor.dim)
+                Text(preset.expiryPolicyBadgeText)
+                    .font(DRFont.captionStrong)
+                    .foregroundStyle(isRolling ? DRColor.good : DRColor.dim)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (isRolling ? DRColor.good.opacity(0.12) : DRColor.line.opacity(0.65)),
+                        in: Capsule()
+                    )
+                Spacer(minLength: 0)
+            }
+            Text(preset.keepAliveTip)
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.dim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
     }
 
     private func formattedQualifyingMilesProgress(_ current: ScaledQuantity?, target: ScaledQuantity?) -> String {

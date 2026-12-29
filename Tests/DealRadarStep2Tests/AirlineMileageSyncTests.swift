@@ -652,6 +652,14 @@ struct AirlineMileageSyncTests {
             finalURL: URL(string: "https://passport.ch.com/zh_cn/Login/NormalPC"),
             bodyText: ""
         ))
+        #expect(AirlineMileageCatalog.preset(for: "中国国航")?.expiryPolicyBadgeText == "按批次到期 · 36 个月")
+        #expect(AirlineMileageCatalog.preset(for: "中国东方航空")?.expiryPolicyBadgeText == "滚动有效 · 36 个月")
+        #expect(AirlineMileageCatalog.preset(for: "海南航空")?.expiryPolicyBadgeText == "滚动有效 · 24 个月")
+        #expect(AirlineMileageCatalog.preset(for: "国泰航空")?.expiryPolicyBadgeText == "滚动有效 · 18 个月")
+        for preset in AirlineMileageCatalog.presets {
+            #expect(!preset.keepAliveTip.isEmpty)
+            #expect(!preset.expiryPolicyBadgeText.isEmpty)
+        }
     }
 
     @Test("HTTP-to-HTTPS redirect upgrade preserves allowed airline paths and rejects untrusted hosts")
