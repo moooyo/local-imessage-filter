@@ -1083,6 +1083,7 @@ public struct ManualCreateSheetView: View {
     @State private var valueDisplay = ""
     @State private var credentialCode = ""
     @State private var family: WalletFamily
+    @State private var spendNotice = CardSpendNoticeDraft()
     @State private var selectedOfferIdForTracking = ""
     @State private var trackingMode: TrackingMode
     @State private var holdingId = ""
@@ -1139,6 +1140,8 @@ public struct ManualCreateSheetView: View {
         if kind == .tracking && trackingMode == .existing {
             return !selectedOfferIdForTracking.isEmpty
         }
+        if kind == .entitlement && family == .standingPrivilege,
+           (holdingId.isEmpty || spendNotice.notice == nil) { return false }
         return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -1247,33 +1250,47 @@ public struct ManualCreateSheetView: View {
                     }
 
                 case .entitlement:
-                    formRow("机构") { issuerPicker }
+                    let isNotice = family == .standingPrivilege
+                    if !isNotice {
+                        formRow("机构") { issuerPicker }
+                    }
                     formRow("权益名称") {
-                        TextField("权益名称", text: $title, prompt: Text("必填，如：星巴克满 30 减 15"))
+                        TextField("权益名称", text: $title, prompt: Text(isNotice ? "必填，如：线上消费积分" : "必填，如：星巴克满 30 减 15"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                     }
-                    formRow("面额 / 次数") {
-                        TextField("面额或次数", text: $valueDisplay, prompt: Text(entitlementValuePlaceholder))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
+                    if !isNotice {
+                        formRow("面额 / 次数") {
+                            TextField("面额或次数", text: $valueDisplay, prompt: Text(entitlementValuePlaceholder))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
                     }
                     formRow("类型") {
                         Picker("类型", selection: $family) {
                             Text("单张券").tag(WalletFamily.voucherInstance)
                             Text("共享点数池").tag(WalletFamily.allowancePool)
                             Text("领取资格").tag(WalletFamily.recurringClaimRight)
+                            Text("刷卡提醒").tag(WalletFamily.standingPrivilege)
                         }
                         .labelsHidden()
+                        .onChange(of: family) { _, next in
+                            if next == .standingPrivilege, !store.holdings.contains(where: { $0.id == holdingId && $0.kind == .card }) {
+                                holdingId = ""
+                            }
+                        }
                     }
                     formRow("绑定卡片") {
                         Picker("绑定卡片 / 账户", selection: $holdingId) {
-                            Text("独立权益（不绑定）").tag("")
-                            ForEach(store.holdings, id: \.id) { holding in
+                            Text(isNotice ? "请选择卡片" : "独立权益（不绑定）").tag("")
+                            ForEach(store.holdings.filter { !isNotice || $0.kind == .card }, id: \.id) { holding in
                                 Text("\(holding.canonicalInstitution) · \(holding.name)").tag(holding.id)
                             }
                         }
                         .labelsHidden()
+                    }
+                    if isNotice {
+                        spendNoticeFields
                     }
                     if family == .allowancePool || family == .pointsMilesAccount {
                         formRow(family == .pointsMilesAccount ? "初始里程" : "初始点数") {
@@ -1430,6 +1447,27 @@ public struct ManualCreateSheetView: View {
                 manualDedupStatus = next
             }
         }
+    }
+
+    private var spendNoticeFields: some View {
+        Group {
+            Text("至少填写一条提醒，折算金额填在「折算依据」里，展开后可见。")
+                .font(DRFont.footnote)
+                .foregroundStyle(DRColor.dim)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(CardSpendNoticeDraft.fields.indices, id: \.self) { index in
+                let field = CardSpendNoticeDraft.fields[index]
+                formRow(field.label) {
+                    TextField(field.label, text: $spendNotice.lines[index], prompt: Text(field.prompt))
+                }
+            }
+            formRow("折算依据") {
+                TextField("折算依据", text: $spendNotice.calculation, prompt: Text("选填，写明金额和适用条件"), axis: .vertical)
+                    .lineLimit(1...3)
+            }
+        }
+        .labelsHidden()
+        .textFieldStyle(.roundedBorder)
     }
 
     private var entitlementValuePlaceholder: String {
@@ -1650,9 +1688,14 @@ public struct ManualCreateSheetView: View {
                     issuer: issuer, title: title, valueDisplay: valueDisplay,
                     family: family, holdingId: linkedHoldingId,
                     expiresAt: deadline, credentialCode: family == .voucherInstance ? credentialCode : nil,
-                    initialPoints: balance
+                    initialPoints: balance,
+                    spendNotice: family == .standingPrivilege ? spendNotice.notice : nil
                 )
-                store.openEntitlement(id: created.id, holdingId: linkedHoldingId, fromTitle: "新建权益")
+                if family == .standingPrivilege, let linkedHoldingId {
+                    store.openHolding(id: linkedHoldingId, fromTitle: "新建权益")
+                } else {
+                    store.openEntitlement(id: created.id, holdingId: linkedHoldingId, fromTitle: "新建权益")
+                }
 
             case .card, .account:
                 let trimmedTail = last4.trimmingCharacters(in: .whitespacesAndNewlines)

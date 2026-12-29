@@ -888,6 +888,7 @@ public struct WalletCardDetailView: View {
                 let linkedGroup = store.walletCardGroups(statusFilter: .current, institutionKey: nil)
                     .first(where: { $0.holding?.id == holding.id })
                 let allRows = linkedGroup?.rows ?? []
+                let notices = linkedGroup?.spendNotices ?? []
                 let todo = store.walletCardTodoSummary(for: holding.id, linkedRows: allRows)
                 let regularRows = allRows.filter { $0.entitlement.state != .claimable }
 
@@ -946,6 +947,13 @@ public struct WalletCardDetailView: View {
                             }
                         }
 
+                        if !notices.isEmpty {
+                            CardSpendNoticeView(sections: notices, onCopied: { message, url in
+                                store.showToast(message, openURL: url)
+                            })
+                            .id(holding.id)
+                        }
+
                         // 2A Dual-Track Monthly Todo Card (`① 本月可领` + `② 本月刷卡任务 → 下月解锁`)
                         if !todo.claimableRows.isEmpty || !todo.monthlyTasks.isEmpty {
                             monthlyTodoDualTrackCard(holding: holding, todo: todo)
@@ -958,7 +966,7 @@ public struct WalletCardDetailView: View {
 
                         // Card Benefits & Allowance Pools
                         if !regularRows.isEmpty {
-                            linkedEntitlementsCard(holding: holding, rows: regularRows, today: today)
+                            linkedEntitlementsCard(holding: holding, rows: regularRows, notices: notices, today: today)
                         } else if todo.claimableRows.isEmpty && todo.monthlyTasks.isEmpty && todo.upcomingTasks.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("暂无绑定权益")
@@ -2039,7 +2047,9 @@ public struct WalletCardDetailView: View {
 
     // MARK: - Rich Linked Benefits List
 
-    private func linkedEntitlementsCard(holding: HoldingRecord, rows: [WalletEntitlementRow], today: CivilDate) -> some View {
+    private func linkedEntitlementsCard(
+        holding: HoldingRecord, rows: [WalletEntitlementRow], notices: [CardSpendNoticeSection], today: CivilDate
+    ) -> some View {
         VStack(spacing: 0) {
             HStack {
                 Text("卡面权益 · \(rows.count)")
@@ -2067,7 +2077,9 @@ public struct WalletCardDetailView: View {
                     return isExpiringSoon(ent.expiresAt, today: today)
                 }()
 
-                let trimmedValue = row.displayValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Keep the original rule one click away without repeating its calculation below the notice.
+                let trimmedValue = notices.contains { $0.id == row.id }
+                    ? "" : row.displayValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 let showValueInline = !trimmedValue.isEmpty
                     && trimmedValue.count <= 12
                     && !trimmedValue.contains("·")

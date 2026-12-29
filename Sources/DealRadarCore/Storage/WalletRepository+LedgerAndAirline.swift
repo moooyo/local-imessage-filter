@@ -881,6 +881,10 @@ extension WalletRepository {
                 guard rec.valueDisplay == base.valueDisplay else { throw WriteConflict.stale("value_display") }
                 if rec.valueDisplay != trimmed {
                     rec.valueDisplay = trimmed
+                    // A correction to the full rule invalidates its previous summary and calculation.
+                    if rec.rewardMetadata.cardSpendNotice != nil {
+                        rec.rewardMetadata.cardSpendNotice = nil
+                    }
                     locks.insert("value_display")
                     changed = true
                 }

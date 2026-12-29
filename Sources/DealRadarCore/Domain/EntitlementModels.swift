@@ -339,6 +339,29 @@ public struct AirlineMetadata: Codable, Hashable, Sendable {
     }
 }
 
+/// Authored notes on a standing privilege. The example calculation is not a balance or a task target.
+public struct CardSpendNotice: Codable, Hashable, Sendable {
+    public struct Item: Codable, Hashable, Sendable {
+        public let label: String
+        public let text: String
+
+        public init(label: String, text: String) {
+            self.label = label
+            self.text = text
+        }
+    }
+
+    public let items: [Item]
+    public let calculation: String?
+    public let references: [OfferEntry]
+
+    public init(items: [Item], calculation: String? = nil, references: [OfferEntry] = []) {
+        self.items = items
+        self.calculation = calculation
+        self.references = references
+    }
+}
+
 /// Structured reward metadata persisted in `entitlements.metadata_json` for non-airline entitlements.
 public struct RewardMetadata: Codable, Hashable, Sendable {
     /// Candidate credentials are not redeemable codes. Keep only the unresolved units of one issuance.
@@ -416,6 +439,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
     public var allowanceEligibility: AllowancePoolEligibility?
     /// Optional rolling grant/expiry rule for batch-tracked `.allowancePool` entitlements (e.g., CITIC 36+1, CIB Xingqingnian).
     public var rollingExpiryRule: RollingExpiryRule?
+    public var cardSpendNotice: CardSpendNotice?
 
     public init(
         rewardKind: RewardKind? = nil,
@@ -425,8 +449,10 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
         fulfilledByIds: [String]? = nil,
         fulfillsIds: [String]? = nil,
         allowanceEligibility: AllowancePoolEligibility? = nil,
-        rollingExpiryRule: RollingExpiryRule? = nil
+        rollingExpiryRule: RollingExpiryRule? = nil,
+        cardSpendNotice: CardSpendNotice? = nil
     ) {
+        self.cardSpendNotice = cardSpendNotice
         self.rewardKind = rewardKind
         self.amountMinorUnits = amountMinorUnits
         self.amountUnit = amountUnit
@@ -447,6 +473,7 @@ public struct RewardMetadata: Codable, Hashable, Sendable {
             && (fulfillsIds ?? []).isEmpty
             && allowanceEligibility == nil
             && rollingExpiryRule == nil
+            && cardSpendNotice == nil
     }
 }
 

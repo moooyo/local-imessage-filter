@@ -4281,10 +4281,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         holdingId: String?,
         expiresAt: String?,
         credentialCode: String?,
-        initialPoints: Double?
+        initialPoints: Double?,
+        spendNotice: CardSpendNotice? = nil
     ) throws -> EntitlementRecord {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedVal = valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        var issuer = issuer
+        if let spendNotice {
+            guard family == .standingPrivilege, !spendNotice.items.isEmpty,
+                  let card = holdings.first(where: { $0.id == holdingId && $0.active && $0.kind == .card }) else {
+                throw WorkspaceWriteError.invalidQuantity("请选择有效卡片并填写刷卡提醒。")
+            }
+            issuer = card.institution
+        }
         guard !trimmedTitle.isEmpty else {
             throw WorkspaceWriteError.invalidQuantity("请填写权益名称。")
         }
@@ -4315,17 +4324,24 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 )
             )
         }
+        let ruleText = spendNotice.map { notice in
+            var lines = notice.items.map { "\($0.label)：\($0.text)" }
+            if let calculation = notice.calculation { lines.append("折算依据：\(calculation)") }
+            return lines.joined(separator: "\n")
+        }
         let record = EntitlementRecord(
             family: family,
             issuer: issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "个人记录" : issuer,
             title: trimmedTitle,
-            valueDisplay: trimmedVal.isEmpty ? "1 份" : trimmedVal,
+            valueDisplay: ruleText ?? (trimmedVal.isEmpty ? "1 份" : trimmedVal),
             credentialCode: credentialCode?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
             linkedHoldingIds: holdingId.map { [$0] } ?? [],
             expiresAt: expiresAt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+            rewardMetadata: spendNotice.map { RewardMetadata(cardSpendNotice: $0) },
             logs: logs,
             state: .available,
-            createdAt: now
+            createdAt: now,
+            lockedFields: spendNotice == nil ? [] : ["title", "value_display", "linked_holding_ids"]
         )
         let granted = try walletRepo.grantEntitlements([record], now: now)
         reload()
@@ -5073,6 +5089,13 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             guard !ent.linkedHoldingIds.isEmpty else { continue }
             let combined = "\(ent.title) \(ent.valueDisplay)"
             guard matchesAirlineText(combined) else { continue }
+            let rateSummary: String
+            if let first = ent.rewardMetadata.cardSpendNotice?.items.first {
+                guard effectiveWalletEntitlement(ent).state == .available else { continue }
+                rateSummary = "\(ent.title)\n\(first.text)"
+            } else {
+                rateSummary = ent.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? ent.title
+            }
             for hid in ent.linkedHoldingIds {
                 guard let card = cardsByID[hid] else { continue }
                 matchedCardIDs.insert(card.id)
@@ -5083,7 +5106,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                     bankName: bank,
                     cardDisplayTitle: "\(card.name)\(tail)",
                     ruleTitle: ent.title,
-                    rateSummary: ent.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? ent.title
+                    rateSummary: rateSummary
                 ))
             }
         }

@@ -158,7 +158,48 @@ extension OffscreenSnapshotTests {
         _ = try feeRepo.grantEntitlements([longPrivilege, poolBenefit], now: timestamp)
         let feeStore = WorkspaceStore(container: feeContainer, fixedReferenceDate: day)
 
+        let noticeCard = try feeRepo.saveHolding(.init(
+            id: "snapshot-spend-card", kind: .card, institution: "中国农业银行", name: "航旅联名白金卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "1234"
+        ), now: timestamp)
+        let notice = CardSpendNotice(items: [
+            .init(label: "每月上限", text: "仅指定商户每月合计最多 3,000 分，每笔最多 300 分。"),
+            .init(label: "适用范围", text: "机票、超市等 13 类商户，主附卡同一账户合计，不是全卡上限。"),
+            .init(label: "兑换规则", text: "每 12 分兑 1 公里，每月 5 日、20 日自动转入，余分滚存。"),
+            .init(label: "支付渠道", text: "微信、支付宝等按活动规则报名，活动不提高上述限额。")
+        ], calculation: "按每元积 1 分，积满 3,000 分至少需要 ¥3,000 合格消费、至少 10 笔，折合 250 公里（3,000 ÷ 12）。",
+        references: [
+            OfferEntry(label: "积分细则", kind: .url, value: "https://example.invalid/terms", purpose: .reference),
+            OfferEntry(label: "航司卡常见问题", kind: .url, value: "https://example.invalid/faq", purpose: .reference)
+        ])
+        _ = try feeRepo.grantEntitlements([
+            .init(id: "snapshot-spend-rule", family: .standingPrivilege, issuer: noticeCard.institution,
+                  title: "消费自动累积里程（12:1）", valueDisplay: "折算至少 ¥3,000，详见完整规则",
+                  linkedHoldingIds: [noticeCard.id], rewardMetadata: .init(cardSpendNotice: notice), createdAt: timestamp),
+            .init(id: "snapshot-spend-claim", family: .recurringClaimRight, issuer: noticeCard.institution,
+                  title: "机场咖啡券", valueDisplay: "每月 1 次", linkedHoldingIds: [noticeCard.id],
+                  state: .claimable, createdAt: timestamp)
+        ], now: timestamp)
+        let noticeStore = WorkspaceStore(container: feeContainer, fixedReferenceDate: day)
+        let group = try XCTUnwrap(noticeStore.walletCardGroups().first { $0.id == noticeCard.id })
+        XCTAssertEqual(group.spendNotices.map(\.notice), [notice])
+
         return [
+            Snapshot("wallet-card-spend-notice", width: 610, height: 585) {
+                WalletCardDetailView(store: noticeStore, holdingId: noticeCard.id,
+                                     onEditHolding: { _ in }, onSelectEntitlement: { _, _ in })
+            },
+            Snapshot("compact-card-spend-notice-expanded", width: 310, height: 580) {
+                CardSpendNoticeView(sections: group.spendNotices, onCopied: { _, _ in }, isExpanded: true)
+                    .environment(\.isCompactDetail, true)
+                    .padding(16)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background(DRColor.paper)
+            },
+            Snapshot("manual-create-spend-notice", width: 450, height: 500) {
+                ManualCreateSheetView(store: noticeStore, kind: .entitlement, tracksExistingOffer: false,
+                                      entitlementFamily: .standingPrivilege)
+            },
             Snapshot("wallet-card-annual-fee-strip", width: 380, height: 144) {
                 VStack(spacing: 4) {
                     CardAnnualFeeStripView(
