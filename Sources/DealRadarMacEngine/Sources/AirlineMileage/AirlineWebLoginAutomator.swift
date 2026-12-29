@@ -251,24 +251,31 @@ public enum AirlineWebLoginAutomator {
             return JSON.stringify({ status: 'waiting_for_form' });
           }
 
-          if (accountInput.value !== USERNAME) {
+          let didMutateForm = false;
+          const normAccountVal = (accountInput.value || '').replace(/[\\s-]/g, '');
+          const normUsername = USERNAME.replace(/[\\s-]/g, '');
+          if (normAccountVal !== normUsername) {
             setNativeInputValue(accountInput, USERNAME);
+            didMutateForm = true;
           }
           if (passInput.value !== PASSWORD) {
             setNativeInputValue(passInput, PASSWORD);
+            didMutateForm = true;
           }
 
           // Automatically check visible "keep login" and "agree to terms / privacy policy" checkboxes in the active form first.
           function tickCheckboxes(root) {
+            let ticked = false;
             const checkboxes = Array.from(root.querySelectorAll('input[type="checkbox"]'));
             for (const cb of checkboxes) {
-              if (cb.checked || cb.disabled) continue;
+              if (cb.checked || cb.disabled || (cb.dataset && cb.dataset.dealRadarChecked === '1')) continue;
               const container = cb.closest('label') || cb.parentElement || cb;
               if (!isVisible(cb) && !isVisible(container)) continue;
               const nearby = ((container && (container.innerText || container.textContent)) || '').replace(/\\s+/g, '');
               const parentNearby = ((container && container.parentElement && (container.parentElement.innerText || container.parentElement.textContent)) || '').replace(/\\s+/g, '');
               const labelText = nearby || parentNearby;
               if (/(同意|隐私|协议|条款|保持登录|记住登录|记住账号|自动登录|agree|privacy|terms|keep)/i.test(labelText)) {
+                if (cb.dataset) cb.dataset.dealRadarChecked = '1';
                 if (isVisible(cb)) {
                   cb.click();
                 } else if (container && isVisible(container)) {
@@ -277,6 +284,7 @@ public enum AirlineWebLoginAutomator {
                   cb.checked = true;
                   cb.dispatchEvent(new Event('change', { bubbles: true }));
                 }
+                ticked = true;
               }
             }
 
@@ -298,10 +306,11 @@ public enum AirlineWebLoginAutomator {
               if (/(我已同意|已同意|同意|隐私|协议|条款|保持登录|记住登录)/i.test(text) && text.length <= 80) {
                 if (el.dataset) el.dataset.dealRadarChecked = '1';
                 el.click();
+                ticked = true;
               }
             }
 
-            // Handle CSS-module custom checkboxes with hashed class names (e.g. Air China React login:
+            // Handle CSS-module custom checkboxes with hashed class names (e.g. Air China Preact login:
             // `<div style="display:inline-block"><div><div style="display:none"></div></div>保持登录状态</div>`).
             const labelBoxes = Array.from(root.querySelectorAll('div, span')).filter(el => {
               if (!isVisible(el)) return false;
@@ -322,11 +331,15 @@ public enum AirlineWebLoginAutomator {
             for (const el of labelBoxes) {
               if (el.dataset) el.dataset.dealRadarChecked = '1';
               el.click();
+              ticked = true;
             }
+            return ticked;
           }
-          tickCheckboxes(passContainer);
-          if (passContainer !== activeDoc.body) {
-            tickCheckboxes(activeDoc.body);
+          if (tickCheckboxes(passContainer)) {
+            didMutateForm = true;
+          }
+          if (passContainer !== activeDoc.body && tickCheckboxes(activeDoc.body)) {
+            didMutateForm = true;
           }
 
           // If an inline image CAPTCHA input (e.g. Hainan `#validCode`, Shenzhen `#captcha`) is already visible and empty,
@@ -388,9 +401,11 @@ public enum AirlineWebLoginAutomator {
             return JSON.stringify({ status: 'manual_required' });
           }
 
-          // Wait one poll cycle when Vue/React (e.g. China Southern Element Plus) hasn't flushed reactive button unlock yet.
+          // Wait one poll cycle whenever inputs/checkboxes were just mutated or Vue/React/Preact hasn't flushed
+          // reactive state and button unlock yet (e.g. Air China Preact `agreeTerms`/`account` state commit,
+          // China Southern Element Plus `is-disabled` unlock).
           const btnCls = (submitBtn.className || '').toString().toLowerCase();
-          if (submitBtn.disabled || btnCls.includes('is-disabled') || submitBtn.getAttribute('aria-disabled') === 'true') {
+          if (didMutateForm || submitBtn.disabled || btnCls.includes('is-disabled') || submitBtn.getAttribute('aria-disabled') === 'true') {
             return JSON.stringify({ status: 'waiting_for_form' });
           }
 
@@ -491,33 +506,66 @@ public enum AirlineWebLoginAutomator {
         }
       }
 
-      // 3. Check general visible authentication error messages (including Element Plus `.el-message` / `.el-message-box`).
+      // 3. Check general visible authentication error messages (including Element Plus `.el-message` / `.el-message-box`
+      //    and CSS-module hashed error leaves such as Air China's Preact SSO validation/popover nodes).
       const errorPatterns = [
-        /密码错误|登录名或者?密码|用户名或者?密码|账号或者?密码|卡号或者?密码|账号密码错误|密码有误/,
-        /账号不存在|用户不存在|会员不存在|会员已停用|尚未注册/,
+        /密码错误|密码与登录名不匹配|登录名有误|登录名或者?密码|用户名或者?密码|账号或者?密码|卡号或者?密码|账号密码错误|密码有误/,
+        /账号不存在|账户不存在|用户不存在|会员不存在|会员已停用|尚未注册/,
         /对应多个会员账号|对应多个明珠卡号|请选择卡号登录|最大登录次数/,
-        /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|冻结该账号|冻结4小时|锁定/,
+        /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|已被锁定|被锁定|账号锁定|账户锁定|冻结该账号|冻结4小时/,
         /请先同意|请勾选.*协议|请阅读并同意|请先阅读/,
         /验证失败|验证码错误|验证码有误|验证码已过期|验证码已超时/,
-        /密码格式错误|请输入正确的|手机号码格式|登录失败|账户异常|网络繁忙/,
+        /错误密码输入次数|格式错误.*密码|需要重新设置密码|密码格式错误|请输入正确的|手机号码格式|登录失败|账户异常|网络繁忙/,
         /incorrect password|invalid password|account is frozen|account does not exist/i
       ];
-      for (const doc of docs) {
-        const textNodes = Array.from(doc.querySelectorAll(
-          '[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], .el-message, .el-message__content, .el-message-box__message, [role="alert"], #J_ErrorMsg'
-        )).filter(isVisible);
-        for (const node of textNodes) {
+      function matchErrorMessage(nodes) {
+        for (const node of nodes) {
           const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
           if (txt.length < 3 || txt.length > 140) continue;
           for (const re of errorPatterns) {
             if (re.test(txt)) {
-              return JSON.stringify({ state: 'error', message: txt });
+              return txt;
             }
           }
         }
+        return null;
+      }
+      for (const doc of docs) {
+        const semanticNodes = Array.from(doc.querySelectorAll(
+          '[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], .el-message, .el-message__content, .el-message-box__message, [role="alert"], #J_ErrorMsg'
+        )).filter(isVisible);
+        const semanticHit = matchErrorMessage(semanticNodes);
+        if (semanticHit) {
+          return JSON.stringify({ state: 'error', message: semanticHit });
+        }
+        const leafNodes = Array.from(doc.querySelectorAll('div, span, p')).filter(el => {
+          if (!isVisible(el) || el.children.length > 1) return false;
+          if (el.closest('a, button, label, header, footer, nav')) return false;
+          return true;
+        });
+        const leafHit = matchErrorMessage(leafNodes);
+        if (leafHit) {
+          return JSON.stringify({ state: 'error', message: leafHit });
+        }
       }
 
-      // 3. Check if an SMS / OTP verification code prompt is visible (standalone, MFA dialog, or China Southern `.double-verify`).
+      // 4. Check if an SMS / OTP verification code prompt is visible (standalone, MFA dialog, hashed-class fixed overlay,
+      //    or China Southern `.double-verify`).
+      function isInsideOverlay(el) {
+        if (el.closest('[class*="modal"], [class*="dialog"], [class*="mfa"], .double-verify, [role="dialog"]')) {
+          return true;
+        }
+        let cur = el.parentElement;
+        while (cur && cur !== el.ownerDocument.body) {
+          const win = (cur.ownerDocument && cur.ownerDocument.defaultView) || window;
+          const st = win.getComputedStyle(cur);
+          if (st && (st.position === 'fixed' || (st.position === 'absolute' && parseInt(st.zIndex || '0', 10) >= 100))) {
+            return true;
+          }
+          cur = cur.parentElement;
+        }
+        return false;
+      }
       for (const doc of docs) {
         const doubleVerify = doc.querySelector('.double-verify, .double-verify__form');
         if (doubleVerify && isVisible(doubleVerify)) {
@@ -530,10 +578,7 @@ public enum AirlineWebLoginAutomator {
           return /(短信验证码|6位验证码|动态码|手机验证码|验证码|verifycode|smscode|dynamicpwd|otp)/i.test(hint)
             && !/(图形验证码|validcode|imgcode)/i.test(hint);
         });
-        if (smsInput && !hasPassword) {
-          return JSON.stringify({ state: 'sms_code' });
-        }
-        if (smsInput && smsInput.closest('[class*="modal"], [class*="dialog"], [class*="mfa"], .double-verify, [role="dialog"]')) {
+        if (smsInput && (!hasPassword || isInsideOverlay(smsInput))) {
           return JSON.stringify({ state: 'sms_code' });
         }
       }

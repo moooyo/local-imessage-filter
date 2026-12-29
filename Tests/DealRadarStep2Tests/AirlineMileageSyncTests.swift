@@ -1422,7 +1422,11 @@ struct AirlineMileageSyncTests {
         let szStep2 = try await webView.evaluateJavaScript(
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "深圳航空", username: "13900139000", password: "SzPassword1")
         ) as? String
-        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(szStep2) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(szStep2) == .waitingForForm)
+        let szStep3 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "深圳航空", username: "13900139000", password: "SzPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(szStep3) == .submitted)
         let szClicked = try await webView.evaluateJavaScript("window.__clicked") as? String
         #expect(szClicked == "pwd")
 
@@ -1450,7 +1454,11 @@ struct AirlineMileageSyncTests {
         let spStep2 = try await webView.evaluateJavaScript(
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "春秋航空", username: "13800138000", password: "SpringPass1")
         ) as? String
-        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(spStep2) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(spStep2) == .waitingForForm)
+        let spStep3 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "春秋航空", username: "13800138000", password: "SpringPass1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(spStep3) == .submitted)
         let spAgreed = try await webView.evaluateJavaScript("!!window.__springSubmitted") as? Bool
         #expect(spAgreed == true)
 
@@ -1490,10 +1498,14 @@ struct AirlineMileageSyncTests {
           </div>
         </body></html>
         """)
-        let ceSSO = try await webView.evaluateJavaScript(
+        let ceSSO1 = try await webView.evaluateJavaScript(
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国东方航空", username: "6000123456", password: "CePassword1")
         ) as? String
-        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(ceSSO) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(ceSSO1) == .waitingForForm)
+        let ceSSO2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国东方航空", username: "6000123456", password: "CePassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(ceSSO2) == .submitted)
         let ceSSOSubmitted = try await webView.evaluateJavaScript("!!window.__ceSubmitted") as? Bool
         #expect(ceSSOSubmitted == true)
 
@@ -1551,10 +1563,14 @@ struct AirlineMileageSyncTests {
           </div>
         </body></html>
         """)
-        let jyStep = try await webView.evaluateJavaScript(
+        let jyStep1 = try await webView.evaluateJavaScript(
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "吉祥航空", username: "13800138000", password: "JyPassword1")
         ) as? String
-        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(jyStep) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(jyStep1) == .waitingForForm)
+        let jyStep2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "吉祥航空", username: "13800138000", password: "JyPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(jyStep2) == .submitted)
         let jyClicked = try await webView.evaluateJavaScript("window.__jyClicked") as? String
         #expect(jyClicked == "submitBtn")
 
@@ -1593,30 +1609,53 @@ struct AirlineMileageSyncTests {
         let csVcodeState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
         #expect(AirlineWebLoginAutomator.parsePageState(csVcodeState) == .captcha)
 
-        // 8. Air China CSS-module React SSO (`login.airchina.com.cn`): ticks hashed-class `保持登录状态` & `我已同意`
-        //    inline boxes and clicks hashed-class `<div style="cursor:pointer">登录</div>`.
+        // 8. Air China CSS-module Preact SSO (`login.airchina.com.cn`): commits inputs & hashed-class `保持登录状态`/`我已同意`
+        //    asynchronously via microtask (tick 1 -> `.waitingForForm`), then clicks `<div style="cursor:pointer">登录</div>`
+        //    on tick 2 (`.submitted`) once Preact state is flushed; also detects hashed-class error leaves & fixed MFA overlays.
         await loadAndWait("""
         <html><body>
           <div>
-            <input type="text" placeholder="手机号/身份证/邮箱/凤凰知音卡号" class="NxMPp5k1aOTnATRUIV6o" style="width:260px;height:36px;">
-            <input type="password" placeholder="密码" class="NxMPp5k1aOTnATRUIV6o" style="width:260px;height:36px;">
-            <div style="display:inline-block;" onclick="window.__acKeep=true;this.querySelector('.tick').style.display='block';">
+            <input id="acUser" type="text" placeholder="手机号/身份证/邮箱/凤凰知音卡号" class="NxMPp5k1aOTnATRUIV6o" style="width:260px;height:36px;"
+                   oninput="const v=this.value;Promise.resolve().then(()=>{window.__acUser=v;});">
+            <input id="acPass" type="password" placeholder="密码" class="NxMPp5k1aOTnATRUIV6o" style="width:260px;height:36px;"
+                   oninput="const v=this.value;Promise.resolve().then(()=>{window.__acPass=v;});">
+            <div style="display:inline-block;" onclick="const t=this.querySelector('.tick');Promise.resolve().then(()=>{window.__acKeep=true;t.style.display='block';});">
               <div style="display:inline-block;width:14px;height:14px;"><div class="tick" style="display:none;"></div></div>保持登录状态
             </div>
-            <div style="display:inline-block;" onclick="window.__acAgree=true;this.querySelector('.tick').style.display='block';">
+            <div style="display:inline-block;" onclick="const t=this.querySelector('.tick');Promise.resolve().then(()=>{window.__acAgree=true;t.style.display='block';});">
               <div style="display:inline-block;width:14px;height:14px;"><div class="tick" style="display:none;"></div></div>我已同意
             </div>
             <div class="GVMkbk1_1riOMoJ2R7Qg" style="cursor:pointer;width:360px;height:48px;"
-                 onclick="window.__acSubmitted=(!!window.__acKeep && !!window.__acAgree);">登录</div>
+                 onclick="window.__acSubmitted=(window.__acUser==='13800138000' && window.__acPass==='AcPassword1' && !!window.__acKeep && !!window.__acAgree);">登录</div>
+            <div id="acErr" class="_976gxZqeqKgMs3evdOs" style="display:none;width:280px;height:24px;">密码与登录名不匹配，请重新输入</div>
+            <div id="acMfa" class="H9k2xPq" style="display:none;position:fixed;left:40px;top:40px;width:320px;height:200px;">
+              <input type="text" placeholder="请输入验证码" style="width:180px;height:32px;">
+            </div>
           </div>
         </body></html>
         """)
-        let acStep = try await webView.evaluateJavaScript(
+        let acStep1 = try await webView.evaluateJavaScript(
             AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国国航", username: "13800138000", password: "AcPassword1")
         ) as? String
-        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(acStep) == .submitted)
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(acStep1) == .waitingForForm)
+        let acPremature = try await webView.evaluateJavaScript("!!window.__acSubmitted") as? Bool
+        #expect(acPremature == false)
+
+        try? await Task.sleep(for: .milliseconds(40))
+        let acStep2 = try await webView.evaluateJavaScript(
+            AirlineWebLoginAutomator.makeAutoFillScript(issuerName: "中国国航", username: "13800138000", password: "AcPassword1")
+        ) as? String
+        #expect(AirlineWebLoginAutomator.parseAutoFillStepResult(acStep2) == .submitted)
         let acSubmitted = try await webView.evaluateJavaScript("!!window.__acSubmitted") as? Bool
         #expect(acSubmitted == true)
+
+        _ = try await webView.evaluateJavaScript("document.getElementById('acErr').style.display='block';")
+        let acErrState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(acErrState) == .error("密码与登录名不匹配，请重新输入"))
+
+        _ = try await webView.evaluateJavaScript("document.getElementById('acErr').style.display='none';document.getElementById('acMfa').style.display='block';")
+        let acMfaState = try await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+        #expect(AirlineWebLoginAutomator.parsePageState(acMfaState) == .smsCode)
     }
     #endif
 }
