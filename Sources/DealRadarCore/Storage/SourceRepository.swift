@@ -336,6 +336,11 @@ public final class SourceRepository: Sendable {
             }
             if changed {
                 src.revision += 1
+                // Keep pending receipt reviews synchronized with the upgraded source revision so they stay confirmable.
+                try db.execute(sql: """
+                    UPDATE receipt_facts SET source_revision = ?, version = version + 1
+                    WHERE source_id = ? AND decision = 'pending'
+                    """, arguments: [src.revision, src.id])
                 src.discoverStatus = .pending
                 src.failureReason = nil
                 src.updatedAt = now
@@ -362,6 +367,8 @@ public final class SourceRepository: Sendable {
     }
 
     /// Fast O(1) partial-index existence check (`idx_sources_pending`) before waking AI health probes.
+    /// Excludes pure-image sources actively awaiting `.icloud` attachment download (`1...maxAttachmentRetryAttempts`)
+    /// so `processPendingQueue` does not busy-loop before `retryPendingAttachments` materializes them.
     public func hasPendingSources() throws -> Bool {
         try db.read { db in
             try Int.fetchOne(
@@ -370,8 +377,30 @@ public final class SourceRepository: Sendable {
                     SELECT 1 FROM sources
                     WHERE (discover_status = 'pending' OR fact_status = 'pending')
                       AND (discover_status = 'pending' OR discover_status IN ('done', 'skipped'))
+                      AND NOT (
+                          attachment_retry_attempts > 0
+                          AND attachment_retry_attempts <= ?
+                          AND asset_hashes_json = '[]'
+                          AND TRIM(raw_text) = ''
+                      )
                     LIMIT 1
-                """
+                """,
+                arguments: [Self.maxAttachmentRetryAttempts]
+            ) != nil
+        }
+    }
+
+    /// Fast O(1) partial-index check (`idx_sources_retry`) for sources awaiting delayed `.icloud` attachment retries.
+    public func hasPendingAttachmentRetries() throws -> Bool {
+        try db.read { db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT 1 FROM sources
+                    WHERE attachment_retry_attempts > 0 AND attachment_retry_attempts <= ?
+                    LIMIT 1
+                """,
+                arguments: [Self.maxAttachmentRetryAttempts]
             ) != nil
         }
     }
@@ -384,6 +413,12 @@ public final class SourceRepository: Sendable {
                     SELECT * FROM sources
                     WHERE (discover_status = 'pending' OR fact_status = 'pending')
                       AND (discover_status = 'pending' OR discover_status IN ('done', 'skipped'))
+                      AND NOT (
+                          attachment_retry_attempts > 0
+                          AND attachment_retry_attempts <= ?
+                          AND asset_hashes_json = '[]'
+                          AND TRIM(raw_text) = ''
+                      )
                     ORDER BY
                         CASE kind
                             WHEN 'manual' THEN 0
@@ -395,7 +430,26 @@ public final class SourceRepository: Sendable {
                         received_at DESC
                     LIMIT ?
                 """,
-                arguments: [limit]
+                arguments: [Self.maxAttachmentRetryAttempts, limit]
+            )
+        }
+    }
+
+    /// Returns distinct `offer_id` values for applied `.enrollment` `receipt_facts` recorded by `sourceId`.
+    public func fetchAppliedEnrollmentOfferIds(forSourceId sourceId: String) throws -> [String] {
+        try db.read { db in
+            try String.fetchAll(
+                db,
+                sql: """
+                    SELECT DISTINCT offer_id
+                    FROM receipt_facts
+                    WHERE source_id = ?
+                      AND category = ?
+                      AND decision = ?
+                      AND offer_id IS NOT NULL
+                    ORDER BY offer_id ASC
+                """,
+                arguments: [sourceId, FactCategory.enrollment.rawValue, ReceiptFact.Decision.applied.rawValue]
             )
         }
     }
@@ -1274,7 +1328,7 @@ public final class SourceRepository: Sendable {
         for source: SourceRecord,
         windowDays: Double = 14.0
     ) throws -> RecentDuplicateSourceMatch? {
-        guard source.kind != .manual, source.discoveredRevision == 0 else { return nil }
+        guard source.kind != .manual && source.kind != .poster, source.discoveredRevision == 0 else { return nil }
         let normText = SourceRecord.normalizeTextForExactRepostMatch(source.rawText)
         let targetAssets = Set(source.assetHashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         guard let fingerprint = source.repostFingerprint
@@ -1337,4 +1391,10 @@ public final class SourceRepository: Sendable {
             return RecentDuplicateSourceMatch(matchedSourceId: matchedSourceID, activeOfferIds: activeIDs)
         }
     }
+}
+
+public extension SourceRepository.FactPlan {
+    var factItem: FactReadItem { fact }
+    var targetOffer: OfferRecord? { target }
+    var unresolvedOffers: [OfferRecord] { unresolved }
 }

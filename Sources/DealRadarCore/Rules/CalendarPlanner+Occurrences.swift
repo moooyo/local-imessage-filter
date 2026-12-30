@@ -69,7 +69,7 @@ extension CalendarPlanner {
         return resolvedEnrollmentSlots(
             for: offer,
             planning: planning,
-            governingTimeZone: governingTimeZone(for: planning),
+            governingTimeZone: governingTimeZone(for: offer, planning: planning),
             periodBounds: periodBounds(for: periodKey),
             offerValidity: offer.deadline.flatMap(parseDeadline)
         )
@@ -125,8 +125,11 @@ extension CalendarPlanner {
                 case .timed(let last):
                     if let exact = slot.exactTime {
                         if exact > last { continue }
-                    } else if slot.localDate > civilDate(of: last, in: govTZ) {
-                        continue
+                    } else {
+                        guard let startOfDay = slot.localDate.date(in: govTZ.identifier, hour: 0, minute: 0),
+                              startOfDay < last else {
+                            continue
+                        }
                     }
                 }
             }
@@ -166,7 +169,8 @@ extension CalendarPlanner {
             to: endDate,
             localTimeZone: localTimeZone,
             includeInactiveStates: includeInactiveStates,
-            quotaIndex: quotaIndex
+            quotaIndex: quotaIndex,
+            includeDistinctCampaignDeadlines: false
         )
     }
 
@@ -183,7 +187,9 @@ extension CalendarPlanner {
         expandTrackedOccurrences(
             offers: [offer], participations: [participation], holdings: holdings, profile: profile,
             from: startDate, to: endDate, includeInactiveStates: true,
-            quotaIndex: makeQuotaIndex(offers: [offer], participations: participations), forDetailDisplay: true
+            quotaIndex: makeQuotaIndex(offers: [offer], participations: participations),
+            forDetailDisplay: true,
+            includeDistinctCampaignDeadlines: false
         )
     }
 
@@ -197,7 +203,8 @@ extension CalendarPlanner {
         localTimeZone: TimeZone = .current,
         includeInactiveStates: Bool = false,
         quotaIndex: QuotaIndex,
-        forDetailDisplay: Bool = false
+        forDetailDisplay: Bool = false,
+        includeDistinctCampaignDeadlines: Bool = true
     ) -> [TrackedOccurrence] {
         let offerByID = Dictionary(
             uniqueKeysWithValues: offers.filter { $0.deletedAt == nil }.map { ($0.id, $0) }
@@ -223,7 +230,7 @@ extension CalendarPlanner {
             }
 
             let planning = offer.planningRules
-            let govTZ = governingTimeZone(for: planning)
+            let govTZ = governingTimeZone(for: offer, planning: planning)
             let govStartCivil = civilDate(of: startDate, in: govTZ)
             let govEndCivil = civilDate(of: endDate, in: govTZ)
             if !forDetailDisplay, let pBounds,
@@ -245,13 +252,14 @@ extension CalendarPlanner {
                 periodBounds: pBounds,
                 offerValidity: offerValidity
             )
+            let enrollmentDates = Set(validSlots.map(\.localDate))
             let enrollmentFallback: EnrollmentState = validSlots.count > 1 ? .notEnrolled : part.enrollmentState
 
             for slot in validSlots {
                 if let exact = slot.exactTime {
                     guard exact >= startDate && exact <= endDate else { continue }
                 } else {
-                    if case .timed(let last) = offerValidity, last < startDate { continue }
+                    if case .timed(let last) = offerValidity, last <= startDate { continue }
                     guard slot.localDate >= govStartCivil && slot.localDate <= govEndCivil else { continue }
                 }
                 let identity = OccurrenceIdentity(
@@ -367,6 +375,80 @@ extension CalendarPlanner {
                     }
                 }
             }
+
+            // 3. Campaign deadline (primary occurrence when no enrollment window / drop schedule exists,
+            // or distinct deadline on a date not already covered by an enrollment window when requested).
+            let isPrimaryCampaignDeadline = (effectiveEnrollmentMode == .auto || effectiveEnrollmentMode == .none)
+                && planning?.dropSchedule == nil
+            if (isPrimaryCampaignDeadline || includeDistinctCampaignDeadlines),
+               let offerValidity {
+                let deadlineLocalDate: CivilDate
+                let deadlineExactTime: Date?
+                let deadlineSlotKey: String
+                switch offerValidity {
+                case .dateOnly(let civil):
+                    deadlineLocalDate = civil
+                    deadlineExactTime = nil
+                    deadlineSlotKey = OccurrenceIdentity.dateSlotKey(civil)
+                case .timed(let instant):
+                    let parts = dateComponents(of: instant, in: govTZ)
+                    deadlineLocalDate = parts.civil
+                    deadlineExactTime = instant
+                    deadlineSlotKey = OccurrenceIdentity.timedSlotKey(parts.civil, hour: parts.hour, minute: parts.minute)
+                }
+
+                let withinPeriod = pBounds.map { deadlineLocalDate >= $0.start && deadlineLocalDate <= $0.end } ?? true
+                let withinWindow: Bool
+                if let exact = deadlineExactTime {
+                    withinWindow = exact >= startDate && exact <= endDate
+                } else {
+                    withinWindow = deadlineLocalDate >= govStartCivil && deadlineLocalDate <= govEndCivil
+                }
+
+                if withinPeriod && !enrollmentDates.contains(deadlineLocalDate) && withinWindow {
+                    let identity = OccurrenceIdentity(
+                        participationID: part.id,
+                        offerID: offer.id,
+                        periodKey: part.periodKey,
+                        kind: .campaignDeadline,
+                        slotKey: deadlineSlotKey
+                    )
+                    let recordedState = occurrenceStates[identity.stateKey]?.status ?? .notEnrolled
+                    if forDetailDisplay || fitStatus != .ineligible || recordedState == .enrolled {
+                        let deadlineQuotaExhausted = quotaIndex.isExhausted(
+                            for: part,
+                            quota: planning?.periodQuota,
+                            on: deadlineLocalDate
+                        )
+                        let occState: EnrollmentState
+                        if recordedState != .notEnrolled {
+                            occState = recordedState
+                        } else if deadlineQuotaExhausted {
+                            occState = .skipped
+                        } else {
+                            occState = .notEnrolled
+                        }
+                        let requiresFitVerification = (fitStatus == .pending && occState != .enrolled)
+                        if includeInactiveStates || (occState != .skipped && occState != .enrolled) {
+                            results.append(
+                                TrackedOccurrence(
+                                    identity: identity,
+                                    issuer: offer.issuer,
+                                    offerTitle: offer.title,
+                                    localDate: deadlineLocalDate,
+                                    exactTime: deadlineExactTime,
+                                    governingTimeZoneID: govTZ.identifier,
+                                    effectiveState: occState,
+                                    reminderLevel: isPrimaryCampaignDeadline ? part.reminderLevel : .off,
+                                    requiresFitVerification: requiresFitVerification,
+                                    requiresEnrollmentVerification: false,
+                                    label: requiresFitVerification ? "核对活动截止" : "活动截止"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         return results.sorted { lhs, rhs in
@@ -383,12 +465,13 @@ extension CalendarPlanner {
         case yearly(Int)
         case quarterly(Int, Int)
         case monthly(Int, Int)
-        case weekly(isoYear: Int, isoWeek: Int)
+        case weekly(weekStart: CivilDate)
         case daily(CivilDate)
     }
 
     /// Decode each participation once per expansion. Opaque IDs count only if the participation
-    /// fits entirely within a single quota bucket; a month alone cannot identify a particular week.
+    /// fits entirely within a single quota bucket; a month alone cannot identify a particular week
+    /// or a mid-month reset cycle.
     struct QuotaIndex: Sendable {
         private struct Key: Hashable {
             let offer: String
@@ -404,14 +487,14 @@ extension CalendarPlanner {
 
         private let counts: [Key: Int]
 
-        init(participations: [ParticipationRecord], periodsByOfferID: [String: QuotaPeriod]) {
+        init(participations: [ParticipationRecord], quotasByOfferID: [String: PeriodQuota]) {
             var actions: [Key: Set<String>] = [:]
-            if !periodsByOfferID.isEmpty {
+            if !quotasByOfferID.isEmpty {
                 for part in participations where part.quotaUseIdsJSON != "[]" {
-                    guard let period = periodsByOfferID[part.offerId] else { continue }
-                    lazy var fallback = quotaBucket(forPeriodKey: part.periodKey, period: period)
+                    guard let quota = quotasByOfferID[part.offerId] else { continue }
+                    lazy var fallback = quotaBucket(forPeriodKey: part.periodKey, quota: quota)
                     for use in ParticipationRecord.resolvedQuotaUses(from: part.quotaUseIds) {
-                        let bucket = use.occurredOn.map { quotaBucket(for: $0, period: period) } ?? fallback
+                        let bucket = use.occurredOn.map { quotaBucket(for: $0, quota: quota) } ?? fallback
                         if let bucket { actions[Key(part, bucket), default: []].insert(use.actionId) }
                     }
                 }
@@ -420,8 +503,8 @@ extension CalendarPlanner {
         }
 
         func count(for part: ParticipationRecord, quota: PeriodQuota, on day: CivilDate? = nil) -> Int {
-            let bucket = day.map { quotaBucket(for: $0, period: quota.period) }
-                ?? quotaBucket(forPeriodKey: part.periodKey, period: quota.period)
+            let bucket = day.map { quotaBucket(for: $0, quota: quota) }
+                ?? quotaBucket(forPeriodKey: part.periodKey, quota: quota)
             guard let bucket else { return 0 }
             return counts[Key(part, bucket), default: 0]
         }
@@ -443,58 +526,78 @@ extension CalendarPlanner {
             quotaOfferIDs.insert(part.offerId)
         }
         guard !quotaOfferIDs.isEmpty else {
-            return QuotaIndex(participations: [], periodsByOfferID: [:])
+            return QuotaIndex(participations: [], quotasByOfferID: [:])
         }
-        var periodsByOfferID: [String: QuotaPeriod] = [:]
-        periodsByOfferID.reserveCapacity(quotaOfferIDs.count)
+        var quotasByOfferID: [String: PeriodQuota] = [:]
+        quotasByOfferID.reserveCapacity(quotaOfferIDs.count)
         for offer in offers where offer.deletedAt == nil && quotaOfferIDs.contains(offer.id) {
-            if let period = offer.planningRules?.periodQuota?.period {
-                periodsByOfferID[offer.id] = period
+            if let quota = offer.planningRules?.periodQuota {
+                quotasByOfferID[offer.id] = quota
             }
         }
-        return QuotaIndex(participations: participations, periodsByOfferID: periodsByOfferID)
+        return QuotaIndex(participations: participations, quotasByOfferID: quotasByOfferID)
     }
 
-    private static func quotaBucket(for date: CivilDate, period: QuotaPeriod) -> QuotaBucket {
-        switch period {
+    private static func clampedDay(year: Int, month: Int, day: Int) -> Int {
+        max(1, min(day, CivilDate.daysInMonth(year: year, month: month)))
+    }
+
+    private static func quotaBucket(for date: CivilDate, quota: PeriodQuota) -> QuotaBucket {
+        switch quota.period {
         case .total:
             return .total
         case .yearly:
+            let resetDay = quota.resetDay.map { max(1, min(31, $0)) } ?? 1
+            if resetDay > 1 && date.month == 1 && date.day < clampedDay(year: date.year, month: 1, day: resetDay) {
+                return .yearly(date.year - 1)
+            }
             return .yearly(date.year)
         case .quarterly:
-            return .quarterly(date.year, (date.month - 1) / 3 + 1)
+            let quarter = (date.month - 1) / 3 + 1
+            let resetDay = quota.resetDay.map { max(1, min(31, $0)) } ?? 1
+            let startMonth = (quarter - 1) * 3 + 1
+            if resetDay > 1 && date.month == startMonth && date.day < clampedDay(year: date.year, month: startMonth, day: resetDay) {
+                return quarter == 1 ? .quarterly(date.year - 1, 4) : .quarterly(date.year, quarter - 1)
+            }
+            return .quarterly(date.year, quarter)
         case .monthly:
+            let resetDay = quota.resetDay.map { max(1, min(31, $0)) } ?? 1
+            if resetDay > 1 && date.day < clampedDay(year: date.year, month: date.month, day: resetDay) {
+                return date.month == 1 ? .monthly(date.year - 1, 12) : .monthly(date.year, date.month - 1)
+            }
             return .monthly(date.year, date.month)
         case .weekly:
-            let iso = isoWeek(of: date)
-            return .weekly(isoYear: iso.year, isoWeek: iso.week)
+            let startWeekday = quota.resetDay.flatMap { (1...7).contains($0) ? $0 : nil } ?? 1
+            let weekday = isoWeekday(of: date)
+            let delta = (weekday - startWeekday + 7) % 7
+            return .weekly(weekStart: date.addingDays(-delta))
         case .daily:
             return .daily(date)
         }
     }
 
-    /// Returns `true` when `periodKey` does not fit within a single quota bucket for `period`
-    /// (for example, monthly caps tracked under a quarterly, yearly, cross-month week, or custom period key),
+    /// Returns `true` when `periodKey` does not fit within a single quota bucket for `quota`
+    /// (for example, monthly caps under a quarterly key, or a mid-month `resetDay` splitting a calendar month),
     /// meaning quota uses require an explicit calendar date to be counted.
-    static func requiresExplicitQuotaDate(forPeriodKey periodKey: String, period: QuotaPeriod) -> Bool {
-        quotaBucket(forPeriodKey: periodKey, period: period) == nil
+    static func requiresExplicitQuotaDate(forPeriodKey periodKey: String, quota: PeriodQuota) -> Bool {
+        quotaBucket(forPeriodKey: periodKey, quota: quota) == nil
     }
 
-    private static func quotaBucket(forPeriodKey periodKey: String, period: QuotaPeriod) -> QuotaBucket? {
-        if period == .total { return .total }
+    private static func quotaBucket(forPeriodKey periodKey: String, quota: PeriodQuota) -> QuotaBucket? {
+        if quota.period == .total { return .total }
         guard let bounds = periodBounds(for: periodKey) else { return nil }
-        let startBucket = quotaBucket(for: bounds.start, period: period)
-        let endBucket = quotaBucket(for: bounds.end, period: period)
+        let startBucket = quotaBucket(for: bounds.start, quota: quota)
+        let endBucket = quotaBucket(for: bounds.end, quota: quota)
         return startBucket == endBucket ? startBucket : nil
     }
 
-    private static func isoWeek(of date: CivilDate) -> (year: Int, week: Int) {
-        let cal = ISO8601Timestamp.utcISO8601Calendar
+    private static func isoWeekday(of date: CivilDate) -> Int {
+        let cal = ISO8601Timestamp.utcGregorianCalendar
         guard let dt = cal.date(from: DateComponents(year: date.year, month: date.month, day: date.day, hour: 12)) else {
-            return (date.year, 1)
+            return 1
         }
-        let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: dt)
-        return (comps.yearForWeekOfYear ?? date.year, comps.weekOfYear ?? 1)
+        let raw = cal.component(.weekday, from: dt)
+        return raw == 1 ? 7 : raw - 1
     }
 
     private static func dateComponents(of date: Date, in timeZone: TimeZone) -> (civil: CivilDate, hour: Int, minute: Int) {
@@ -535,7 +638,7 @@ extension CalendarPlanner {
                 case .dateOnly(let maxCivil):
                     guard civil <= maxCivil else { return false }
                 case .timed(let maxInstant):
-                    guard instant <= maxInstant else { return false }
+                    guard instant < maxInstant else { return false }
                 }
             }
             return true

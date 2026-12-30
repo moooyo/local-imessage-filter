@@ -173,6 +173,23 @@ public enum EvidenceGuard {
         return (offset, clause.map(String.init) ?? text)
     }
 
+    /// Checks whether an allowance pool's configured rolling rule, active buckets, and active logs
+    /// are all unit-compatible with `unit`, preventing empty rolling pools from absorbing wrong-unit SMS debits.
+    static func poolAcceptsUnit(_ unit: MeasureUnit, pool: EntitlementRecord) -> Bool {
+        if let ruleUnit = pool.rewardMetadata.rollingExpiryRule?.unit, ruleUnit != unit {
+            return false
+        }
+        if pool.bucketsJSON != "[]" {
+            let incompatibleBucket = pool.buckets.contains {
+                $0.kind == .redeemableExpiry && $0.quantity.minorUnits > 0 && $0.quantity.unit != unit
+            }
+            if incompatibleBucket {
+                return false
+            }
+        }
+        return pool.logs.allSatisfy { $0.deletedAt != nil || $0.unit == unit }
+    }
+
     /// Conservatively resolves active allowance-pool candidates for a `.usage` or `.balanceCheckpoint` fact.
     /// Returned candidates are always sorted by stable `EntitlementRecord.id` so behavior never depends on repository order.
     public static func resolveAllowancePoolCandidates(
@@ -197,9 +214,7 @@ public enum EvidenceGuard {
 
         // Never pick an incompatible unit, even if the bank has only one pool.
         if let unit = item.unit {
-            candidates = candidates.filter { pool in
-                pool.logs.allSatisfy { $0.deletedAt != nil || $0.unit == unit }
-            }
+            candidates = candidates.filter { Self.poolAcceptsUnit(unit, pool: $0) }
         }
         let compatible = candidates
         guard !compatible.isEmpty else { return [] }
@@ -513,7 +528,7 @@ public enum EvidenceGuard {
                 family = cash ? .recurringClaimRight : .voucherInstance
             }
             let effectiveCode = state == .available ? code : nil
-            let isPointsOrMilesBatch = fact.amount?.unit == .miles || fact.amount?.unit == .points
+            let isPointsOrMilesBatch = item.unit == .miles || item.unit == .points
             let count = (cash || effectiveCode != nil || isPointsOrMilesBatch) ? 1 : max(1, item.quantity ?? 1)
             let signedAmount: ScaledQuantity? = fact.amount.map { qty in
                 isCashCreditReversal

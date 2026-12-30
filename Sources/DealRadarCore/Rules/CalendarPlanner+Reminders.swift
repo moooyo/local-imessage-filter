@@ -190,7 +190,8 @@ extension CalendarPlanner {
 
             // MARK: Trigger 1C — Unwaived Card Annual Fee Billing Dates (7d + 1d)
             let today = civilDate(of: now, in: localTimeZone)
-            for feeEvent in activeCardAnnualFeeEvents(holdings: holdings, asOf: today)
+            let feeRangeEnd = civilDate(of: horizonEnd, in: localTimeZone).addingDays(7)
+            for feeEvent in activeCardAnnualFeeEvents(holdings: holdings, from: today, to: feeRangeEnd)
             where !feeEvent.annualFee.reminderMuted {
                 let holding = feeEvent.holding
                 let fee = feeEvent.annualFee
@@ -249,7 +250,8 @@ extension CalendarPlanner {
             to: expansionEnd,
             localTimeZone: localTimeZone,
             includeInactiveStates: false,
-            quotaIndex: quotaIndex
+            quotaIndex: quotaIndex,
+            includeDistinctCampaignDeadlines: false
         )
 
         let offerByID = Dictionary(
@@ -265,12 +267,13 @@ extension CalendarPlanner {
             case .enrollmentWindow, .campaignDeadline:
                 // Unknown enrollment mechanisms prompt verification instead of scheduling a mandatory signup alert.
                 guard !occ.requiresEnrollmentVerification else { continue }
+                let bodyPrefix = occ.identity.kind == .campaignDeadline ? "活动截止提醒" : "活动报名/截止提醒"
                 let generated: [ScheduledReminder]
                 if let deadline = occ.exactTime {
                     generated = makeTimedLeadReminders(
                         eventIdentity: eventID,
                         title: "\(occ.issuer) · \(occ.offerTitle)",
-                        bodyPrefix: "活动报名/截止提醒",
+                        bodyPrefix: bodyPrefix,
                         deadline: deadline,
                         leads: [("1d", 86_400), ("1h", 3_600)],
                         isMustGrab: false,
@@ -286,7 +289,7 @@ extension CalendarPlanner {
                     generated = makeDateOnlyLeadReminders(
                         eventIdentity: eventID,
                         title: "\(occ.issuer) · \(occ.offerTitle)",
-                        bodyPrefix: "活动报名/截止提醒",
+                        bodyPrefix: bodyPrefix,
                         localDate: occ.localDate,
                         dayLeads: [("1d", 1)],
                         daytimeHour: daytimeHour,
@@ -382,7 +385,11 @@ extension CalendarPlanner {
                 let existingRuleFires = ruleFireDatesByParticipation[part.id] ?? []
                 let existingRuleFiresByKey = ruleFireDatesByOccurrenceKey[part.id] ?? [:]
                 let occurrenceStates = part.occurrenceStates
-                var emittedPersonalFires: [Date] = []
+                enum EmittedPersonalKey: Hashable {
+                    case occurrence(String, Date)
+                    case unbound(Date)
+                }
+                var emittedPersonalKeys = Set<EmittedPersonalKey>()
                 for pr in activePersonalReminders {
                     guard let rawFire = ISO8601Timestamp.date(from: pr.fireAt),
                           TimeZone(identifier: pr.timeZone) != nil else {
@@ -423,7 +430,8 @@ extension CalendarPlanner {
                         continue
                     }
                     // Deduplicate action-bound and unbound reminders against final (post-quiet-hour) rule fire times
-                    // within 10 minutes; preserve explicit independent memos as distinct reminders.
+                    // within 10 minutes and against duplicate non-memo reminders targeting the same action & instant;
+                    // preserve all distinct independent memos even when quiet hours align them to `quietEndHour:00`.
                     switch pr.target {
                     case .independentMemo:
                         break
@@ -432,15 +440,17 @@ extension CalendarPlanner {
                         if targetRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
                             continue
                         }
+                        guard emittedPersonalKeys.insert(.occurrence(stateKey, finalFire)).inserted else {
+                            continue
+                        }
                     case nil:
                         if existingRuleFires.contains(where: { abs($0.timeIntervalSince(finalFire)) <= 600 }) {
                             continue
                         }
+                        guard emittedPersonalKeys.insert(.unbound(finalFire)).inserted else {
+                            continue
+                        }
                     }
-                    if emittedPersonalFires.contains(where: { $0 == finalFire }) {
-                        continue
-                    }
-                    emittedPersonalFires.append(finalFire)
                     if let reminder = ScheduledReminder(
                         eventIdentity: .trackedOccurrence(occID),
                         offsetLabel: "at",
@@ -517,7 +527,8 @@ extension CalendarPlanner {
             to: end,
             localTimeZone: localTimeZone,
             includeInactiveStates: true,
-            quotaIndex: quotaIndex
+            quotaIndex: quotaIndex,
+            includeDistinctCampaignDeadlines: false
         )
     }
 
@@ -677,7 +688,16 @@ extension CalendarPlanner {
                 let hasOpenUnexpired = relevant.contains { occ in
                     guard occ.effectiveState == .notEnrolled else { return false }
                     if let deadline = occurrenceDeadline(for: occ, offer: offer) {
-                        return occ.exactTime != nil ? (now <= deadline) : (now < deadline)
+                        if occ.exactTime != nil {
+                            guard finalFire < deadline, now <= deadline else { return false }
+                        } else {
+                            let occTZ = TimeZone(identifier: occ.governingTimeZoneID) ?? govTZ
+                            guard civilDate(of: finalFire, in: occTZ) <= occ.localDate,
+                                  finalFire < deadline,
+                                  now < deadline else {
+                                return false
+                            }
+                        }
                     }
                     return true
                 }
@@ -687,19 +707,21 @@ extension CalendarPlanner {
             }
             // Prevent unbound reminders that previously deduplicated against a now-completed occurrence's
             // rule reminder from resurrecting once that occurrence is completed or skipped.
-            let matchesCompletedRule = periodOccurrences.contains { occ in
-                occ.effectiveState != .notEnrolled &&
-                ruleFireDatesForOccurrence(occ, offer: offer, profile: profile, localTimeZone: localTimeZone)
-                    .contains { abs($0.timeIntervalSince(finalFire)) <= 600 }
-            }
-            if matchesCompletedRule {
-                let matchesOpenRule = periodOccurrences.contains { occ in
-                    occ.effectiveState == .notEnrolled &&
+            if participation.reminderLevel != .off {
+                let matchesCompletedRule = periodOccurrences.contains { occ in
+                    occ.effectiveState != .notEnrolled &&
                     ruleFireDatesForOccurrence(occ, offer: offer, profile: profile, localTimeZone: localTimeZone)
                         .contains { abs($0.timeIntervalSince(finalFire)) <= 600 }
                 }
-                if !matchesOpenRule {
-                    return false
+                if matchesCompletedRule {
+                    let matchesOpenRule = periodOccurrences.contains { occ in
+                        occ.effectiveState == .notEnrolled &&
+                        ruleFireDatesForOccurrence(occ, offer: offer, profile: profile, localTimeZone: localTimeZone)
+                            .contains { abs($0.timeIntervalSince(finalFire)) <= 600 }
+                    }
+                    if !matchesOpenRule {
+                        return false
+                    }
                 }
             }
             return true

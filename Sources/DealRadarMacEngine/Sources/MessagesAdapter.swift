@@ -18,6 +18,9 @@ public enum MessagesPermissionStatus: Equatable, Sendable {
 public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     public static let defaultChatDBURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Messages/chat.db")
+    public static let maxAttachmentRetryAttempts = SourceRepository.maxAttachmentRetryAttempts
+    public static let automaticRetryCooldownSeconds: TimeInterval = 30
+    private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     public let streamKey: String = "messages:default"
     public let chatDBURL: URL
@@ -156,7 +159,10 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 throw sqliteError(db)
             }
             defer { sqlite3_finalize(stmt) }
-            return sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : 0
+            let stepRC = sqlite3_step(stmt)
+            if stepRC == SQLITE_ROW { return sqlite3_column_int64(stmt, 0) }
+            if stepRC == SQLITE_DONE { return 0 }
+            throw sqliteError(db)
         }
     }
 
@@ -248,10 +254,15 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         return SourcePageResult(capturedSources: captured, rawRowCount: rows.count, reachedEnd: rows.count < limit)
     }
 
-    /// Re-checks sources with `attachment_retry_attempts` in `1...2` to pick up delayed `.icloud` downloads,
-    /// reusing a single read-only `chat.db` handle across the entire pending batch.
+    /// Re-checks sources with `attachment_retry_attempts` in `1...maxAttachmentRetryAttempts` to pick up delayed
+    /// `.icloud` downloads, reusing a single read-only `chat.db` handle across the entire pending batch.
+    /// - When `ignoreCooldown` is `false` (automatic background calls), attachments already present on disk are
+    ///   materialized immediately, while still-missing attachments whose `updatedAt` is `< automaticRetryCooldownSeconds`
+    ///   ago skip consuming a retry attempt so rapid FS watcher bursts never exhaust retries before iCloud finishes.
+    /// - Pure-image sources whose attachment row disappeared or whose retries are exhausted settle cleanly to `.skipped`
+    ///   instead of looping in `.failed`.
     @discardableResult
-    public func retryPendingAttachments() throws -> Int {
+    public func retryPendingAttachments(ignoreCooldown: Bool = false, now: Date = Date()) throws -> Int {
         let pending = try sourceRepo.listAttachmentRetrySources()
         guard !pending.isEmpty else { return 0 }
 
@@ -264,10 +275,10 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         }
 
         // Open `chat.db` once for the entire retry batch instead of opening/closing per source.
-        var pathsByGUID: [String: [String]] = [:]
+        var attachmentsByGUID: [String: MessageImageAttachments] = [:]
         if !guidList.isEmpty {
-            pathsByGUID = try withReadOnlyDB { db in
-                var map: [String: [String]] = [:]
+            attachmentsByGUID = try withReadOnlyDB { db in
+                var map: [String: MessageImageAttachments] = [:]
                 map.reserveCapacity(guidList.count)
                 for guid in Set(guidList) {
                     map[guid] = try fetchAttachmentPaths(forMessageGUID: guid, in: db)
@@ -276,18 +287,55 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             }
         }
 
+        let nowISO = ISO8601Timestamp.string(from: now)
         var materializedCount = 0
+
         for src in pending {
+            let hasText = !src.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || src.evidenceBlocks.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let inCooldown: Bool = {
+                guard !ignoreCooldown,
+                      let updatedDate = ISO8601Timestamp.date(from: src.updatedAt) else {
+                    return false
+                }
+                return now.timeIntervalSince(updatedDate) < Self.automaticRetryCooldownSeconds
+            }()
+
+            func settlePureImageSourceIfEmpty(_ updated: SourceRecord) throws {
+                guard !hasText && updated.assetHashes.isEmpty else { return }
+                let nextDiscover: LaneStatus? = (updated.discoverStatus == .pending || updated.discoverStatus == .failed) ? .skipped : nil
+                let nextFact: LaneStatus? = (updated.factStatus == .pending || updated.factStatus == .failed) ? .skipped : nil
+                if nextDiscover != nil || nextFact != nil {
+                    try sourceRepo.markSourceLaneStatus(
+                        sourceId: updated.id,
+                        discoverStatus: nextDiscover,
+                        factStatus: nextFact,
+                        failureReason: nil,
+                        expectedRevision: updated.revision,
+                        now: nowISO
+                    )
+                }
+            }
+
             guard let guid = src.upstreamId, !guid.isEmpty else {
-                _ = try sourceRepo.updateAttachmentRetry(sourceId: src.id, stillMissing: false)
+                let updated = try sourceRepo.updateAttachmentRetry(sourceId: src.id, stillMissing: false, now: nowISO)
+                try settlePureImageSourceIfEmpty(updated)
                 continue
             }
-            let paths = pathsByGUID[guid] ?? []
+
+            let attachments = attachmentsByGUID[guid] ?? MessageImageAttachments()
+            if attachments.isEmpty {
+                if inCooldown { continue }
+                let updated = try sourceRepo.updateAttachmentRetry(sourceId: src.id, stillMissing: false, now: nowISO)
+                try settlePureImageSourceIfEmpty(updated)
+                continue
+            }
+
             let existingHashes = Set(src.assetHashes)
             var newHashes: [String] = []
             var newVisionCodes: [VisionCodeRegion] = []
-            var anyMissing = false
-            for path in paths {
+            var anyMissing = attachments.hasUnmaterializedImage
+            for path in attachments.paths {
                 if FileManager.default.fileExists(atPath: path) {
                     do {
                         let (ref, data) = try ingestImageAttachmentWithData(atPath: path, sourceId: src.id)
@@ -304,13 +352,44 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                     anyMissing = true
                 }
             }
-            let updated = try sourceRepo.updateAttachmentRetry(
-                sourceId: src.id,
-                materializedHashes: newHashes,
-                visionCodes: newVisionCodes,
-                stillMissing: anyMissing
-            )
-            if updated.revision > src.revision { materializedCount += 1 }
+
+            if !newHashes.isEmpty || !newVisionCodes.isEmpty {
+                let updated = try sourceRepo.updateAttachmentRetry(
+                    sourceId: src.id,
+                    materializedHashes: newHashes,
+                    visionCodes: newVisionCodes,
+                    stillMissing: anyMissing,
+                    now: nowISO
+                )
+                if updated.revision > src.revision { materializedCount += 1 }
+            } else if anyMissing {
+                if inCooldown { continue }
+                let updated = try sourceRepo.updateAttachmentRetry(
+                    sourceId: src.id,
+                    stillMissing: true,
+                    now: nowISO
+                )
+                if updated.attachmentRetryAttempts > Self.maxAttachmentRetryAttempts {
+                    try settlePureImageSourceIfEmpty(updated)
+                }
+            } else {
+                let updated = try sourceRepo.updateAttachmentRetry(
+                    sourceId: src.id,
+                    stillMissing: false,
+                    now: nowISO
+                )
+                if updated.discoverStatus == .failed && !updated.assetHashes.isEmpty {
+                    try sourceRepo.markSourceLaneStatus(
+                        sourceId: updated.id,
+                        discoverStatus: .pending,
+                        failureReason: nil,
+                        expectedRevision: updated.revision,
+                        now: nowISO
+                    )
+                } else {
+                    try settlePureImageSourceIfEmpty(updated)
+                }
+            }
         }
         return materializedCount
     }
@@ -426,6 +505,13 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
 
     // MARK: - Private Helpers
 
+    private struct MessageImageAttachments {
+        var paths: [String] = []
+        var hasUnmaterializedImage: Bool = false
+
+        var isEmpty: Bool { paths.isEmpty && !hasUnmaterializedImage }
+    }
+
     private struct RawMessageRow {
         let rowID: Int64
         let guid: String
@@ -433,16 +519,17 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         let text: String
         let date: Date
         let attachmentPaths: [String]
+        let hasPendingImageAttachment: Bool
     }
 
     private func buildSourceRecord(row: RawMessageRow) -> SourceRecord? {
-        guard !row.text.isEmpty || !row.attachmentPaths.isEmpty else { return nil }
+        guard !row.text.isEmpty || !row.attachmentPaths.isEmpty || row.hasPendingImageAttachment else { return nil }
         let sourceID = DeterministicUUID.make(name: "source:\(streamKey):\(row.guid.isEmpty ? String(row.rowID) : row.guid)")
         let receivedISO = ISO8601Timestamp.string(from: row.date)
 
         var assetHashes: [String] = []
         var visionCodes: [VisionCodeRegion] = []
-        var missingAttachment = false
+        var missingAttachment = row.hasPendingImageAttachment
 
         for path in row.attachmentPaths {
             if FileManager.default.fileExists(atPath: path) {
@@ -532,15 +619,17 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             guard stepRC == SQLITE_DONE else { throw sqliteError(db) }
             guard !rows.isEmpty else { return ([], extremeID) }
 
-            let attachmentsByRow = fetchImageAttachmentsBatch(forRowIDs: rows.map(\.rowID), db: db)
+            let attachmentsByRow = try fetchImageAttachmentsBatch(forRowIDs: rows.map(\.rowID), db: db)
             let result = rows.map { r in
-                RawMessageRow(
+                let att = attachmentsByRow[r.rowID]
+                return RawMessageRow(
                     rowID: r.rowID,
                     guid: r.guid,
                     sender: r.sender,
                     text: r.text,
                     date: r.date,
-                    attachmentPaths: attachmentsByRow[r.rowID] ?? []
+                    attachmentPaths: att?.paths ?? [],
+                    hasPendingImageAttachment: att?.hasUnmaterializedImage ?? false
                 )
             }
             return (result, extremeID)
@@ -552,12 +641,12 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     private static func expandedImagePath(rawFilename: String, mimeType: String) -> String? {
         let expanded = (rawFilename as NSString).expandingTildeInPath
         let ext = (expanded as NSString).pathExtension.lowercased()
-        guard mimeType.hasPrefix("image/") || supportedImageExtensions.contains(ext) else { return nil }
+        guard mimeType.lowercased().hasPrefix("image/") || supportedImageExtensions.contains(ext) else { return nil }
         return expanded
     }
 
-    private func fetchImageAttachmentsBatch(forRowIDs rowIDs: [Int64], db: OpaquePointer) -> [Int64: [String]] {
-        var result: [Int64: [String]] = [:]
+    private func fetchImageAttachmentsBatch(forRowIDs rowIDs: [Int64], db: OpaquePointer) throws -> [Int64: MessageImageAttachments] {
+        var result: [Int64: MessageImageAttachments] = [:]
         let chunkSize = 500
         var offset = 0
         while offset < rowIDs.count {
@@ -572,22 +661,35 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
                 WHERE maj.message_id IN (\(placeholders));
             """
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw sqliteError(db)
+            }
             defer { sqlite3_finalize(stmt) }
             for (idx, rid) in slice.enumerated() { sqlite3_bind_int64(stmt, Int32(idx + 1), rid) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            var stepRC = sqlite3_step(stmt)
+            while stepRC == SQLITE_ROW {
                 let mid = sqlite3_column_int64(stmt, 0)
-                guard let raw = sqlite3_column_text(stmt, 1).map({ String(cString: $0) }) else { continue }
-                let mime = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? ""
-                if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
-                    result[mid, default: []].append(expanded)
+                let raw = sqlite3_column_text(stmt, 1).map {
+                    String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
+                let mime = (sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if let raw, !raw.isEmpty {
+                    if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
+                        result[mid, default: MessageImageAttachments()].paths.append(expanded)
+                    }
+                } else if mime.hasPrefix("image/") {
+                    result[mid, default: MessageImageAttachments()].hasUnmaterializedImage = true
+                }
+                stepRC = sqlite3_step(stmt)
             }
+            guard stepRC == SQLITE_DONE else { throw sqliteError(db) }
         }
         return result
     }
 
-    private func fetchAttachmentPaths(forMessageGUID guid: String, in db: OpaquePointer) throws -> [String] {
+    private func fetchAttachmentPaths(forMessageGUID guid: String, in db: OpaquePointer) throws -> MessageImageAttachments {
         // Indexed lookup on message(guid) first (avoids OR disjunct that disables guid index).
         let guidSQL = """
             SELECT a.filename, COALESCE(a.mime_type, '')
@@ -597,12 +699,14 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
             WHERE m.guid = ?;
         """
         let byGuid = try queryAttachmentPaths(db: db, sql: guidSQL) { stmt in
-            sqlite3_bind_text(stmt, 1, (guid as NSString).utf8String, -1, nil)
+            guid.withCString { cStr in
+                _ = sqlite3_bind_text(stmt, 1, cStr, -1, Self.sqliteTransient)
+            }
         }
         if !byGuid.isEmpty { return byGuid }
 
         // Fallback to indexed ROWID PK when guid was empty and ROWID was stored as upstreamId.
-        guard let rowID = Int64(guid) else { return [] }
+        guard let rowID = Int64(guid) else { return MessageImageAttachments() }
         let rowIDSQL = """
             SELECT a.filename, COALESCE(a.mime_type, '')
             FROM message m
@@ -619,20 +723,31 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
         db: OpaquePointer,
         sql: String,
         bind: (OpaquePointer) -> Void
-    ) throws -> [String] {
+    ) throws -> MessageImageAttachments {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw sqliteError(db) }
         defer { sqlite3_finalize(stmt) }
         bind(stmt)
-        var paths: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let raw = sqlite3_column_text(stmt, 0).map({ String(cString: $0) }) else { continue }
-            let mime = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-            if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
-                paths.append(expanded)
+        var attachments = MessageImageAttachments()
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
+            let raw = sqlite3_column_text(stmt, 0).map {
+                String(cString: $0).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            let mime = (sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if let raw, !raw.isEmpty {
+                if let expanded = Self.expandedImagePath(rawFilename: raw, mimeType: mime) {
+                    attachments.paths.append(expanded)
+                }
+            } else if mime.hasPrefix("image/") {
+                attachments.hasUnmaterializedImage = true
+            }
+            stepRC = sqlite3_step(stmt)
         }
-        return paths
+        guard stepRC == SQLITE_DONE else { throw sqliteError(db) }
+        return attachments
     }
 
     private func withReadOnlyDB<T>(_ body: (OpaquePointer) throws -> T) throws -> T {

@@ -827,7 +827,27 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
     public var isSMSMileageExpiryAlert: Bool {
         guard deletedAt == nil, family == .voucherInstance else { return false }
         guard IssuerRegistry.inferDomain(for: issuer) == .airline else { return false }
+        // A real coupon with a credential code or monetary amount is never a mileage expiry notice.
+        if storedCode != nil || credentialCode != nil { return false }
+        if let unit = rewardMetadata.amountUnit {
+            if unit == .miles {
+                return expiresAt != nil
+            }
+            if unit == .cny || unit == .usd || unit == .hkd {
+                return false
+            }
+        }
         let combined = "\(title) \(valueDisplay)".lowercased()
+        let isDiscountCoupon = combined.contains("优惠券")
+            || combined.contains("代金券")
+            || combined.contains("机票券")
+            || combined.contains("立减券")
+            || combined.contains("满减券")
+            || combined.contains("抵扣券")
+            || combined.contains("升舱券")
+            || combined.contains("¥")
+            || combined.contains("￥")
+        if isDiscountCoupon { return false }
         let mentionsMileageUnit = combined.contains("里程")
             || combined.contains("里数")
             || combined.contains("积分")
@@ -890,6 +910,7 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
         for useEntry in activeUses {
             var toConsume = -useEntry.deltaMinorUnits
             let useDay = ISO8601Timestamp.civilDate(from: useEntry.effectiveAt, timeZoneIdentifier: timeZoneIdentifier) ?? today
+            var consumedInPass1 = false
 
             // Pass 1: consume FIFO from batches that were active on `useDay`.
             for idx in working.indices where toConsume > 0 && working[idx].remaining > 0 {
@@ -900,14 +921,19 @@ public struct EntitlementRecord: Codable, Hashable, Sendable, FetchableRecord, P
                 let take = min(working[idx].remaining, toConsume)
                 working[idx].remaining -= take
                 toConsume -= take
+                consumedInPass1 = true
             }
 
-            // Pass 2: fallback to any remaining already-available batch (guards against manual backdated logs).
-            if toConsume > 0 {
+            // Pass 2: narrow fallback for usage logged a few days before nominal `availableFrom`
+            // (e.g. bank granted at month-end before nominal day-1/day-3). Never absorb into an
+            // already-expired batch and never steal from a later month's batch after an earlier batch shrank.
+            if toConsume > 0 && !consumedInPass1 {
+                let earlyWindowEnd = useDay.addingDays(5)
                 for idx in working.indices where toConsume > 0 && working[idx].remaining > 0 {
                     let b = working[idx].bucket
-                    let isAvailable = b.availableFrom.map { $0 <= today } ?? true
-                    guard isAvailable else { continue }
+                    let isNotExpiredOnUseDay = b.expiresAt.map { $0 >= useDay } ?? true
+                    let isWithinEarlyWindow = b.availableFrom.map { $0 <= today && $0 <= earlyWindowEnd } ?? true
+                    guard isNotExpiredOnUseDay && isWithinEarlyWindow else { continue }
                     let take = min(working[idx].remaining, toConsume)
                     working[idx].remaining -= take
                     toConsume -= take

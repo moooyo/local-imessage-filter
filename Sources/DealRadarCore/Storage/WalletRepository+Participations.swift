@@ -208,10 +208,10 @@ extension WalletRepository {
                     .fetchAll(db)
                 quotaIndex = CalendarPlanner.QuotaIndex(
                     participations: scopePeriods,
-                    periodsByOfferID: [offer.id: quota.period]
+                    quotasByOfferID: [offer.id: quota]
                 )
             } else {
-                quotaIndex = CalendarPlanner.QuotaIndex(participations: [], periodsByOfferID: [:])
+                quotaIndex = CalendarPlanner.QuotaIndex(participations: [], quotasByOfferID: [:])
             }
             let slotDay = CivilDate(isoString: String(identity.slotKey.prefix(10)))
             if (identity.kind == .timedDrop || identity.kind == .enrollmentWindow || identity.kind == .campaignDeadline),
@@ -338,15 +338,15 @@ extension WalletRepository {
                         .fetchAll(db)
                     quotaIndex = CalendarPlanner.QuotaIndex(
                         participations: scopePeriods,
-                        periodsByOfferID: [offer.id: quota.period]
+                        quotasByOfferID: [offer.id: quota]
                     )
                 } else {
-                    quotaIndex = CalendarPlanner.QuotaIndex(participations: [], periodsByOfferID: [:])
+                    quotaIndex = CalendarPlanner.QuotaIndex(participations: [], quotasByOfferID: [:])
                 }
             } else {
                 holdings = []
                 profile = UserProfileRecord()
-                quotaIndex = CalendarPlanner.QuotaIndex(participations: [], periodsByOfferID: [:])
+                quotaIndex = CalendarPlanner.QuotaIndex(participations: [], quotasByOfferID: [:])
             }
             return try Self.upsertParticipation(
                 offerId: base.offerId,
@@ -453,11 +453,11 @@ extension WalletRepository {
                 throw WriteConflict.inactive
             }
             let parsedInput = ParticipationRecord.parseQuotaUse(trimmedAction)
-            let quota = offer.planningRules?.periodQuota?.period
+            let quota = offer.planningRules?.periodQuota
             var day = occurredOn ?? parsedInput.occurredOn
             if day == nil,
                let quota,
-               CalendarPlanner.requiresExplicitQuotaDate(forPeriodKey: periodKey, period: quota) {
+               CalendarPlanner.requiresExplicitQuotaDate(forPeriodKey: periodKey, quota: quota) {
                 day = ISO8601Timestamp.civilDate(from: now, timeZoneIdentifier: CalendarPlanner.governingTimeZone(for: offer).identifier)
                 guard day != nil else { throw WriteConflict.invalidQuantity }
             }

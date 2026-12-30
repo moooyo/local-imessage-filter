@@ -341,8 +341,7 @@ public enum PendingActionPlanner {
         }
 
         // MARK: Section 2C — Upcoming Unwaived Card Annual Fees (7-day window; mute never hides)
-        for feeEvent in CalendarPlanner.activeCardAnnualFeeEvents(holdings: holdings, asOf: today)
-        where feeEvent.billingDate >= today && feeEvent.billingDate <= windowEndCivil {
+        for feeEvent in CalendarPlanner.activeCardAnnualFeeEvents(holdings: holdings, from: today, to: windowEndCivil) {
             let holding = feeEvent.holding
             let fee = feeEvent.annualFee
             let identity = ActionEventIdentity.cardAnnualFee(holdingID: holding.id, billingDate: feeEvent.billingDate)
@@ -435,9 +434,17 @@ public enum PendingActionPlanner {
                 .map { ($0.id, $0) }
         )
         for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
-            guard let offer = activeOffersByID[part.offerId],
-                  part.cardPeriod(for: offer, at: now) == .current,
-                  let latest = BalanceCalculator.headlineProgressSnapshot(from: part.logs) else {
+            guard let offer = activeOffersByID[part.offerId] else { continue }
+            if part.subjectHoldingId != nil {
+                guard part.cardPeriod(for: offer, at: now) == .current else { continue }
+            } else {
+                guard !OfferVisibility.hasEnded(offer, now: now) else { continue }
+                if let bounds = CalendarPlanner.periodBounds(for: part.periodKey) {
+                    let govToday = CalendarPlanner.civilDate(of: now, in: CalendarPlanner.governingTimeZone(for: offer))
+                    guard govToday >= bounds.start && govToday <= bounds.end else { continue }
+                }
+            }
+            guard let latest = BalanceCalculator.headlineProgressSnapshot(from: part.logs) else {
                 continue
             }
             let detail = formatProgressDetail(snapshot: latest, offer: offer)

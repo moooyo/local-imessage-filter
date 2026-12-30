@@ -58,7 +58,7 @@ extension OfferRepository {
                 .fetchAll(db)
             var factSourcesByPartID: [String: Set<String>] = [:]
             var factSourcesByEntID: [String: Set<String>] = [:]
-            for rf in offerReceiptFacts where rf.decision == .applied {
+            for rf in offerReceiptFacts where rf.decision == .applied || rf.decision == .pending {
                 if let pid = rf.participationID {
                     factSourcesByPartID[pid, default: []].insert(rf.sourceID)
                 }
@@ -368,9 +368,16 @@ extension OfferRepository {
             original.splitFromSourceIds = Array(Set(original.splitFromSourceIds + Array(splitSourceIds))).sorted()
             try original.update(db)
 
+            let referenceDay = ISO8601Timestamp.civilDate(from: now)
+                ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+            var affectedPeriods = Set<String>()
+
             // Transfer unambiguous participations once under the split offer's deterministic UUIDv5 scope ID.
             var movedPartIDMap: [String: String] = [:]
+            var participationIDMap: [String: (id: String, subjectHoldingId: String?)] = [:]
+            var movedParts: [ParticipationRecord] = []
             for part in movingParts {
+                affectedPeriods.insert(part.periodKey)
                 let newPartID = DeterministicUUID.participationID(
                     offerId: newOfferID,
                     periodKey: part.periodKey,
@@ -382,19 +389,114 @@ extension OfferRepository {
                 try moved.insert(db)
                 try part.delete(db)
                 movedPartIDMap[part.id] = newPartID
+                participationIDMap[part.id] = (newPartID, moved.subjectHoldingId)
+                movedParts.append(moved)
             }
 
-            // Re-point unambiguous entitlements in place (single transfer, never duplicated).
+            let movedPeriods = Set(movingParts.map(\.periodKey))
+            let stayingPeriods = Set(stayingParts.map(\.periodKey))
+            let stayingOnlyPeriods = stayingPeriods.subtracting(movedPeriods)
+
+            // Re-point unambiguous entitlements in place (single transfer, never duplicated)
+            // and migrate rolling spend batch identities onto the split offer.
             for var ent in movingEnts {
+                if let period = WalletRepository.nonEmpty(ent.periodKey) {
+                    affectedPeriods.insert(period)
+                }
                 ent.linkedOfferId = newOfferID
                 if let oldPID = ent.linkedParticipationId, let newPID = movedPartIDMap[oldPID] {
                     ent.linkedParticipationId = newPID
                 }
+                _ = Self.migrateRollingSpendBatches(
+                    on: &ent,
+                    from: offerId,
+                    to: newOfferID,
+                    excludedPeriods: stayingOnlyPeriods,
+                    asOf: referenceDay,
+                    now: now
+                )
                 try ent.update(db)
             }
 
-            // Reassign local receipt facts for split sources after business record moves.
-            try ReceiptFact.reassign(from: offerId, to: newOfferID, sourceIDs: splitSourceIds, now: now, in: db)
+            if !movedParts.isEmpty {
+                for moved in movedParts {
+                    try WalletRepository.syncLinkedRollingPoolsInTransaction(
+                        for: splitOffer,
+                        participation: moved,
+                        fallbackCutoff: referenceDay,
+                        asOf: referenceDay,
+                        origin: .official,
+                        now: now,
+                        in: db
+                    )
+                }
+                // Clean up or resync rolling pools left behind on `original` for any period whose participation moved.
+                let stayingRollingPools = try EntitlementRecord
+                    .filter(Column("deleted_at") == nil)
+                    .filter(Column("family") == WalletFamily.allowancePool.rawValue)
+                    .filter(Column("linked_offer_id") == offerId)
+                    .fetchAll(db)
+                    .filter(\.usesRollingBatches)
+                for pool in stayingRollingPools {
+                    for period in movedPeriods.sorted() {
+                        let compatibleStaying = stayingParts.filter { part in
+                            guard part.periodKey == period else { return false }
+                            guard let card = part.subjectHoldingId else { return pool.linkedHoldingIds.isEmpty }
+                            return pool.linkedHoldingIds.isEmpty || pool.linkedHoldingIds.contains(card)
+                        }
+                        if !compatibleStaying.isEmpty {
+                            for part in compatibleStaying {
+                                try WalletRepository.syncLinkedRollingPoolsInTransaction(
+                                    for: original,
+                                    participation: part,
+                                    fallbackCutoff: referenceDay,
+                                    asOf: referenceDay,
+                                    origin: .official,
+                                    now: now,
+                                    in: db
+                                )
+                            }
+                        } else {
+                            let batchID = "spend:\(offerId):\(period)"
+                            let logKey = "rolling-grant:\(batchID)"
+                            let hasStaleBatch = pool.buckets.contains { $0.kind == .redeemableExpiry && $0.batchID == batchID }
+                                || pool.ledger.contains { $0.originKey == logKey && $0.deletedAt == nil }
+                            if hasStaleBatch {
+                                let parts = period.split(separator: "-")
+                                let year = (parts.count == 2 ? Int(parts[0]) : nil) ?? referenceDay.year
+                                try WalletRepository.syncSpendEarnedRollingBatchInTransaction(
+                                    entitlementId: pool.id,
+                                    batchID: batchID,
+                                    label: "",
+                                    earnedQuantity: nil,
+                                    availableFrom: referenceDay,
+                                    expiresAt: referenceDay,
+                                    periodYear: year,
+                                    asOf: referenceDay,
+                                    origin: .official,
+                                    now: now,
+                                    in: db
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reassign local receipt facts for split sources and reconcile all affected reward scopes.
+            let reassignedPeriods = try ReceiptFact.reassign(
+                from: offerId,
+                to: newOfferID,
+                sourceIDs: splitSourceIds,
+                participationIDMap: participationIDMap,
+                now: now,
+                in: db
+            )
+            for period in affectedPeriods.subtracting(reassignedPeriods).sorted() {
+                for targetOffer in [offerId, newOfferID] {
+                    try WalletRepository.reconcileRewards(offerId: targetOffer, periodKey: period, now: now, in: db)
+                }
+            }
 
             return (original, splitOffer)
         }

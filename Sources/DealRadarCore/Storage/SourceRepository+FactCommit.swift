@@ -57,6 +57,7 @@ extension SourceRepository {
             var batchOwners: [String: Set<String>] = [:]
             var grants: [EntitlementRecord] = []
             var grantFacts: [String] = []
+            var mergedReconcileScopes = Set<WalletRepository.RewardReconcileScope>()
             for observation in ordered {
                 let plan = observation.plan, previous = observation.previous
                 var evidence = observation.evidence
@@ -78,7 +79,8 @@ extension SourceRepository {
                         continue
                     case .pending:
                         let combined = previous.review.fact.fillingMissing(from: evidence.item)
-                        let weakerScope = (previous.review.fact.cardLast4 != nil && evidence.item.cardLast4 == nil)
+                        let weakerScope = (CampaignScope.normalizedCardLast4(previous.review.fact.cardLast4) != nil
+                            && CampaignScope.normalizedCardLast4(evidence.item.cardLast4) == nil)
                             || (previous.review.fact.period != nil && evidence.period == nil)
                         if previous.review.correction != nil || weakerScope {
                             if combined != previous.review.fact {
@@ -155,18 +157,24 @@ extension SourceRepository {
                                 receivedAt: current.receivedAt, now: now, in: db)
                             record.participationID = row.id
                             batchOwners[ownerKey, default: []].insert(offer.id)
+                            record.decision = .applied
                         case .recordProgress(let snapshot):
                             let row = try WalletRepository.applyOfficialProgress(offerId: offer.id, periodKey: period,
                                 subjectHoldingId: scope.holdingID, snapshot: snapshot, now: now, in: db)
                             record.participationID = row.id
                             record.logID = snapshot.id
+                            record.decision = .applied
                         case .grantEntitlements(var rewards):
                             record.bind(&rewards)
-                            grants += rewards
-                            grantFacts += Array(repeating: key, count: rewards.count)
+                            record.decision = .applied
+                            if try !Self.mergeIntoExistingReceiptEntitlements(
+                                rewards, record: &record, reconcileScopes: &mergedReconcileScopes, now: now, in: db
+                            ) {
+                                grants += rewards
+                                grantFacts += Array(repeating: key, count: rewards.count)
+                            }
                         default: continue
                         }
-                        record.decision = .applied
                         if record.logID != nil || record.category == .enrollment {
                             try WalletRepository.reconcileRewards(offerId: offer.id, periodKey: period, now: now, in: db)
                         }
@@ -177,9 +185,13 @@ extension SourceRepository {
                     }
                 } else if case .grantEntitlements(let rewards) = decision {
                     record.periodKey = evidence.period
-                    grants += rewards
-                    grantFacts += Array(repeating: key, count: rewards.count)
                     record.decision = .applied
+                    if try !Self.mergeIntoExistingReceiptEntitlements(
+                        rewards, record: &record, reconcileScopes: &mergedReconcileScopes, now: now, in: db
+                    ) {
+                        grants += rewards
+                        grantFacts += Array(repeating: key, count: rewards.count)
+                    }
                 } else { continue }
                 if record.decision == .pending {
                     // An independent coded asset is real even when its earning period is unresolved.
@@ -200,9 +212,11 @@ extension SourceRepository {
                 for (key, group) in Dictionary(grouping: zip(grantFacts, outcomes), by: { $0.0 }) {
                     guard var record = try ReceiptFact.fetchOne(db, key: key) else { throw WriteConflict.stale("receipt") }
                     var savedRows: [EntitlementRecord] = []
+                    var hitRetired = false
                     for (_, outcome) in group {
                         switch outcome {
                         case .applied(let row): savedRows.append(row)
+                        case .retired: hitRetired = true
                         case .ambiguous(let candidates):
                             if record.decision == .applied { applied -= 1; queued += 1 }
                             record.decision = .pending
@@ -211,12 +225,23 @@ extension SourceRepository {
                         }
                     }
                     record.entitlementIDs = savedRows.map(\.id)
-                    if record.decision == .applied, let saved = savedRows.first {
+                    if hitRetired && savedRows.isEmpty && record.review.correction != .credential {
+                        if record.decision == .applied { applied -= 1 }
+                        else if record.decision == .pending { queued -= 1 }
+                        record.decision = .retired
+                        record.offerID = nil
+                        record.participationID = nil
+                        record.holdingID = nil
+                        record.periodKey = nil
+                    } else if record.decision == .applied, let saved = savedRows.first {
                         record.participationID = saved.linkedParticipationId
                         if saved.linkedHoldingIds.count == 1 { record.holdingID = saved.linkedHoldingIds.first }
                     }
                     try record.update(db)
                 }
+            }
+            for scope in mergedReconcileScopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+                try WalletRepository.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
             }
             // A batch of N new codes changes one owner once, not N copies of an N-member list.
             for evidence in pairings.values {
@@ -232,6 +257,65 @@ extension SourceRepository {
             )
             return (applied, queued)
         }
+    }
+
+    private static func mergeIntoExistingReceiptEntitlements(
+        _ rewards: [EntitlementRecord],
+        record: inout ReceiptFact,
+        reconcileScopes: inout Set<WalletRepository.RewardReconcileScope>,
+        now: String,
+        in db: Database
+    ) throws -> Bool {
+        guard !record.entitlementIDs.isEmpty, record.entitlementIDs.count == rewards.count else {
+            return false
+        }
+        var refreshedIDs: [String] = []
+        var firstActive: EntitlementRecord?
+        for (id, reward) in zip(record.entitlementIDs, rewards) {
+            guard var asset = try EntitlementRecord.fetchOne(db, key: id) else {
+                return false
+            }
+            if asset.deletedAt != nil {
+                refreshedIDs.append(asset.id)
+                continue
+            }
+            if reward.storedCode != nil {
+                asset = try WalletRepository.resolved(asset, in: db)
+            }
+            let conflicts = try WalletRepository.lateCredentialMatch(applying: reward, to: asset, in: db).candidates
+            if !conflicts.isEmpty {
+                record.decision = .pending
+                record.review.correction = .credential
+                let alternatives = try asset.canFoldReceiptPlaceholder(for: record, in: db) ? conflicts.map(\.id) : []
+                record.review.candidateEntitlementIds = [asset.id] + alternatives
+                return true
+            }
+            try WalletRepository.mergeGrantedEntitlement(&asset, from: reward, in: db, now: now)
+            refreshedIDs.append(asset.id)
+            if firstActive == nil { firstActive = asset }
+            if let offer = WalletRepository.nonEmpty(asset.linkedOfferId),
+               let period = WalletRepository.nonEmpty(asset.periodKey) {
+                reconcileScopes.insert(.init(offerId: offer, periodKey: period))
+            }
+        }
+        record.entitlementIDs = refreshedIDs
+        if let saved = firstActive {
+            if let offer = WalletRepository.nonEmpty(saved.linkedOfferId) {
+                record.offerID = offer
+            }
+            if let period = WalletRepository.nonEmpty(saved.periodKey) {
+                record.periodKey = period
+            }
+            record.participationID = saved.linkedParticipationId
+            if saved.linkedHoldingIds.count == 1 {
+                record.holdingID = saved.linkedHoldingIds.first
+            }
+        }
+        if let offer = WalletRepository.nonEmpty(record.offerID),
+           let period = WalletRepository.nonEmpty(record.periodKey) {
+            reconcileScopes.insert(.init(offerId: offer, periodKey: period))
+        }
+        return true
     }
 
     private static func receiptOffer(id: String, evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database) throws -> OfferRecord {
@@ -297,14 +381,15 @@ struct CampaignScope {
         guard let period else { needsReview = true; return }
         let inPeriod = rows.filter { $0.periodKey == period }
         holdingIDs = Set(inPeriod.compactMap(\.subjectHoldingId)).sorted()
-        if let raw = fact.cardLast4, !raw.isEmpty {
-            let digits = raw.filter(\.isNumber)
-            let cards = try HoldingRecord.filter(Column("active") == true).fetchAll(db).filter {
-                $0.kind == .card && $0.last4?.filter(\.isNumber) == digits &&
-                ($0.canonicalInstitution == IssuerRegistry.canonicalName(for: fact.issuer) || holdingIDs.contains($0.id))
+        if let digits = Self.normalizedCardLast4(fact.cardLast4) {
+            let cards = try HoldingRecord.filter(Column("active") == true).fetchAll(db).filter { card in
+                card.kind == .card
+                    && card.last4?.filter(\.isNumber) == digits
+                    && (holdingIDs.contains(card.id)
+                        || Self.cardMatchesIssuer(card, rawIssuer: fact.issuer, allowUnsetNetwork: false))
             }
             holdingIDs = cards.map(\.id).sorted()
-            guard digits.count == 4, cards.count == 1 else { needsReview = true; return }
+            guard cards.count == 1 else { needsReview = true; return }
             holdingID = cards[0].id
         } else if inPeriod.count > 1 {
             needsReview = true
@@ -334,6 +419,43 @@ struct CampaignScope {
         slot = matching[0]
         if let status = participation?.occurrenceStates["enrollment:" + matching[0]]?.status,
            status != .enrolled { needsReview = true }
+    }
+
+    /// Normalizes a receipt's `cardLast4` to exactly 4 ASCII digits; non-4-digit noise becomes `nil`.
+    static func normalizedCardLast4(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let digits = raw.filter(\.isNumber)
+        return digits.count == 4 ? digits : nil
+    }
+
+    /// Matches an active holding against a receipt's issuer, supporting card networks (via `card.network`)
+    /// and non-bank payment platforms (e.g. Alipay, WeChat Pay, CloudQuickPass) in addition to issuing banks.
+    static func cardMatchesIssuer(
+        _ card: HoldingRecord,
+        rawIssuer: String,
+        allowUnsetNetwork: Bool = false
+    ) -> Bool {
+        let canonicalIssuer = IssuerRegistry.canonicalName(for: rawIssuer)
+        if card.canonicalInstitution == canonicalIssuer {
+            return true
+        }
+        guard card.kind == .card else { return false }
+        let knownIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: rawIssuer)
+        let domain = knownIssuer?.domain ?? IssuerRegistry.inferDomain(for: rawIssuer)
+        switch domain {
+        case .cardNetwork:
+            guard let key = knownIssuer?.key, let expectedNetwork = CardNetwork(rawValue: key) else {
+                return false
+            }
+            if let holdingNetwork = card.network {
+                return holdingNetwork == expectedNetwork
+            }
+            return allowUnsetNetwork
+        case .payment:
+            return true
+        case .bank, .airline, .merchant, nil:
+            return false
+        }
     }
 
 }

@@ -107,7 +107,7 @@ struct CampaignFactCommitTests {
         try s.undoPendingEnrollment(undo)
         let rows = try w.fetchParticipations()
         #expect(rows.first { $0.periodKey == "2026-11" }?.trackingEnabled == true)
-        #expect(rows.first { $0.periodKey == "2026-12" }?.enrollmentState == .notEnrolled)
+        #expect(rows.first { $0.periodKey == "2026-12" } == nil)
         #expect(try s.fetchSourcesWithPendingFacts().first?.pendingFacts == [pending])
         #expect(try OfferRepository(container: db).fetchActiveOffers().first?.trackedAt != nil)
     }

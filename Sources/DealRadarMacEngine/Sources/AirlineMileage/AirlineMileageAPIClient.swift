@@ -139,45 +139,64 @@ public enum AirlineMileageAPIClient {
 
     /// Parses a single airline JSON (or JSONP) payload using the airline's dedicated adapter first.
     /// Falls back to the generic deterministic JSON parser ONLY when the adapter returns `.unrecognized`
-    /// (never when the adapter explicitly rejected a business-error payload with `.ignored`).
+    /// (never when the adapter explicitly rejected a business-error payload with `.ignored` or `.transientError`).
     public static func parseResponsePayload(
         _ rawText: String,
         for issuerName: String,
         endpointURL: URL? = nil,
         referenceDate: Date = Date()
     ) -> ParsedMileageSnapshot {
+        parseResponsePayloadDetailed(
+            rawText,
+            for: issuerName,
+            endpointURL: endpointURL,
+            referenceDate: referenceDate
+        ).snapshot
+    }
+
+    internal static func parseResponsePayloadDetailed(
+        _ rawText: String,
+        for issuerName: String,
+        endpointURL: URL? = nil,
+        referenceDate: Date = Date()
+    ) -> (snapshot: ParsedMileageSnapshot, transientError: String?) {
         let canonical = IssuerRegistry.matchKnownIssuer(rawIssuer: issuerName)?.canonicalName ?? issuerName
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let adapter = AirlineMileageAdapterRegistry.adapter(for: canonical)
+        let emptySnapshot = ParsedMileageSnapshot(
+            issuerName: canonical,
+            programName: AirlineMileageCatalog.preset(for: canonical)?.programName
+        )
         if trimmed.hasPrefix("<!") || trimmed.lowercased().hasPrefix("<html") {
-            if case .parsed(let htmlParsed) = adapter.parseHTMLResponse(trimmed, from: endpointURL, referenceDate: referenceDate) {
-                return htmlParsed
+            switch adapter.parseHTMLResponse(trimmed, from: endpointURL, referenceDate: referenceDate) {
+            case .parsed(let htmlParsed):
+                return (htmlParsed, nil)
+            case .transientError(let detail):
+                return (emptySnapshot, detail)
+            case .ignored, .unrecognized:
+                return (emptySnapshot, nil)
             }
-            return ParsedMileageSnapshot(
-                issuerName: canonical,
-                programName: AirlineMileageCatalog.preset(for: canonical)?.programName
-            )
         }
         let unwrapped = AirlineJSONParser.unwrapJSONP(rawText)
         if let jsonData = unwrapped.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: jsonData) {
             switch adapter.parseJSONResponse(obj, from: endpointURL, referenceDate: referenceDate) {
             case .parsed(let adapted):
-                return adapted
+                return (adapted, nil)
+            case .transientError(let detail):
+                return (emptySnapshot, detail)
             case .ignored:
-                return ParsedMileageSnapshot(
-                    issuerName: canonical,
-                    programName: AirlineMileageCatalog.preset(for: canonical)?.programName
-                )
+                return (emptySnapshot, nil)
             case .unrecognized:
                 break
             }
         }
-        return AirlineJSONParser.parseJSONBlobs(
+        let generic = AirlineJSONParser.parseJSONBlobs(
             [unwrapped],
             defaultIssuer: canonical,
             referenceDate: referenceDate
         )
+        return (generic, nil)
     }
 
     /// Dedicated cacheless ephemeral session so airline direct API calls don't pollute `URLSession.shared` disk cache.
@@ -286,9 +305,8 @@ public enum AirlineMileageAPIClient {
             updated.url = targetURL
             updated.httpShouldHandleCookies = false
             let cookieHeader = state.withLock { $0.credential.cookieHeader(for: targetURL) }
-            if !cookieHeader.isEmpty {
-                updated.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-            }
+            // Explicitly clear any inherited `Cookie` header when redirecting to a host/path with no matching cookies.
+            updated.setValue(cookieHeader.isEmpty ? nil : cookieHeader, forHTTPHeaderField: "Cookie")
             completionHandler(updated)
         }
     }
@@ -419,21 +437,27 @@ public enum AirlineMileageAPIClient {
 
             var parsedSnapshots: [ParsedMileageSnapshot] = []
             var authFailureDetected = false
+            var dedicatedExpiryAuthFailed = false
+            var dedicatedExpiryTransientFailed = false
+            var dedicatedExpirySucceeded = false
             var lastErrorMessage: String?
             var succeededCount = 0
 
             for res in fetched {
                 let url = res.url
+                let isDedicatedExpiry = adapter.isDedicatedExpiryEndpoint(url)
                 if !res.intermediateCookies.isEmpty {
                     credential.mergeResponseCookies(res.intermediateCookies)
                 }
                 if res.redirectedToLogin {
                     logger.error("Direct API redirected to login: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public)")
                     authFailureDetected = true
+                    if isDedicatedExpiry { dedicatedExpiryAuthFailed = true }
                     continue
                 }
                 if let errMsg = res.errorMessage {
                     lastErrorMessage = errMsg
+                    if isDedicatedExpiry { dedicatedExpiryTransientFailed = true }
                     continue
                 }
                 guard let http = res.response, let data = res.data else { continue }
@@ -448,6 +472,7 @@ public enum AirlineMileageAPIClient {
                 if http.statusCode == 401 || http.statusCode == 403 {
                     logger.error("Direct API HTTP auth failure: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode)")
                     authFailureDetected = true
+                    if isDedicatedExpiry { dedicatedExpiryAuthFailed = true }
                     continue
                 }
                 if (300...399).contains(http.statusCode),
@@ -455,6 +480,7 @@ public enum AirlineMileageAPIClient {
                    let locationURL = URL(string: location, relativeTo: http.url ?? url)?.absoluteURL,
                    isLoginRedirectURL(locationURL, adapter: adapter) {
                     authFailureDetected = true
+                    if isDedicatedExpiry { dedicatedExpiryAuthFailed = true }
                     continue
                 }
                 if let respURL = http.url {
@@ -462,12 +488,14 @@ public enum AirlineMileageAPIClient {
                         || respURL.path.lowercased() != url.path.lowercased()
                     if wasRedirected && isLoginRedirectURL(respURL, adapter: adapter) {
                         authFailureDetected = true
+                        if isDedicatedExpiry { dedicatedExpiryAuthFailed = true }
                         continue
                     }
                 }
                 guard (200...299).contains(http.statusCode),
                       let text = String(data: data, encoding: .utf8) else {
                     lastErrorMessage = "接口返回 HTTP \(http.statusCode)"
+                    if isDedicatedExpiry { dedicatedExpiryTransientFailed = true }
                     continue
                 }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -477,11 +505,18 @@ public enum AirlineMileageAPIClient {
                         if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
                             parsedSnapshots.append(parsed)
                             succeededCount += 1
+                            if isDedicatedExpiry && (parsed.expiryBatchesVerified || !parsed.expiringBatches.isEmpty) {
+                                dedicatedExpirySucceeded = true
+                            }
                         }
+                    case .transientError(let detail):
+                        lastErrorMessage = "接口返回业务异常（\(detail)）"
+                        if isDedicatedExpiry { dedicatedExpiryTransientFailed = true }
                     case .ignored:
                         break
                     case .unrecognized:
                         authFailureDetected = true
+                        if isDedicatedExpiry { dedicatedExpiryAuthFailed = true }
                     }
                     continue
                 }
@@ -490,19 +525,28 @@ public enum AirlineMileageAPIClient {
                     let diagCode = redactedJSONStatusCode(from: trimmed)
                     logger.error("Direct API auth expired: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
                     authFailureDetected = true
+                    if isDedicatedExpiry { dedicatedExpiryAuthFailed = true }
                     continue
                 }
                 let unwrapped = AirlineJSONParser.unwrapJSONP(trimmed)
                 if unwrapped.hasPrefix("{") || unwrapped.hasPrefix("[") {
-                    let parsed = parseResponsePayload(
+                    let (parsed, transientError) = parseResponsePayloadDetailed(
                         unwrapped,
                         for: issuerName,
                         endpointURL: url,
                         referenceDate: referenceDate
                     )
-                    if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
+                    if let transientError {
+                        let diagCode = redactedJSONStatusCode(from: unwrapped)
+                        logger.error("Direct API transient business error: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
+                        lastErrorMessage = "接口返回业务异常（\(transientError)）"
+                        if isDedicatedExpiry { dedicatedExpiryTransientFailed = true }
+                    } else if parsed.hasUsefulData || parsed.expiryBatchesVerified || parsed.tierName != nil || parsed.memberNumber != nil {
                         parsedSnapshots.append(parsed)
                         succeededCount += 1
+                        if isDedicatedExpiry && (parsed.expiryBatchesVerified || !parsed.expiringBatches.isEmpty) {
+                            dedicatedExpirySucceeded = true
+                        }
                     } else {
                         let diagCode = redactedJSONStatusCode(from: unwrapped)
                         logger.error("Direct API yielded no usable data: issuer=\(issuerName, privacy: .public) path=\(url.path, privacy: .public) status=\(http.statusCode) code=\(diagCode, privacy: .public)")
@@ -513,7 +557,19 @@ public enum AirlineMileageAPIClient {
             let elapsedMs = max(1, Int(Date().timeIntervalSince(startedAt) * 1000))
 
             if !parsedSnapshots.isEmpty {
-                let snapshot = AirlineAdapterParsingHelpers.mergeSnapshots(parsedSnapshots, issuerName: issuerName)
+                var snapshot = AirlineAdapterParsingHelpers.mergeSnapshots(parsedSnapshots, issuerName: issuerName)
+                // If a dedicated expiry endpoint failed with auth failure, never swallow it even if a homepage/summary
+                // endpoint reported a partial or zero-expiry figure.
+                if dedicatedExpiryAuthFailed && !dedicatedExpirySucceeded {
+                    return (.tokenExpired(reason: "\(issuerName) 到期明细接口鉴权已失效，请重新登录续签"), initialCredential)
+                }
+                // If a dedicated expiry endpoint failed with a transient/HTTP error and no dedicated expiry
+                // endpoint succeeded, do not treat homepage/summary zero-expiry or partial current-month batches
+                // as authoritative (which would overwrite/wipe existing future batches).
+                if dedicatedExpiryTransientFailed && !dedicatedExpirySucceeded {
+                    snapshot.expiringBatches = []
+                    snapshot.expiryBatchesVerified = false
+                }
                 // Do not silently swallow an auth failure if either spendable balance or verified expiry details are missing.
                 if authFailureDetected && (snapshot.availableBalance == nil || !snapshot.expiryBatchesVerified) {
                     return (.tokenExpired(reason: "\(issuerName) 部分接口鉴权已失效，请重新登录续签"), initialCredential)
@@ -567,6 +623,9 @@ public enum AirlineMileageAPIClient {
         do {
             let (data, response) = try await session.data(for: request, delegate: delegate)
             guard let http = response as? HTTPURLResponse else {
+                return (.failed, initialCredential)
+            }
+            if !delegate.redirectedToLogin && (500...599).contains(http.statusCode) {
                 return (.failed, initialCredential)
             }
             let bodyText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

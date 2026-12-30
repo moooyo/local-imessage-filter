@@ -39,13 +39,43 @@ extension OfferRepository {
             try Self.absorb(absorbed, into: &target, now: now)
             try target.update(db)
 
-            // 3. Reconcile entitlements.linked_offer_id (B -> A)
+            let referenceDay = ISO8601Timestamp.civilDate(from: now)
+                ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+            var affectedPeriods = Set<String>()
+
+            // 3. Reconcile entitlements.linked_offer_id (B -> A) and migrate rolling spend batch identities.
             let linkedEntitlements = try EntitlementRecord
                 .filter(Column("linked_offer_id") == bId)
                 .fetchAll(db)
+            var migratedEntitlementIDs = Set<String>()
             for var ent in linkedEntitlements {
+                if let period = WalletRepository.nonEmpty(ent.periodKey) {
+                    affectedPeriods.insert(period)
+                }
                 ent.linkedOfferId = aId
+                _ = Self.migrateRollingSpendBatches(
+                    on: &ent,
+                    from: bId,
+                    to: aId,
+                    asOf: referenceDay,
+                    now: now
+                )
                 try ent.update(db)
+                migratedEntitlementIDs.insert(ent.id)
+            }
+            let existingTargetPools = try EntitlementRecord
+                .filter(Column("linked_offer_id") == aId && Column("family") == WalletFamily.allowancePool.rawValue)
+                .fetchAll(db)
+            for var pool in existingTargetPools where !migratedEntitlementIDs.contains(pool.id) {
+                if Self.migrateRollingSpendBatches(
+                    on: &pool,
+                    from: bId,
+                    to: aId,
+                    asOf: referenceDay,
+                    now: now
+                ) {
+                    try pool.update(db)
+                }
             }
 
             // 4. Reconcile campaign tracking intent and participations (B -> A under A's deterministic UUIDv5 scope ID)
@@ -62,7 +92,10 @@ extension OfferRepository {
             )
             try target.update(db)
 
+            var consolidatedParts: [ParticipationRecord] = []
+            var participationIDMap: [String: (id: String, subjectHoldingId: String?)] = [:]
             for bPart in bParts {
+                affectedPeriods.insert(bPart.periodKey)
                 let targetPartID = DeterministicUUID.participationID(
                     offerId: aId,
                     periodKey: bPart.periodKey,
@@ -73,6 +106,8 @@ extension OfferRepository {
                 moved.id = targetPartID
                 moved.offerId = target.id
                 try moved.save(db)
+                consolidatedParts.append(moved)
+                participationIDMap[bPart.id] = (targetPartID, moved.subjectHoldingId)
                 // Re-point any entitlements referencing B's old participation ID
                 try db.execute(
                     sql: "UPDATE entitlements SET linked_participation_id = ? WHERE linked_participation_id = ?",
@@ -85,12 +120,139 @@ extension OfferRepository {
             }
             target = try OfferRecord.fetchOne(db, key: aId) ?? target
 
-            // 5. Reassign local receipt facts, discovery results and hard-delete absorbed offer B
-            try ReceiptFact.reassign(from: bId, to: aId, sourceIDs: nil, now: now, in: db)
+            for moved in consolidatedParts {
+                try WalletRepository.syncLinkedRollingPoolsInTransaction(
+                    for: target,
+                    participation: moved,
+                    fallbackCutoff: referenceDay,
+                    asOf: referenceDay,
+                    origin: .official,
+                    now: now,
+                    in: db
+                )
+            }
+
+            // 5. Reassign local receipt facts, reconcile all affected reward scopes, update discovery results, and hard-delete B
+            let reassignedPeriods = try ReceiptFact.reassign(
+                from: bId,
+                to: aId,
+                sourceIDs: nil,
+                participationIDMap: participationIDMap,
+                now: now,
+                in: db
+            )
+            for period in affectedPeriods.subtracting(reassignedPeriods).sorted() {
+                try WalletRepository.reconcileRewards(offerId: aId, periodKey: period, now: now, in: db)
+            }
             try db.execute(sql: "UPDATE discovery_results SET offer_id = ? WHERE offer_id = ?", arguments: [aId, bId])
             try absorbed.delete(db)
             return target
         }
+    }
+
+    /// Rewrites `"spend:\(oldOfferId):<period>"` buckets and `"rolling-grant:spend:\(oldOfferId):<period>"`
+    /// ledger entries on a rolling allowance pool to `newOfferId` during offer merge or split.
+    static func migrateRollingSpendBatches(
+        on pool: inout EntitlementRecord,
+        from oldOfferId: String,
+        to newOfferId: String,
+        excludedPeriods: Set<String> = [],
+        asOf referenceDay: CivilDate,
+        now: String
+    ) -> Bool {
+        guard pool.family == .allowancePool, pool.usesRollingBatches else { return false }
+        let oldBatchPrefix = "spend:\(oldOfferId):"
+        let oldLogPrefix = "rolling-grant:spend:\(oldOfferId):"
+        var changed = false
+
+        let existingBuckets = pool.buckets
+        let existingNewBatchIDs = Set(existingBuckets.compactMap { bucket -> String? in
+            guard bucket.kind == .redeemableExpiry,
+                  let bid = bucket.batchID,
+                  bid.hasPrefix("spend:\(newOfferId):") else { return nil }
+            return bid
+        })
+        var migratedBuckets: [EntitlementBucket] = []
+        migratedBuckets.reserveCapacity(existingBuckets.count)
+        for bucket in existingBuckets {
+            guard bucket.kind == .redeemableExpiry,
+                  let bid = bucket.batchID,
+                  bid.hasPrefix(oldBatchPrefix) else {
+                migratedBuckets.append(bucket)
+                continue
+            }
+            let periodKey = String(bid.dropFirst(oldBatchPrefix.count))
+            changed = true
+            if excludedPeriods.contains(periodKey) {
+                continue
+            }
+            let newBatchID = "spend:\(newOfferId):\(periodKey)"
+            if existingNewBatchIDs.contains(newBatchID) {
+                continue
+            }
+            migratedBuckets.append(
+                EntitlementBucket(
+                    label: bucket.label,
+                    quantity: bucket.quantity,
+                    availableFrom: bucket.availableFrom,
+                    expiresAt: bucket.expiresAt,
+                    kind: bucket.kind,
+                    batchID: newBatchID
+                )
+            )
+        }
+
+        let existingLogs = pool.ledger
+        var migratedLogs: [EntitlementLogEntry] = []
+        migratedLogs.reserveCapacity(existingLogs.count)
+        var targetIndexByOriginKey: [String: Int] = [:]
+        for log in existingLogs {
+            guard let ok = log.originKey, ok.hasPrefix(oldLogPrefix) else {
+                if let ok = log.originKey {
+                    targetIndexByOriginKey[ok] = migratedLogs.count
+                }
+                migratedLogs.append(log)
+                continue
+            }
+            let periodKey = String(ok.dropFirst(oldLogPrefix.count))
+            if excludedPeriods.contains(periodKey) {
+                var tombstoned = log
+                if tombstoned.deletedAt == nil {
+                    tombstoned.deletedAt = now
+                    changed = true
+                }
+                migratedLogs.append(tombstoned)
+                continue
+            }
+            changed = true
+            let newOriginKey = "rolling-grant:spend:\(newOfferId):\(periodKey)"
+            let rewritten = EntitlementLogEntry(
+                originKey: newOriginKey,
+                kind: log.kind,
+                deltaMinorUnits: log.deltaMinorUnits,
+                unit: log.unit,
+                effectiveAt: log.effectiveAt,
+                origin: log.origin,
+                sourceId: log.sourceId,
+                sourceBlock: log.sourceBlock,
+                createdAt: log.createdAt,
+                deletedAt: log.deletedAt
+            )
+            if let existingIdx = targetIndexByOriginKey[newOriginKey] {
+                if migratedLogs[existingIdx].deletedAt != nil && rewritten.deletedAt == nil {
+                    migratedLogs[existingIdx] = rewritten
+                }
+            } else {
+                targetIndexByOriginKey[newOriginKey] = migratedLogs.count
+                migratedLogs.append(rewritten)
+            }
+        }
+
+        guard changed else { return false }
+        pool.buckets = migratedBuckets
+        pool.ledger = migratedLogs
+        WalletRepository.syncRollingPoolExpiry(&pool, asOf: referenceDay)
+        return true
     }
 
     /// Move and collision use one rule: merge unrelated data normally while retaining the selected

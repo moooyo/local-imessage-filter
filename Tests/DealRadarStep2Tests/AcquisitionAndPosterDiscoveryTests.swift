@@ -332,11 +332,11 @@ struct AcquisitionAndPosterDiscoveryTests {
                 }
             }
 
-            // 1. Before attachment arrives, image-only source fails with explicit gap rather than marking .done.
-            await #expect(throws: PipelineDiscoveryError.missingPosterMaterial("pending_attachment_download")) {
-                _ = try await h.pipeline(tr).processSource(initial)
-            }
-            #expect((try await h.fetchSource(initial.id)).discoverStatus == .failed)
+            // 1. Before attachment arrives, image-only source stays `.pending` and defers cleanly instead of failing.
+            let deferredOut = try await h.pipeline(tr).processSource(initial)
+            #expect(deferredOut.deferredAwaitingAttachment)
+            #expect(deferredOut.discoveredOfferIds.isEmpty)
+            #expect((try await h.fetchSource(initial.id)).discoverStatus == .pending)
 
             // 2. Materializing a real QR PNG and running retryPendingAttachments populates visionCodes & requeues discovery.
             try makeQRPNGData(payload: qrPayload).write(to: delayedPosterURL)

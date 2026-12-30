@@ -15,6 +15,8 @@ public struct SourceProcessingOutcome: Sendable {
     public let pendingFactsQueued: Int
     public let billingCycleUpdatedHoldingIds: [String]
     public let spendProgressUpdatedParticipationIds: [String]
+    public let enrollmentAppliedOfferIds: [String]
+    public let deferredAwaitingAttachment: Bool
 
     public init(
         sourceId: String,
@@ -23,7 +25,9 @@ public struct SourceProcessingOutcome: Sendable {
         factsApplied: Int = 0,
         pendingFactsQueued: Int = 0,
         billingCycleUpdatedHoldingIds: [String] = [],
-        spendProgressUpdatedParticipationIds: [String] = []
+        spendProgressUpdatedParticipationIds: [String] = [],
+        enrollmentAppliedOfferIds: [String] = [],
+        deferredAwaitingAttachment: Bool = false
     ) {
         self.sourceId = sourceId
         self.discoveredOfferIds = discoveredOfferIds
@@ -32,6 +36,8 @@ public struct SourceProcessingOutcome: Sendable {
         self.pendingFactsQueued = pendingFactsQueued
         self.billingCycleUpdatedHoldingIds = billingCycleUpdatedHoldingIds
         self.spendProgressUpdatedParticipationIds = spendProgressUpdatedParticipationIds
+        self.enrollmentAppliedOfferIds = enrollmentAppliedOfferIds
+        self.deferredAwaitingAttachment = deferredAwaitingAttachment
     }
 }
 
@@ -138,6 +144,42 @@ public final class PipelineOrchestrator: Sendable {
         await decisionQueue.setMaxConcurrency(limit)
     }
 
+    /// Returns true when an error indicates the local oMLX endpoint is temporarily offline or unreachable
+    /// rather than a permanent per-source extraction failure. Sources remain `.pending` so the runtime can
+    /// abort the current drain batch and retry automatically once oMLX recovers.
+    public static func isTransientOfflineError(_ error: Error) -> Bool {
+        if case OMLXClientError.networkError = error {
+            return true
+        }
+        if case OMLXClientError.httpError(let statusCode, _) = error {
+            return statusCode == 408 || statusCode == 429 || statusCode == 503 || statusCode == 504
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut, .cannotConnectToHost, .cannotFindHost, .notConnectedToInternet,
+                 .networkConnectionLost, .dnsLookupFailed, .cannotLoadFromNetwork, .internationalRoamingOff:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch URLError.Code(rawValue: nsError.code) {
+            case .timedOut, .cannotConnectToHost, .cannotFindHost, .notConnectedToInternet,
+                 .networkConnectionLost, .dnsLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            return [Int(ECONNREFUSED), Int(ECONNRESET), Int(ETIMEDOUT), Int(EHOSTUNREACH), Int(ENETUNREACH)]
+                .contains(nsError.code)
+        }
+        return false
+    }
+
     // MARK: - Full Same-Source Pipeline (JointGate -> Discover -> Match/Enrich -> FactRead)
 
     @discardableResult
@@ -217,7 +259,7 @@ public final class PipelineOrchestrator: Sendable {
             ) {
                 mergedIDs = attached
                 discoverAlreadyShortCircuited = true
-            } else if source.kind != .manual && hasTextMaterial && VisionPosterAnalyzer.isCheckoutScreenText(source.rawText) {
+            } else if source.kind != .manual && source.kind != .poster && hasTextMaterial && VisionPosterAnalyzer.isCheckoutScreenText(source.rawText) {
                 try sourceRepo.markSourceLaneStatus(
                     sourceId: source.id,
                     discoverStatus: .done,
@@ -256,6 +298,8 @@ public final class PipelineOrchestrator: Sendable {
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch where Self.isTransientOfflineError(error) {
+                throw error
             } catch {
                 if source.discoverStatus == .pending {
                     try sourceRepo.markSourceLaneStatus(
@@ -284,6 +328,14 @@ public final class PipelineOrchestrator: Sendable {
                 preloadedPosters = nil
                 if !hasTextMaterial {
                     if loadedPosters.isEmpty && source.attachmentRetryAttempts > 0 {
+                        if source.attachmentRetryAttempts <= MessagesAdapter.maxAttachmentRetryAttempts {
+                            return SourceProcessingOutcome(
+                                sourceId: source.id,
+                                billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs,
+                                spendProgressUpdatedParticipationIds: spendUpdatedParticipationIDs,
+                                deferredAwaitingAttachment: true
+                            )
+                        }
                         throw PipelineDiscoveryError.missingPosterMaterial("pending_attachment_download")
                     }
                     if !missingAttachmentNames.isEmpty {
@@ -531,10 +583,17 @@ public final class PipelineOrchestrator: Sendable {
                             commitSucceeded = true
                             break
                         } catch WriteConflict.stale("match") where attempt < 3 {
-                            // Another concurrent worker updated a matched offer between read and commit.
-                            // Refresh each matched target snapshot and retry commit without re-running inference.
+                            // Another concurrent worker updated or soft-deleted a matched offer between read and commit.
+                            // Refresh active matched target snapshots (falling back to insert if trashed/split) and retry.
                             currentPlans = try currentPlans.map { plan in
-                                let freshTarget: OfferRecord? = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }
+                                let freshTarget: OfferRecord? = try plan.target.flatMap { old in
+                                    guard let fetched = try offerRepo.fetchOffer(id: old.id),
+                                          fetched.deletedAt == nil,
+                                          !fetched.splitFromSourceIds.contains(source.id) else {
+                                        return nil
+                                    }
+                                    return fetched
+                                }
                                 return .init(
                                     card: plan.card,
                                     target: freshTarget,
@@ -554,7 +613,14 @@ public final class PipelineOrchestrator: Sendable {
                                 updatedPlans.reserveCapacity(currentPlans.count)
                                 for plan in currentPlans {
                                     if plan.target != nil {
-                                        let freshTarget = try plan.target.flatMap { try offerRepo.fetchOffer(id: $0.id) }
+                                        let freshTarget: OfferRecord? = try plan.target.flatMap { old in
+                                            guard let fetched = try offerRepo.fetchOffer(id: old.id),
+                                                  fetched.deletedAt == nil,
+                                                  !fetched.splitFromSourceIds.contains(source.id) else {
+                                                return nil
+                                            }
+                                            return fetched
+                                        }
                                         updatedPlans.append(.init(
                                             card: plan.card,
                                             target: freshTarget,
@@ -595,6 +661,8 @@ public final class PipelineOrchestrator: Sendable {
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch where Self.isTransientOfflineError(error) {
+                throw error
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, discoverStatus: .failed,
                                                     failureReason: String(describing: error), expectedRevision: source.revision)
@@ -607,6 +675,7 @@ public final class PipelineOrchestrator: Sendable {
         // community offer evidence is already recorded on the Discover/Match lane.
         var factsApplied = 0
         var pendingQueued = 0
+        var enrollmentAppliedOfferIDs: [String] = []
         if source.factStatus == .pending {
             do {
                 let hasFact: Bool
@@ -637,9 +706,74 @@ public final class PipelineOrchestrator: Sendable {
                     }
                 }
                 try Task.checkCancellation()
-                (factsApplied, pendingQueued) = try sourceRepo.commitFacts(plans, source: source)
+                let hasEnrollmentPlan = plans.contains { $0.factItem.category == .enrollment }
+                let priorEnrolledOfferIDs: Set<String> = hasEnrollmentPlan
+                    ? Set((try? sourceRepo.fetchAppliedEnrollmentOfferIds(forSourceId: source.id)) ?? [])
+                    : []
+                var currentPlans = plans
+                var factCommitSucceeded = false
+                for attempt in 0..<4 {
+                    do {
+                        (factsApplied, pendingQueued) = try sourceRepo.commitFacts(currentPlans, source: source)
+                        factCommitSucceeded = true
+                        break
+                    } catch WriteConflict.stale("match") where attempt < 3 {
+                        var refreshedPrepared: [HardCandidateFilter.PreparedCandidate]?
+                        var refreshedPlans: [SourceRepository.FactPlan] = []
+                        refreshedPlans.reserveCapacity(currentPlans.count)
+                        for plan in currentPlans {
+                            if let oldTarget = plan.targetOffer {
+                                if let fresh = try offerRepo.fetchOffer(id: oldTarget.id),
+                                   fresh.deletedAt == nil,
+                                   !fresh.splitFromSourceIds.contains(source.id) {
+                                    refreshedPlans.append(.init(fact: plan.factItem, target: fresh))
+                                } else {
+                                    let activePrepared: [HardCandidateFilter.PreparedCandidate]
+                                    if let cached = refreshedPrepared {
+                                        activePrepared = cached
+                                    } else {
+                                        let loaded = try loadPreparedActiveOffers().prepared
+                                        refreshedPrepared = loaded
+                                        activePrepared = loaded
+                                    }
+                                    refreshedPlans.append(
+                                        try await planFact(
+                                            plan.factItem,
+                                            source: source,
+                                            preparedOffers: activePrepared,
+                                            priority: priority
+                                        )
+                                    )
+                                }
+                            } else if !plan.unresolvedOffers.isEmpty {
+                                let freshUnresolved: [OfferRecord] = try plan.unresolvedOffers.compactMap { old in
+                                    guard let fetched = try offerRepo.fetchOffer(id: old.id),
+                                          fetched.deletedAt == nil,
+                                          !fetched.splitFromSourceIds.contains(source.id) else {
+                                        return nil
+                                    }
+                                    return fetched
+                                }
+                                refreshedPlans.append(.init(fact: plan.factItem, unresolved: freshUnresolved))
+                            } else {
+                                refreshedPlans.append(plan)
+                            }
+                        }
+                        currentPlans = refreshedPlans
+                        try Task.checkCancellation()
+                    }
+                }
+                if !factCommitSucceeded {
+                    throw WriteConflict.stale("match")
+                }
+                if hasEnrollmentPlan && factsApplied > 0 {
+                    let postEnrolledOfferIDs = (try? sourceRepo.fetchAppliedEnrollmentOfferIds(forSourceId: source.id)) ?? []
+                    enrollmentAppliedOfferIDs = postEnrolledOfferIDs.filter { !priorEnrolledOfferIDs.contains($0) }
+                }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch where Self.isTransientOfflineError(error) {
+                throw error
             } catch {
                 try sourceRepo.markSourceLaneStatus(sourceId: source.id, factStatus: .failed,
                                                     failureReason: String(describing: error), expectedRevision: source.revision)
@@ -654,7 +788,8 @@ public final class PipelineOrchestrator: Sendable {
             factsApplied: factsApplied,
             pendingFactsQueued: pendingQueued,
             billingCycleUpdatedHoldingIds: billingUpdatedHoldingIDs,
-            spendProgressUpdatedParticipationIds: spendUpdatedParticipationIDs
+            spendProgressUpdatedParticipationIds: spendUpdatedParticipationIDs,
+            enrollmentAppliedOfferIds: enrollmentAppliedOfferIDs
         )
     }
 
@@ -910,7 +1045,7 @@ public final class PipelineOrchestrator: Sendable {
                     if isWxDBMedia && (!VisionPosterAnalyzer.isDecodableImage(imgData) || VisionPosterAnalyzer.isUnreadableThumbnail(imgData)) {
                         continue
                     }
-                    if source.kind != .manual && VisionPosterAnalyzer.isCheckoutScreenshot(imgData, assetHash: ref.sha256) {
+                    if source.kind != .manual && source.kind != .poster && VisionPosterAnalyzer.isCheckoutScreenshot(imgData, assetHash: ref.sha256) {
                         continue
                     }
                     attachments.append(ref)

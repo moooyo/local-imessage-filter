@@ -145,10 +145,14 @@ extension OfferRepository {
     private static func purgeEntitlementsBatch(_ entitlements: [EntitlementRecord], in db: Database, now: String) throws {
         guard !entitlements.isEmpty else { return }
         let ids = entitlements.map(\.id)
+        let scopes = try WalletRepository.detachRewardLinks(for: entitlements, in: db)
         try ReceiptFact.retire(entitlementIDs: Set(ids), in: db)
         try EntitlementRecord
             .filter(keys: ids)
             .deleteAll(db)
+        for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+            try WalletRepository.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
+        }
     }
 
     private static func hardDeleteOffer(_ offer: OfferRecord, in db: Database) throws {

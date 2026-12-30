@@ -247,12 +247,21 @@ public struct CivilDate: Codable, Hashable, Comparable, Sendable, CustomStringCo
               let d = Int(parts[2]),
               (1900...2200).contains(y),
               (1...12).contains(m),
-              (1...31).contains(d) else {
+              (1...Self.daysInMonth(year: y, month: m)).contains(d) else {
             return nil
         }
         self.year = y
         self.month = m
         self.day = d
+    }
+
+    public static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2: return ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28
+        default: return 0
+        }
     }
 
     public var isoString: String {

@@ -93,7 +93,11 @@ public enum FitEvaluator {
                 guard let actual = card.network else { result = .pending; continue }
                 if actual == network { return .ineligible }
             } else if excluded == "附属卡" {
-                if !card.name.contains("主卡") { result = .pending }
+                switch card.holdingMetadata.isPrimaryCard {
+                case false: return .ineligible
+                case true: break
+                case nil: if !card.name.contains("主卡") { result = .pending }
+                }
             } else if !excluded.hasSuffix("卡") || card.name.isEmpty {
                 // Never bless an unmodeled exclusion as a known match.
                 result = .pending

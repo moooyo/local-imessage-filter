@@ -442,6 +442,6 @@ struct QuotaIdentityAndPlanningTests {
 }
 
 func quotaUseCount(for part: ParticipationRecord, quota: PeriodQuota, participations: [ParticipationRecord]) -> Int {
-    CalendarPlanner.QuotaIndex(participations: participations, periodsByOfferID: [part.offerId: quota.period])
+    CalendarPlanner.QuotaIndex(participations: participations, quotasByOfferID: [part.offerId: quota])
         .count(for: part, quota: quota)
 }

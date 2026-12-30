@@ -58,10 +58,15 @@ extension WalletRepository {
                   SELECT 1 FROM json_each(metadata_json, '$.voucherGroup.retiredCodes') WHERE value = ?
               )
             """, arguments: [WalletFamily.voucherInstance.rawValue, rec.canonicalIssuer, code])
-        return rows.first { row in
+        guard !rows.isEmpty else { return nil }
+        let incomingHoldings = try effectiveHoldings(for: rec, in: db)
+        return try rows.first { row in
             if let b1 = nonEmpty(rec.issuanceBatchId), let b2 = nonEmpty(row.issuanceBatchId), b1 == b2 {
                 return true
             }
+            guard scopeCompatible(row.periodKey, rec.periodKey) else { return false }
+            let rowHoldings = try effectiveHoldings(for: row, in: db)
+            guard holdingsCompatible(rowHoldings, incomingHoldings) else { return false }
             if let o1 = nonEmpty(rec.linkedOfferId), let o2 = nonEmpty(row.linkedOfferId) {
                 return o1 == o2
             }
@@ -90,6 +95,9 @@ extension WalletRepository {
         var current = existingGroups.max(by: { $0.revision < $1.revision }) ?? .init(members: evidence.members.sorted())
         guard current.members == evidence.members.sorted() else { return }
         let before = current
+        if evidence.hadUnassignedDeletion == true {
+            current.hadUnassignedDeletion = true
+        }
         for code in evidence.codes {
             current.observe(code, expiry: nil)
             for date in evidence.expiriesByCode?[code] ?? [] {
@@ -150,8 +158,13 @@ extension WalletRepository {
             if rec.family == .voucherInstance, let group = rec.rewardMetadata.voucherGroup {
                 try Self.shrinkVoucherGroup(removing: rec.id, from: group, in: db)
             }
+            let scopes = try Self.detachRewardLinks(for: [rec], in: db)
+            Self.clearRewardLinks(on: &rec)
             rec.deletedAt = now
             try rec.update(db)
+            for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+                try Self.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
+            }
             return rec
         }
     }
@@ -164,8 +177,12 @@ extension WalletRepository {
                 throw WalletRepositoryError.entitlementNotFound(id)
             }
             guard rec.deletedAt != nil else { throw WriteConflict.inactive }
-            let restored = try Self.restoreTrashedEntitlement(rec, in: db, now: now)
-            return try Self.resolved(restored, in: db)
+            let (restored, scopes) = try Self.restoreTrashedEntitlement(rec, in: db, now: now)
+            for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+                try Self.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
+            }
+            let refreshed = try EntitlementRecord.fetchOne(db, key: restored.id) ?? restored
+            return try Self.resolved(refreshed, in: db)
         }
     }
 
@@ -182,15 +199,27 @@ extension WalletRepository {
         return try db.write { db in
             let fetched = try EntitlementRecord.filter(keys: orderedIDs).fetchAll(db)
             let byID = Dictionary(uniqueKeysWithValues: fetched.map { ($0.id, $0) })
-            var restoredIDs: [String] = []
-            restoredIDs.reserveCapacity(orderedIDs.count)
-            for id in orderedIDs {
-                guard let existing = byID[id], existing.deletedAt != nil else { continue }
-                _ = try Self.restoreTrashedEntitlement(existing, in: db, now: now)
-                restoredIDs.append(id)
+            let restorableIDs = orderedIDs.filter { byID[$0]?.deletedAt != nil }
+            guard !restorableIDs.isEmpty else { return [] }
+
+            // Restore members with smaller saved group snapshots first (deleted later) so full-group
+            // restores reliably reconnect siblings by saved member overlap.
+            let restoreOrder = restorableIDs.sorted { lhs, rhs in
+                let lc = byID[lhs]?.rewardMetadata.voucherGroup?.members.count ?? 0
+                let rc = byID[rhs]?.rewardMetadata.voucherGroup?.members.count ?? 0
+                if lc != rc { return lc < rc }
+                return lhs < rhs
             }
-            guard !restoredIDs.isEmpty else { return [] }
-            let freshRows = try EntitlementRecord.filter(keys: restoredIDs).fetchAll(db)
+            var scopes = Set<RewardReconcileScope>()
+            for id in restoreOrder {
+                guard let existing = byID[id], existing.deletedAt != nil else { continue }
+                let (_, itemScopes) = try Self.restoreTrashedEntitlement(existing, in: db, now: now)
+                scopes.formUnion(itemScopes)
+            }
+            for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+                try Self.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
+            }
+            let freshRows = try EntitlementRecord.filter(keys: restorableIDs).fetchAll(db)
             let batchIDs = Array(Set(freshRows.compactMap { row -> String? in
                 guard row.deletedAt == nil, row.storedCode == nil, row.rewardMetadata.voucherGroup != nil else { return nil }
                 return Self.nonEmpty(row.issuanceBatchId)
@@ -204,7 +233,7 @@ extension WalletRepository {
                     projectedByID[resolvedRow.id] = resolvedRow
                 }
             }
-            return restoredIDs.compactMap { projectedByID[$0] }
+            return restorableIDs.compactMap { projectedByID[$0] }
         }
     }
 
@@ -212,15 +241,30 @@ extension WalletRepository {
         _ record: EntitlementRecord,
         in db: Database,
         now: String
-    ) throws -> EntitlementRecord {
+    ) throws -> (EntitlementRecord, Set<RewardReconcileScope>) {
         var rec = record
         rec.deletedAt = nil
+        try Self.pruneStaleRewardLinks(on: &rec, in: db)
+        var scopes = Set<RewardReconcileScope>()
+        if let offer = nonEmpty(rec.linkedOfferId), let period = nonEmpty(rec.periodKey) {
+            scopes.insert(RewardReconcileScope(offerId: offer, periodKey: period))
+        }
         if rec.family == .voucherInstance, let savedGroup = rec.rewardMetadata.voucherGroup,
            let batch = rec.issuanceBatchId {
+            let savedMembers = Set(savedGroup.members)
             let activeSiblings = try EntitlementRecord
                 .filter(Column("issuance_batch_id") == batch && Column("deleted_at") == nil && Column("id") != rec.id)
                 .fetchAll(db)
-                .filter { $0.family == .voucherInstance && $0.storedCode == nil && $0.rewardMetadata.voucherGroup != nil }
+                .filter { sibling in
+                    guard sibling.family == .voucherInstance,
+                          sibling.storedCode == nil,
+                          let siblingGroup = sibling.rewardMetadata.voucherGroup else {
+                        return false
+                    }
+                    return savedMembers.contains(sibling.id)
+                        || !savedMembers.isDisjoint(with: siblingGroup.members)
+                        || siblingGroup.members.contains(rec.id)
+                }
             if var liveGroup = activeSiblings.compactMap({ $0.rewardMetadata.voucherGroup }).max(by: { $0.revision < $1.revision }) {
                 liveGroup.members = Set(liveGroup.members + [rec.id]).sorted()
                 if let priorCode = savedGroup.assignments[rec.id],
@@ -237,7 +281,7 @@ extension WalletRepository {
                 rec.rewardMetadata.voucherGroup = liveGroup
                 try rec.update(db)
                 try Self.persistVoucherGroup(liveGroup, to: activeSiblings, in: db)
-                return rec
+                return (rec, scopes)
             } else {
                 var solo = savedGroup
                 solo.members = [rec.id]
@@ -258,7 +302,7 @@ extension WalletRepository {
                 }
             }
         }
-        return rec
+        return (rec, scopes)
     }
 
     /// Permanently hard-deletes an entitlement (Q3). Atomically shrinks any surviving voucher group
@@ -277,8 +321,12 @@ extension WalletRepository {
         if rec.deletedAt == nil, rec.family == .voucherInstance, let group = rec.rewardMetadata.voucherGroup {
             try shrinkVoucherGroup(removing: rec.id, from: group, in: db)
         }
+        let scopes = try detachRewardLinks(for: [rec], in: db)
         try ReceiptFact.retire(entitlementID: rec.id, in: db)
         try rec.delete(db)
+        for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+            try reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
+        }
     }
 
     private static func shrinkVoucherGroup(

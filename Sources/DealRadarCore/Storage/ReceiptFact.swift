@@ -124,11 +124,12 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
     /// and a delivered asset survives loss of its campaign association.
     func needsCorrection(_ evidence: EvidenceGuard.ResolvedFact, now: String, in db: Database) throws -> Bool {
         guard let offerID, evidence.item != review.fact,
-              let offer = try OfferRecord.fetchOne(db, key: offerID), offer.deletedAt == nil else { return false }
+              var offer = try OfferRecord.fetchOne(db, key: offerID), offer.deletedAt == nil else { return false }
         let combined = review.fact.fillingMissing(from: evidence.item)
         let resolved = EvidenceGuard.ResolvedFact(combined, source: evidence.source)
         if case .rejected = EvidenceGuard.validate(resolved, match: .selected(offerID)) { return false }
-        let newCard = review.fact.cardLast4 == nil && combined.cardLast4 != nil
+        let newCard = CampaignScope.normalizedCardLast4(review.fact.cardLast4) == nil
+            && CampaignScope.normalizedCardLast4(combined.cardLast4) != nil
         let newPeriod = review.fact.period == nil && resolved.period != nil && resolved.period != periodKey
         guard newCard || newPeriod else { return false }
         let scope = try CampaignScope(resolved, offer: offer, in: db)
@@ -161,9 +162,28 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                     if !proofs.contains(where: { $0.sourceID == sourceID }), !row.logs.contains(where: { $0.sourceId == sourceID }) {
                         row.setEnrollmentSource(sourceID, present: false, now: now)
                     }
+                    if proofs.isEmpty,
+                       !row.enrollmentLocked,
+                       row.trackingEnabled,
+                       row.trackingSource == .auto,
+                       row.reminderLevel == .off,
+                       row.personalReminders.allSatisfy({ $0.deletedAt != nil }),
+                       row.quotaUseIds.isEmpty {
+                        try WalletRepository.revertAutomaticTracking(
+                            for: &row,
+                            confirmed: row,
+                            previous: nil,
+                            offer: &offer,
+                            previousOfferTrackedAt: nil,
+                            now: now,
+                            in: db
+                        )
+                    }
                 } else if let logID, let index = row.logs.firstIndex(where: { $0.id == logID && $0.origin == .official }) {
                     guard row.logs[index].deletedAt == nil else { return false }
-                    row.logs[index].deletedAt = now
+                    var logs = row.logs
+                    logs[index].deletedAt = now
+                    row.logs = logs
                     try WalletRepository.syncOfficialSpendProgress(row, now: now, in: db)
                     pending.logID = nil
                 }
@@ -171,14 +191,25 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                     try row.update(db)
                 }
             }
-            for var asset in try EntitlementRecord.fetchAll(db, keys: entitlementIDs) where asset.deletedAt == nil {
+            let assets = try EntitlementRecord.fetchAll(db, keys: entitlementIDs).filter { $0.deletedAt == nil }
+            var scopes = try WalletRepository.detachRewardLinks(for: assets, in: db)
+            if let periodKey, !assets.isEmpty {
+                scopes.insert(.init(offerId: offerID, periodKey: periodKey))
+            }
+            for var asset in assets {
                 if let holdingID, !asset.unlinkedHoldingIds.contains(holdingID) {
                     asset.linkedHoldingIds.removeAll { $0 == holdingID }
                     asset.unlinkedHoldingIds.append(holdingID)
                 }
                 asset.linkedParticipationId = nil
-                if newPeriod { asset.periodKey = nil }
+                if newPeriod || (cardChanged && holdingID == nil) {
+                    asset.periodKey = nil
+                }
+                WalletRepository.clearRewardLinks(on: &asset)
                 try asset.update(db)
+            }
+            for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
+                try WalletRepository.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
             }
             pending.participationID = nil
             pending.holdingID = nil
@@ -213,8 +244,10 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         case .grantEntitlements(var grants):
             guard grants.count == entitlementIDs.count else { return false }
             updated.bind(&grants)
+            var appliedAny = false
             for (target, incoming) in zip(entitlementIDs, grants) {
                 guard var row = try EntitlementRecord.fetchOne(db, key: target), row.deletedAt == nil else { continue }
+                appliedAny = true
                 if incoming.storedCode != nil { row = try WalletRepository.resolved(row, in: db) }
                 let conflicts = try WalletRepository.lateCredentialMatch(applying: incoming, to: row, in: db).candidates
                 if !conflicts.isEmpty {
@@ -228,6 +261,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 }
                 try WalletRepository.mergeGrantedEntitlement(&row, from: incoming, in: db, now: now)
             }
+            guard appliedAny else { return false }
             if let offer = updated.offerID, let period = updated.periodKey {
                 try WalletRepository.reconcileRewards(offerId: offer, periodKey: period, now: now, in: db)
             }
@@ -273,16 +307,59 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
         return merged
     }
 
-    static func reassign(from old: String, to new: String, sourceIDs: Set<String>?, now: String, in db: Database) throws {
+    @discardableResult
+    static func reassign(
+        from old: String,
+        to new: String,
+        sourceIDs: Set<String>?,
+        participationIDMap: [String: (id: String, subjectHoldingId: String?)] = [:],
+        now: String,
+        in db: Database
+    ) throws -> Set<String> {
         let rows = try referencing(old, in: db)
         var periods = Set<String>()
+        var newPartsByPeriod: [String: [ParticipationRecord]] = [:]
         for var row in rows where sourceIDs?.contains(row.sourceID) != false {
             let item = row.review
             guard row.offerID == old || item.candidateOfferIds.contains(old) else { continue }
             if row.offerID == old {
                 row.offerID = new
-                if let period = row.periodKey, row.participationID != nil {
-                    row.participationID = DeterministicUUID.participationID(offerId: new, periodKey: period, subjectHoldingId: row.holdingID)
+                if let period = row.periodKey, let oldPID = row.participationID {
+                    if let mapped = participationIDMap[oldPID] {
+                        row.participationID = mapped.id
+                    } else if let stillOld = try ParticipationRecord.fetchOne(db, key: oldPID) {
+                        row.participationID = DeterministicUUID.participationID(
+                            offerId: new,
+                            periodKey: period,
+                            subjectHoldingId: stillOld.subjectHoldingId
+                        )
+                    } else {
+                        let candidates: [ParticipationRecord]
+                        if let cached = newPartsByPeriod[period] {
+                            candidates = cached
+                        } else {
+                            let fetched = try ParticipationRecord
+                                .filter(Column("offer_id") == new && Column("period_key") == period)
+                                .fetchAll(db)
+                            newPartsByPeriod[period] = fetched
+                            candidates = fetched
+                        }
+                        if let matched = candidates.first(where: {
+                            DeterministicUUID.participationID(
+                                offerId: old,
+                                periodKey: period,
+                                subjectHoldingId: $0.subjectHoldingId
+                            ) == oldPID
+                        }) {
+                            row.participationID = matched.id
+                        } else {
+                            row.participationID = DeterministicUUID.participationID(
+                                offerId: new,
+                                periodKey: period,
+                                subjectHoldingId: WalletRepository.nonEmpty(row.holdingID)
+                            )
+                        }
+                    }
                 }
             }
             row.review.candidateOfferIds = Set(item.candidateOfferIds.map { $0 == old ? new : $0 }).sorted()
@@ -290,11 +367,12 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             try row.update(db)
             if let period = row.periodKey { periods.insert(period) }
         }
-        for period in periods {
+        for period in periods.sorted() {
             for offer in [old, new] {
                 try WalletRepository.reconcileRewards(offerId: offer, periodKey: period, now: now, in: db)
             }
         }
+        return periods
     }
 
     static func retire(offerID: String, in db: Database) throws {
@@ -408,9 +486,13 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
             let hitsApplied = row.entitlementIDs.contains { entitlementIDs.contains($0) }
             let hitsCandidate = row.review.candidateEntitlementIds.contains { entitlementIDs.contains($0) }
             guard hitsApplied || hitsCandidate else { continue }
+            let hadAppliedEntitlements = !row.entitlementIDs.isEmpty
             row.entitlementIDs.removeAll { entitlementIDs.contains($0) }
             row.review.candidateEntitlementIds.removeAll { entitlementIDs.contains($0) }
-            if row.entitlementIDs.isEmpty && row.review.candidateOfferIds.isEmpty && row.review.candidateEntitlementIds.isEmpty {
+            if row.entitlementIDs.isEmpty && (
+                (hitsApplied && hadAppliedEntitlements)
+                    || (row.review.candidateOfferIds.isEmpty && row.review.candidateEntitlementIds.isEmpty)
+            ) {
                 row.decision = .retired
             }
             try row.transition(to: row.decision, in: db)

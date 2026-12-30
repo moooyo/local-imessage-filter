@@ -120,13 +120,16 @@ public struct AirlineAuthSessionCredential: Codable, Hashable, Sendable {
         self.lastDirectRefreshAt = lastDirectRefreshAt
     }
 
+    private static func cookieSpecificityKey(_ cookie: StoredHTTPCookie) -> (Int, Int, Int) {
+        let normalizedDomain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
+        let isHostOnly = cookie.domain.hasPrefix(".") ? 0 : 1
+        return (cookie.path.count, normalizedDomain.count, isHostOnly)
+    }
+
     public func cookieHeader(for url: URL, now: Date = Date()) -> String {
         let matching = cookies
             .filter { $0.matches(url: url, now: now) }
-            .sorted { lhs, rhs in
-                if lhs.path.count != rhs.path.count { return lhs.path.count < rhs.path.count }
-                return lhs.domain.count < rhs.domain.count
-            }
+            .sorted { Self.cookieSpecificityKey($0) < Self.cookieSpecificityKey($1) }
         var deduped: [String: String] = [:]
         var orderedNames: [String] = []
         for cookie in matching {
@@ -137,6 +140,15 @@ public struct AirlineAuthSessionCredential: Codable, Hashable, Sendable {
             guard let value = deduped[name] else { return nil }
             return "\(name)=\(value)"
         }.joined(separator: "; ")
+    }
+
+    /// Returns the most specific matching cookie value for `name` (case-insensitive) at `url`,
+    /// matching the exact domain/path specificity order used by `cookieHeader(for:now:)`.
+    public func cookieValue(named name: String, for url: URL, now: Date = Date()) -> String? {
+        let matching = cookies
+            .filter { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.matches(url: url, now: now) }
+            .sorted { Self.cookieSpecificityKey($0) < Self.cookieSpecificityKey($1) }
+        return matching.last?.value
     }
 
     public mutating func mergeResponseCookies(_ incoming: [HTTPCookie], now: Date = Date()) {
@@ -428,6 +440,139 @@ public enum AirlineLoginKeychainStore {
     }
 }
 
+/// Deterministic state machine governing `AirlineSilentReauthRunner` polling, SPA render waiting,
+/// pre-submit error/CAPTCHA detection, and authenticated-evidence verification before returning `.succeeded`.
+public struct AirlineSilentReauthState: Sendable {
+    public enum ExtractionDecision: Equatable, Sendable {
+        case acceptImmediately
+        case verifyViaDirectAPI
+        case continuePolling
+    }
+
+    public enum StepAction: Equatable, Sendable {
+        case continuePolling
+        case needsInteractiveVerification(reason: String)
+        case invalidCredentials(message: String)
+    }
+
+    public var hasSubmittedForm: Bool = false
+    public var sawLoginURL: Bool = false
+    public var sawSMSPromptBeforeSubmit: Bool = false
+    public var manualRequiredStreak: Int = 0
+    public var spaWaitingTicks: Int = 0
+    public var portalVerifyAttempts: Int = 0
+
+    public init() {}
+
+    /// Returns `true` when `snapshot` carries concrete authenticated account evidence.
+    public static func hasAuthenticatedSnapshot(_ snapshot: ParsedMileageSnapshot?) -> Bool {
+        guard let snapshot else { return false }
+        return snapshot.hasUsefulData
+            || snapshot.expiryBatchesVerified
+            || snapshot.memberNumber != nil
+            || snapshot.tierName != nil
+    }
+
+    public mutating func observeNavigation(currentURLString: String, onLoginURL: Bool) {
+        if !currentURLString.isEmpty && onLoginURL {
+            sawLoginURL = true
+            portalVerifyAttempts = 0
+        }
+    }
+
+    /// Returns `true` when the runner should extract cookies & snapshot on the current tick.
+    public func shouldExtractCandidate(
+        currentURLString: String,
+        onLoginURL: Bool,
+        isLoading: Bool,
+        hasLivePreviewData: Bool
+    ) -> Bool {
+        if hasLivePreviewData && !onLoginURL {
+            return true
+        }
+        let returnedToPortal = sawLoginURL && !currentURLString.isEmpty && !onLoginURL && !isLoading
+        return returnedToPortal && portalVerifyAttempts < 2
+    }
+
+    /// Requires concrete authenticated snapshot evidence before accepting immediately;
+    /// otherwise demands a direct-API verification probe so anonymous portal redirects never return `.succeeded`.
+    public mutating func evaluateExtracted(
+        credential: AirlineAuthSessionCredential?,
+        liveSnapshot: ParsedMileageSnapshot?
+    ) -> ExtractionDecision {
+        guard let credential, credential.hasDirectAPIEndpoints else {
+            return .continuePolling
+        }
+        if Self.hasAuthenticatedSnapshot(liveSnapshot) {
+            return .acceptImmediately
+        }
+        portalVerifyAttempts += 1
+        return .verifyViaDirectAPI
+    }
+
+    public mutating func notePortalVerificationFailed() {
+        if !hasSubmittedForm {
+            sawLoginURL = false
+        }
+    }
+
+    /// Evaluates `inspectPageStateScript` both before and after `hasSubmittedForm`.
+    public mutating func evaluatePageState(
+        _ state: AirlineLoginPageState,
+        canonicalIssuer: String
+    ) -> StepAction {
+        switch state {
+        case .captcha:
+            return .needsInteractiveVerification(reason: "\(canonicalIssuer)需要完成滑块人机验证，请手动验证一次")
+        case .error(let msg):
+            return .invalidCredentials(message: msg)
+        case .smsCode:
+            if hasSubmittedForm {
+                return .needsInteractiveVerification(reason: "\(canonicalIssuer)需要短信验证码校验，请完成验证")
+            }
+            // Allow `makeAutoFillScript` to switch from a default SMS tab to a password tab first;
+            // if no password tab exists, `.manualRequired` immediately hands off to interactive verification.
+            sawSMSPromptBeforeSubmit = true
+            return .continuePolling
+        case .pending:
+            sawSMSPromptBeforeSubmit = false
+            return .continuePolling
+        }
+    }
+
+    /// Evaluates `makeAutoFillScript` when `!hasSubmittedForm`, keeping SPA render waits separate from fill failures.
+    public mutating func evaluateAutoFillStep(
+        _ step: AirlineAutoFillStepStatus,
+        canonicalIssuer: String
+    ) -> StepAction {
+        switch step {
+        case .submitted:
+            hasSubmittedForm = true
+            manualRequiredStreak = 0
+            sawSMSPromptBeforeSubmit = false
+            return .continuePolling
+        case .switchedToPasswordTab, .openedLoginEntry:
+            manualRequiredStreak = 0
+            sawSMSPromptBeforeSubmit = false
+            return .continuePolling
+        case .waitingForForm:
+            spaWaitingTicks += 1
+            return .continuePolling
+        case .captchaRequired:
+            return .needsInteractiveVerification(reason: "\(canonicalIssuer)需要完成图形或人机验证码，请手动验证一次")
+        case .manualRequired:
+            if sawSMSPromptBeforeSubmit {
+                return .needsInteractiveVerification(reason: "\(canonicalIssuer)需要短信验证码校验，请完成验证")
+            }
+            manualRequiredStreak += 1
+            if manualRequiredStreak >= 4 {
+                return .needsInteractiveVerification(reason: "\(canonicalIssuer)登录页需要手动操作，请完成登录")
+            }
+            return .continuePolling
+        }
+    }
+}
+
 /// Mac-only bridge applying official airline API replay snapshots directly into `WalletRepository`.
 public final class AirlineMileageRefreshService: Sendable {
     private let walletRepo: WalletRepository
@@ -448,6 +593,8 @@ public final class AirlineMileageRefreshService: Sendable {
         entitlementId: String,
         credential explicitCredential: AirlineAuthSessionCredential? = nil,
         persistCredential: Bool = true,
+        markNeedsReauthOnAuthFailure: Bool = true,
+        expectedCredentialCapturedAt: Date? = nil,
         now: Date = Date()
     ) async throws -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential?) {
         let loadedCred = explicitCredential ?? credentialStore.load(entitlementId: entitlementId)
@@ -458,27 +605,57 @@ public final class AirlineMileageRefreshService: Sendable {
             )
         }
 
+        let baselineCapturedAt = expectedCredentialCapturedAt ?? credential.capturedAt
+        let baselineRefreshedAt = (try? walletRepo.fetchEntitlement(id: entitlementId))?.airlineMetadata.lastRefreshedAt
+        let requireStorePresence = (explicitCredential == nil)
+
         let (outcome, updatedCred) = await client.refresh(credential: credential, timeoutSeconds: 20)
 
-        // Only persist rolling Set-Cookie updates on a verified `.success` so logout/expired
-        // responses (e.g. `Max-Age=0` cookie-clearing headers) never corrupt the saved Keychain session.
-        if persistCredential, case .success = outcome {
+        let credentialSuperseded = isCredentialSuperseded(
+            entitlementId: entitlementId,
+            baselineCapturedAt: baselineCapturedAt,
+            requireStorePresence: requireStorePresence
+        )
+
+        // Only persist rolling Set-Cookie updates on a verified `.success` when no newer login credential
+        // replaced the session while the network request was in flight.
+        if persistCredential, !credentialSuperseded, case .success = outcome {
             try? credentialStore.save(updatedCred, entitlementId: entitlementId)
         }
 
         let nowISO = ISO8601Timestamp.string(from: now)
         switch outcome {
         case .success(let snapshot, _, _):
-            try applySnapshot(snapshot, entitlementId: entitlementId, nowISO: nowISO)
+            if !credentialSuperseded {
+                try applySnapshot(snapshot, entitlementId: entitlementId, nowISO: nowISO)
+            }
 
         case .tokenExpired:
-            try markSessionNeedsReauth(entitlementId: entitlementId, nowISO: nowISO)
+            if markNeedsReauthOnAuthFailure, !credentialSuperseded {
+                _ = try markSessionNeedsReauthIfCurrent(
+                    entitlementId: entitlementId,
+                    expectedCredentialCapturedAt: baselineCapturedAt,
+                    requireStorePresence: requireStorePresence,
+                    baselineRefreshedAt: baselineRefreshedAt,
+                    checkBaselineRefreshedAt: true,
+                    nowISO: nowISO
+                )
+            }
 
         case .needsWebLogin:
             // Only flip `sessionNeedsReauth` when an account previously had an established session or refresh.
-            if let existing = try walletRepo.fetchEntitlement(id: entitlementId),
+            if markNeedsReauthOnAuthFailure,
+               !credentialSuperseded,
+               let existing = try walletRepo.fetchEntitlement(id: entitlementId),
                existing.airlineMetadata.lastRefreshedAt != nil || !credential.cookies.isEmpty || !credential.authHeaders.isEmpty {
-                try markSessionNeedsReauth(entitlementId: entitlementId, nowISO: nowISO)
+                _ = try markSessionNeedsReauthIfCurrent(
+                    entitlementId: entitlementId,
+                    expectedCredentialCapturedAt: baselineCapturedAt,
+                    requireStorePresence: requireStorePresence,
+                    baselineRefreshedAt: baselineRefreshedAt,
+                    checkBaselineRefreshedAt: true,
+                    nowISO: nowISO
+                )
             }
 
         case .failed:
@@ -489,12 +666,14 @@ public final class AirlineMileageRefreshService: Sendable {
     }
 
     /// Sends a lightweight keep-alive probe for short-idle airline sessions (e.g. Air China),
-    /// persisting refreshed rolling cookies on `.alive` and marking `sessionNeedsReauth` on `.expired`.
+    /// persisting refreshed rolling cookies on `.alive` and marking `sessionNeedsReauth` on `.expired`
+    /// only if no newer credential or verified snapshot superseded this probe while in flight.
     @discardableResult
     public func keepAliveAccount(
         entitlementId: String,
         credential explicitCredential: AirlineAuthSessionCredential? = nil,
         persistCredential: Bool = true,
+        expectedCredentialCapturedAt: Date? = nil,
         now: Date = Date()
     ) async throws -> AirlineSessionKeepAliveOutcome {
         guard let existing = try walletRepo.fetchEntitlement(id: entitlementId),
@@ -505,18 +684,70 @@ public final class AirlineMileageRefreshService: Sendable {
         guard let credential = explicitCredential ?? credentialStore.load(entitlementId: entitlementId) else {
             return .skipped
         }
+        let baselineCapturedAt = expectedCredentialCapturedAt ?? credential.capturedAt
+        let baselineRefreshedAt = existing.airlineMetadata.lastRefreshedAt
+        let requireStorePresence = (explicitCredential == nil)
+
+        if expectedCredentialCapturedAt != nil,
+           isCredentialSuperseded(
+               entitlementId: entitlementId,
+               baselineCapturedAt: baselineCapturedAt,
+               requireStorePresence: requireStorePresence
+           ) {
+            return .skipped
+        }
+
         let (outcome, updatedCred) = await client.keepAlive(credential: credential, timeoutSeconds: 12)
+
+        if isCredentialSuperseded(
+            entitlementId: entitlementId,
+            baselineCapturedAt: baselineCapturedAt,
+            requireStorePresence: requireStorePresence
+        ) {
+            return .skipped
+        }
+
         switch outcome {
         case .alive:
             if persistCredential, updatedCred.cookies != credential.cookies {
                 try? credentialStore.save(updatedCred, entitlementId: entitlementId)
             }
         case .expired:
-            try markSessionNeedsReauth(entitlementId: entitlementId, nowISO: ISO8601Timestamp.string(from: now))
+            let marked = try markSessionNeedsReauthIfCurrent(
+                entitlementId: entitlementId,
+                expectedCredentialCapturedAt: baselineCapturedAt,
+                requireStorePresence: requireStorePresence,
+                baselineRefreshedAt: baselineRefreshedAt,
+                checkBaselineRefreshedAt: true,
+                nowISO: ISO8601Timestamp.string(from: now)
+            )
+            if !marked {
+                return .skipped
+            }
         case .skipped, .failed:
             break
         }
         return outcome
+    }
+
+    /// Marks `sessionNeedsReauth = true` unless a newer Keychain credential (`capturedAt > expectedCredentialCapturedAt`)
+    /// or newer verified snapshot (`lastRefreshedAt > expectedLastRefreshedAt`) has already landed.
+    /// Returns `true` if the entitlement was marked (or already needed reauth), or `false` if skipped as superseded.
+    @discardableResult
+    public func markSessionNeedsReauth(
+        entitlementId: String,
+        expectedCredentialCapturedAt: Date? = nil,
+        expectedLastRefreshedAt: String? = nil,
+        now: Date = Date()
+    ) throws -> Bool {
+        try markSessionNeedsReauthIfCurrent(
+            entitlementId: entitlementId,
+            expectedCredentialCapturedAt: expectedCredentialCapturedAt,
+            requireStorePresence: false,
+            baselineRefreshedAt: expectedLastRefreshedAt,
+            checkBaselineRefreshedAt: expectedLastRefreshedAt != nil,
+            nowISO: ISO8601Timestamp.string(from: now)
+        )
     }
 
     /// Persists an already-parsed official airline snapshot (for example, captured directly during WebView login)
@@ -560,12 +791,13 @@ public final class AirlineMileageRefreshService: Sendable {
             if let lifetime = snapshot.lifetimeQualifyingMiles {
                 meta.lifetimeQualifyingMiles = ScaledQuantity(double: lifetime, unit: .miles)
             }
+            let issuer = snapshot.issuerName ?? existing.issuer
             if meta.accountTimeZone == nil {
-                let issuer = snapshot.issuerName ?? existing.issuer
                 meta.accountTimeZone = AirlineMileageCatalog.preset(for: issuer)?.timeZoneIdentifier ?? "Asia/Shanghai"
             }
 
-            let tz = meta.accountTimeZone.flatMap(TimeZone.init(identifier:)) ?? AirlineJSONParser.isoCalendar().timeZone
+            let tz = meta.accountTimeZone.flatMap(TimeZone.init(identifier:))
+                ?? AirlineMileageCatalog.timeZone(for: issuer)
             let buckets: [EntitlementBucket] = snapshot.expiringBatches.map { b in
                 let expCivil = CalendarPlanner.civilDate(of: b.expireDate, in: tz)
                 let label = b.note.isEmpty ? "\(expCivil.isoString) 到期里程" : b.note
@@ -594,15 +826,60 @@ public final class AirlineMileageRefreshService: Sendable {
         }
     }
 
-    private func markSessionNeedsReauth(entitlementId: String, nowISO: String) throws {
+    private func isCredentialSuperseded(
+        entitlementId: String,
+        baselineCapturedAt: Date,
+        requireStorePresence: Bool
+    ) -> Bool {
+        guard let latest = credentialStore.load(entitlementId: entitlementId) else {
+            return requireStorePresence
+        }
+        return latest.capturedAt > baselineCapturedAt
+    }
+
+    private static func isTimestamp(_ current: String, newerThan baseline: String?) -> Bool {
+        guard let baseline else { return true }
+        if current == baseline { return false }
+        if let curDate = ISO8601Timestamp.date(from: current),
+           let baseDate = ISO8601Timestamp.date(from: baseline) {
+            return curDate > baseDate
+        }
+        return current > baseline
+    }
+
+    private func markSessionNeedsReauthIfCurrent(
+        entitlementId: String,
+        expectedCredentialCapturedAt: Date?,
+        requireStorePresence: Bool,
+        baselineRefreshedAt: String?,
+        checkBaselineRefreshedAt: Bool,
+        nowISO: String
+    ) throws -> Bool {
+        if let expectedCredentialCapturedAt,
+           isCredentialSuperseded(
+               entitlementId: entitlementId,
+               baselineCapturedAt: expectedCredentialCapturedAt,
+               requireStorePresence: requireStorePresence
+           ) {
+            return false
+        }
         for attempt in 0..<2 {
-            guard let existing = try walletRepo.fetchEntitlement(id: entitlementId) else { return }
+            guard let existing = try walletRepo.fetchEntitlement(id: entitlementId),
+                  existing.deletedAt == nil else {
+                return false
+            }
+            if checkBaselineRefreshedAt,
+               let currentRefreshedAt = existing.airlineMetadata.lastRefreshedAt,
+               Self.isTimestamp(currentRefreshedAt, newerThan: baselineRefreshedAt) {
+                return false
+            }
             do {
                 _ = try walletRepo.recordAirlineRefresh(basedOn: existing, verifiedMetadata: nil, now: nowISO)
-                return
+                return true
             } catch WriteConflict.stale where attempt == 0 {
                 continue
             }
         }
+        return false
     }
 }

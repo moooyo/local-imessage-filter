@@ -222,17 +222,13 @@ struct TrackingConvergenceAndUndoTests {
         let confirmedPart = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
         #expect(confirmedOffer.trackedAt != nil && confirmedPart.trackingEnabled)
 
-        // Undo -> removes source attribution and reverts tracking without explicit stop.
+        // Undo -> removes empty ghost participation and reverts tracking without explicit stop.
         try mac.sources.undoPendingEnrollment(undo1, now: t2)
         let afterUndoOffer = try #require(try mac.offers.fetchOffer(id: offer.id))
-        let afterUndoPart = try #require(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12"))
         #expect(afterUndoOffer.trackedAt == nil)
         #expect(!CalendarPlanner.isCampaignExplicitlyStopped(afterUndoOffer))
         #expect(afterUndoOffer.trackingState == .untracked)
-        #expect(afterUndoPart.sourceIds.isEmpty)
-        #expect(!afterUndoPart.trackingEnabled)
-        #expect(afterUndoPart.enrollmentState == .notEnrolled)
-        #expect(afterUndoPart.trackingSource == .none)
+        #expect(try mac.wallet.fetchParticipation(offerId: offer.id, periodKey: "2026-12") == nil)
 
         // Re-confirm on the SAME period (2026-12) -> auto-tracks again!
         let restored1 = try #require(try mac.sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)

@@ -2183,7 +2183,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if item.usesRollingBatches && item.rewardMetadata.rollingExpiryRule != nil {
             return item
         }
-        guard item.state == .available || item.state == .claimable || item.state == .promised,
+        // `.promised` awaits `expectedPayoutDeadline` (overdue payouts remain `.promised` for check alerts).
+        guard item.state == .available || item.state == .claimable,
               let rawExpiry = item.expiresAt,
               let parsed = CalendarPlanner.parseDeadline(rawExpiry) else {
             return item
@@ -2398,7 +2399,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 }
                 continue
             }
-            let rawDate = (ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt) ?? ent.expiresAt
+            let rawDate = ent.state == .promised ? ent.expectedPayoutDeadline : ent.expiresAt
             guard let rawDate, let parsed = CalendarPlanner.parseDeadline(rawDate) else { continue }
             let civil: CivilDate
             switch parsed {
@@ -2870,13 +2871,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func walletSummaryMetrics() -> WalletSummaryMetrics {
-        WalletSummaryMetrics(
+        let today = referenceDate
+        return WalletSummaryMetrics(
             deduplicatedPoolPoints: BalanceCalculator.deduplicatedTotalBalance(
-                for: entitlements.filter { $0.family == .allowancePool }, unit: .points
+                for: entitlements.filter { $0.family == .allowancePool }, unit: .points, asOf: today
             ),
             availableVoucherCount: entitlements.filter { $0.family == .voucherInstance && $0.state == .available }.count,
             redeemableMiles: BalanceCalculator.deduplicatedTotalBalance(
-                for: entitlements.filter { $0.family == .pointsMilesAccount }, unit: .miles
+                for: entitlements.filter { $0.family == .pointsMilesAccount }, unit: .miles, asOf: today
             ),
             linkedCardCount: holdings.filter { $0.active && ($0.kind == .card || $0.kind == .account) }.count
         )
@@ -3743,6 +3745,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func calibrateBalance(entitlementId: String, newBalance: Double) throws {
         guard let item = entitlements.first(where: { $0.id == entitlementId && $0.deletedAt == nil }) else {
             throw WorkspaceWriteError.recordNotFound("未找到对应权益。")
+        }
+        guard !item.usesRollingBatches else {
+            throw WorkspaceWriteError.invalidQuantity("滚动到期权益池按批次核算，请通过「录新批次」或「记录使用」调整余额。")
         }
         guard newBalance >= 0 else {
             throw WorkspaceWriteError.invalidQuantity("校准余额不能为负数。")
@@ -4773,6 +4778,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             )
         }.value
         await reloadAsync()
+        scheduleNotificationReconcile()
         return report
     }
 
@@ -6443,6 +6449,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         revision += 1
         scheduleAsyncReload()
         scheduleNotificationReconcile()
+        if let runtime {
+            Task { @MainActor in
+                await runtime.purgeExpiredTrashIfDue()
+            }
+        }
     }
 
     public func scheduleAsyncReload() {

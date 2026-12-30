@@ -52,9 +52,7 @@ public enum AirlineSilentReauthRunner {
         webView.load(URLRequest(url: startURL))
 
         let deadline = Date().addingTimeInterval(max(6, timeoutSeconds))
-        var hasSubmittedForm = false
-        var sawLoginURL = false
-        var fillAttempts = 0
+        var state = AirlineSilentReauthState()
 
         while Date() < deadline {
             try? await Task.sleep(for: .milliseconds(450))
@@ -62,18 +60,21 @@ public enum AirlineSilentReauthRunner {
 
             let currentURLString = webView.url?.absoluteString ?? ""
             let onLoginURL = isLoginOrAuthURL(currentURLString, canonicalIssuer: canonical)
-            if !currentURLString.isEmpty && onLoginURL {
-                sawLoginURL = true
-            }
+            state.observeNavigation(currentURLString: currentURLString, onLoginURL: onLoginURL)
 
             // Check if authenticated data was captured or we transitioned off a login page back onto the portal.
             let preview = AirlineWebScraper.previewSnapshot(from: handler.capturedRequests, issuerName: canonical)
-            let hasLiveData = (preview?.hasUsefulData == true) || (preview?.memberNumber != nil)
-            let returnedToPortal = sawLoginURL && !currentURLString.isEmpty && !onLoginURL && !webView.isLoading
+            let hasLiveData = AirlineSilentReauthState.hasAuthenticatedSnapshot(preview)
 
-            if (hasLiveData && !onLoginURL) || returnedToPortal {
+            if state.shouldExtractCandidate(
+                currentURLString: currentURLString,
+                onLoginURL: onLoginURL,
+                isLoading: webView.isLoading,
+                hasLivePreviewData: hasLiveData
+            ) {
                 // Allow sibling XHRs and DOM circles to finish rendering before snapshotting.
                 try? await Task.sleep(for: .milliseconds(1100))
+                if Task.isCancelled { return .timedOut }
                 let (cred, _, liveSnapshot) = await AirlineWebScraper.extractCredential(
                     from: webView,
                     issuerName: canonical,
@@ -81,45 +82,64 @@ public enum AirlineSilentReauthRunner {
                     additionalCapturedRequests: handler.capturedRequests,
                     credentialStore: credentialStore
                 )
-                if let cred, cred.hasDirectAPIEndpoints {
-                    return .succeeded(credential: cred, liveSnapshot: liveSnapshot)
+                switch state.evaluateExtracted(credential: cred, liveSnapshot: liveSnapshot) {
+                case .acceptImmediately:
+                    if let cred {
+                        return .succeeded(credential: cred, liveSnapshot: liveSnapshot)
+                    }
+                case .verifyViaDirectAPI:
+                    if let cred {
+                        let remaining = deadline.timeIntervalSinceNow
+                        guard remaining > 0 else { return .timedOut }
+                        let (verifyOutcome, verifiedCred) = await AirlineMileageAPIClient.refreshDirectly(
+                            credential: cred,
+                            timeoutSeconds: max(3, min(8, remaining))
+                        )
+                        if case .success(let verifiedSnapshot, _, _) = verifyOutcome {
+                            return .succeeded(credential: verifiedCred, liveSnapshot: verifiedSnapshot)
+                        }
+                        state.notePortalVerificationFailed()
+                    }
+                case .continuePolling:
+                    break
                 }
             }
 
-            // Only inspect / autofill when the page has settled on the login screen.
+            // Only inspect / autofill when the page has settled.
             guard !webView.isLoading else { continue }
 
-            if hasSubmittedForm {
-                let rawState = try? await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
-                switch AirlineWebLoginAutomator.parsePageState(rawState) {
-                case .captcha:
-                    return .needsInteractiveVerification(reason: "\(canonical)需要完成滑块人机验证，请手动验证一次")
-                case .smsCode:
-                    return .needsInteractiveVerification(reason: "\(canonical)需要短信验证码校验，请完成验证")
-                case .error(let msg):
-                    return .invalidCredentials(message: msg)
-                case .pending:
-                    break
-                }
-            } else if onLoginURL || fillAttempts < 6 {
-                fillAttempts += 1
+            // Run `inspectPageStateScript` even before `hasSubmittedForm` so explicit errors,
+            // CAPTCHA modals, or verification prompts on SPA/modal logins surface immediately.
+            let rawState = try? await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
+            switch state.evaluatePageState(
+                AirlineWebLoginAutomator.parsePageState(rawState),
+                canonicalIssuer: canonical
+            ) {
+            case .needsInteractiveVerification(let reason):
+                return .needsInteractiveVerification(reason: reason)
+            case .invalidCredentials(let msg):
+                return .invalidCredentials(message: msg)
+            case .continuePolling:
+                break
+            }
+
+            if !state.hasSubmittedForm {
                 let fillScript = AirlineWebLoginAutomator.makeAutoFillScript(
                     issuerName: canonical,
                     username: accountCredential.username,
                     password: accountCredential.password
                 )
                 let rawStep = try? await webView.evaluateJavaScript(fillScript) as? String
-                switch AirlineWebLoginAutomator.parseAutoFillStepResult(rawStep) {
-                case .submitted:
-                    hasSubmittedForm = true
-                case .switchedToPasswordTab, .openedLoginEntry, .waitingForForm:
+                switch state.evaluateAutoFillStep(
+                    AirlineWebLoginAutomator.parseAutoFillStepResult(rawStep),
+                    canonicalIssuer: canonical
+                ) {
+                case .needsInteractiveVerification(let reason):
+                    return .needsInteractiveVerification(reason: reason)
+                case .invalidCredentials(let msg):
+                    return .invalidCredentials(message: msg)
+                case .continuePolling:
                     break
-                case .captchaRequired:
-                    return .needsInteractiveVerification(reason: "\(canonical)需要完成图形或人机验证码，请手动验证一次")
-                case .manualRequired:
-                    if fillAttempts >= 4 {
-                        return .needsInteractiveVerification(reason: "\(canonical)登录页需要手动操作，请完成登录")
-                    }
                 }
             }
         }

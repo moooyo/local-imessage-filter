@@ -128,10 +128,23 @@ public struct AirlineHTMLTableXPathRule: Sendable {
             requiredURLPathSubstrings: requiredURLPathSubstrings
         )
     }
+
+    /// Builds a table-scoped empty-state XPath matching empty-list text strictly inside an expiry `<table>`
+    /// whose header matches `headerKeywords`, preventing unrelated portal widgets ("暂无订单") from matching.
+    public static func tableScopedEmptyXPath(headerKeywords: [String]) -> String {
+        let thExpr = headerKeywords
+            .map { "contains(normalize-space(.), \(AirlineHTMLDocument.xpathLiteral($0)))" }
+            .joined(separator: " or ")
+        return "//table[.//th[\(thExpr)]]//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无数据') or contains(normalize-space(.), '无记录') or contains(normalize-space(.), 'No data') or contains(normalize-space(.), 'No expiring')]"
+    }
 }
 
 /// Declarative per-airline exact XPath specification executed against macOS native `XMLDocument` (libxml2).
 public struct AirlineHTMLXPathSpec: Sendable {
+    public static let defaultExpiryPageEmptyIndicatorXPaths: [String] = [
+        "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无数据') or contains(normalize-space(.), '无记录') or contains(normalize-space(.), 'No data') or contains(normalize-space(.), 'No expiring')]"
+    ]
+
     public let programName: String
     public let pageURLPathSubstrings: [String]
     public let requiredPageXPaths: [String]
@@ -151,8 +164,11 @@ public struct AirlineHTMLXPathSpec: Sendable {
     public let currentMonthExpiringNote: String?
 
     public let expiryTableRules: [AirlineHTMLTableXPathRule]
+    /// URL path substrings identifying dedicated expiry-only pages where page-level empty-state text is authoritative.
+    public let expiryPageURLPathSubstrings: [String]
     public let zeroExpiryNumericXPaths: [AirlineHTMLFieldXPath]
     public let zeroExpiryIndicatorXPaths: [String]
+    public let expiryPageEmptyIndicatorXPaths: [String]
 
     public init(
         programName: String,
@@ -170,8 +186,10 @@ public struct AirlineHTMLXPathSpec: Sendable {
         currentMonthExpiringXPaths: [AirlineHTMLFieldXPath] = [],
         currentMonthExpiringNote: String? = nil,
         expiryTableRules: [AirlineHTMLTableXPathRule] = [],
+        expiryPageURLPathSubstrings: [String] = [],
         zeroExpiryNumericXPaths: [AirlineHTMLFieldXPath] = [],
-        zeroExpiryIndicatorXPaths: [String] = []
+        zeroExpiryIndicatorXPaths: [String] = [],
+        expiryPageEmptyIndicatorXPaths: [String] = AirlineHTMLXPathSpec.defaultExpiryPageEmptyIndicatorXPaths
     ) {
         self.programName = programName
         self.pageURLPathSubstrings = pageURLPathSubstrings
@@ -188,8 +206,10 @@ public struct AirlineHTMLXPathSpec: Sendable {
         self.currentMonthExpiringXPaths = currentMonthExpiringXPaths
         self.currentMonthExpiringNote = currentMonthExpiringNote
         self.expiryTableRules = expiryTableRules
+        self.expiryPageURLPathSubstrings = expiryPageURLPathSubstrings
         self.zeroExpiryNumericXPaths = zeroExpiryNumericXPaths
         self.zeroExpiryIndicatorXPaths = zeroExpiryIndicatorXPaths
+        self.expiryPageEmptyIndicatorXPaths = expiryPageEmptyIndicatorXPaths
     }
 
     /// Returns every XPath expression in this spec so tests can compile-check every expression against `XMLDocument`.
@@ -215,6 +235,7 @@ public struct AirlineHTMLXPathSpec: Sendable {
         }
         all.append(contentsOf: zeroExpiryNumericXPaths.map(\.xpath))
         all.append(contentsOf: zeroExpiryIndicatorXPaths)
+        all.append(contentsOf: expiryPageEmptyIndicatorXPaths)
         return all
     }
 }
@@ -448,22 +469,19 @@ public enum AirlineHTMLXPathEvaluator {
             return nil
         }()
 
+        let timeZone = AirlineMileageCatalog.timeZone(for: issuerName)
         var batches: [ParsedMileageExpiryBatch] = []
         var expiryBatchesVerified = false
         var rollingExpiryDate: Date?
         var rollingExpiryNote: String?
 
         // 1. Multi-row expiry HTML tables via exact row + cell XPaths.
-        var matchedAnyExpiryTable = false
         for tableRule in spec.expiryTableRules {
             if !tableRule.requiredURLPathSubstrings.isEmpty,
                !tableRule.requiredURLPathSubstrings.contains(where: { urlPath.contains($0.lowercased()) }) {
                 continue
             }
             let rows = doc.nodes(forXPath: tableRule.rowXPath)
-            if !rows.isEmpty {
-                matchedAnyExpiryTable = true
-            }
             for row in rows {
                 guard let dateNode = (try? row.nodes(forXPath: tableRule.dateCellXPath))?.first,
                       let milesNode = (try? row.nodes(forXPath: tableRule.milesCellXPath))?.first else {
@@ -471,7 +489,7 @@ public enum AirlineHTMLXPathEvaluator {
                 }
                 let dateText = normalizeDateCellText(AirlineHTMLDocument.normalizedText(of: dateNode))
                 let milesText = AirlineHTMLDocument.normalizedText(of: milesNode)
-                guard let date = AirlineJSONParser.parseExpiryDate(dateText, referenceDate: referenceDate),
+                guard let date = AirlineJSONParser.parseExpiryDate(dateText, referenceDate: referenceDate, timeZone: timeZone),
                       let miles = AirlineHTMLDocument.pureNumber(from: milesText),
                       miles > 0, miles <= 100_000_000 else {
                     continue
@@ -493,39 +511,50 @@ public enum AirlineHTMLXPathEvaluator {
         }
 
         // 2. Single rolling-activity expiry date node (e.g. Hainan `#jfyxq`, Cathay, China Eastern).
-        if let expDate = firstDate(in: doc, rules: spec.rollingExpiryDateXPaths, referenceDate: referenceDate) {
+        //    When fixed expiry table rows already exist, allocate only the remaining unallocated balance
+        //    so fixed + rolling sums never exceed `availableBalance`.
+        if let expDate = firstDate(in: doc, rules: spec.rollingExpiryDateXPaths, referenceDate: referenceDate, timeZone: timeZone) {
             expiryBatchesVerified = true
             let note = spec.rollingExpiryNote ?? "滚动保活到期截止日"
+            rollingExpiryDate = expDate
+            rollingExpiryNote = note
             if let balance, balance > 0, balance <= 100_000_000 {
-                batches.append(ParsedMileageExpiryBatch(expireDate: expDate, milesAmount: balance, note: note))
-            } else if balance == nil {
-                rollingExpiryDate = expDate
-                rollingExpiryNote = note
+                let fixedSum = batches.reduce(0.0) { $0 + $1.milesAmount }
+                let remaining = max(0, balance - fixedSum)
+                if remaining > 0 {
+                    batches.append(ParsedMileageExpiryBatch(expireDate: expDate, milesAmount: remaining, note: note))
+                }
             }
         }
 
         // 3. Current-month expiring miles node (e.g. Air China right-nav `.mileage .expire`).
-        if let curMonthMiles = firstNumber(in: doc, rules: spec.currentMonthExpiringXPaths, maxValue: 100_000_000) {
-            if curMonthMiles == 0 {
-                expiryBatchesVerified = true
-            } else if batches.isEmpty,
-                      let endOfMonth = AirlineAdapterParsingHelpers.endOfCurrentMonth(for: referenceDate) {
-                batches.append(ParsedMileageExpiryBatch(
-                    expireDate: endOfMonth,
-                    milesAmount: curMonthMiles,
-                    note: spec.currentMonthExpiringNote ?? "本月即将到期"
-                ))
-                expiryBatchesVerified = true
-            }
+        //    A `0` current-month metric does NOT prove future months have zero expiring miles.
+        if let curMonthMiles = firstNumber(in: doc, rules: spec.currentMonthExpiringXPaths, maxValue: 100_000_000),
+           curMonthMiles > 0,
+           batches.isEmpty,
+           let endOfMonth = AirlineAdapterParsingHelpers.endOfCurrentMonth(for: referenceDate, timeZone: timeZone) {
+            batches.append(ParsedMileageExpiryBatch(
+                expireDate: endOfMonth,
+                milesAmount: curMonthMiles,
+                note: spec.currentMonthExpiringNote ?? "本月即将到期"
+            ))
+            expiryBatchesVerified = true
         }
 
-        // 4. Authoritative zero-expiry verification nodes (explicit `0` metric or empty-list indicator).
+        // 4. Authoritative zero-expiry verification nodes:
+        //    - Explicit multi-month `0` metric (`zeroExpiryNumericXPaths`),
+        //    - Scoped expiry-table / explicit expiry-empty phrases (`zeroExpiryIndicatorXPaths`), or
+        //    - Page-level empty indicators ONLY when the endpoint is a dedicated expiry-only page.
         if let zeroCandidate = firstNumber(in: doc, rules: spec.zeroExpiryNumericXPaths, maxValue: 100_000_000),
            zeroCandidate == 0 {
             expiryBatchesVerified = true
         }
-        if !expiryBatchesVerified && (matchedAnyExpiryTable || matchesURL || matchesRequiredNode) {
+        if !expiryBatchesVerified {
+            let matchesExpiryPageURL = spec.expiryPageURLPathSubstrings.contains { urlPath.contains($0.lowercased()) }
             if spec.zeroExpiryIndicatorXPaths.contains(where: { doc.hasNode(xpath: $0) }) {
+                expiryBatchesVerified = true
+            } else if matchesExpiryPageURL,
+                      spec.expiryPageEmptyIndicatorXPaths.contains(where: { doc.hasNode(xpath: $0) }) {
                 expiryBatchesVerified = true
             }
         }
@@ -541,7 +570,7 @@ public enum AirlineHTMLXPathEvaluator {
             qualifyingMiles: qualifyingMiles,
             qualifyingMilesTarget: qualifyingMilesTarget,
             lifetimeQualifyingMiles: lifetimeQualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: timeZone),
             expiryBatchesVerified: expiryBatchesVerified || !batches.isEmpty,
             rollingExpiryDate: rollingExpiryDate,
             rollingExpiryNote: rollingExpiryNote
@@ -598,13 +627,14 @@ public enum AirlineHTMLXPathEvaluator {
     private static func firstDate(
         in doc: AirlineHTMLDocument,
         rules: [AirlineHTMLFieldXPath],
-        referenceDate: Date
+        referenceDate: Date,
+        timeZone: TimeZone
     ) -> Date? {
         for rule in rules {
             for node in doc.nodes(forXPath: rule.xpath) {
                 let raw = normalizeDateCellText(extractText(from: node, stripPrefix: rule.stripPrefix))
                 guard !raw.isEmpty else { continue }
-                if let date = AirlineJSONParser.parseExpiryDate(raw, referenceDate: referenceDate) {
+                if let date = AirlineJSONParser.parseExpiryDate(raw, referenceDate: referenceDate, timeZone: timeZone) {
                     return date
                 }
             }

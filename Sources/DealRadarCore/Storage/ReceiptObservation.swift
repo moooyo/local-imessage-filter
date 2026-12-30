@@ -99,7 +99,12 @@ extension SourceRepository {
             if input.item.category == .awardDelivered, input.code != nil {
                 guard case .grantEntitlements = EvidenceGuard.validate(input, match: .unresolved([])) else { continue }
             }
-            let batch = input.item.category == .awardDelivered && input.reward != .cashCredit && input.code == nil
+            let isPointsOrMiles = input.item.unit == .miles || input.item.unit == .points
+            let batch = input.item.category == .awardDelivered
+                && !input.isCashCreditReversal
+                && input.reward != .cashCredit
+                && input.code == nil
+                && !isPointsOrMiles
             let count = batch ? max(1, input.item.quantity ?? 1) : 1
             let indices = input.code.map { byCode[$0, default: []] } ?? Array(result.indices)
             let slots = indices.filter { i in
@@ -144,7 +149,10 @@ extension SourceRepository {
             guard !compatible.isEmpty else { continue }
             let match: ReceiptFact?
             if let code = evidence.code, evidence.item.category == .awardDelivered,
-               compatible.count > 1 || compatible.contains(where: { $0.entitlementIDs.contains { assets[$0]?.voucherView != nil } }) {
+               compatible.count > 1 || compatible.contains(where: {
+                   $0.decision == .retired
+                       || $0.entitlementIDs.contains { assets[$0]?.voucherView != nil || assets[$0]?.deletedAt != nil }
+               }) {
                 match = matchVoucher(code, expiry: evidence.expiry, among: compatible, assets: assets, groups: &groups)
                 if let match, match.entitlementIDs.contains(where: { assets[$0]?.voucherView != nil }) {
                     // Keep independent fields on the original fact, never the user's chosen code or its date.
@@ -196,18 +204,32 @@ extension SourceRepository {
         }
         let unassigned = activeRows.filter { $0.credentialCode == nil }
         let ids = Set(unassigned.map(\.id))
+        let hasDeletedOrRetiredUnit = rows.contains(where: { $0.deletedAt != nil })
+            || facts.contains(where: { $0.decision == .retired })
+            || facts.contains(where: {
+                $0.decision == .applied && ($0.entitlementIDs.isEmpty || $0.entitlementIDs.contains { assets[$0] == nil })
+            })
         let options = facts.filter { $0.entitlementIDs.isEmpty || !ids.isDisjoint(with: $0.entitlementIDs) }
-        guard let first = options.first else { return nil }
-        let equivalent = options.allSatisfy { $0.decision == first.decision && $0.offerID == first.offerID &&
-            $0.periodKey == first.periodKey && $0.holdingID == first.holdingID && $0.review.fact == first.review.fact &&
-            $0.review.selections == first.review.selections } && unassigned.allSatisfy {
+        let activeOptions = options.filter { $0.decision != .retired }
+        guard let first = activeOptions.first else { return nil }
+        let equivalent = !hasDeletedOrRetiredUnit
+            && options.count == activeOptions.count
+            && activeOptions.allSatisfy { $0.decision == first.decision && $0.offerID == first.offerID &&
+                $0.periodKey == first.periodKey && $0.holdingID == first.holdingID && $0.review.fact == first.review.fact &&
+                $0.review.selections == first.review.selections }
+            && unassigned.allSatisfy {
                 $0.state == unassigned.first?.state && $0.expiresAt == unassigned.first?.expiresAt &&
                 $0.logs == unassigned.first?.logs && $0.voucherView == nil
             }
-        if equivalent { return options.min { $0.id < $1.id } }
-        guard !ids.isEmpty, options.allSatisfy({ $0.decision == .applied }) else { return nil }
+        if equivalent { return activeOptions.min { $0.id < $1.id } }
+        guard !ids.isEmpty, activeOptions.allSatisfy({ $0.decision == .applied }) else { return nil }
         let members = unassigned.first?.voucherView?.members ?? ids.sorted()
-        groups[members, default: .init(members: members)].observe(code, expiry: expiry)
+        var group = groups[members, default: .init(members: members)]
+        if hasDeletedOrRetiredUnit {
+            group.hadUnassignedDeletion = true
+        }
+        group.observe(code, expiry: expiry)
+        groups[members] = group
         return nil
     }
 }

@@ -195,10 +195,13 @@ public final class MacEngineRuntime {
                 airlinePollTask = nil
                 airlineKeepAliveTask?.cancel()
                 airlineKeepAliveTask = nil
+                maintenanceTask?.cancel()
+                maintenanceTask = nil
             } else if isStarted {
                 startMessagesMonitoringIfAuthorized()
                 startWxDBPollingIfEnabled()
                 startAirlinePollingIfEnabled()
+                startMaintenanceLoopIfRunning()
             }
         }
     }
@@ -230,6 +233,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var wxDBPollTask: Task<Void, Never>?
     @ObservationIgnored private var airlinePollTask: Task<Void, Never>?
     @ObservationIgnored private var airlineKeepAliveTask: Task<Void, Never>?
+    @ObservationIgnored private var maintenanceTask: Task<Void, Never>?
     @ObservationIgnored private var wxDBPollInFlight: Bool = false
     @ObservationIgnored private var messagesPollInFlight: Bool = false
     @ObservationIgnored private var wxDBConsecutiveFailures: Int = 0
@@ -237,6 +241,12 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var needsAnotherQueuePass: Bool = false
     @ObservationIgnored private var offlineAIProbeFailures: Int = 0
     @ObservationIgnored private var nextOfflineAIProbeAt: Date?
+    @ObservationIgnored private var activeManualSourceIDs: Set<String> = []
+    @ObservationIgnored private var airlineSilentAutoLoginDisabledIDs: Set<String> = []
+    @ObservationIgnored private var airlineNextAutoRetryAt: [String: Date] = [:]
+    @ObservationIgnored private var airlineConsecutiveAutoFailures: [String: Int] = [:]
+    @ObservationIgnored private var airlineCredentialEpoch: [String: UInt64] = [:]
+    @ObservationIgnored private var lastTrashPurgeDay: CivilDate?
     @ObservationIgnored private var lastNotificationReconcileAt: Date?
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
@@ -306,6 +316,7 @@ public final class MacEngineRuntime {
         let storedWxDBToken: String?
         if useSystemKeychain && !deferKeychainLoad {
             storedWxDBToken = KeychainSecretStore.load(account: Self.wxDBAPITokenAccount)
+            self.cachedWxDBToken = storedWxDBToken
             self.hasLoadedKeychainToken = true
         } else {
             storedWxDBToken = nil
@@ -416,10 +427,12 @@ public final class MacEngineRuntime {
             startMessagesMonitoringIfAuthorized()
             startWxDBPollingIfEnabled()
             startAirlinePollingIfEnabled()
+            startMaintenanceLoopIfRunning()
         }
 
         await refreshDiagnostics(skipMessagesPermissionCheck: true)
         await reloadSavedAirlineCredentialIndex()
+        await purgeExpiredTrashIfDue()
         let startedAt = Date()
         if !isPaused {
             // Deterministic zero-AI rescan of stored bank notices for active current-period spend tasks (`4A`).
@@ -462,6 +475,55 @@ public final class MacEngineRuntime {
         airlinePollTask = nil
         airlineKeepAliveTask?.cancel()
         airlineKeepAliveTask = nil
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
+    }
+
+    private func startMaintenanceLoopIfRunning() {
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
+        guard isStarted, !isPaused else { return }
+        maintenanceTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(120))
+                guard !Task.isCancelled, let self, self.isStarted, !self.isPaused else { continue }
+                await self.purgeExpiredTrashIfDue()
+                if self.messagesPermission == .authorized {
+                    let sRepo = self.sourceRepo
+                    let adapter = self.messagesAdapter
+                    let materialized = await Task.detached(priority: .utility) {
+                        guard (try? sRepo.hasPendingAttachmentRetries()) == true else { return 0 }
+                        return (try? adapter.retryPendingAttachments(ignoreCooldown: false)) ?? 0
+                    }.value
+                    if materialized > 0 {
+                        self.markPendingQueueDirty()
+                        self.onDataChanged?()
+                    }
+                }
+                if !self.queueKnownEmpty {
+                    await self.processPendingQueue()
+                }
+            }
+        }
+    }
+
+    /// Automatically hard-deletes 30-day expired trash items at most once per business day.
+    @discardableResult
+    public func purgeExpiredTrashIfDue(now: Date = Date(), retentionDays: Int = 30) async -> Int {
+        let today = ISO8601Timestamp.civilDate(from: now)
+        if lastTrashPurgeDay == today { return 0 }
+        let cutoff = now.addingTimeInterval(-TimeInterval(max(1, retentionDays)) * 86_400)
+        let repo = self.offerRepo
+        let nowISO = ISO8601Timestamp.string(from: now)
+        let purged = await Task.detached(priority: .utility) {
+            (try? repo.purgeExpiredTrash(olderThan: cutoff, now: nowISO)) ?? 0
+        }.value
+        lastTrashPurgeDay = today
+        if purged > 0 {
+            onDataChanged?()
+            await reconcileNotifications(now: now)
+        }
+        return purged
     }
 
     public func refreshDiagnostics(skipMessagesPermissionCheck: Bool = false) async {
@@ -514,7 +576,12 @@ public final class MacEngineRuntime {
         }()
 
         let (perm, wx, ai) = await (permTask, wxTask, aiTask)
-        if let perm, messagesPermission != perm { messagesPermission = perm }
+        if let perm, messagesPermission != perm {
+            messagesPermission = perm
+            if perm == .authorized && isStarted && !isPaused {
+                startMessagesMonitoringIfAuthorized()
+            }
+        }
         if wxDBStatus != wx { wxDBStatus = wx }
         if aiHealth != ai.chat { aiHealth = ai.chat }
         if localDecisionHealth != ai.decision { localDecisionHealth = ai.decision }
@@ -587,6 +654,15 @@ public final class MacEngineRuntime {
         }
         await orchestrator.setChatConcurrency(next.effectiveChatConcurrency)
         lastRuntimeNote = "已应用本机 oMLX 配置"
+        if aiHealth.isReady {
+            offlineAIProbeFailures = 0
+            nextOfflineAIProbeAt = nil
+            if !isPaused {
+                Task { @MainActor [weak self] in
+                    await self?.processPendingQueue()
+                }
+            }
+        }
     }
 
     // MARK: - wx-db Configuration, Room Selection & Sync
@@ -717,7 +793,8 @@ public final class MacEngineRuntime {
         }
         var capturedCount = 0
         do {
-            let page = try await wxDBAdapter.pollLive(limit: 100)
+            let report = try await wxDBAdapter.pollLiveDetailed(limit: 100)
+            let page = report.page
             capturedCount = page.capturedSources.count
             let syncedSpend: [WalletRepository.AutoSpendCommitItem]
             if !page.capturedSources.isEmpty {
@@ -732,23 +809,35 @@ public final class MacEngineRuntime {
             } else {
                 syncedSpend = []
             }
-            wxDBConsecutiveFailures = 0
-            // Avoid issuing a redundant GET /api/status on every silent 60s idle poll;
-            // only probe status on explicit user sync or when recovering from a non-available state.
-            if userInitiated || !wxDBStatus.isAvailable {
-                let probed = await wxDBAdapter.probeStatus()
-                if wxDBStatus != probed { wxDBStatus = probed }
+            if report.roomErrors.contains(where: \.isUnauthorized) {
+                wxDBConsecutiveFailures = min(wxDBConsecutiveFailures + 1, 10)
+                if wxDBStatus != .unauthorized { wxDBStatus = .unauthorized }
+            } else {
+                wxDBConsecutiveFailures = 0
+                // Avoid issuing a redundant GET /api/status on every silent 60s idle poll;
+                // only probe status on explicit user sync or when recovering from a non-available state.
+                if userInitiated || !wxDBStatus.isAvailable {
+                    let probed = await wxDBAdapter.probeStatus()
+                    if wxDBStatus != probed { wxDBStatus = probed }
+                }
             }
+            let partialErrorSuffix: String = report.hasErrors
+                ? "（另有 \(report.roomErrors.count) 个会话请求失败，已保留成功结果）"
+                : ""
             if capturedCount > 0 {
                 queueKnownEmpty = false
                 if !syncedSpend.isEmpty {
                     let txCount = syncedSpend.reduce(0) { $0 + $1.appliedSnapshots.count }
-                    lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源，并自动记录 \(txCount) 笔刷卡进度"
+                    lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源，并自动记录 \(txCount) 笔刷卡进度\(partialErrorSuffix)"
                     await reconcileNotifications()
                 } else {
-                    lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源"
+                    lastRuntimeNote = "wx-db 已捕获 \(capturedCount) 条微信来源\(partialErrorSuffix)"
                 }
                 onDataChanged?()
+            } else if report.hasErrors {
+                if userInitiated {
+                    lastRuntimeNote = "wx-db 部分会话同步失败：\(report.roomErrors.first?.errorDescription ?? "未知错误")"
+                }
             } else if userInitiated {
                 lastRuntimeNote = "wx-db 已同步，暂无新微信消息"
             }
@@ -789,6 +878,9 @@ public final class MacEngineRuntime {
             let perm = await Task.detached(priority: .utility) { adapter.checkPermission() }.value
             if messagesPermission != perm {
                 messagesPermission = perm
+                if perm == .authorized && isStarted && !isPaused {
+                    startMessagesMonitoringIfAuthorized()
+                }
             }
         }
         var capturedCount = 0
@@ -865,7 +957,7 @@ public final class MacEngineRuntime {
             return 0
         }
         let materialized = await Task.detached(priority: .userInitiated) {
-            (try? adapter.retryPendingAttachments()) ?? 0
+            (try? adapter.retryPendingAttachments(ignoreCooldown: true)) ?? 0
         }.value
         onStatsChanged?()
         if materialized > 0 {
@@ -885,6 +977,9 @@ public final class MacEngineRuntime {
             needsAnotherQueuePass = true
             return
         }
+        // Acquire the queue lock before the first suspension point to prevent cross-await reentrancy.
+        isProcessingQueue = true
+        defer { isProcessingQueue = false }
 
         // Fast partial-index SQLite check off @MainActor: skip HTTP `/v1/models` health probe and
         // `@Observable` state flips completely when the queue is empty.
@@ -917,9 +1012,6 @@ public final class MacEngineRuntime {
             nextOfflineAIProbeAt = nil
         }
 
-        isProcessingQueue = true
-        defer { isProcessingQueue = false }
-
         var anyContentDeltaAcrossRun = false
         var drainBatches = 0
         let maxDrainBatches = 5
@@ -929,11 +1021,15 @@ public final class MacEngineRuntime {
             do {
                 let chatConcurrency = aiPreferences.effectiveChatConcurrency
                 await orchestrator.setChatConcurrency(chatConcurrency)
-                let pending = try await Task.detached(priority: .utility) {
+                let rawPending = try await Task.detached(priority: .utility) {
                     try repo.fetchPendingSources(limit: limit)
                 }.value
+                let activeManual = self.activeManualSourceIDs
+                let pending = activeManual.isEmpty ? rawPending : rawPending.filter { !activeManual.contains($0.id) }
                 if pending.isEmpty {
-                    queueKnownEmpty = true
+                    if rawPending.isEmpty {
+                        queueKnownEmpty = true
+                    }
                     break
                 }
 
@@ -982,33 +1078,68 @@ public final class MacEngineRuntime {
                 }
 
                 var hasAnyContentDelta = false
+                var anyEnrollmentAppliedInBatch = false
+                var offlineFailureReason: String?
                 if !nonTrivial.isEmpty {
+                    enum WorkerStepResult: Sendable {
+                        case processed(changed: Bool, enrollmentApplied: Bool, deferred: Bool)
+                        case offline(String)
+                        case failed
+                    }
                     var lastUIRefresh = Date()
                     var hasDeltaSinceRefresh = false
-                    await withTaskGroup(of: Bool.self) { group in
+                    await withTaskGroup(of: WorkerStepResult.self) { group in
                         var iterator = nonTrivial.makeIterator()
                         var inFlight = 0
-                        while inFlight < workerLimit, !isPaused, !Task.isCancelled, let next = iterator.next() {
+                        @MainActor func enqueueOne() {
+                            guard offlineFailureReason == nil, !isPaused, !Task.isCancelled,
+                                  let next = iterator.next() else { return }
                             inFlight += 1
                             group.addTask {
-                                guard let outcome = try? await orchestrator.processSource(
-                                    next,
-                                    priority: priority
-                                ) else { return false }
-                                return !outcome.discoveredOfferIds.isEmpty
-                                    || !outcome.mergedIntoOfferIds.isEmpty
-                                    || outcome.factsApplied > 0
-                                    || outcome.pendingFactsQueued > 0
-                                    || !outcome.billingCycleUpdatedHoldingIds.isEmpty
-                                    || !outcome.spendProgressUpdatedParticipationIds.isEmpty
+                                do {
+                                    let outcome = try await orchestrator.processSource(next, priority: priority)
+                                    let changed = !outcome.discoveredOfferIds.isEmpty
+                                        || !outcome.mergedIntoOfferIds.isEmpty
+                                        || outcome.factsApplied > 0
+                                        || outcome.pendingFactsQueued > 0
+                                        || !outcome.billingCycleUpdatedHoldingIds.isEmpty
+                                        || !outcome.spendProgressUpdatedParticipationIds.isEmpty
+                                    return .processed(
+                                        changed: changed,
+                                        enrollmentApplied: !outcome.enrollmentAppliedOfferIds.isEmpty,
+                                        deferred: outcome.deferredAwaitingAttachment
+                                    )
+                                } catch {
+                                    if PipelineOrchestrator.isTransientOfflineError(error) {
+                                        return .offline(error.localizedDescription)
+                                    }
+                                    return .failed
+                                }
                             }
                         }
-                        while let changed = await group.next() {
+                        while inFlight < workerLimit {
+                            let before = inFlight
+                            enqueueOne()
+                            if inFlight == before { break }
+                        }
+                        while let step = await group.next() {
                             inFlight -= 1
-                            processedCount += 1
-                            if changed {
-                                hasDeltaSinceRefresh = true
-                                hasAnyContentDelta = true
+                            switch step {
+                            case .processed(let changed, let enrollmentApplied, let deferred):
+                                if !deferred {
+                                    processedCount += 1
+                                }
+                                if enrollmentApplied { anyEnrollmentAppliedInBatch = true }
+                                if changed {
+                                    hasDeltaSinceRefresh = true
+                                    hasAnyContentDelta = true
+                                }
+                            case .offline(let reason):
+                                if offlineFailureReason == nil {
+                                    offlineFailureReason = reason
+                                }
+                            case .failed:
+                                break
                             }
                             let now = Date()
                             if now.timeIntervalSince(lastUIRefresh) >= 4.0 {
@@ -1020,23 +1151,43 @@ public final class MacEngineRuntime {
                                     onStatsChanged?()
                                 }
                             }
-                            if !isPaused, !Task.isCancelled, let next = iterator.next() {
-                                inFlight += 1
-                                group.addTask {
-                                    guard let outcome = try? await orchestrator.processSource(
-                                        next,
-                                        priority: priority
-                                    ) else { return false }
-                                    return !outcome.discoveredOfferIds.isEmpty
-                                        || !outcome.mergedIntoOfferIds.isEmpty
-                                        || outcome.factsApplied > 0
-                                        || outcome.pendingFactsQueued > 0
-                                        || !outcome.billingCycleUpdatedHoldingIds.isEmpty
-                                        || !outcome.spendProgressUpdatedParticipationIds.isEmpty
-                                }
-                            }
+                            enqueueOne()
                         }
                     }
+                }
+
+                // Re-scan stored bank notices whenever AI FactRead confirmed a new enrollment in this batch
+                // (catches spend notices that arrived alongside or shortly after the enrollment confirmation).
+                if anyEnrollmentAppliedInBatch {
+                    let sRepo = self.sourceRepo
+                    let wRepo = self.walletRepo
+                    let rescanned = await Task.detached(priority: .utility) {
+                        (try? CardSpendProgressNoticeParser.rescanStoredBankNotices(
+                            sourceRepository: sRepo,
+                            walletRepository: wRepo
+                        )) ?? []
+                    }.value
+                    if !rescanned.isEmpty {
+                        hasAnyContentDelta = true
+                    }
+                }
+
+                if let offlineFailureReason {
+                    let nextHealth: OMLXHealthStatus = .offline(reason: offlineFailureReason)
+                    if aiHealth != nextHealth { aiHealth = nextHealth }
+                    offlineAIProbeFailures = min(offlineAIProbeFailures + 1, 4)
+                    let delaySeconds: TimeInterval = min(180, 30 * pow(2.0, Double(offlineAIProbeFailures - 1)))
+                    nextOfflineAIProbeAt = Date().addingTimeInterval(delaySeconds)
+                    queueKnownEmpty = false
+                    needsAnotherQueuePass = false
+                    lastRuntimeNote = "本机 oMLX 中途离线，已暂停队列等待自动恢复"
+                    if hasAnyContentDelta {
+                        anyContentDeltaAcrossRun = true
+                        onDataChanged?()
+                    } else {
+                        onStatsChanged?()
+                    }
+                    break
                 }
 
                 if processedCount > 0 {
@@ -1048,10 +1199,10 @@ public final class MacEngineRuntime {
                         onStatsChanged?()
                     }
                 }
-                if pending.count == limit && drainBatches < maxDrainBatches {
+                if rawPending.count == limit && drainBatches < maxDrainBatches {
                     // Continue draining bursts > `limit` immediately instead of waiting for the next 30-60s timer tick.
                     needsAnotherQueuePass = true
-                } else if pending.count < limit && !needsAnotherQueuePass {
+                } else if rawPending.count < limit && !needsAnotherQueuePass {
                     let stillHasPending = await Task.detached(priority: .utility) {
                         (try? repo.hasPendingSources()) ?? false
                     }.value
@@ -1083,6 +1234,10 @@ public final class MacEngineRuntime {
         let attachStore = self.attachmentStore
         let repo = self.sourceRepo
         let tzID = TimeZone.current.identifier
+        let sourceID = "manual-\(UUID().uuidString.lowercased())"
+        // Prevent background `processPendingQueue` from racing this interactive import.
+        activeManualSourceIDs.insert(sourceID)
+        defer { activeManualSourceIDs.remove(sourceID) }
 
         // Offload SHA-256 + fsync attachment storage and SQLite capture off @MainActor.
         let (saved, storedHash): (SourceRecord, String?) = try await Task.detached(priority: .userInitiated) {
@@ -1100,7 +1255,6 @@ public final class MacEngineRuntime {
             }
 
             let nowISO = ISO8601Timestamp.string()
-            let sourceID = "manual-\(UUID().uuidString.lowercased())"
             let blocks: [SourceBlock] = trimmed.isEmpty
                 ? []
                 : [SourceBlock(id: "B1", author: "手动导入", quoted: false, text: trimmed)]
@@ -1243,6 +1397,9 @@ public final class MacEngineRuntime {
             try store.save(credential, entitlementId: entitlementId)
         }.value
         savedAirlineLoginAccountEntitlementIDs.insert(entitlementId)
+        airlineSilentAutoLoginDisabledIDs.remove(entitlementId)
+        airlineNextAutoRetryAt.removeValue(forKey: entitlementId)
+        airlineConsecutiveAutoFailures.removeValue(forKey: entitlementId)
     }
 
     public func deleteSavedAirlineLoginAccount(entitlementId: String) async {
@@ -1251,6 +1408,7 @@ public final class MacEngineRuntime {
             store.delete(entitlementId: entitlementId)
         }.value
         savedAirlineLoginAccountEntitlementIDs.remove(entitlementId)
+        airlineSilentAutoLoginDisabledIDs.remove(entitlementId)
     }
 
     public func latestAirlineSMSVerificationCode(forIssuer issuerName: String) async -> AirlineSMSVerificationCodeMatch? {
@@ -1332,6 +1490,23 @@ public final class MacEngineRuntime {
         }
     }
 
+    private func bumpAirlineCredentialEpoch(for entitlementId: String) {
+        airlineCredentialEpoch[entitlementId, default: 0] &+= 1
+    }
+
+    private func recordAirlineAutoFailureBackoff(for entitlementId: String, now: Date = Date()) {
+        let count = min(airlineConsecutiveAutoFailures[entitlementId, default: 0] + 1, 4)
+        airlineConsecutiveAutoFailures[entitlementId] = count
+        let delayHours = min(24.0, 2.0 * pow(2.0, Double(count - 1)))
+        airlineNextAutoRetryAt[entitlementId] = now.addingTimeInterval(delayHours * 3600)
+    }
+
+    private func clearAirlineAutoFailureBackoff(for entitlementId: String) {
+        airlineConsecutiveAutoFailures.removeValue(forKey: entitlementId)
+        airlineNextAutoRetryAt.removeValue(forKey: entitlementId)
+        airlineSilentAutoLoginDisabledIDs.remove(entitlementId)
+    }
+
     /// Quietly pings keep-alive endpoints for active, non-expired accounts whose airline adapter
     /// requires short-idle session renewal (such as Air China's ~15–20 minute portal timeout).
     public func keepAliveShortSessionAirlines() async {
@@ -1340,38 +1515,50 @@ public final class MacEngineRuntime {
         let service = self.airlineRefreshService
         let savedIDs = self.savedAirlineCredentialEntitlementIDs
 
-        let expiredAny: Bool = await Task.detached(priority: .utility) {
+        let candidateIDs: [String] = await Task.detached(priority: .utility) {
             let active = ((try? wRepo.fetchActiveEntitlements()) ?? []).filter {
                 $0.family == .pointsMilesAccount
+                    && ($0.state == .available || $0.state == .claimable)
                     && savedIDs.contains($0.id)
                     && !$0.airlineMetadata.sessionNeedsReauth
             }
-            var markedExpired = false
-            for ent in active {
-                guard AirlineMileageAdapterRegistry.adapter(for: ent.issuer).sessionKeepAlive != nil else {
-                    continue
-                }
-                if let outcome = try? await service.keepAliveAccount(entitlementId: ent.id),
-                   outcome == .expired {
-                    markedExpired = true
-                }
+            return active.compactMap { ent in
+                AirlineMileageAdapterRegistry.adapter(for: ent.issuer).sessionKeepAlive != nil ? ent.id : nil
             }
-            return markedExpired
         }.value
+
+        var expiredAny = false
+        for id in candidateIDs {
+            guard !Task.isCancelled else { break }
+            guard !refreshingAirlineEntitlementIDs.contains(id) else { continue }
+            let startEpoch = airlineCredentialEpoch[id, default: 0]
+            refreshingAirlineEntitlementIDs.insert(id)
+            defer { refreshingAirlineEntitlementIDs.remove(id) }
+            let outcome = await Task.detached(priority: .utility) {
+                try? await service.keepAliveAccount(entitlementId: id)
+            }.value
+            guard airlineCredentialEpoch[id, default: 0] == startEpoch else { continue }
+            if outcome == .expired {
+                expiredAny = true
+            }
+        }
 
         if expiredAny {
             onDataChanged?()
+            await reconcileNotifications()
         }
     }
 
     public func refreshAirlineAccount(
         entitlementId: String,
         userInitiated: Bool = true,
-        allowSilentAutoLogin: Bool = true
+        allowSilentAutoLogin: Bool = true,
+        markNeedsReauthOnAuthFailure: Bool = true
     ) async -> AirlineDirectAPIRefreshOutcome {
         guard !refreshingAirlineEntitlementIDs.contains(entitlementId) else {
             return .failed("该航司账户正在同步中")
         }
+        let startEpoch = airlineCredentialEpoch[entitlementId, default: 0]
         refreshingAirlineEntitlementIDs.insert(entitlementId)
         defer { refreshingAirlineEntitlementIDs.remove(entitlementId) }
 
@@ -1384,13 +1571,18 @@ public final class MacEngineRuntime {
                     let outcome = try await service.refreshAccount(
                         entitlementId: entitlementId,
                         credential: loaded,
-                        persistCredential: true
+                        persistCredential: true,
+                        markNeedsReauthOnAuthFailure: markNeedsReauthOnAuthFailure
                     )
                     return .success(outcome)
                 } catch {
                     return .failure(error)
                 }
             }.value
+
+        guard airlineCredentialEpoch[entitlementId, default: 0] == startEpoch else {
+            return .failed("航司登录态已更新，已忽略旧的同步结果")
+        }
 
         switch result {
         case .success(let (outcome, updatedCred)):
@@ -1399,13 +1591,15 @@ public final class MacEngineRuntime {
             }
             switch outcome {
             case .success(let snapshot, _, _):
+                clearAirlineAutoFailureBackoff(for: entitlementId)
                 let summary = snapshot.summaryNote.isEmpty ? "已同步最新里程" : snapshot.summaryNote
                 lastRuntimeNote = "\(snapshot.issuerName ?? "航司")同步成功：\(summary)"
                 onDataChanged?()
                 await reconcileNotifications()
                 return outcome
             case .tokenExpired(let reason), .needsWebLogin(let reason):
-                if allowSilentAutoLogin,
+                let canAttemptSilent = allowSilentAutoLogin && (userInitiated || !airlineSilentAutoLoginDisabledIDs.contains(entitlementId))
+                if canAttemptSilent,
                    let savedLogin = await loadSavedAirlineLoginAccount(entitlementId: entitlementId) {
                     let canonicalIssuer = IssuerRegistry.canonicalName(for: savedLogin.issuerName)
                     lastRuntimeNote = "\(canonicalIssuer)会话已过期，正在使用钥匙串凭据后台静默重登…"
@@ -1415,13 +1609,23 @@ public final class MacEngineRuntime {
                         savedLogin,
                         credStore
                     )
+                    guard airlineCredentialEpoch[entitlementId, default: 0] == startEpoch else {
+                        return .failed("航司登录态已更新，已取消静默重登")
+                    }
                     switch silentResult {
                     case .succeeded(let freshCred, let liveSnapshot):
+                        let hasLiveData = liveSnapshot.map {
+                            $0.hasUsefulData || $0.expiryBatchesVerified || $0.memberNumber != nil
+                        } ?? false
+                        var stampedCred = freshCred
+                        if hasLiveData && stampedCred.lastDirectRefreshAt == nil {
+                            stampedCred.lastDirectRefreshAt = Date()
+                        }
+                        let credToSave = stampedCred
                         let persisted: Bool = await Task.detached(priority: .userInitiated) {
                             do {
-                                try credStore.save(freshCred, entitlementId: entitlementId)
-                                if let liveSnapshot,
-                                   liveSnapshot.hasUsefulData || liveSnapshot.expiryBatchesVerified || liveSnapshot.memberNumber != nil {
+                                try credStore.save(credToSave, entitlementId: entitlementId)
+                                if hasLiveData, let liveSnapshot {
                                     try service.applySnapshot(liveSnapshot, entitlementId: entitlementId)
                                 }
                                 return true
@@ -1434,11 +1638,13 @@ public final class MacEngineRuntime {
                             let replayOutcome: AirlineDirectAPIRefreshOutcome = await Task.detached(priority: .userInitiated) {
                                 (try? await service.refreshAccount(
                                     entitlementId: entitlementId,
-                                    credential: freshCred,
-                                    persistCredential: true
+                                    credential: credToSave,
+                                    persistCredential: true,
+                                    markNeedsReauthOnAuthFailure: !hasLiveData
                                 ).outcome) ?? .failed("重登后同步失败")
                             }.value
                             if case .success(let snap, _, _) = replayOutcome {
+                                clearAirlineAutoFailureBackoff(for: entitlementId)
                                 let summary = snap.summaryNote.isEmpty ? "已静默续签并同步" : snap.summaryNote
                                 lastRuntimeNote = "\(canonicalIssuer)自动续签成功：\(summary)"
                                 onDataChanged?()
@@ -1446,35 +1652,41 @@ public final class MacEngineRuntime {
                                 return replayOutcome
                             }
                             if let liveSnapshot, liveSnapshot.hasUsefulData || liveSnapshot.expiryBatchesVerified {
+                                clearAirlineAutoFailureBackoff(for: entitlementId)
                                 let summary = liveSnapshot.summaryNote.isEmpty ? "已静默续签并同步" : liveSnapshot.summaryNote
                                 lastRuntimeNote = "\(canonicalIssuer)自动续签成功：\(summary)"
                                 onDataChanged?()
                                 await reconcileNotifications()
                                 return .success(
                                     snapshot: liveSnapshot,
-                                    endpointCount: max(1, freshCred.effectiveDirectAPIEndpoints.count),
+                                    endpointCount: max(1, credToSave.effectiveDirectAPIEndpoints.count),
                                     elapsedMs: 1
                                 )
                             }
                         }
                     case .needsInteractiveVerification(let verifyReason):
+                        airlineSilentAutoLoginDisabledIDs.insert(entitlementId)
                         lastRuntimeNote = verifyReason
                         onDataChanged?()
                         await reconcileNotifications()
                         return .tokenExpired(reason: verifyReason)
                     case .invalidCredentials(let errMsg):
+                        airlineSilentAutoLoginDisabledIDs.insert(entitlementId)
                         let msg = "\(canonicalIssuer)自动登录失败：\(errMsg)"
                         lastRuntimeNote = msg
                         onDataChanged?()
                         await reconcileNotifications()
                         return .tokenExpired(reason: msg)
                     case .timedOut:
+                        recordAirlineAutoFailureBackoff(for: entitlementId)
                         break
                     }
                 }
-                lastRuntimeNote = reason
-                onDataChanged?()
-                await reconcileNotifications()
+                if markNeedsReauthOnAuthFailure {
+                    lastRuntimeNote = reason
+                    onDataChanged?()
+                    await reconcileNotifications()
+                }
                 return outcome
             case .failed(let message):
                 if userInitiated {
@@ -1500,10 +1712,21 @@ public final class MacEngineRuntime {
         entitlementId: String,
         deferBackgroundRefresh: Bool = false
     ) async -> AirlineDirectAPIRefreshOutcome {
+        bumpAirlineCredentialEpoch(for: entitlementId)
+        clearAirlineAutoFailureBackoff(for: entitlementId)
+
+        let hasLiveFallback = fallbackSnapshot.map {
+            $0.hasUsefulData || $0.expiryBatchesVerified || $0.memberNumber != nil
+        } ?? false
+        var credToPersist = credential
+        if hasLiveFallback && credToPersist.lastDirectRefreshAt == nil {
+            credToPersist.lastDirectRefreshAt = Date()
+        }
+        let savedCred = credToPersist
         let credStore = self.airlineCredentialStore
         do {
             try await Task.detached(priority: .userInitiated) {
-                try credStore.save(credential, entitlementId: entitlementId)
+                try credStore.save(savedCred, entitlementId: entitlementId)
             }.value
         } catch {
             let msg = "保存航司登录凭证到钥匙串失败：\(error.localizedDescription)"
@@ -1511,14 +1734,13 @@ public final class MacEngineRuntime {
             return .failed(msg)
         }
 
-        if credential.hasDirectAPIEndpoints {
+        if savedCred.hasDirectAPIEndpoints {
             savedAirlineCredentialEntitlementIDs.insert(entitlementId)
         }
 
+        let service = self.airlineRefreshService
         var savedLiveSnapshot = false
-        if let fallbackSnapshot,
-           fallbackSnapshot.hasUsefulData || fallbackSnapshot.expiryBatchesVerified || fallbackSnapshot.memberNumber != nil {
-            let service = self.airlineRefreshService
+        if hasLiveFallback, let fallbackSnapshot {
             savedLiveSnapshot = await Task.detached(priority: .userInitiated) {
                 do {
                     try service.applySnapshot(fallbackSnapshot, entitlementId: entitlementId)
@@ -1529,33 +1751,45 @@ public final class MacEngineRuntime {
             }.value
             if savedLiveSnapshot && deferBackgroundRefresh {
                 let summary = fallbackSnapshot.summaryNote.isEmpty ? "已保存登录态，正在后台同步" : fallbackSnapshot.summaryNote
-                lastRuntimeNote = "\(credential.issuerName)已连接：\(summary)"
+                lastRuntimeNote = "\(savedCred.issuerName)已连接：\(summary)"
                 onDataChanged?()
                 await reconcileNotifications()
                 Task { @MainActor [weak self] in
-                    _ = await self?.refreshAirlineAccount(entitlementId: entitlementId, userInitiated: false, allowSilentAutoLogin: false)
+                    guard let self else { return }
+                    _ = await self.refreshAirlineAccount(
+                        entitlementId: entitlementId,
+                        userInitiated: false,
+                        allowSilentAutoLogin: false,
+                        markNeedsReauthOnAuthFailure: false
+                    )
                 }
                 return .success(
                     snapshot: fallbackSnapshot,
-                    endpointCount: max(1, credential.effectiveDirectAPIEndpoints.count),
+                    endpointCount: max(1, savedCred.effectiveDirectAPIEndpoints.count),
                     elapsedMs: 1
                 )
             }
         }
 
-        let outcome = await refreshAirlineAccount(entitlementId: entitlementId, userInitiated: true, allowSilentAutoLogin: false)
+        let outcome = await refreshAirlineAccount(
+            entitlementId: entitlementId,
+            userInitiated: true,
+            allowSilentAutoLogin: false,
+            markNeedsReauthOnAuthFailure: !savedLiveSnapshot
+        )
         if case .success = outcome {
             return outcome
         }
 
         if savedLiveSnapshot, let fallbackSnapshot {
+            clearAirlineAutoFailureBackoff(for: entitlementId)
             let summary = fallbackSnapshot.summaryNote.isEmpty ? "已通过官网登录同步里程" : fallbackSnapshot.summaryNote
-            lastRuntimeNote = "\(credential.issuerName)登录成功：\(summary)"
+            lastRuntimeNote = "\(savedCred.issuerName)登录成功：\(summary)"
             onDataChanged?()
             await reconcileNotifications()
             return .success(
                 snapshot: fallbackSnapshot,
-                endpointCount: max(1, credential.effectiveDirectAPIEndpoints.count),
+                endpointCount: max(1, savedCred.effectiveDirectAPIEndpoints.count),
                 elapsedMs: 1
             )
         }
@@ -1577,6 +1811,8 @@ public final class MacEngineRuntime {
         }.value
         #endif
         savedAirlineCredentialEntitlementIDs.remove(entitlementId)
+        bumpAirlineCredentialEpoch(for: entitlementId)
+        clearAirlineAutoFailureBackoff(for: entitlementId)
         lastRuntimeNote = "已清除\(issuerName)本地登录态与缓存"
     }
 
@@ -1588,6 +1824,8 @@ public final class MacEngineRuntime {
             credStore.delete(entitlementId: entitlementId)
         }.value
         savedAirlineCredentialEntitlementIDs.remove(entitlementId)
+        bumpAirlineCredentialEpoch(for: entitlementId)
+        clearAirlineAutoFailureBackoff(for: entitlementId)
     }
 
     @discardableResult
@@ -1598,17 +1836,36 @@ public final class MacEngineRuntime {
 
         let wRepo = self.walletRepo
         let credStore = self.airlineCredentialStore
+        let loginStore = self.airlineLoginAccountStore
         let interval = self.airlineAutoRefreshIntervalHours
+        let disabledSilentIDs = self.airlineSilentAutoLoginDisabledIDs
+        let retryAfterMap = self.airlineNextAutoRetryAt
         let dueEntitlementIDs: [String] = await Task.detached(priority: forceAll ? .userInitiated : .utility) {
             let entitlements = (try? wRepo.fetchActiveEntitlements()) ?? []
-            let airlineEntitlements = entitlements.filter { $0.family == .pointsMilesAccount }
+            let airlineEntitlements = entitlements.filter {
+                $0.family == .pointsMilesAccount && ($0.state == .available || $0.state == .claimable)
+            }
             let now = Date()
             var due: [String] = []
             for ent in airlineEntitlements {
                 guard let cred = credStore.load(entitlementId: ent.id), cred.hasDirectAPIEndpoints else {
                     continue
                 }
-                if forceAll || AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: interval, now: now) {
+                if forceAll {
+                    due.append(ent.id)
+                    continue
+                }
+                if let nextRetry = retryAfterMap[ent.id], now < nextRetry {
+                    continue
+                }
+                // Never poll an already-expired session every hour unless an unblocked login credential exists.
+                if ent.airlineMetadata.sessionNeedsReauth {
+                    guard !disabledSilentIDs.contains(ent.id),
+                          loginStore.load(entitlementId: ent.id) != nil else {
+                        continue
+                    }
+                }
+                if AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: interval, now: now) {
                     due.append(ent.id)
                 }
             }
@@ -1620,14 +1877,24 @@ public final class MacEngineRuntime {
         var failed = 0
         for id in dueEntitlementIDs {
             if Task.isCancelled { break }
-            let outcome = await refreshAirlineAccount(entitlementId: id, userInitiated: forceAll)
+            let outcome = await refreshAirlineAccount(
+                entitlementId: id,
+                userInitiated: forceAll,
+                allowSilentAutoLogin: forceAll || !airlineSilentAutoLoginDisabledIDs.contains(id)
+            )
             switch outcome {
             case .success:
                 refreshed += 1
             case .tokenExpired, .needsWebLogin:
                 expired += 1
+                if !forceAll {
+                    recordAirlineAutoFailureBackoff(for: id)
+                }
             case .failed:
                 failed += 1
+                if !forceAll {
+                    recordAirlineAutoFailureBackoff(for: id)
+                }
             }
         }
 

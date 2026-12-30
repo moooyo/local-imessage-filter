@@ -530,7 +530,7 @@ struct EnrollmentCycleValidationTests {
         #expect(fetched.planningRules?.enrollmentCycle == .quarterly)
     }
 
-    @Test("Atomic Mac confirmation with verifiedEnrollmentCycle rolls back on mismatch, persists rule on match, and preserves rule on undo")
+    @Test("Atomic Mac confirmation with verifiedEnrollmentCycle rolls back on mismatch, persists rule on match, and reverts rule on undo")
     func atomicVerifiedEnrollmentCycleConfirmationAndUndo() throws {
         let db = try DatabaseContainer(inMemory: true)
         let offers = OfferRepository(container: db)
@@ -576,19 +576,22 @@ struct EnrollmentCycleValidationTests {
         #expect(verifiedOffer.userFieldTimestamps["planning_json"] != nil)
         #expect(try wallet.fetchParticipations().map(\.periodKey) == ["2026-Q4"])
 
-        // Undoing the enrollment reopens only the receipt while keeping the verified rule on the offer.
+        // Undoing the enrollment reopens the receipt, removes the empty ghost participation,
+        // and reverts the verified cycle rule/lock applied by this confirmation.
         try sources.undoPendingEnrollment(undo, now: "2026-12-15T05:00:00Z")
         let afterUndo = try #require(try offers.fetchOffer(id: offer.id))
-        #expect(afterUndo.planningRules?.enrollmentCycle == .quarterly)
+        #expect(afterUndo.planningRules?.enrollmentCycle == nil)
+        #expect(afterUndo.userFieldTimestamps["planning_json"] == nil)
+        #expect(try wallet.fetchParticipations().isEmpty)
         #expect(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.count == 1)
 
-        // Stale snapshot of offer (before planning_json changed) cannot be confirmed again.
+        // Confirming again without supplying verifiedEnrollmentCycle requires cycle verification again.
         let reopened = try #require(try sources.fetchSourcesWithPendingFacts().first?.pendingFacts.first)
-        #expect(throws: WriteConflict.stale("receipt")) {
+        #expect(throws: WriteConflict.stale("period")) {
             try sources.confirmPendingEnrollment(
                 sourceId: src.id,
                 pending: reopened,
-                offer: offer,
+                offer: afterUndo,
                 periodKey: "2026-Q4",
                 now: "2026-12-15T06:00:00Z"
             )

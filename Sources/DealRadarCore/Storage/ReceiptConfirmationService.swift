@@ -397,7 +397,7 @@ public final class ReceiptConfirmationService: Sendable {
                 return .failure(.targetNotInCandidates(targetId: targetEntitlementId, candidateIds: currentCandidateIDs))
             }
 
-            guard targetLogs.allSatisfy({ $0.deletedAt != nil || $0.unit == validatedEntry.unit }) else {
+            guard EvidenceGuard.poolAcceptsUnit(validatedEntry.unit, pool: entitlement) else {
                 throw ReceiptConfirmationError.rejectedByEvidenceGuard("no_matching_allowance_pool")
             }
 
@@ -567,6 +567,10 @@ public final class ReceiptConfirmationService: Sendable {
                 else { throw WriteConflict.stale("receipt") }
                 logs[idx].deletedAt = now
                 entitlement.logs = logs
+                if entitlement.usesRollingBatches {
+                    let asOf = Self.rollingSyncDay(entryEffectiveAt: logs[idx].effectiveAt, now: now)
+                    WalletRepository.syncRollingPoolExpiry(&entitlement, asOf: asOf)
+                }
                 try entitlement.update(db)
 
                 if restorePendingFact, let pending = handle.pendingFact,
@@ -617,6 +621,12 @@ public final class ReceiptConfirmationService: Sendable {
         }
     }
 
+    private static func rollingSyncDay(entryEffectiveAt: String, now: String) -> CivilDate {
+        ISO8601Timestamp.civilDate(from: now)
+            ?? ISO8601Timestamp.civilDate(from: entryEffectiveAt)
+            ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+    }
+
     @discardableResult
     private static func applyLogEntry(
         _ entry: EntitlementLogEntry, sourceId: String, to entitlement: inout EntitlementRecord,
@@ -625,6 +635,10 @@ public final class ReceiptConfirmationService: Sendable {
         let merged = LocalMerge.mergeEntitlementLogs(existingLogs ?? entitlement.logs, [entry])
         entitlement.logs = merged
         entitlement.sourceIds = Array(Set(entitlement.sourceIds + [sourceId])).sorted()
+        if entitlement.usesRollingBatches {
+            let asOf = rollingSyncDay(entryEffectiveAt: entry.effectiveAt, now: now)
+            WalletRepository.syncRollingPoolExpiry(&entitlement, asOf: asOf)
+        }
         return merged
     }
 

@@ -1,11 +1,14 @@
 import DealRadarCore
 import Foundation
 
-/// Structured result returned by an airline adapter when parsing an API JSON payload.
+/// Structured result returned by an airline adapter when parsing an API JSON or HTML payload.
 public enum AirlineAdapterParseResult: Sendable {
     /// The adapter recognized the payload and produced a normalized snapshot (including authoritative empty expiry lists).
     case parsed(ParsedMileageSnapshot)
-    /// The adapter recognized the payload as an error/non-success business response; do NOT fall back to generic parsing.
+    /// The adapter recognized a transient server/business error (e.g. `A500`, `code=99`, `5001`, `SYSTEM_ERROR`, non-auth `errors`).
+    /// Callers must NOT fall back to generic parsing and must NOT misclassify this as `.tokenExpired`.
+    case transientError(String)
+    /// The adapter recognized a non-data/ignored payload (e.g. `checkLogin` or unauthenticated payload); do NOT fall back to generic parsing.
     case ignored
     /// The payload shape is unknown to this adapter; callers may fall back to the generic JSON parser.
     case unrecognized
@@ -129,6 +132,24 @@ public extension AirlineMileageAdapter {
     func matchesKnownEndpoint(_ urlString: String) -> Bool {
         let lowered = urlString.lowercased()
         return endpointMatchPatterns.contains { lowered.contains($0.lowercased()) }
+    }
+
+    var governingTimeZone: TimeZone {
+        AirlineMileageCatalog.timeZone(for: issuerName)
+    }
+
+    /// Returns `true` when `url` is a dedicated multi-month/full expiry endpoint whose failure
+    /// should prevent homepage/summary zero-expiry figures from wiping previously verified future batches.
+    func isDedicatedExpiryEndpoint(_ url: URL) -> Bool {
+        let lower = url.path.lowercased()
+        return lower.contains("prefailure")
+            || lower.contains("expiring")
+            || lower.contains("expiry")
+            || lower.contains("expire")
+            || lower.contains("validdatelist")
+            || lower.contains("milesdetails")
+            || lower.contains("miles-details")
+            || lower.contains("/mileage/manage/query")
     }
 }
 
@@ -287,18 +308,49 @@ enum AirlineAdapterParsingHelpers {
         return allowed ? compact.uppercased() : nil
     }
 
-    static func endOfCurrentMonth(for date: Date) -> Date? {
-        let cal = AirlineJSONParser.isoCalendar()
+    static func dayKey(for date: Date, calendar cal: Calendar) -> String {
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+    }
+
+    static func endOfCurrentMonth(for date: Date, timeZone: TimeZone? = nil) -> Date? {
+        let cal = timeZone.map { AirlineJSONParser.calendar(for: $0) } ?? AirlineJSONParser.isoCalendar()
         guard let interval = cal.dateInterval(of: .month, for: date) else { return nil }
         return interval.end.addingTimeInterval(-1)
     }
 
-    static func mergeBatches(_ batches: [ParsedMileageExpiryBatch]) -> [ParsedMileageExpiryBatch] {
-        let cal = AirlineJSONParser.isoCalendar()
+    /// Sums multiple expiry rows sharing the same local calendar day within a single endpoint response
+    /// (e.g. XiamenAir returning separate rows expiring on `2027-12-31`).
+    static func sumBatchesByDay(
+        _ batches: [ParsedMileageExpiryBatch],
+        timeZone: TimeZone? = nil
+    ) -> [ParsedMileageExpiryBatch] {
+        let cal = timeZone.map { AirlineJSONParser.calendar(for: $0) } ?? AirlineJSONParser.isoCalendar()
         var byDay: [String: ParsedMileageExpiryBatch] = [:]
         for batch in batches where batch.milesAmount > 0 {
-            let comps = cal.dateComponents([.year, .month, .day], from: batch.expireDate)
-            let key = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+            let key = dayKey(for: batch.expireDate, calendar: cal)
+            if var existing = byDay[key] {
+                existing.milesAmount += batch.milesAmount
+                if existing.note.isEmpty && !batch.note.isEmpty {
+                    existing.note = batch.note
+                }
+                byDay[key] = existing
+            } else {
+                byDay[key] = batch
+            }
+        }
+        return byDay.values.sorted { $0.expireDate < $1.expireDate }
+    }
+
+    /// Deduplicates overlapping batches across multiple endpoints by taking the maximum amount per local calendar day.
+    static func mergeBatches(
+        _ batches: [ParsedMileageExpiryBatch],
+        timeZone: TimeZone? = nil
+    ) -> [ParsedMileageExpiryBatch] {
+        let cal = timeZone.map { AirlineJSONParser.calendar(for: $0) } ?? AirlineJSONParser.isoCalendar()
+        var byDay: [String: ParsedMileageExpiryBatch] = [:]
+        for batch in batches where batch.milesAmount > 0 {
+            let key = dayKey(for: batch.expireDate, calendar: cal)
             if let existing = byDay[key] {
                 if batch.milesAmount > existing.milesAmount {
                     byDay[key] = batch
@@ -312,8 +364,11 @@ enum AirlineAdapterParsingHelpers {
 
     /// Merges multiple per-endpoint snapshots collected in a single refresh cycle.
     /// Preserves the first non-nil authoritative balance, qualifying segments/miles, tier, and masked card number,
-    /// resolves cross-endpoint rolling expiry dates against merged balance, and unions expiry batches by calendar day.
+    /// resolves cross-endpoint rolling expiry dates against `max(0, balance - sumOfFixedBatches)`, and deduplicates
+    /// overlapping fixed expiry batches across endpoints by calendar day in the airline's governing timezone.
     static func mergeSnapshots(_ snapshots: [ParsedMileageSnapshot], issuerName: String) -> ParsedMileageSnapshot {
+        let timeZone = AirlineMileageCatalog.timeZone(for: issuerName)
+        let cal = AirlineJSONParser.calendar(for: timeZone)
         var balance: Double?
         var qualifyingSegments: Double?
         var qualifyingSegmentsTarget: Double?
@@ -362,28 +417,46 @@ enum AirlineAdapterParsingHelpers {
                 rollingExpiryDate = rd
                 rollingExpiryNote = snap.rollingExpiryNote
             }
-            allBatches.append(contentsOf: snap.expiringBatches)
         }
+
+        for snap in snapshots {
+            if let snapRollingDate = snap.rollingExpiryDate,
+               let snapBalance = snap.availableBalance, snapBalance > 0,
+               balance != nil {
+                let rollingDay = dayKey(for: snapRollingDate, calendar: cal)
+                let expectedNote = snap.rollingExpiryNote ?? "滚动保活到期截止日"
+                for batch in snap.expiringBatches {
+                    let isInferredRolling = dayKey(for: batch.expireDate, calendar: cal) == rollingDay
+                        && batch.note == expectedNote
+                    if !isInferredRolling {
+                        allBatches.append(batch)
+                    }
+                }
+            } else {
+                allBatches.append(contentsOf: snap.expiringBatches)
+            }
+        }
+
+        var mergedBatches = mergeBatches(allBatches, timeZone: timeZone)
 
         if let rollingDate = rollingExpiryDate,
            let balance, balance > 0, balance <= 100_000_000 {
-            let cal = AirlineJSONParser.isoCalendar()
-            let rollingComps = cal.dateComponents([.year, .month, .day], from: rollingDate)
-            let alreadyCovered = allBatches.contains { batch in
-                let c = cal.dateComponents([.year, .month, .day], from: batch.expireDate)
-                return c.year == rollingComps.year && c.month == rollingComps.month && c.day == rollingComps.day
-            }
+            let rollingDay = dayKey(for: rollingDate, calendar: cal)
+            let alreadyCovered = mergedBatches.contains { dayKey(for: $0.expireDate, calendar: cal) == rollingDay }
             if !alreadyCovered {
-                allBatches.append(ParsedMileageExpiryBatch(
-                    expireDate: rollingDate,
-                    milesAmount: balance,
-                    note: rollingExpiryNote ?? "滚动保活到期截止日"
-                ))
+                let fixedSum = mergedBatches.reduce(0.0) { $0 + $1.milesAmount }
+                let remaining = max(0, balance - fixedSum)
+                if remaining > 0 {
+                    mergedBatches.append(ParsedMileageExpiryBatch(
+                        expireDate: rollingDate,
+                        milesAmount: remaining,
+                        note: rollingExpiryNote ?? "滚动保活到期截止日"
+                    ))
+                    mergedBatches.sort { $0.expireDate < $1.expireDate }
+                }
             }
             expiryBatchesVerified = true
         }
-
-        let mergedBatches = mergeBatches(allBatches)
         var parts: [String] = []
         if let balance {
             parts.append("余额 \(Int(balance.rounded()))")
@@ -534,7 +607,7 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         }
         if let code = AirlineAdapterParsingHelpers.string(from: root["code"])?.uppercased(),
            code != "0" && code != "00" && code != "0000" && code != "200" && code != "SUCCESS" {
-            return .ignored
+            return .transientError("code=\(code)")
         }
 
         let body = (root["body"] as? [String: Any])
@@ -602,6 +675,7 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             tierName = mapGrade(rawGrade)
         }
 
+        let tz = governingTimeZone
         var batches: [ParsedMileageExpiryBatch] = []
         var sawAuthoritativeExpiryArray = false
         // Pre-failure monthly breakdown arrays if captured from `queryMileagePreFailure`
@@ -622,7 +696,8 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
                 for row in rows {
                     let date = AirlineJSONParser.parseExpiryDate(
                         fromValue: row["expireDate"] ?? row["failureDate"] ?? row["invalidDate"] ?? row["endDate"] ?? row["month"] ?? row["expireMonth"],
-                        referenceDate: referenceDate
+                        referenceDate: referenceDate,
+                        timeZone: tz
                     )
                     let miles = AirlineAdapterParsingHelpers.number(
                         from: row["expireMileage"] ?? row["failureMileage"] ?? row["preFailureMileage"] ?? row["mileage"] ?? row["amount"]
@@ -631,10 +706,14 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
                         batches.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: miles, note: "国航预失效明细"))
                     }
                 }
+                if !batches.isEmpty {
+                    break
+                }
             }
         }
 
         // `LoginInfo` provides `body.mileageExpiring` for miles expiring at the end of the current month.
+        // A `0` current-month figure alone does NOT prove future months have zero expiring miles.
         let expiringThisMonth = AirlineAdapterParsingHelpers.number(from: body["mileageExpiring"])
             ?? AirlineAdapterParsingHelpers.number(from: body["expiringMileage"])
         let threeMonthExpiring = AirlineAdapterParsingHelpers.number(from: body["threeMonthExpireMileage"])
@@ -643,14 +722,14 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
         if batches.isEmpty,
            let expiringThisMonth,
            expiringThisMonth > 0, expiringThisMonth <= 100_000_000,
-           let endOfMonth = AirlineAdapterParsingHelpers.endOfCurrentMonth(for: referenceDate) {
+           let endOfMonth = AirlineAdapterParsingHelpers.endOfCurrentMonth(for: referenceDate, timeZone: tz) {
             batches.append(ParsedMileageExpiryBatch(
                 expireDate: endOfMonth,
                 milesAmount: expiringThisMonth,
                 note: "国航本月即将到期"
             ))
         }
-        if threeMonthExpiring == 0 || (expiringThisMonth == 0 && threeMonthExpiring == nil) {
+        if threeMonthExpiring == 0 {
             sawAuthoritativeExpiryArray = true
         }
 
@@ -663,7 +742,7 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
             lifetimeQualifyingMiles: lifetimeQualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
             expiryBatchesVerified: sawAuthoritativeExpiryArray || !batches.isEmpty
         )
         return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberNumber != nil)
@@ -753,9 +832,11 @@ public struct AirChinaMileageAdapter: AirlineMileageAdapter {
                     requiredURLPathSubstrings: ["querymileageprefailure"]
                 )
             ],
+            expiryPageURLPathSubstrings: ["querymileageprefailure"],
             zeroExpiryNumericXPaths: AirlineHTMLFieldXPath.labelValueGroup(forLabel: "未来三个月到期里程"),
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无预失效') or contains(normalize-space(.), '没有预失效')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["失效", "到期"]),
+                "//*[contains(normalize-space(.), '无预失效') or contains(normalize-space(.), '没有预失效') or contains(normalize-space(.), '暂无预失效') or contains(normalize-space(.), '暂无到期') or contains(normalize-space(.), '暂无即将到期')]"
             ]
         )
     }
@@ -864,13 +945,9 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
             if request.value(forHTTPHeaderField: "currencyCode") == nil {
                 request.setValue("CNY", forHTTPHeaderField: "currencyCode")
             }
-            let existingToken = request.value(forHTTPHeaderField: "token")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if existingToken.isEmpty,
-               let url = request.url,
-               let tokenCookie = credential.cookies.last(where: {
-                   $0.name.caseInsensitiveCompare("ceair.login.token") == .orderedSame && $0.matches(url: url)
-               }) {
-                request.setValue(tokenCookie.value, forHTTPHeaderField: "token")
+            if let url = request.url,
+               let tokenValue = credential.cookieValue(named: "ceair.login.token", for: url) {
+                request.setValue(tokenValue, forHTTPHeaderField: "token")
             }
         } else {
             if request.value(forHTTPHeaderField: "Content-Type") == nil {
@@ -928,7 +1005,13 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let rc = AirlineAdapterParsingHelpers.string(from: root["resultCode"]),
            rc != "A200" && rc != "U200" && rc != "200" && rc != "0" {
-            return .ignored
+            let upperRC = rc.uppercased()
+            let biz = AirlineAdapterParsingHelpers.string(from: root["bizCode"])?.uppercased() ?? ""
+            let msg = AirlineAdapterParsingHelpers.string(from: root["resultMsg"]) ?? ""
+            let isAuthCode = upperRC == "A401" || upperRC == "U401" || upperRC == "401"
+                || upperRC == "A403" || upperRC == "U403" || upperRC == "UNLOGIN" || upperRC == "NOT_LOGIN"
+                || (upperRC == "A500" && (biz == "A5001003" || msg.contains("认证失败") || msg.contains("请重新登录")))
+            return isAuthCode ? .ignored : .transientError("resultCode=\(rc)")
         }
         let dataDict = (root["data"] as? [String: Any]) ?? root
         let summary = (dataDict["accountSummaryRes"] as? [String: Any]) ?? dataDict
@@ -958,20 +1041,8 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
 
         // Parse expiring points from `pointDetails` (per-batch legacy points) and `pointSummaryDetails`
         // (rolling/new points + legacy summary), excluding perpetual purchased points (`BUYPNT`, `NMPBUYPNT`).
-        var batchTotalsByDay: [String: (date: Date, miles: Double, note: String)] = [:]
-        let cal = AirlineJSONParser.isoCalendar()
-
-        func accumulateBatch(date: Date, miles: Double, note: String) {
-            guard miles > 0, miles <= 100_000_000 else { return }
-            let comps = cal.dateComponents([.year, .month, .day], from: date)
-            let key = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
-            if var existing = batchTotalsByDay[key] {
-                existing.miles += miles
-                batchTotalsByDay[key] = existing
-            } else {
-                batchTotalsByDay[key] = (date, miles, note)
-            }
-        }
+        let tz = governingTimeZone
+        var rawBatches: [ParsedMileageExpiryBatch] = []
 
         var hadOldPointDetails = false
         var sawExpiryStructure = false
@@ -983,12 +1054,17 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
                 if type == "BUYPNT" || type == "NMPBUYPNT" { continue }
                 guard let expDate = AirlineJSONParser.parseExpiryDate(
                     fromValue: item["pointExpiryDate"] ?? item["expiryDate"] ?? item["expireDate"],
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate,
+                    timeZone: tz
                 ),
                 let pts = AirlineAdapterParsingHelpers.number(from: item["points"] ?? item["point"]),
-                pts > 0 else { continue }
+                pts > 0, pts <= 100_000_000 else { continue }
                 if flag == "OLD" { hadOldPointDetails = true }
-                accumulateBatch(date: expDate, miles: pts, note: flag == "OLD" ? "东航老积分到期批次" : "东航积分到期批次")
+                rawBatches.append(ParsedMileageExpiryBatch(
+                    expireDate: expDate,
+                    milesAmount: pts,
+                    note: flag == "OLD" ? "东航老积分到期批次" : "东航积分到期批次"
+                ))
             }
         }
 
@@ -1003,18 +1079,17 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
                 if flag == "OLD" && hadOldPointDetails { continue }
                 guard let expDate = AirlineJSONParser.parseExpiryDate(
                     fromValue: item["pointExpiryDate"] ?? item["expiryDate"] ?? item["expireDate"],
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate,
+                    timeZone: tz
                 ),
                 let pts = AirlineAdapterParsingHelpers.number(from: item["points"] ?? item["point"]),
-                pts > 0 else { continue }
+                pts > 0, pts <= 100_000_000 else { continue }
                 let note = flag == "NEW" ? "东航滚动积分到期（任意变动顺延 36 个月）" : "东航老积分到期批次"
-                accumulateBatch(date: expDate, miles: pts, note: note)
+                rawBatches.append(ParsedMileageExpiryBatch(expireDate: expDate, milesAmount: pts, note: note))
             }
         }
 
-        let batches = batchTotalsByDay.values
-            .map { ParsedMileageExpiryBatch(expireDate: $0.date, milesAmount: $0.miles, note: $0.note) }
-            .sorted { $0.expireDate < $1.expireDate }
+        let batches = AirlineAdapterParsingHelpers.sumBatchesByDay(rawBatches, timeZone: tz)
 
         let snap = ParsedMileageSnapshot(
             issuerName: issuerName,
@@ -1061,7 +1136,8 @@ public struct ChinaEasternMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["到期", "有效期", "失效"], defaultNote: "东航积分到期批次")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["到期", "有效期", "失效"]),
+                "//*[contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }
@@ -1147,12 +1223,10 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         if request.value(forHTTPHeaderField: "accept-language") == nil {
             request.setValue("zh", forHTTPHeaderField: "accept-language")
         }
-        // Always reflect the freshest `SKYPEARL-CSRF` cookie into the `SKYPEARL-CSRF` request header.
+        // Always reflect the freshest, most specific matching `SKYPEARL-CSRF` cookie into the request header.
         if let url = request.url,
-           let csrfCookie = credential.cookies.last(where: {
-               $0.name.caseInsensitiveCompare("SKYPEARL-CSRF") == .orderedSame && $0.matches(url: url)
-           }) {
-            request.setValue(csrfCookie.value, forHTTPHeaderField: "SKYPEARL-CSRF")
+           let csrfValue = credential.cookieValue(named: "SKYPEARL-CSRF", for: url) {
+            request.setValue(csrfValue, forHTTPHeaderField: "SKYPEARL-CSRF")
         }
     }
 
@@ -1161,8 +1235,8 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
-        if let code = AirlineAdapterParsingHelpers.string(from: dict["code"]), code == "11" || code == "12" {
-            return true
+        if let code = AirlineAdapterParsingHelpers.string(from: dict["code"]) {
+            return code == "11" || code == "12"
         }
         if AirlineAdapterParsingHelpers.bool(from: dict["success"]) == false {
             return true
@@ -1176,13 +1250,13 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
         referenceDate: Date
     ) -> AirlineAdapterParseResult {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
-        if AirlineAdapterParsingHelpers.bool(from: root["success"]) == false {
-            return .ignored
-        }
         if let path = endpointURL?.path.lowercased(), path.contains("checklogin") {
             return .ignored
         }
         if let code = AirlineAdapterParsingHelpers.string(from: root["code"]), code != "00" && code != "0" {
+            return (code == "11" || code == "12") ? .ignored : .transientError("code=\(code)")
+        }
+        if AirlineAdapterParsingHelpers.bool(from: root["success"]) == false {
             return .ignored
         }
         guard let data = root["data"] as? [String: Any] else { return .unrecognized }
@@ -1206,6 +1280,7 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.string(from: data["tierId"]))?.uppercased()
         let tierName = mapTier(loyaltyType: loyaltyType, tierType: tierType)
 
+        let tz = governingTimeZone
         var batches: [ParsedMileageExpiryBatch] = []
         var sawExpiryStructure = false
         if let periodList = data["periodDataList"] as? [[String: Any]] {
@@ -1213,7 +1288,8 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             for item in periodList {
                 guard let expDate = AirlineJSONParser.parseExpiryDate(
                     fromValue: item["periodEndDate"] ?? item["expireDate"],
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate,
+                    timeZone: tz
                 ),
                 let expiring = AirlineAdapterParsingHelpers.number(from: item["expiringAmount"]),
                 expiring > 0, expiring <= 100_000_000 else {
@@ -1233,7 +1309,7 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
             expiryBatchesVerified: sawExpiryStructure
         )
         return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
@@ -1283,10 +1359,11 @@ public struct ChinaSouthernMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["到期日期", "本月到期里程", "到期"], defaultNote: "南航明珠月度到期")
             ],
             zeroExpiryNumericXPaths: [
-                .init("//div[contains(@class,'header-mileage-')][./span[contains(@title,'到期') or contains(normalize-space(.),'到期')]]/p")
+                .init("//div[contains(@class,'header-mileage-')][./span[(contains(@title,'到期') or contains(normalize-space(.),'到期')) and not(contains(@title,'本月') or contains(normalize-space(.),'本月'))]]/p")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["到期日期", "本月到期里程", "到期"]),
+                "//*[contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }
@@ -1432,7 +1509,8 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let code = AirlineAdapterParsingHelpers.string(from: root["code"])?.uppercased(),
            code != "SUCCESS" && code != "0" && code != "200" {
-            return .ignored
+            let isAuthCode = code == "INVALID_TOKEN" || code == "TOKEN_INVALID" || code == "UNLOGIN"
+            return isAuthCode ? .ignored : .transientError("code=\(code)")
         }
         guard let data = root["data"] as? [String: Any] else { return .unrecognized }
 
@@ -1457,6 +1535,7 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             tierName = "\(desc)卡"
         }
 
+        let tz = governingTimeZone
         var batches: [ParsedMileageExpiryBatch] = []
         var sawExpiryStructure = false
         if let records = data["expiringRecords"] as? [[String: Any]] {
@@ -1464,7 +1543,8 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             for row in records {
                 guard let expDate = AirlineJSONParser.parseExpiryDate(
                     fromValue: row["expireDate"] ?? row["endDate"],
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate,
+                    timeZone: tz
                 ),
                 let miles = AirlineAdapterParsingHelpers.number(from: row["miles"] ?? row["score"] ?? row["point"]),
                 miles > 0, miles <= 100_000_000 else {
@@ -1481,7 +1561,7 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
             memberNumber: memberMasked,
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
             expiryBatchesVerified: sawExpiryStructure
         )
         return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
@@ -1512,7 +1592,8 @@ public struct JuneyaoAirMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["到期", "失效", "有效期"], defaultNote: "吉祥积分到期批次")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["到期", "失效", "有效期"]),
+                "//*[contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }
@@ -1579,7 +1660,7 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
     ) -> AirlineAdapterParseResult {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let state = AirlineAdapterParsingHelpers.number(from: root["state"]), Int(state) != 1 {
-            return .ignored
+            return Int(state) == 0 ? .ignored : .transientError("state=\(Int(state))")
         }
 
         // `loadUserLogin` embeds `member` as a JSON-encoded string (`jQuery.parseJSON(data.member)`).
@@ -1618,6 +1699,7 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
         let tierName = AirlineAdapterParsingHelpers.string(from: memberDict["grade"])
             ?? AirlineAdapterParsingHelpers.string(from: memberDict["tierName"])
 
+        let tz = governingTimeZone
         var batches: [ParsedMileageExpiryBatch] = []
         var rollingExpiryDate: Date?
         var rollingExpiryNote: String?
@@ -1625,18 +1707,18 @@ public struct HainanAirMileageAdapter: AirlineMileageAdapter {
         let rollingNote = "金鹏积分滚动到期（任意变动顺延 24 个月）"
         if let expDate = AirlineJSONParser.parseExpiryDate(
             fromValue: memberDict["expDate"] ?? memberDict["expireDate"],
-            referenceDate: referenceDate
+            referenceDate: referenceDate,
+            timeZone: tz
         ) {
             expiryVerified = true
+            rollingExpiryDate = expDate
+            rollingExpiryNote = rollingNote
             if let balance, balance > 0, balance <= 100_000_000 {
                 batches.append(ParsedMileageExpiryBatch(
                     expireDate: expDate,
                     milesAmount: balance,
                     note: rollingNote
                 ))
-            } else if balance == nil {
-                rollingExpiryDate = expDate
-                rollingExpiryNote = rollingNote
             }
         } else if balance == 0 {
             expiryVerified = true
@@ -1774,9 +1856,11 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let code = AirlineAdapterParsingHelpers.number(from: root["code"]).map(Int.init),
            code != 0 && code != 200 {
-            return .ignored
+            let isAuthCode = code == 401 || code == 403 || code == 10001 || code == 40100 || code == 40101
+            return isAuthCode ? .ignored : .transientError("code=\(code)")
         }
 
+        let tz = governingTimeZone
         // Case A: `queryPointValidDateList` returns `result: [{ validDate, balance }]` — do NOT confuse row `balance` with total balance!
         // Always return `.parsed(..., expiryBatchesVerified: true)` even when empty so we never fall back to generic parsing.
         if let validList = root["result"] as? [[String: Any]] {
@@ -1784,7 +1868,8 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             for row in validList {
                 guard let date = AirlineJSONParser.parseExpiryDate(
                     fromValue: row["validDate"] ?? row["expireDate"] ?? row["expiringDate"],
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate,
+                    timeZone: tz
                 ),
                 let amt = AirlineAdapterParsingHelpers.number(from: row["balance"] ?? row["point"] ?? row["points"]),
                 amt > 0, amt <= 100_000_000 else { continue }
@@ -1793,7 +1878,7 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             return .parsed(ParsedMileageSnapshot(
                 issuerName: issuerName,
                 programName: "白鹭俱乐部",
-                expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+                expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
                 expiryBatchesVerified: true
             ))
         }
@@ -1837,7 +1922,8 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
         var batches: [ParsedMileageExpiryBatch] = []
         if let expDate = AirlineJSONParser.parseExpiryDate(
             fromValue: payload["expiringDate"],
-            referenceDate: referenceDate
+            referenceDate: referenceDate,
+            timeZone: tz
         ),
         let expPts = AirlineAdapterParsingHelpers.number(from: payload["expiringPoint"]),
         expPts > 0, expPts <= 100_000_000 {
@@ -1852,7 +1938,7 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
             expiryBatchesVerified: !batches.isEmpty
         )
         return (snap.hasUsefulData || tierName != nil || memberMasked != nil)
@@ -1887,7 +1973,8 @@ public struct XiamenAirMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["有效期", "到期", "失效"], defaultNote: "厦航白鹭积分到期批次")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["有效期", "到期", "失效"]),
+                "//*[contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }
@@ -1961,7 +2048,17 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
     ) -> AirlineAdapterParseResult {
         guard let root = jsonObject as? [String: Any] else { return .unrecognized }
         if let errors = root["errors"] as? [[String: Any]], !errors.isEmpty, root["data"] == nil {
-            return .ignored
+            let isAuth = errors.contains { err in
+                let code = AirlineAdapterParsingHelpers.string(from: err["code"])?.lowercased() ?? ""
+                let msg = AirlineAdapterParsingHelpers.string(from: err["message"])?.lowercased() ?? ""
+                return code.contains("401") || code.contains("unauth") || code.contains("session")
+                    || msg.contains("session") || msg.contains("expired") || msg.contains("sign in")
+            }
+            if isAuth { return .ignored }
+            let detail = AirlineAdapterParsingHelpers.string(from: errors.first?["code"])
+                ?? AirlineAdapterParsingHelpers.string(from: errors.first?["message"])
+                ?? "errors"
+            return .transientError(detail)
         }
         let data = (root["data"] as? [String: Any]) ?? root
         let profile = (data["profile"] as? [String: Any])
@@ -1995,6 +2092,7 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.string(from: profile["tier"])
         let tierName = rawTier.flatMap(mapTierCode)
 
+        let tz = governingTimeZone
         var batches: [ParsedMileageExpiryBatch] = []
         var sawExpiryStructure = false
         var rollingExpiryDate: Date?
@@ -2008,7 +2106,7 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             for (k, v) in expiryDict {
                 if let range = k.range(of: "ExpiryDate", options: .caseInsensitive) {
                     let prefix = String(k[..<range.lowerBound]).lowercased()
-                    if let d = AirlineJSONParser.parseExpiryDate(fromValue: v, referenceDate: referenceDate) {
+                    if let d = AirlineJSONParser.parseExpiryDate(fromValue: v, referenceDate: referenceDate, timeZone: tz) {
                         datesByPrefix[prefix] = d
                     }
                 } else if let range = k.range(of: "ExpiryMiles", options: .caseInsensitive) {
@@ -2028,7 +2126,8 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             for row in expiryArr {
                 guard let d = AirlineJSONParser.parseExpiryDate(
                     fromValue: row["expiryDate"] ?? row["expireDate"],
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate,
+                    timeZone: tz
                 ),
                 let m = AirlineAdapterParsingHelpers.number(from: row["expiryMiles"] ?? row["miles"]),
                 m > 0, m <= 100_000_000 else { continue }
@@ -2037,25 +2136,39 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
         }
 
         // 2. Parse 18-month activity-based rolling expiry bucket (`activityBucketInfo`).
-        //    When `milesDetails` omits `asiaMiles` and `expiryMiles`, preserve `rollingExpiryDate` so
-        //    `mergeSnapshots` pairs it with `asiaMiles` from `memberProfile`.
+        //    When `expiryMiles` is absent, allocate only `max(0, balance - sumOfFixedBatches)` so fixed + rolling
+        //    never double-count against `availableBalance`; when `balance` is absent, preserve `rollingExpiryDate`
+        //    so `mergeSnapshots` computes `max(0, balance - sumOfFixedBatches)` with `memberProfile.asiaMiles`.
         if let bucket = data["activityBucketInfo"] as? [String: Any] {
             sawExpiryStructure = true
             if let expDate = AirlineJSONParser.parseExpiryDate(
                 fromValue: bucket["expiryDate"],
-                referenceDate: referenceDate
+                referenceDate: referenceDate,
+                timeZone: tz
             ) {
                 let note = "亚洲万里通 18 个月滚动保活截止日"
-                let bucketMiles = AirlineAdapterParsingHelpers.number(from: bucket["expiryMiles"]) ?? balance
-                if let bucketMiles, bucketMiles > 0, bucketMiles <= 100_000_000 {
-                    batches.append(ParsedMileageExpiryBatch(
-                        expireDate: expDate,
-                        milesAmount: bucketMiles,
-                        note: note
-                    ))
-                } else if bucketMiles == nil {
+                if let explicitMiles = AirlineAdapterParsingHelpers.number(from: bucket["expiryMiles"]) {
+                    if explicitMiles > 0, explicitMiles <= 100_000_000 {
+                        batches.append(ParsedMileageExpiryBatch(
+                            expireDate: expDate,
+                            milesAmount: explicitMiles,
+                            note: note
+                        ))
+                    }
+                } else {
                     rollingExpiryDate = expDate
                     rollingExpiryNote = note
+                    if let balance, balance > 0, balance <= 100_000_000 {
+                        let fixedSum = batches.reduce(0.0) { $0 + $1.milesAmount }
+                        let remaining = max(0, balance - fixedSum)
+                        if remaining > 0 {
+                            batches.append(ParsedMileageExpiryBatch(
+                                expireDate: expDate,
+                                milesAmount: remaining,
+                                note: note
+                            ))
+                        }
+                    }
                 }
             }
         }
@@ -2068,7 +2181,7 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
             expiryBatchesVerified: sawExpiryStructure,
             rollingExpiryDate: rollingExpiryDate,
             rollingExpiryNote: rollingExpiryNote
@@ -2108,7 +2221,8 @@ public struct CathayPacificMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["到期", "Expiry", "Expiration"], defaultNote: "亚洲万里通定期到期里数")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), 'No expiring')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["到期", "Expiry", "Expiration"]),
+                "//*[contains(normalize-space(.), 'No expiring') or contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }
@@ -2195,6 +2309,19 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
         if loginState == "3" || loginState == "0" || loginState == "NOT_LOGIN" {
             return .ignored
         }
+        if let errors = root["errors"] as? [[String: Any]], !errors.isEmpty, root["data"] == nil {
+            let detail = AirlineAdapterParsingHelpers.string(from: errors.first?["code"])
+                ?? AirlineAdapterParsingHelpers.string(from: errors.first?["message"])
+                ?? "errors"
+            return .transientError(detail)
+        }
+        if let errCode = AirlineAdapterParsingHelpers.string(from: root["errorCode"]), !errCode.isEmpty {
+            return .transientError("errorCode=\(errCode)")
+        }
+        if let rc = AirlineAdapterParsingHelpers.string(from: root["resultCode"])?.uppercased(),
+           rc != "0" && rc != "00" && rc != "200" && rc != "OK" && rc != "SUCCESS" {
+            return .transientError("resultCode=\(rc)")
+        }
 
         let data = (root["data"] as? [String: Any]) ?? root
         let member = (data["member"] as? [String: Any])
@@ -2230,6 +2357,7 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             ?? AirlineAdapterParsingHelpers.string(from: member["tierName"])
         let tierName = rawTier.flatMap(mapStatus)
 
+        let tz = governingTimeZone
         var batches: [ParsedMileageExpiryBatch] = []
         var sawExpiryStructure = false
         let expiryLists = [
@@ -2247,13 +2375,17 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
                 for row in rows {
                     guard let date = AirlineJSONParser.parseExpiryDate(
                         fromValue: row["expireDate"] ?? row["expiryDate"] ?? row["expirationDate"] ?? row["expireMonth"] ?? row["month"],
-                        referenceDate: referenceDate
+                        referenceDate: referenceDate,
+                        timeZone: tz
                     ),
                     let miles = AirlineAdapterParsingHelpers.number(
                         from: row["expireMiles"] ?? row["expiringMiles"] ?? row["expiryMiles"] ?? row["miles"] ?? row["mileage"] ?? row["amount"]
                     ),
                     miles > 0, miles <= 100_000_000 else { continue }
                     batches.append(ParsedMileageExpiryBatch(expireDate: date, milesAmount: miles, note: "ANA 里程月度到期批次"))
+                }
+                if !batches.isEmpty {
+                    break
                 }
             }
         }
@@ -2266,7 +2398,7 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
             availableBalance: balance,
             qualifyingSegments: qualifyingSegments,
             qualifyingMiles: qualifyingMiles,
-            expiringBatches: AirlineAdapterParsingHelpers.mergeBatches(batches),
+            expiringBatches: AirlineAdapterParsingHelpers.sumBatchesByDay(batches, timeZone: tz),
             expiryBatchesVerified: sawExpiryStructure
         )
         return (snap.hasUsefulData || snap.expiryBatchesVerified || tierName != nil || memberMasked != nil)
@@ -2303,7 +2435,8 @@ public struct ANAMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["到期", "有效期限", "有効期限", "Expiration", "Expiry"], defaultNote: "ANA 里程月度到期批次")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), 'No expiring')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["到期", "有效期限", "有効期限", "Expiration", "Expiry"]),
+                "//*[contains(normalize-space(.), 'No expiring') or contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }
@@ -2394,6 +2527,8 @@ public struct ShenzhenAirMileageAdapter: AirlineMileageAdapter {
                 snap.issuerName = issuerName
                 snap.programName = "凤凰知音·深航"
                 return .parsed(snap)
+            case .transientError(let detail):
+                return .transientError(detail)
             case .ignored:
                 return .ignored
             case .unrecognized:
@@ -2451,7 +2586,8 @@ public struct SichuanAirMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["失效", "到期", "有效期"], defaultNote: "川航金熊猫里程到期批次")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '无预失效')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["失效", "到期", "有效期"]),
+                "//*[contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期') or contains(normalize-space(.), '无预失效')]"
             ]
         )
     }
@@ -2529,7 +2665,8 @@ public struct SpringAirMileageAdapter: AirlineMileageAdapter {
                 .headerMatched(headerKeywords: ["有效期", "到期", "失效"], defaultNote: "春秋绿翼积分到期批次")
             ],
             zeroExpiryIndicatorXPaths: [
-                "//*[contains(normalize-space(.), '暂无') or contains(normalize-space(.), '无即将到期')]"
+                AirlineHTMLTableXPathRule.tableScopedEmptyXPath(headerKeywords: ["有效期", "到期", "失效"]),
+                "//*[contains(normalize-space(.), '无即将到期') or contains(normalize-space(.), '暂无即将到期') or contains(normalize-space(.), '暂无到期')]"
             ]
         )
     }

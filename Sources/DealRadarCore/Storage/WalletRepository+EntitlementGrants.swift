@@ -57,6 +57,7 @@ extension WalletRepository {
     enum GrantOutcome: Equatable, Sendable {
         case applied(EntitlementRecord)
         case ambiguous([EntitlementRecord])
+        case retired(EntitlementRecord)
     }
 
     private struct CredentialEvidence: OptionSet {
@@ -87,9 +88,12 @@ extension WalletRepository {
     static func grantEntitlements(
         _ records: [EntitlementRecord], in db: Database, now: String
     ) throws -> [EntitlementRecord] {
-        try grantEntitlementsResolvingAmbiguity(records, in: db, now: now).map { outcome in
-            guard case .applied(let row) = outcome else { throw WriteConflict.stale("credential") }
-            return row
+        try grantEntitlementsResolvingAmbiguity(records, in: db, now: now).compactMap { outcome in
+            switch outcome {
+            case .applied(let row): return row
+            case .retired: return nil
+            case .ambiguous: throw WriteConflict.stale("credential")
+            }
         }
     }
 
@@ -212,7 +216,7 @@ extension WalletRepository {
             return .ambiguous(candidates)
         case .none:
             if let retiredMatch = try retiredVoucherGroupHost(for: rec, in: db) {
-                return .applied(retiredMatch)
+                return .retired(retiredMatch)
             }
             let inserted = rec
             try inserted.insert(db)
@@ -235,7 +239,9 @@ extension WalletRepository {
     ) throws {
         let previousParticipationId = nonEmpty(existing.linkedParticipationId)
         existing.ledger = LocalMerge.mergeEntitlementLogs(existing.ledger, incoming.ledger)
-        existing.reconcileVoucherState()
+        if !existing.isFieldLocked("state") || !incoming.ledger.isEmpty {
+            existing.reconcileVoucherState()
+        }
         if existing.family == .pointsMilesAccount {
             Self.reconcileAirlineCalibrationMetadata(&existing)
         }
@@ -424,7 +430,7 @@ extension WalletRepository {
         return .ambiguous(maximal.map(\.record).sorted { $0.id < $1.id })
     }
 
-    private static func scopeCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
+    static func scopeCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
         guard let lhs = nonEmpty(lhs), let rhs = nonEmpty(rhs) else { return true }
         return lhs == rhs
     }
@@ -442,7 +448,7 @@ extension WalletRepository {
         return Set(record.unlinkedHoldingIds.compactMap(nonEmpty))
     }
 
-    private static func effectiveHoldings(for record: EntitlementRecord, in db: Database) throws -> Set<String> {
+    static func effectiveHoldings(for record: EntitlementRecord, in db: Database) throws -> Set<String> {
         let direct = Set(record.linkedHoldingIds.compactMap(nonEmpty))
         if !direct.isEmpty { return direct }
         if let pid = nonEmpty(record.linkedParticipationId),
@@ -454,9 +460,114 @@ extension WalletRepository {
         return Set(record.unlinkedHoldingIds.compactMap(nonEmpty))
     }
 
-    private static func holdingsCompatible(_ lhs: Set<String>, _ rhs: Set<String>) -> Bool {
+    static func holdingsCompatible(_ lhs: Set<String>, _ rhs: Set<String>) -> Bool {
         guard !lhs.isEmpty, !rhs.isEmpty else { return true }
         return !lhs.isDisjoint(with: rhs)
+    }
+
+    struct RewardReconcileScope: Hashable {
+        let offerId: String
+        let periodKey: String
+    }
+
+    /// Detaches counterparties' `fulfillsIds` / `fulfilledByIds` references to `records` and returns
+    /// every affected `(offerId, periodKey)` scope so `reconcileRewards` can reopen auto-closed rights.
+    static func detachRewardLinks(
+        for records: [EntitlementRecord],
+        in db: Database
+    ) throws -> Set<RewardReconcileScope> {
+        let removedIDs = Set(records.map(\.id))
+        guard !removedIDs.isEmpty else { return [] }
+
+        var scopes = Set<RewardReconcileScope>()
+        var counterpartyIDs = Set<String>()
+        for rec in records {
+            if let offer = nonEmpty(rec.linkedOfferId), let period = nonEmpty(rec.periodKey) {
+                scopes.insert(RewardReconcileScope(offerId: offer, periodKey: period))
+            }
+            guard rec.family != .pointsMilesAccount else { continue }
+            let meta = rec.rewardMetadata
+            for id in (meta.fulfillsIds ?? []) where !removedIDs.contains(id) {
+                counterpartyIDs.insert(id)
+            }
+            for id in (meta.fulfilledByIds ?? []) where !removedIDs.contains(id) {
+                counterpartyIDs.insert(id)
+            }
+        }
+
+        if !counterpartyIDs.isEmpty {
+            let counterparties = try EntitlementRecord.filter(keys: Array(counterpartyIDs)).fetchAll(db)
+            for var other in counterparties {
+                if let offer = nonEmpty(other.linkedOfferId), let period = nonEmpty(other.periodKey) {
+                    scopes.insert(RewardReconcileScope(offerId: offer, periodKey: period))
+                }
+                guard other.family != .pointsMilesAccount else { continue }
+                var meta = other.rewardMetadata
+                let oldMeta = meta
+                if let by = meta.fulfilledByIds {
+                    let filtered = by.filter { !removedIDs.contains($0) }
+                    meta.fulfilledByIds = filtered.isEmpty ? nil : filtered
+                }
+                if let forIds = meta.fulfillsIds {
+                    let filtered = forIds.filter { !removedIDs.contains($0) }
+                    meta.fulfillsIds = filtered.isEmpty ? nil : filtered
+                }
+                if meta != oldMeta {
+                    other.rewardMetadata = meta
+                    try other.update(db)
+                }
+            }
+        }
+        return scopes
+    }
+
+    /// Clears `fulfillsIds` / `fulfilledByIds` on `rec` itself (and reopens an unlocked auto-closed state).
+    static func clearRewardLinks(on rec: inout EntitlementRecord) {
+        guard rec.family != .pointsMilesAccount else { return }
+        var meta = rec.rewardMetadata
+        let oldMeta = meta
+        let oldState = rec.state
+        meta.fulfillsIds = nil
+        meta.fulfilledByIds = nil
+        if rec.state == .fulfilled, !rec.isFieldLocked("state"), let original = meta.fulfilledFrom {
+            rec.state = original
+            meta.fulfilledFrom = nil
+        }
+        if meta != oldMeta || rec.state != oldState {
+            rec.rewardMetadata = meta
+        }
+    }
+
+    /// Prunes any `fulfillsIds` / `fulfilledByIds` on `rec` pointing to missing or trashed rows.
+    static func pruneStaleRewardLinks(on rec: inout EntitlementRecord, in db: Database) throws {
+        guard rec.family != .pointsMilesAccount else { return }
+        var meta = rec.rewardMetadata
+        let referenced = Set((meta.fulfillsIds ?? []) + (meta.fulfilledByIds ?? []))
+        guard !referenced.isEmpty else { return }
+        let activeIDs = Set(
+            try EntitlementRecord.filter(keys: Array(referenced))
+                .filter(Column("deleted_at") == nil)
+                .fetchAll(db)
+                .map(\.id)
+        )
+        let oldMeta = meta
+        let oldState = rec.state
+        if let by = meta.fulfilledByIds {
+            let kept = by.filter { activeIDs.contains($0) }
+            meta.fulfilledByIds = kept.isEmpty ? nil : kept
+        }
+        if let forIds = meta.fulfillsIds {
+            let kept = forIds.filter { activeIDs.contains($0) }
+            meta.fulfillsIds = kept.isEmpty ? nil : kept
+        }
+        if rec.state == .fulfilled, !rec.isFieldLocked("state"),
+           (meta.fulfilledByIds ?? []).isEmpty, let original = meta.fulfilledFrom {
+            rec.state = original
+            meta.fulfilledFrom = nil
+        }
+        if meta != oldMeta || rec.state != oldState {
+            rec.rewardMetadata = meta
+        }
     }
 
     private static func structuredAmount(_ meta: RewardMetadata) -> ScaledQuantity? {
@@ -510,7 +621,9 @@ extension WalletRepository {
         var reboundIds = Set<String>()
         if !participations.isEmpty {
             let existingParticipationIds = Set(rows.compactMap { nonEmpty($0.linkedParticipationId) })
-            let existingRowHoldings = Set(rows.flatMap { $0.linkedHoldingIds.compactMap(nonEmpty) })
+            let existingRowHoldings = Set(rows.flatMap {
+                ($0.linkedHoldingIds + $0.unlinkedHoldingIds).compactMap(nonEmpty)
+            })
             for i in rows.indices where nonEmpty(rows[i].linkedParticipationId) == nil {
                 let rowHoldings = Set(rows[i].linkedHoldingIds.compactMap(nonEmpty))
                 let target: ParticipationRecord?
@@ -519,10 +632,10 @@ extension WalletRepository {
                     let matches = participations.filter { nonEmpty($0.subjectHoldingId) == card }
                     target = matches.count == 1 ? matches[0] : nil
                 } else if participations.count == 1, let sole = participations.first {
-                    guard existingParticipationIds.allSatisfy({ $0 == sole.id }) else { continue }
+                    guard rows[i].unlinkedHoldingIds.isEmpty,
+                          existingParticipationIds.allSatisfy({ $0 == sole.id }) else { continue }
                     if let subject = nonEmpty(sole.subjectHoldingId) {
-                        guard existingRowHoldings.allSatisfy({ $0 == subject }),
-                              !rows[i].unlinkedHoldingIds.contains(subject) else {
+                        guard existingRowHoldings.allSatisfy({ $0 == subject }) else {
                             continue
                         }
                     }
@@ -555,7 +668,8 @@ extension WalletRepository {
         if !adjustable.isEmpty {
             let distinctParticipations = Set(evidence.compactMap(\.batch.participation) + participations.map(\.id))
             let distinctHoldings = Set(
-                evidence.flatMap(\.batch.holdings) + participations.compactMap { nonEmpty($0.subjectHoldingId) }
+                evidence.flatMap { $0.batch.holdings.union($0.batch.unlinkedHoldings) }
+                    + participations.compactMap { nonEmpty($0.subjectHoldingId) }
             )
             var reserved = Set<String>()
             for (id, meta) in metadata {
@@ -573,14 +687,22 @@ extension WalletRepository {
                 let batches = Dictionary(grouping: available, by: \.batch).values.sorted {
                     ($0[0].time, $0[0].id) < ($1[0].time, $1[0].id)
                 }
-                // Prefer exact participation before considering an earlier, unscoped receipt.
+                // Prefer exact participation/holding scope before considering an earlier, unscoped receipt.
                 for fallback in [false, true] {
                     for batch in batches {
                         let items = batch.filter { fulfills[$0.id] == nil }
-                        guard let first = items.first, !fallback || first.batch.participation != nil else { continue }
+                        guard let first = items.first,
+                              !fallback || first.batch.participation != nil || !first.batch.holdings.isEmpty else { continue }
                         let candidates = rights.filter { right in
                             guard closedBy[right.id] == nil, first.canFulfill(right) else { return false }
-                            if !fallback { return first.batch.participation == right.batch.participation }
+                            if !fallback {
+                                if first.batch.participation != nil || right.batch.participation != nil {
+                                    return first.batch.participation == right.batch.participation
+                                }
+                                // Both have nil participation: require identical holding scope so a card-scoped
+                                // delivery never bypasses multi-card protection via `nil == nil`.
+                                return first.batch.holdings == right.batch.holdings
+                            }
                             guard right.batch.participation == nil else { return false }
                             if right.batch.holdings.isEmpty {
                                 guard distinctParticipations.count <= 1 else { return false }
@@ -588,9 +710,14 @@ extension WalletRepository {
                                    !distinctHoldings.isSubset(of: first.batch.holdings) {
                                     return false
                                 }
+                            } else if first.batch.participation == nil {
+                                return false
                             }
                             return !available.contains { other in
-                                other.batch.participation != nil && other.batch.participation != first.batch.participation
+                                let otherScoped = other.batch.participation != nil || !other.batch.holdings.isEmpty
+                                let differentScope = other.batch.participation != first.batch.participation
+                                    || other.batch.holdings != first.batch.holdings
+                                return otherScoped && differentScope
                                     && fulfills[other.id] == nil && other.canFulfill(right)
                             }
                         }
@@ -640,6 +767,7 @@ extension WalletRepository {
             let id: String
             let participation: String?
             let holdings: Set<String>
+            let unlinkedHoldings: Set<String>
             let kind: RewardKind?
         }
         struct Tier: Equatable {
@@ -661,14 +789,47 @@ extension WalletRepository {
         init(_ row: EntitlementRecord, metadata: RewardMetadata) {
             id = row.id
             time = FieldClock.key(row.createdAt)
-            let kind = row.state == .credited ? .cashCredit : metadata.rewardKind ?? (row.credentialCode == nil ? nil : .voucher)
-            let batch = Batch(id: nonEmpty(row.issuanceBatchId) ?? row.id, participation: nonEmpty(row.linkedParticipationId),
-                              holdings: Set(row.linkedHoldingIds), kind: kind)
+            let isNegativeCashCreditReversal: Bool = {
+                guard row.state == .credited else { return false }
+                if let minor = metadata.amountMinorUnits {
+                    return minor < 0
+                }
+                let trimmedValue = row.valueDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedTitle = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmedValue.hasPrefix("-") || trimmedTitle.hasPrefix("冲回")
+            }()
+            let isDeliveredVoucher = row.family == .voucherInstance
+                && (row.state == .available || row.state == .used || row.state == .expired)
+            let kind: RewardKind? = if row.state == .credited {
+                .cashCredit
+            } else if let explicit = metadata.rewardKind {
+                explicit
+            } else if row.credentialCode != nil || isDeliveredVoucher {
+                .voucher
+            } else {
+                nil
+            }
+            let batch = Batch(
+                id: nonEmpty(row.issuanceBatchId) ?? row.id,
+                participation: nonEmpty(row.linkedParticipationId),
+                holdings: Set(row.linkedHoldingIds.compactMap(nonEmpty)),
+                unlinkedHoldings: Set(row.unlinkedHoldingIds.compactMap(nonEmpty)),
+                kind: kind
+            )
             self.batch = batch
             switch row.state {
-            case .used, .credited: stage = .available // Delivered, not necessarily redeemable.
-            case .fulfilled: stage = metadata.fulfilledFrom ?? .fulfilled
-            default: stage = row.state
+            case .used:
+                stage = .available // Delivered, not necessarily redeemable.
+            case .credited:
+                // Negative cash-credit reversals/clawbacks are never positive deliveries.
+                stage = isNegativeCashCreditReversal ? .credited : .available
+            case .expired:
+                // An expired voucher instance was still delivered and must not reopen its claimable right.
+                stage = row.family == .voucherInstance ? .available : .expired
+            case .fulfilled:
+                stage = metadata.fulfilledFrom ?? .fulfilled
+            default:
+                stage = row.state
             }
             canClose = (stage == .promised || stage == .claimable) && !row.isFieldLocked("state")
             let amount = WalletRepository.structuredAmount(metadata)
@@ -684,8 +845,26 @@ extension WalletRepository {
         }
 
         func canFulfill(_ right: Reward) -> Bool {
-            time >= right.time && (batch.kind == nil || right.batch.kind == nil || batch.kind == right.batch.kind)
-                && (right.batch.holdings.isEmpty || !batch.holdings.isDisjoint(with: right.batch.holdings))
+            guard time >= right.time,
+                  batch.kind == nil || right.batch.kind == nil || batch.kind == right.batch.kind else {
+                return false
+            }
+            if !batch.unlinkedHoldings.isEmpty && !batch.unlinkedHoldings.isDisjoint(with: right.batch.holdings) {
+                return false
+            }
+            if !right.batch.unlinkedHoldings.isEmpty && !right.batch.unlinkedHoldings.isDisjoint(with: batch.holdings) {
+                return false
+            }
+            if batch.holdings.isEmpty && !batch.unlinkedHoldings.isEmpty {
+                return right.batch.holdings.isEmpty
+                    && batch.participation != nil
+                    && batch.participation == right.batch.participation
+                    && !batch.unlinkedHoldings.isDisjoint(with: right.batch.unlinkedHoldings)
+            }
+            if right.batch.holdings.isEmpty && !right.batch.unlinkedHoldings.isEmpty {
+                return false
+            }
+            return right.batch.holdings.isEmpty || !batch.holdings.isDisjoint(with: right.batch.holdings)
         }
 
         static func match(_ items: [Reward], to rights: [Reward]) -> [(Reward, [Reward])] {

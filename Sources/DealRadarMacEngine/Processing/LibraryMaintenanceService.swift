@@ -62,12 +62,13 @@ public enum LibraryMaintenanceService {
         let initialOffers = try offerRepo.fetchActiveOffers()
         let initialCount = initialOffers.count
 
-        // Preload sources referenced by non-manual untouched offers to detect pure checkout-screen false positives.
+        // Preload sources and active personal references to guard user-touched/referenced offers.
         let allSourceIDs = Array(Set(initialOffers.filter { !$0.isManual }.flatMap(\.sourceIds)))
         let sourcesByID = (try? sourceRepo.fetchSources(ids: allSourceIDs)) ?? [:]
+        let referencedOfferIDs = try container.writer.read { try fetchReferencedOfferIDs(in: $0) }
 
         func isPureCheckoutSource(_ source: SourceRecord) -> Bool {
-            guard source.kind != .manual else { return false }
+            guard source.kind != .manual && source.kind != .poster else { return false }
             if !source.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                VisionPosterAnalyzer.isCheckoutScreenText(source.rawText) {
                 return true
@@ -89,14 +90,14 @@ public enum LibraryMaintenanceService {
             return false
         }
 
-        var softDeletedNoise = 0
-        var normalizedCategories = 0
-        var normalizedDeadlines = 0
-        var normalizedIssuers = 0
+        struct Phase1Patch {
+            let offerId: String
+            let normalized: DiscoverCard
+        }
 
-        // Phase 1: Post-filter noise and normalize unlocked category / deadline / issuer keys in one write transaction.
-        var toSoftDelete: [String] = []
-        var toUpdate: [OfferRecord] = []
+        // Phase 1: Post-filter noise and compute unlocked category / deadline / issuer normalizations.
+        var candidateDeleteIDs: [String] = []
+        var candidatePatches: [Phase1Patch] = []
         for offer in initialOffers {
             guard !offer.isManual else { continue }
             let draft = DiscoverCard(
@@ -109,101 +110,156 @@ public enum LibraryMaintenanceService {
                 deadline: offer.deadline,
                 path: offer.path
             )
-            let isUserTouched = offer.isFavorite
-                || offer.trackingState.isTracked
-                || !offer.userFieldTimestamps.isEmpty
+            let isUserTouched = isOfferRowUserTouched(offer) || referencedOfferIDs.contains(offer.id)
+            let backingSources = offer.sourceIds.compactMap { sourcesByID[$0] }
 
-            if !isUserTouched, !offer.sourceIds.isEmpty {
-                let backingSources = offer.sourceIds.compactMap { sourcesByID[$0] }
-                if !backingSources.isEmpty && backingSources.allSatisfy(isPureCheckoutSource) {
-                    toSoftDelete.append(offer.id)
-                    softDeletedNoise += 1
-                    continue
-                }
+            if !isUserTouched, !backingSources.isEmpty, backingSources.allSatisfy(isPureCheckoutSource) {
+                candidateDeleteIDs.append(offer.id)
+                continue
             }
 
-            guard let normalized = DiscoverCodec.normalizeAndFilterCard(draft, receivedAt: offer.publishedAt) else {
+            let sourceText = assembleSourceText(from: backingSources)
+            let hasPosterImages = !offer.attachments.isEmpty || backingSources.contains { !$0.assetHashes.isEmpty }
+            guard let normalized = DiscoverCodec.normalizeAndFilterCard(
+                draft,
+                receivedAt: offer.publishedAt,
+                sourceText: sourceText,
+                hasPosterImages: hasPosterImages
+            ) else {
                 if !isUserTouched {
-                    toSoftDelete.append(offer.id)
-                    softDeletedNoise += 1
+                    candidateDeleteIDs.append(offer.id)
                 }
                 continue
             }
 
-            var updated = offer
-            var changed = false
-
-            if !offer.isFieldProtected("issuer"), updated.issuer != normalized.issuer {
-                updated.issuer = normalized.issuer
-                changed = true
+            var preview = offer
+            var wouldChange = false
+            if !offer.isFieldProtected("issuer"), preview.issuer != normalized.issuer {
+                preview.issuer = normalized.issuer
+                wouldChange = true
             }
-            if !offer.isFieldProtected("category"), updated.category != normalized.category {
-                updated.category = normalized.category
-                normalizedCategories += 1
-                changed = true
+            if !offer.isFieldProtected("category"), preview.category != normalized.category {
+                preview.category = normalized.category
+                wouldChange = true
             }
-            if !offer.isFieldProtected("deadline"), updated.deadline != normalized.deadline {
-                updated.deadline = normalized.deadline
-                normalizedDeadlines += 1
-                changed = true
+            if !offer.isFieldProtected("deadline"), preview.deadline != normalized.deadline {
+                preview.deadline = normalized.deadline
+                wouldChange = true
             }
-
-            let newCanonical = IssuerRegistry.canonicalName(for: updated.issuer)
-            let newEntityKeys = Array(Set(
-                updated.entityKeys + IssuerRegistry.extractEntityKeys(
-                    issuer: updated.issuer,
-                    title: updated.title,
-                    text: "\(updated.benefit) \(updated.path ?? "")"
+            let previewCanonical = IssuerRegistry.canonicalName(for: preview.issuer)
+            let previewEntityKeys = Array(Set(
+                preview.entityKeys + IssuerRegistry.extractEntityKeys(
+                    issuer: preview.issuer,
+                    title: preview.title,
+                    text: "\(preview.benefit) \(preview.path ?? "")"
                 )
             )).sorted()
-            let newProviderKeys = Array(OfferVisibility.providerKeys(for: updated)).sorted()
-
-            if updated.canonicalIssuer != newCanonical {
-                updated.canonicalIssuer = newCanonical
-                normalizedIssuers += 1
-                changed = true
-            }
-            if updated.entityKeys != newEntityKeys {
-                updated.entityKeys = newEntityKeys
-                changed = true
-            }
-            if updated.providerKeys != newProviderKeys {
-                updated.providerKeys = newProviderKeys
-                changed = true
+            let previewProviderKeys = Array(OfferVisibility.providerKeys(for: preview)).sorted()
+            if preview.canonicalIssuer != previewCanonical
+                || preview.entityKeys != previewEntityKeys
+                || (!offer.isFieldProtected("provider_keys_json") && preview.providerKeys != previewProviderKeys) {
+                wouldChange = true
             }
 
-            if changed {
-                toUpdate.append(updated)
+            if wouldChange {
+                candidatePatches.append(Phase1Patch(offerId: offer.id, normalized: normalized))
             }
         }
 
-        if !toSoftDelete.isEmpty || !toUpdate.isEmpty {
-            let deleteIDs = toSoftDelete
-            let updates = toUpdate
+        var softDeletedNoise = 0
+        var normalizedCategories = 0
+        var normalizedDeadlines = 0
+        var normalizedIssuers = 0
+        var actuallyDeletedIDs = Set<String>()
+        var skippedInactiveIDs = Set<String>()
+        var actuallyUpdatedByID: [String: OfferRecord] = [:]
+
+        if !candidateDeleteIDs.isEmpty || !candidatePatches.isEmpty {
+            let deleteIDs = candidateDeleteIDs
+            let patches = candidatePatches
             try container.writer.write { db in
-                if !deleteIDs.isEmpty {
-                    let placeholders = Array(repeating: "?", count: deleteIDs.count).joined(separator: ",")
-                    var args: [any DatabaseValueConvertible] = [now]
-                    args.append(contentsOf: deleteIDs)
+                // Re-fetch each latest row inside the write transaction so concurrent user edits,
+                // favorites, notes, locks, or new references recorded during OCR are never clobbered.
+                for id in deleteIDs {
+                    guard let fresh = try OfferRecord.fetchOne(db, key: id), fresh.deletedAt == nil else {
+                        skippedInactiveIDs.insert(id)
+                        continue
+                    }
+                    guard !isOfferRowUserTouched(fresh),
+                          !(try hasActiveOfferReferences(offerId: id, in: db)) else {
+                        continue
+                    }
                     try db.execute(
-                        sql: "UPDATE offers SET deleted_at = ? WHERE id IN (\(placeholders)) AND deleted_at IS NULL",
-                        arguments: StatementArguments(args)
+                        sql: "UPDATE offers SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                        arguments: [now, id]
                     )
+                    if db.changesCount > 0 {
+                        actuallyDeletedIDs.insert(id)
+                        softDeletedNoise += 1
+                    }
                 }
-                for rec in updates {
-                    try rec.update(db)
+
+                for patch in patches {
+                    guard var fresh = try OfferRecord.fetchOne(db, key: patch.offerId), fresh.deletedAt == nil else {
+                        skippedInactiveIDs.insert(patch.offerId)
+                        continue
+                    }
+                    guard !fresh.isManual else { continue }
+                    var changed = false
+                    if !fresh.isFieldProtected("issuer"), fresh.issuer != patch.normalized.issuer {
+                        fresh.issuer = patch.normalized.issuer
+                        changed = true
+                    }
+                    if !fresh.isFieldProtected("category"), fresh.category != patch.normalized.category {
+                        fresh.category = patch.normalized.category
+                        normalizedCategories += 1
+                        changed = true
+                    }
+                    if !fresh.isFieldProtected("deadline"), fresh.deadline != patch.normalized.deadline {
+                        fresh.deadline = patch.normalized.deadline
+                        normalizedDeadlines += 1
+                        changed = true
+                    }
+
+                    let newCanonical = IssuerRegistry.canonicalName(for: fresh.issuer)
+                    let newEntityKeys = Array(Set(
+                        fresh.entityKeys + IssuerRegistry.extractEntityKeys(
+                            issuer: fresh.issuer,
+                            title: fresh.title,
+                            text: "\(fresh.benefit) \(fresh.path ?? "")"
+                        )
+                    )).sorted()
+                    let newProviderKeys = Array(OfferVisibility.providerKeys(for: fresh)).sorted()
+
+                    if fresh.canonicalIssuer != newCanonical {
+                        fresh.canonicalIssuer = newCanonical
+                        normalizedIssuers += 1
+                        changed = true
+                    }
+                    if fresh.entityKeys != newEntityKeys {
+                        fresh.entityKeys = newEntityKeys
+                        changed = true
+                    }
+                    if !fresh.isFieldProtected("provider_keys_json"), fresh.providerKeys != newProviderKeys {
+                        fresh.providerKeys = newProviderKeys
+                        changed = true
+                    }
+
+                    if changed {
+                        try fresh.update(db)
+                        actuallyUpdatedByID[fresh.id] = fresh
+                    }
                 }
             }
         }
 
         // Phase 2: Deterministic duplicate consolidation reusing Phase 1 survivors + PreparedCandidate index
         // (avoids second full-table SQLite reload and O(N^2) repeated JSONDecoder/extractEntityKeys).
-        let deletedIDSet = Set(toSoftDelete)
-        let updatedByID = Dictionary(uniqueKeysWithValues: toUpdate.map { ($0.id, $0) })
+        let excludedIDSet = actuallyDeletedIDs.union(skippedInactiveIDs)
         let remainingOffers = sortedByPreferredMasterOrder(
             initialOffers.compactMap { offer -> OfferRecord? in
-                guard !deletedIDSet.contains(offer.id) else { return nil }
-                return updatedByID[offer.id] ?? offer
+                guard !excludedIDSet.contains(offer.id) else { return nil }
+                return actuallyUpdatedByID[offer.id] ?? offer
             }
         )
 
@@ -256,22 +312,37 @@ public enum LibraryMaintenanceService {
             indexSurvivor(at: nextIdx, entityKeys: preparedCandidate.allEntityKeys, into: &survivorIndicesByEntityKey)
         }
 
-        // Phase 3: Soft-delete obvious non-reward claimable entitlements (card upgrade marketing / gift card binds).
+        // Phase 3: Soft-delete obvious non-reward claimable entitlements (card upgrade marketing / gift card binds)
+        // via WalletRepository's voucher-group-aware softDeleteEntitlement path so grouped siblings shrink atomically.
         var softDeletedEntitlements = 0
-        try container.writer.write { db in
+        let falseClaimIDs: [String] = try container.writer.read { db in
             let claimables = try EntitlementRecord
                 .filter(Column("deleted_at") == nil && Column("state") == EntitlementState.claimable.rawValue)
                 .fetchAll(db)
-            for var ent in claimables {
-                guard ent.lockedFields.isEmpty else { continue }
+            return claimables.compactMap { ent -> String? in
+                guard ent.lockedFields.isEmpty else { return nil }
                 let text = "\(ent.title) \(ent.valueDisplay)"
                 let isUpgradeSpam = (text.contains("白金卡升级资格") || text.contains("升级白金卡") || text.contains("卡升级资格"))
                     && (text.contains("可提额度") || text.contains("查看额度") || text.contains("畅享高端权益"))
                 let isGiftCardBind = text.contains("成功绑定") && text.contains("礼品卡")
-                if isUpgradeSpam || isGiftCardBind {
-                    ent.deletedAt = now
-                    try ent.update(db)
+                return (isUpgradeSpam || isGiftCardBind) ? ent.id : nil
+            }
+        }
+        if !falseClaimIDs.isEmpty {
+            let walletRepo = WalletRepository(container: container)
+            for entID in falseClaimIDs {
+                let stillEligible: Bool = try container.writer.read { db in
+                    guard let fresh = try EntitlementRecord.fetchOne(db, key: entID) else { return false }
+                    return fresh.deletedAt == nil
+                        && fresh.state == .claimable
+                        && fresh.lockedFields.isEmpty
+                }
+                guard stillEligible else { continue }
+                do {
+                    _ = try walletRepo.softDeleteEntitlement(id: entID, now: now)
                     softDeletedEntitlements += 1
+                } catch WriteConflict.inactive, WalletRepositoryError.entitlementNotFound {
+                    continue
                 }
             }
         }
@@ -520,6 +591,73 @@ public enum LibraryMaintenanceService {
     }
 
     // MARK: - Helpers
+
+    private static func isOfferRowUserTouched(_ offer: OfferRecord) -> Bool {
+        if offer.isManual || offer.isFavorite || offer.trackingState != .untracked || !offer.userFieldTimestamps.isEmpty {
+            return true
+        }
+        if !(offer.userNotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            return true
+        }
+        if offer.fitOverride != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func fetchReferencedOfferIDs(in db: Database) throws -> Set<String> {
+        var ids = Set<String>()
+        ids.formUnion(try String.fetchAll(db, sql: "SELECT DISTINCT offer_id FROM participations"))
+        ids.formUnion(try String.fetchAll(
+            db,
+            sql: "SELECT DISTINCT linked_offer_id FROM entitlements WHERE linked_offer_id IS NOT NULL AND deleted_at IS NULL"
+        ))
+        ids.formUnion(try String.fetchAll(
+            db,
+            sql: "SELECT DISTINCT offer_id FROM receipt_facts WHERE offer_id IS NOT NULL AND decision IN ('pending', 'applied')"
+        ))
+        return ids
+    }
+
+    private static func hasActiveOfferReferences(offerId: String, in db: Database) throws -> Bool {
+        if try Int.fetchOne(db, sql: "SELECT 1 FROM participations WHERE offer_id = ? LIMIT 1", arguments: [offerId]) != nil {
+            return true
+        }
+        if try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM entitlements WHERE linked_offer_id = ? AND deleted_at IS NULL LIMIT 1",
+            arguments: [offerId]
+        ) != nil {
+            return true
+        }
+        if try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM receipt_facts WHERE offer_id = ? AND decision IN ('pending', 'applied') LIMIT 1",
+            arguments: [offerId]
+        ) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func assembleSourceText(from sources: [SourceRecord]) -> String? {
+        var parts: [String] = []
+        for src in sources {
+            let raw = src.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                parts.append(raw)
+                continue
+            }
+            let joinedBlocks = src.evidenceBlocks
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            if !joinedBlocks.isEmpty {
+                parts.append(joinedBlocks)
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
 
     private struct UnusedChatTransport: AIInferenceTransport {
         func probeHealth() async -> OMLXHealthStatus { .offline(reason: "unused") }

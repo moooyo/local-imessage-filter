@@ -180,6 +180,15 @@ public enum AirlineMileageCatalog {
     public static func displayName(for issuerName: String) -> String {
         preset(for: issuerName)?.displayName ?? IssuerRegistry.canonicalName(for: issuerName)
     }
+
+    public static func timeZone(for issuerName: String?) -> TimeZone {
+        if let issuerName,
+           let id = preset(for: issuerName)?.timeZoneIdentifier,
+           let tz = TimeZone(identifier: id) {
+            return tz
+        }
+        return TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+    }
 }
 
 /// Deterministic JSONP unwrapping, expiry-date parsing, and generic JSON-blob fallback helpers
@@ -209,6 +218,19 @@ public enum AirlineJSONParser {
         shanghaiCalendar
     }
 
+    public static func calendar(for timeZone: TimeZone) -> Calendar {
+        if timeZone == shanghaiCalendar.timeZone {
+            return shanghaiCalendar
+        }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        return cal
+    }
+
+    public static func calendar(forIssuer issuerName: String?) -> Calendar {
+        calendar(for: AirlineMileageCatalog.timeZone(for: issuerName))
+    }
+
     public static func unwrapJSONP(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return trimmed }
@@ -231,6 +253,7 @@ public enum AirlineJSONParser {
         defaultIssuer: String? = nil,
         referenceDate: Date = Date()
     ) -> ParsedMileageSnapshot {
+        let timeZone = AirlineMileageCatalog.timeZone(for: defaultIssuer)
         var balance: Double?
         var balancePriority = 0
         var qSeg: Double?
@@ -253,20 +276,23 @@ public enum AirlineJSONParser {
                     continue
                 }
             }
+            var blobBatches: [ParsedMileageExpiryBatch] = []
             extractFromJSONObject(
                 obj,
                 balance: &balance,
                 balancePriority: &balancePriority,
                 qualifyingSegments: &qSeg,
                 qualifyingMiles: &qMiles,
-                batches: &batches,
+                batches: &blobBatches,
                 tierName: &tier,
                 memberNumber: &memberNumber,
-                referenceDate: referenceDate
+                referenceDate: referenceDate,
+                timeZone: timeZone
             )
+            batches.append(contentsOf: AirlineAdapterParsingHelpers.sumBatchesByDay(blobBatches, timeZone: timeZone))
         }
 
-        let mergedBatches = AirlineAdapterParsingHelpers.mergeBatches(batches)
+        let mergedBatches = AirlineAdapterParsingHelpers.mergeBatches(batches, timeZone: timeZone)
         let preset = defaultIssuer.flatMap { AirlineMileageCatalog.preset(for: $0) }
         return ParsedMileageSnapshot(
             issuerName: defaultIssuer,
@@ -281,20 +307,33 @@ public enum AirlineJSONParser {
         )
     }
 
-    public static func parseExpiryDate(fromValue value: Any?, referenceDate: Date = Date()) -> Date? {
+    public static func parseExpiryDate(
+        fromValue value: Any?,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone? = nil
+    ) -> Date? {
         guard let value else { return nil }
-        if let s = value as? String { return parseExpiryDate(s, referenceDate: referenceDate) }
-        if let n = numberValue(from: value) { return parseEpochExpiryDate(n) }
+        if let s = value as? String {
+            return parseExpiryDate(s, referenceDate: referenceDate, timeZone: timeZone)
+        }
+        if let n = numberValue(from: value) {
+            let cal = timeZone.map(calendar(for:)) ?? isoCalendar()
+            return parseEpochExpiryDate(n, calendar: cal)
+        }
         return nil
     }
 
-    public static func parseExpiryDate(_ raw: String, referenceDate: Date = Date()) -> Date? {
+    public static func parseExpiryDate(
+        _ raw: String,
+        referenceDate: Date = Date(),
+        timeZone: TimeZone? = nil
+    ) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let cal = isoCalendar()
+        let cal = timeZone.map(calendar(for:)) ?? isoCalendar()
 
         if trimmed.allSatisfy(\.isNumber), (trimmed.count == 10 || trimmed.count == 13),
-           let num = Double(trimmed), let dt = parseEpochExpiryDate(num) {
+           let num = Double(trimmed), let dt = parseEpochExpiryDate(num, calendar: cal) {
             return dt
         }
         if trimmed.count == 8, trimmed.allSatisfy(\.isNumber),
@@ -338,7 +377,7 @@ public enum AirlineJSONParser {
         return nil
     }
 
-    private static func parseEpochExpiryDate(_ rawEpoch: Double) -> Date? {
+    private static func parseEpochExpiryDate(_ rawEpoch: Double, calendar cal: Calendar) -> Date? {
         guard rawEpoch.isFinite else { return nil }
         let seconds: Double
         if rawEpoch >= 1_577_836_800_000 && rawEpoch <= 2_398_291_200_000 {
@@ -349,7 +388,6 @@ public enum AirlineJSONParser {
             return nil
         }
         let date = Date(timeIntervalSince1970: seconds)
-        let cal = isoCalendar()
         let comps = cal.dateComponents([.year, .month, .day], from: date)
         guard let y = comps.year, let m = comps.month, let d = comps.day, (2020...2045).contains(y) else { return nil }
         return cal.date(from: DateComponents(year: y, month: m, day: d, hour: 23, minute: 59, second: 59))
@@ -376,7 +414,8 @@ public enum AirlineJSONParser {
         batches: inout [ParsedMileageExpiryBatch],
         tierName: inout String?,
         memberNumber: inout String?,
-        referenceDate: Date
+        referenceDate: Date,
+        timeZone: TimeZone
     ) {
         if let dict = obj as? [String: Any] {
             var rowDate: Date?
@@ -392,7 +431,7 @@ public enum AirlineJSONParser {
                     || lk == "periodenddate" || lk == "pointexpirydate" || lk == "duedate"
                 ) && !lk.contains("tier") && !lk.contains("level") && !lk.contains("card")
                 if isExplicitExpiryDateKey {
-                    rowDate = rowDate ?? parseExpiryDate(fromValue: v, referenceDate: referenceDate)
+                    rowDate = rowDate ?? parseExpiryDate(fromValue: v, referenceDate: referenceDate, timeZone: timeZone)
                 }
             }
             let hasExplicitExpiryDate = (rowDate != nil)
@@ -452,11 +491,11 @@ public enum AirlineJSONParser {
                 batches.append(ParsedMileageExpiryBatch(expireDate: d, milesAmount: m, note: "官网接口抓取"))
             }
             for (_, v) in dict {
-                extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberNumber: &memberNumber, referenceDate: referenceDate)
+                extractFromJSONObject(v, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberNumber: &memberNumber, referenceDate: referenceDate, timeZone: timeZone)
             }
         } else if let arr = obj as? [Any] {
             for item in arr {
-                extractFromJSONObject(item, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberNumber: &memberNumber, referenceDate: referenceDate)
+                extractFromJSONObject(item, balance: &balance, balancePriority: &balancePriority, qualifyingSegments: &qualifyingSegments, qualifyingMiles: &qualifyingMiles, batches: &batches, tierName: &tierName, memberNumber: &memberNumber, referenceDate: referenceDate, timeZone: timeZone)
             }
         }
     }

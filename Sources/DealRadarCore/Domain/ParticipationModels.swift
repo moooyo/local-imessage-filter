@@ -193,8 +193,9 @@ public struct CardAnnualFee: Codable, Hashable, Sendable {
     /// preserving the original month/day anchor (clamping Feb 29 -> Feb 28 in non-leap years).
     public func nextBillingDate(asOf today: CivilDate) -> CivilDate? {
         guard policy == .charged, let anchor = billingDate else { return nil }
-        if anchor >= today {
-            return anchor
+        let clampedAnchor = Self.anniversaryDate(year: anchor.year, month: anchor.month, day: anchor.day)
+        if clampedAnchor >= today {
+            return clampedAnchor
         }
         var year = today.year
         var candidate = Self.anniversaryDate(year: year, month: anchor.month, day: anchor.day)

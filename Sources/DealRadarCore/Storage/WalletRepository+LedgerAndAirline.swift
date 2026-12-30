@@ -427,7 +427,8 @@ extension WalletRepository {
     ) throws -> EntitlementRecord {
         try db.write { db in
             guard var rec = try EntitlementRecord.fetchOne(db, key: base.id), rec.deletedAt == nil,
-                  rec.family == .pointsMilesAccount else { throw WriteConflict.inactive }
+                  rec.family == .pointsMilesAccount,
+                  rec.state == .available || rec.state == .claimable else { throw WriteConflict.inactive }
             guard rec.metadataJSON == base.metadataJSON, rec.buckets == base.buckets,
                   rec.logs == base.logs else { throw WriteConflict.stale("airline") }
             var priorMeta = rec.airlineMetadata
@@ -708,6 +709,7 @@ extension WalletRepository {
                 throw WalletRepositoryError.entitlementNotFound(entitlementId)
             }
             guard rec.deletedAt == nil else { throw WriteConflict.inactive }
+            guard !rec.usesRollingBatches else { throw WriteConflict.invalidQuantity }
             guard checkpoint.kind == .calibration,
                   checkpoint.origin == .manualMac,
                   checkpoint.deltaMinorUnits >= 0, checkpoint.deletedAt == nil else { throw WriteConflict.invalidQuantity }
@@ -718,17 +720,43 @@ extension WalletRepository {
             if let balance = BalanceCalculator.remainingBalance(from: rec.logs), balance.unit != checkpoint.unit {
                 throw WriteConflict.invalidQuantity
             }
-            rec.logs = LocalMerge.mergeEntitlementLogs(rec.logs, [checkpoint])
-            if let sid = checkpoint.sourceId {
+            var storedCheckpoint = checkpoint
+            if rec.family == .pointsMilesAccount {
+                let prior = [
+                    rec.airlineMetadata.calibratedAt,
+                    rec.airlineMetadata.redeemableVerifiedAt,
+                    rec.airlineMetadata.lastRefreshedAt,
+                    rec.ledger
+                        .filter { $0.deletedAt == nil && $0.unit == checkpoint.unit }
+                        .map(\.effectiveAt)
+                        .max { FieldClock.key($0) < FieldClock.key($1) },
+                ].compactMap { $0 }.reduce(nil as String?) { FieldClock.latest($0, $1) }
+                let stamped = FieldClock.next(FieldClock.latest(checkpoint.effectiveAt, now) ?? now, after: prior)
+                if stamped != checkpoint.effectiveAt {
+                    storedCheckpoint = EntitlementLogEntry(
+                        id: checkpoint.id,
+                        originKey: checkpoint.originKey,
+                        kind: checkpoint.kind,
+                        deltaMinorUnits: checkpoint.deltaMinorUnits,
+                        unit: checkpoint.unit,
+                        effectiveAt: stamped,
+                        origin: checkpoint.origin,
+                        sourceId: checkpoint.sourceId,
+                        sourceBlock: checkpoint.sourceBlock,
+                        createdAt: FieldClock.latest(checkpoint.createdAt, stamped) ?? stamped,
+                        deletedAt: checkpoint.deletedAt
+                    )
+                }
+                rec.airlineMetadata.calibratedAt = stamped
+                rec.airlineMetadata.redeemableBatchesPendingVerification = true
+            }
+            rec.logs = LocalMerge.mergeEntitlementLogs(rec.logs, [storedCheckpoint])
+            if let sid = storedCheckpoint.sourceId {
                 rec.sourceIds = Array(Set(rec.sourceIds + [sid])).sorted()
             }
-            if rec.family == .pointsMilesAccount {
-                let prior = FieldClock.latest(rec.airlineMetadata.calibratedAt, rec.airlineMetadata.redeemableVerifiedAt)
-                rec.airlineMetadata.calibratedAt = FieldClock.next(now, after: prior)
-                rec.airlineMetadata.redeemableBatchesPendingVerification = true
-                if let updatedBalance = BalanceCalculator.remainingBalance(from: rec.logs) {
-                    rec.valueDisplay = updatedBalance.formattedString
-                }
+            if rec.family == .pointsMilesAccount,
+               let updatedBalance = BalanceCalculator.remainingBalance(from: rec.logs) {
+                rec.valueDisplay = updatedBalance.formattedString
             }
             try rec.update(db)
             return rec
@@ -760,7 +788,8 @@ extension WalletRepository {
                     rec.valueDisplay = updatedBalance.formattedString
                 }
             } else if rec.usesRollingBatches {
-                let today = CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+                let today = ISO8601Timestamp.civilDate(from: now)
+                    ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
                 Self.syncRollingPoolExpiry(&rec, asOf: today)
             }
             try rec.update(db)
@@ -971,7 +1000,8 @@ extension WalletRepository {
             if let newExpiry = patch.expiresAt {
                 guard rec.storedExpiry == base.storedExpiry else { throw WriteConflict.stale("expires_at") }
                 let normalized = Self.nonEmpty(newExpiry)
-                if rec.storedExpiry != normalized {
+                let clearingProjectedGroupExpiry = normalized == nil && base.expiresAt != nil && !locks.contains("expires_at")
+                if rec.storedExpiry != normalized || clearingProjectedGroupExpiry {
                     rec.storedExpiry = normalized
                     locks.insert("expires_at")
                     changed = true
@@ -1060,6 +1090,11 @@ extension WalletRepository {
             rec.state = .promised
             var locks = rec.lockedFields
             locks.insert("state")
+            // Claim deadline belonged to `.claimable`; `.promised` tracks `expectedPayoutDeadline`.
+            if rec.storedExpiry != nil {
+                rec.storedExpiry = nil
+                locks.insert("expires_at")
+            }
             if let deadline = Self.nonEmpty(expectedPayoutDeadline) {
                 rec.expectedPayoutDeadline = deadline
                 locks.insert("expected_payout_deadline")

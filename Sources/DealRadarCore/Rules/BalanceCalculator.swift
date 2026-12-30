@@ -264,7 +264,8 @@ public enum BalanceCalculator {
     public static func deduplicatedTotalBalance(
         for entitlements: [EntitlementRecord],
         unit: MeasureUnit,
-        families: Set<WalletFamily> = [.allowancePool, .pointsMilesAccount]
+        families: Set<WalletFamily> = [.allowancePool, .pointsMilesAccount],
+        asOf referenceDate: CivilDate = ISO8601Timestamp.civilDate(from: Date())
     ) -> ScaledQuantity {
         var seen = Set<String>()
         var sum: Int64 = 0
@@ -273,7 +274,10 @@ public enum BalanceCalculator {
             && families.contains(item.family)
         {
             guard seen.insert(item.id).inserted else { continue }
-            if let bal = remainingBalance(from: item.logs), bal.unit == unit, bal.minorUnits > 0 {
+            let bal = item.family == .allowancePool
+                ? item.effectivePoolBalance(asOf: referenceDate)
+                : remainingBalance(from: item.logs)
+            if let bal, bal.unit == unit, bal.minorUnits > 0 {
                 sum += bal.minorUnits
             }
         }

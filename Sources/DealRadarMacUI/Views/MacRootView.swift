@@ -959,12 +959,14 @@ public struct MacRootView: View {
                 switch ent.family {
                 case .allowancePool:
                     DRToolbarGlassGroup {
-                        Button("校准余额") {
-                            ui.triggerDetailAction(.walletCalibrate(ent.id))
+                        if !ent.usesRollingBatches {
+                            Button("校准余额") {
+                                ui.triggerDetailAction(.walletCalibrate(ent.id))
+                            }
+                            .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
+                            DRToolbarPillDivider()
                         }
-                        .buttonStyle(DRToolbarGroupSegmentButtonStyle(leadingPadding: 15, trailingPadding: 12))
-                        DRToolbarPillDivider()
-                        walletToolbarMoreMenu(ent)
+                        walletToolbarMoreMenu(ent, standalone: ent.usesRollingBatches)
                     }
                     if let balance = detail.remainingBalance, balance.minorUnits > 0 {
                         Button("记录使用") {

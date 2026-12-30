@@ -76,8 +76,7 @@ public enum OfferVisibility {
             return now >= cutoff
         }
         guard !offer.isManual else { return false }
-        let rawDeadline = offer.deadline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard rawDeadline.isEmpty else { return false }
+        if CalendarPlanner.isLongTermDeadline(offer.deadline) { return false }
         if let cadence = offer.cadence?.trimmingCharacters(in: .whitespacesAndNewlines),
            !cadence.isEmpty,
            recurringCadenceKeywords.contains(where: { cadence.contains($0) }) {
