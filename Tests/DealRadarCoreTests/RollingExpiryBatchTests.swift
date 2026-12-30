@@ -279,4 +279,72 @@ struct RollingExpiryBatchTests {
         #expect(identities.contains(.rollingBatchExpiry(entitlementID: ent.id, expiresAt: CivilDate(year: 2027, month: 1, day: 5))))
         #expect(identities.contains(.rollingBatchExpiry(entitlementID: ent.id, expiresAt: CivilDate(year: 2027, month: 2, day: 5))))
     }
+
+    private func cappedPool(cap: Int64? = 300) throws -> (WalletRepository, String) {
+        let repo = WalletRepository(container: try DatabaseContainer(inMemory: true))
+        let rule = RollingExpiryRule(grantSchedule: .nextMonthOnDay(1), expirySchedule: .nextMonthDay(5),
+                                     monthlyRedemptionCapMinorUnits: cap, unit: .points)
+        let buckets = ["2026-12-01", "2027-01-01", "2027-02-01"].map { date in
+            let start = CivilDate(isoString: date)!
+            return EntitlementBucket(label: date, quantity: .init(minorUnits: 300, unit: .points),
+                                     availableFrom: start, expiresAt: rule.expiryDate(fromGrantDate: start), batchID: date)
+        }
+        let pool = EntitlementRecord(family: .allowancePool, issuer: "示例银行", title: "每月权益",
+                                     valueDisplay: "每月 3 点", buckets: buckets, rewardMetadata: .init(rollingExpiryRule: rule))
+        _ = try repo.grantEntitlements([pool])
+        return (repo, pool.id)
+    }
+
+    private func usage(_ amount: Int64, at time: String = "2027-01-02T10:00:00Z") -> EntitlementLogEntry {
+        .init(kind: .use, deltaMinorUnits: -amount, unit: .points, effectiveAt: time,
+              origin: .manualMac, createdAt: "2027-02-04T10:00:00Z")
+    }
+
+    @Test("Overlapping grants share one monthly limit, including fractional use and undo")
+    func monthlyCapAcrossBatches() throws {
+        let (repo, id) = try cappedPool()
+        let day = CivilDate(year: 2027, month: 1, day: 2)
+        #expect(throws: MonthlyRedemptionCapError.self) {
+            try repo.recordEntitlementUse(entitlementId: id, entry: usage(400))
+        }
+        let first = usage(200)
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: first)
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: usage(50))
+        do {
+            _ = try repo.recordEntitlementUse(entitlementId: id, entry: usage(100))
+            Issue.record("Only half a point remains this month")
+        } catch let error as MonthlyRedemptionCapError {
+            #expect(error.used.minorUnits == 250)
+            #expect(error.remaining.minorUnits == 50)
+            #expect(error.localizedDescription.contains("0.5点"))
+        }
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: usage(50))
+        let replay = try repo.recordEntitlementUse(entitlementId: id, entry: first)
+        #expect(replay.effectivePoolBalance(asOf: day)?.minorUnits == 300)
+        #expect(throws: MonthlyRedemptionCapError.self) {
+            try repo.recordEntitlementUse(entitlementId: id, entry: usage(100))
+        }
+        _ = try repo.softDeleteEntitlementLog(entitlementId: id, logId: first.id)
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: first)
+        let afterUndo = try repo.recordEntitlementUse(entitlementId: id, entry: usage(200))
+        #expect(afterUndo.effectivePoolBalance(asOf: day)?.minorUnits == 300)
+    }
+
+    @Test("Backdated redemptions use the Shanghai month, not the recording date or UTC month")
+    func monthlyCapShanghaiBoundaries() throws {
+        let (repo, id) = try cappedPool()
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: usage(100, at: "2026-12-31T15:59:59Z"))
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: usage(300, at: "2026-12-31T16:00:00Z"))
+        #expect(throws: MonthlyRedemptionCapError.self) {
+            try repo.recordEntitlementUse(entitlementId: id, entry: usage(100))
+        }
+        _ = try repo.recordEntitlementUse(entitlementId: id, entry: usage(300, at: "2027-01-31T16:00:00Z"))
+    }
+
+    @Test("No monthly cap leaves the entire active balance usable", arguments: [nil, Int64(0)])
+    func uncappedPools(cap: Int64?) throws {
+        let (repo, id) = try cappedPool(cap: cap)
+        let used = try repo.recordEntitlementUse(entitlementId: id, entry: usage(600))
+        #expect(used.effectivePoolBalance(asOf: CivilDate(year: 2027, month: 1, day: 2))?.minorUnits == 0)
+    }
 }

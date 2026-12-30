@@ -31,6 +31,25 @@ public struct EntitlementFieldPatch: Sendable {
     }
 }
 
+/// Thrown when an `.allowancePool` redemption would exceed `RollingExpiryRule.monthlyRedemptionCapMinorUnits`
+/// for the effective Asia/Shanghai civil month.
+public struct MonthlyRedemptionCapError: Error, LocalizedError, Equatable, Sendable {
+    public let year: Int
+    public let month: Int
+    public let cap: ScaledQuantity
+    public let used: ScaledQuantity
+    public let requested: ScaledQuantity
+    public let remaining: ScaledQuantity
+
+    public var errorDescription: String? {
+        let limit = "\(year)年\(month)月限用 \(cap.formattedString)"
+        if remaining.minorUnits == 0 {
+            return "\(limit)，已用完。若有误录，可先撤销。"
+        }
+        return "\(limit)，已用 \(used.formattedString)，最多还可扣减 \(remaining.formattedString)。"
+    }
+}
+
 extension WalletRepository {
     // MARK: - Usage Ledger, Airline Refresh & Entitlement Controls
 
@@ -53,13 +72,15 @@ extension WalletRepository {
             if rec.family == .voucherInstance, entry.unit != .count || entry.deltaMinorUnits != -100 {
                 throw WriteConflict.invalidQuantity
             }
+            let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt)
+                ?? ISO8601Timestamp.civilDate(from: now)
+                ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
             if rec.family == .allowancePool {
-                let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt)
-                    ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
                 guard let balance = rec.effectivePoolBalance(asOf: effectiveDay),
                       balance.unit == entry.unit, balance.minorUnits >= -entry.deltaMinorUnits else {
                     throw WriteConflict.invalidQuantity
                 }
+                try Self.validateMonthlyRedemptionCap(for: rec, entry: entry, effectiveDay: effectiveDay)
             }
             rec.ledger = LocalMerge.mergeEntitlementLogs(rec.ledger, [entry])
             if let sid = entry.sourceId {
@@ -71,12 +92,52 @@ extension WalletRepository {
             } else if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             } else if rec.usesRollingBatches {
-                let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt)
-                    ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
                 Self.syncRollingPoolExpiry(&rec, asOf: effectiveDay)
             }
             try rec.update(db)
             return try Self.resolved(rec, in: db)
+        }
+    }
+
+    private static func validateMonthlyRedemptionCap(
+        for rec: EntitlementRecord,
+        entry: EntitlementLogEntry,
+        effectiveDay: CivilDate
+    ) throws {
+        guard let rule = rec.rewardMetadata.rollingExpiryRule,
+              let monthlyCap = rule.monthlyRedemptionCapMinorUnits,
+              monthlyCap > 0,
+              entry.unit == rule.unit else {
+            return
+        }
+
+        let usedMinorUnits = rec.ledger.reduce(Int64(0)) { total, log in
+            guard log.deletedAt == nil,
+                  log.kind == .use,
+                  log.deltaMinorUnits < 0,
+                  log.deltaMinorUnits != .min,
+                  log.unit == rule.unit,
+                  let logDay = ISO8601Timestamp.civilDate(from: log.effectiveAt)
+                      ?? ISO8601Timestamp.civilDate(from: log.createdAt),
+                  logDay.year == effectiveDay.year,
+                  logDay.month == effectiveDay.month else {
+                return total
+            }
+            let (next, overflow) = total.addingReportingOverflow(-log.deltaMinorUnits)
+            return overflow ? Int64.max : next
+        }
+
+        let requestedMinorUnits = -entry.deltaMinorUnits
+        let remainingMinorUnits = max(Int64(0), monthlyCap - usedMinorUnits)
+        guard requestedMinorUnits <= remainingMinorUnits else {
+            throw MonthlyRedemptionCapError(
+                year: effectiveDay.year,
+                month: effectiveDay.month,
+                cap: ScaledQuantity(minorUnits: monthlyCap, unit: rule.unit),
+                used: ScaledQuantity(minorUnits: usedMinorUnits, unit: rule.unit),
+                requested: ScaledQuantity(minorUnits: requestedMinorUnits, unit: rule.unit),
+                remaining: ScaledQuantity(minorUnits: remainingMinorUnits, unit: rule.unit)
+            )
         }
     }
 

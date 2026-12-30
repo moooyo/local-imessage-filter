@@ -485,20 +485,23 @@ extension WalletRepository {
         guard snapshot.origin.isUserConfirmed, snapshot.deletedAt == nil else {
             throw WriteConflict.invalidQuantity
         }
-        return try upsertParticipation(
-            offerId: base.offerId,
-            periodKey: base.periodKey,
-            subjectHoldingId: base.subjectHoldingId,
-            now: now
-        ) { rec in
-            guard rec.trackingEnabled else { throw WriteConflict.inactive }
-            guard base.id == rec.id, base.logs == rec.logs,
-                  base.trackingEnabled == rec.trackingEnabled,
-                  base.trackingSource == rec.trackingSource,
-                  base.trackingGeneration == rec.trackingGeneration else {
-                throw WriteConflict.stale("progress")
+        return try db.write { db in
+            if base.subjectHoldingId != nil, CalendarPlanner.periodBounds(for: base.periodKey) != nil {
+                guard let offer = try OfferRecord.fetchOne(db, key: base.offerId),
+                      let day = snapshot.cutoffDate ?? ISO8601Timestamp.civilDate(from: now),
+                      base.acceptsSpend(on: day, offer: offer) else { throw WriteConflict.stale("period_key") }
             }
-            rec.appendProgress(snapshot)
+            return try Self.upsertParticipation(offerId: base.offerId, periodKey: base.periodKey,
+                                                subjectHoldingId: base.subjectHoldingId, now: now, in: db) { rec in
+                guard rec.trackingEnabled, rec.enrollmentState != .skipped else { throw WriteConflict.inactive }
+                guard base.id == rec.id, base.logs == rec.logs,
+                      base.trackingEnabled == rec.trackingEnabled,
+                      base.trackingSource == rec.trackingSource,
+                      base.trackingGeneration == rec.trackingGeneration else {
+                    throw WriteConflict.stale("progress")
+                }
+                rec.appendProgress(snapshot)
+            }
         }
     }
 
@@ -518,6 +521,13 @@ extension WalletRepository {
         public let holdings: [HoldingRecord]
         public let participations: [ParticipationRecord]
         public let offersById: [String: OfferRecord]
+    }
+
+    func fetchActiveCardScopedSpendTargets(asOf referenceDate: CivilDate, now: String) throws -> CardScopedSpendTargets {
+        let instant = ISO8601Timestamp.date(from: now) ?? Date()
+        let effective = ISO8601Timestamp.civilDate(from: instant) == referenceDate ? instant : referenceDate.date() ?? instant
+        try prepareMonthlyCardPeriods(at: effective)
+        return try fetchActiveCardScopedSpendTargets()
     }
 
     public func fetchActiveCardScopedSpendTargets() throws -> CardScopedSpendTargets {
@@ -593,7 +603,7 @@ extension WalletRepository {
             var outcomes: [AutoSpendCommitItem] = []
             for (participationId, batch) in grouped.sorted(by: { $0.key < $1.key }) {
                 guard var rec = try ParticipationRecord.fetchOne(db, key: participationId),
-                      rec.trackingEnabled,
+                      rec.trackingEnabled, rec.enrollmentState != .skipped,
                       let holdingId = rec.subjectHoldingId,
                       let offer = try OfferRecord.fetchOne(db, key: rec.offerId),
                       offer.deletedAt == nil,
@@ -639,7 +649,8 @@ extension WalletRepository {
 
                 for item in batch {
                     let snap = item.snapshot
-                    guard snap.isAutoSpendDelta, snap.deletedAt == nil else { continue }
+                    guard snap.isAutoSpendDelta, snap.deletedAt == nil,
+                          let day = snap.cutoffDate, rec.acceptsSpend(on: day, offer: offer) else { continue }
                     guard !existingKeys.contains(snap.mergeKey) else { continue }
                     if Self.isCrossChannelDuplicateAutoSpend(
                         candidate: snap,

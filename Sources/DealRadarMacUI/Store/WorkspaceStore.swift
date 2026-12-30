@@ -263,7 +263,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     @ObservationIgnored private var cachedOfferDetail: (revision: Int, refDay: CivilDate, entries: [String: OfferDetailProjection])?
     @ObservationIgnored private var cachedEntitlementDetail: (revision: Int, refDay: CivilDate, entries: [String: EntitlementDetailProjection])?
     @ObservationIgnored private var cachedSeriesDisplayNames: (revision: Int, map: [String: String])?
-    @ObservationIgnored private var cachedActiveParticipationByOfferID: (revision: Int, map: [String: ParticipationRecord])?
+    @ObservationIgnored private var cachedActiveParticipationByOfferID: (revision: Int, day: CivilDate, map: [String: ParticipationRecord])?
     @ObservationIgnored private var cachedEntitlementsByLinkedOfferID: (revision: Int, map: [String: [EntitlementRecord]])?
     @ObservationIgnored private var cachedFilteredDiscovery: [DiscoveryProjectionCacheKey: [OfferSummary]] = [:]
     @ObservationIgnored private var cachedGroupedDiscovery: [DiscoveryProjectionCacheKey: [DiscoveryOfferGroup]] = [:]
@@ -1459,7 +1459,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             includeStopped: true
         )
         let visible = all.filter { row in
-            if !row.isStopped { return true }
+            if !row.isStopped && !row.isHistoryOnly { return true }
             if includeHistory { return true }
             return row.priorPeriodNote != nil
         }
@@ -1476,7 +1476,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return all
         }
         return all.filter { row in
-            if !includeStopped && row.isStopped { return false }
+            if !includeStopped && (row.isStopped || row.isHistoryOnly) { return false }
             if let key = institutionKey, !key.isEmpty, !matchesInstitution(row.offer.issuer, filterKey: key) {
                 return false
             }
@@ -1512,13 +1512,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 participation: part,
                 headline: headline,
                 openOccurrence: open,
-                linkedEntitlements: linkedEnts
+                linkedEntitlements: linkedEnts.filter {
+                    part.subjectHoldingId == nil || $0.periodKey == nil || $0.periodKey == part.periodKey
+                }
             )
-            let stopped = !part.trackingEnabled
+            let stopped = !part.trackingEnabled || offer.trackingState.isExplicitlyStopped
+            let closed = part.subjectHoldingId != nil && (part.enrollmentState == .skipped || part.cardPeriod(for: offer, at: previewInstant) == .past)
             var phases = rawPhases
-            if stopped {
-                phases.insert(.history)
-            }
+            if closed { phases.subtract([.needsEnrollment, .inProgress]) }
+            if stopped || closed { phases.insert(.history) }
             let priorNote = linkedEnts.compactMap { item -> PriorPeriodInlineNote? in
                 guard let key = item.periodKey, key < part.periodKey,
                       item.state == .promised || item.state == .claimable else { return nil }
@@ -1544,8 +1546,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 offer: offer,
                 currentParticipation: part,
                 periodLabel: catalog.offerMeta[offer.id]?.periodDisplay ?? part.periodKey,
-                statusText: stopped ? "已停止后续跟踪" : rawStatus,
-                statusCategory: category,
+                statusText: stopped ? "已停止后续跟踪" : (closed ? "本期已结束" : rawStatus),
+                statusCategory: closed && phases == [.history] ? .all : category,
                 phases: phases,
                 headlineProgress: headline,
                 includesAutoSpendEstimate: progressSummary.includesAutoSpendEstimate,
@@ -1819,7 +1821,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func taskNeedsEnrollment(_ task: TrackedCampaignRow) -> Bool {
-        guard !task.isStopped else { return false }
+        guard !task.isStopped, !task.phases.contains(.history) else { return false }
         if task.phases.contains(.needsEnrollment)
             || task.statusCategory == .needsEnrollment
             || task.openOccurrence?.canConfirmNow == true {
@@ -1845,7 +1847,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func taskNeedsSpend(_ task: TrackedCampaignRow) -> Bool {
-        guard !task.isStopped && !isTaskSpendAchieved(task) else { return false }
+        guard !task.isStopped, !task.phases.contains(.history), !isTaskSpendAchieved(task) else { return false }
         let tiers = task.offer.planningRules?.tiers ?? []
         if tiers.contains(where: { $0.threshold.minorUnits > 0 }) {
             return true
@@ -1891,12 +1893,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
         let today = referenceDate
         let claimableRows = rows.filter { $0.entitlement.state == .claimable }
+        let now = previewInstant
         let allCardTasks = cachedAllTrackedRowsSnapshot().rows.filter { row in
-            !row.isStopped && row.currentParticipation.subjectHoldingId == holdingId
+            !row.isStopped && !row.offer.trackingState.isExplicitlyStopped
+                && row.currentParticipation.subjectHoldingId == holdingId && row.currentParticipation.enrollmentState != .skipped
         }
-        let monthlyTasks = allCardTasks.filter { !Self.isUpcomingTask($0, asOf: today) }
+        let monthlyTasks = allCardTasks.filter { $0.currentParticipation.cardPeriod(for: $0.offer, at: now) == .current }
         let upcomingTasks = allCardTasks
-            .filter { Self.isUpcomingTask($0, asOf: today) }
+            .filter { $0.currentParticipation.cardPeriod(for: $0.offer, at: now) == .upcoming }
             .sorted { lhs, rhs in
                 let lKey = lhs.currentParticipation.periodKey
                 let rKey = rhs.currentParticipation.periodKey
@@ -1995,7 +1999,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let tiers = task.offer.planningRules?.tiers ?? []
         let highestTarget = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits })
         let currentVal = task.headlineProgress?.value
-        let isMonthly = (task.offer.planningRules?.enrollmentCycle ?? .monthly) == .monthly
+        let isMonthly = task.offer.planningRules?.usesMonthlySpendLabels ?? true
         let spendPrefix = isMonthly ? "月刷" : "刷"
         if let target = highestTarget, target.minorUnits > 0,
            let cur = currentVal, cur.unit == target.unit {
@@ -3436,13 +3440,33 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         offerId: String,
         label: String,
         value: ScaledQuantity?,
-        cutoffDate: CivilDate?
+        cutoffDate: CivilDate?,
+        editingParticipationID: String? = nil
     ) throws {
+        guard let offer = offersByIDMap()[offerId] else { throw WorkspaceWriteError.recordNotFound("未找到对应活动。") }
+        let instant = previewInstant
+        let today = CalendarPlanner.civilDate(of: instant, in: CalendarPlanner.governingTimeZone(for: offer))
+        if offer.planningRules?.resetsSpendMonthly == true,
+           activeParticipation(for: offerId)?.cardPeriod(for: offer, at: instant) != .current {
+            reload()
+        }
         guard let part = activeParticipation(for: offerId), part.trackingEnabled else {
             throw WorkspaceWriteError.staleState("请先将活动加入跟踪再记录进度。")
         }
         let now = nextTimestamp()
-        let cutoff = cutoffDate ?? referenceDate
+        let cutoff = cutoffDate ?? (part.subjectHoldingId == nil ? referenceDate : today)
+        if let editingParticipationID, editingParticipationID != part.id {
+            throw WorkspaceWriteError.staleState("跟踪周期已切换，请重新打开进度窗口。")
+        }
+        if part.subjectHoldingId != nil {
+            guard part.cardPeriod(for: offer, at: instant) == .current, part.enrollmentState != .skipped else {
+                throw WorkspaceWriteError.staleState("当前没有进行中的刷卡周期，不能修改其他月份的进度。")
+            }
+            if let bounds = CalendarPlanner.periodBounds(for: part.periodKey),
+               cutoff < bounds.start || cutoff > bounds.end || cutoff > today {
+                throw WorkspaceWriteError.invalidQuantity("截至日期须在当前跟踪周期内，且不能晚于今天。")
+            }
+        }
         let snapshot = ProgressSnapshot(
             label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动记录进度" : label,
             value: value,
@@ -3458,9 +3482,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
 
         var syncedPoolSummary: String?
-        if let value,
-           let offer = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }),
-           let rules = offer.planningRules {
+        if let value, let rules = offer.planningRules {
             let linkedRollingPools = entitlements.filter { ent in
                 ent.deletedAt == nil
                     && ent.family == .allowancePool
@@ -3516,6 +3538,18 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             message: toastText,
             undoToken: token
         )
+    }
+
+    func setMonthlySpendReset(_ enabled: Bool, for row: TrackedCampaignRow) throws {
+        guard let current = trackedCampaign(offerId: row.id), current.canSetMonthlySpendReset,
+              current.currentParticipation.id == row.currentParticipation.id,
+              var rules = current.offer.planningRules else {
+            throw WorkspaceWriteError.staleState("跟踪周期已变化，请刷新后重试。")
+        }
+        rules.resetsSpendMonthly = enabled
+        try updateOfferFields(offerId: row.id, patch: .init(planningRules: .some(rules)))
+        reload()
+        showToast(enabled ? "有效期内每月单独累计消费" : "已关闭每月重算，保留已有进度")
     }
 
     public func setAutoSpendProgressEnabled(offerId: String, enabled: Bool) throws {
@@ -5373,7 +5407,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 if hit.offer.isCardApplyOrNewMember { count += 1 }
             }
         case .tracking:
-            computed = cachedAllTrackedRowsSnapshot().rows.filter { !$0.isStopped }.count
+            computed = cachedAllTrackedRowsSnapshot().rows.filter { !$0.isStopped && !$0.isHistoryOnly }.count
         case .wallet:
             computed = 0
         case .benefits:
@@ -6179,9 +6213,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     private nonisolated static func loadReloadSnapshot(
         walletRepo: WalletRepository,
+        instant: Date,
         includeSourceStats: Bool,
         todayRange: (startISO: String, endISO: String)
     ) -> WalletRepository.WorkspaceReloadSnapshot? {
+        do {
+            try walletRepo.prepareMonthlyCardPeriods(at: instant)
+        } catch {
+            logger.error("Monthly card period refresh failed: \(String(describing: error), privacy: .private)")
+        }
         do {
             return try walletRepo.fetchWorkspaceReloadSnapshot(
                 includeSourceStats: includeSourceStats,
@@ -6410,6 +6450,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
+    @ObservationIgnored private var lastBusinessDay = ISO8601Timestamp.civilDate(from: Date())
+
+    /// Refresh even without incoming messages. Existing progress and awards are not reset in place.
+    public func refreshCalendarDayIfNeeded() {
+        let day = ISO8601Timestamp.civilDate(from: previewInstant)
+        guard day != lastBusinessDay else { return }
+        lastBusinessDay = day
+        invalidateDerivedCaches()
+        revision += 1
+        scheduleAsyncReload()
+        scheduleNotificationReconcile()
+    }
+
     public func scheduleAsyncReload() {
         if asyncReloadTask != nil {
             needsAnotherAsyncReload = true
@@ -6426,14 +6479,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func reloadAsync() async {
+        // Reserve a distinct generation before yielding: a read begun before rollover or rollback
+        // must not commit first and invalidate a newer, post-mutation snapshot.
+        reloadGeneration &+= 1
         let startGen = reloadGeneration
         let walletRepo = self.walletRepo
         let searchEngine = self.searchEngine
         let range = SourceRepository.localDayUTCRange(for: referenceDate)
+        let instant = previewInstant
 
         let snap = await Task.detached(priority: .userInitiated) {
             guard let loaded = Self.loadReloadSnapshot(
                 walletRepo: walletRepo,
+                instant: instant,
                 includeSourceStats: true,
                 todayRange: range
             ) else {
@@ -6459,6 +6517,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         let shouldIncludeStats = includeSourceStats || revision == 0
         guard let snap = Self.loadReloadSnapshot(
             walletRepo: walletRepo,
+            instant: previewInstant,
             includeSourceStats: shouldIncludeStats,
             todayRange: range
         ) else {
@@ -6531,19 +6590,39 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     private func activeParticipationMap() -> [String: ParticipationRecord] {
         let rev = revision
-        if let cached = cachedActiveParticipationByOfferID, cached.revision == rev {
+        let now = previewInstant
+        let day = ISO8601Timestamp.civilDate(from: now)
+        if let cached = cachedActiveParticipationByOfferID, cached.revision == rev, cached.day == day {
             return cached.map
         }
+        let offersByID = offersByIDMap()
         var map: [String: ParticipationRecord] = [:]
         map.reserveCapacity(participations.count)
         for part in participations {
-            if let preferred = catalog.offerMeta[part.offerId]?.periodKey, part.periodKey == preferred {
+            guard let previous = map[part.offerId] else {
                 map[part.offerId] = part
-            } else if map[part.offerId] == nil {
-                map[part.offerId] = part
+                continue
             }
+            if let offer = offersByID[part.offerId], part.subjectHoldingId != nil || previous.subjectHoldingId != nil {
+                // A future plan or a campaign-wide signup receipt must not displace this month's spend.
+                func priority(_ p: ParticipationRecord) -> Int {
+                    if !p.trackingEnabled { return 4 }
+                    if p.subjectHoldingId == nil || CalendarPlanner.periodBounds(for: p.periodKey) == nil { return 3 }
+                    return p.cardPeriod(for: offer, at: now).rawValue
+                }
+                let rank = priority(part), oldRank = priority(previous)
+                if rank != oldRank {
+                    if rank < oldRank { map[part.offerId] = part }
+                    continue
+                }
+                if rank == ParticipationRecord.CardPeriod.upcoming.rawValue && part.periodKey != previous.periodKey {
+                    if part.periodKey < previous.periodKey { map[part.offerId] = part }
+                    continue
+                }
+            }
+            if catalog.offerMeta[part.offerId]?.periodKey == part.periodKey { map[part.offerId] = part }
         }
-        cachedActiveParticipationByOfferID = (rev, map)
+        cachedActiveParticipationByOfferID = (rev, day, map)
         return map
     }
 
@@ -6710,6 +6789,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
     private func mapCoreError(_ error: Error, defaultMessage: String) -> WorkspaceWriteError {
         if let writeError = error as? WorkspaceWriteError { return writeError }
+        if let limit = error as? MonthlyRedemptionCapError { return .invalidQuantity(limit.localizedDescription) }
         switch error {
         case WriteConflict.invalidQuantity,
              ReceiptConfirmationError.incompatibleEntitlementFamily,

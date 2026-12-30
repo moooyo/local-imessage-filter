@@ -1680,7 +1680,7 @@ public struct WalletCardDetailView: View {
             guard let target = highestTarget, let cur = currentVal, cur.unit == target.unit else { return 0 }
             return cur.minorUnits
         }()
-        let isMonthlyCycle = (task.offer.planningRules?.enrollmentCycle ?? .monthly) == .monthly
+        let isMonthlyCycle = task.offer.planningRules?.usesMonthlySpendLabels ?? true
         let taskKindLabel: String = {
             if !hasSpendTarget && needsEnrollment {
                 return hasClaimTrack ? "② 活动报名" : "活动报名"

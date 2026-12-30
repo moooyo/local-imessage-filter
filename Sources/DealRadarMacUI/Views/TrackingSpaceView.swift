@@ -134,7 +134,15 @@ public struct TrackedCampaignRowView: View {
                         Label("记录当期进度…", systemImage: "chart.bar.doc.horizontal")
                     }
                 }
-                if let onOpenReminder, !row.isStopped {
+                if row.canSetMonthlySpendReset {
+                    let monthly = row.offer.planningRules?.resetsSpendMonthly == true
+                    Button {
+                        writeOccurrence(store) { try store.setMonthlySpendReset(!monthly, for: row) }
+                    } label: {
+                        Label(monthly ? "关闭每月重算消费" : "有效期内每月重算消费", systemImage: monthly ? "checkmark.circle" : "calendar.badge.clock")
+                    }
+                }
+                if let onOpenReminder, !row.isStopped && !row.phases.contains(.history) {
                     Button {
                         onOpenReminder()
                     } label: {
@@ -169,6 +177,7 @@ public struct TrackedCampaignRowView: View {
             return ("待发放", .warning)
         }
         if row.headlineProgress?.isAchieved == true { return ("已达标", .positive) }
+        if row.phases.contains(.history) { return ("本期已结束", .neutral) }
         return ("进行中", .accent)
     }
 
@@ -247,6 +256,7 @@ public struct TrackedCampaignRowView: View {
 
     private func rowMilestoneLine(awards: [EntitlementRecord]) -> (text: String, isUrgent: Bool) {
         if row.isStopped { return ("已停止后续跟踪", false) }
+        if row.isHistoryOnly { return ("本期已结束", false) }
         if let occ = row.openOccurrence, occ.canConfirmNow {
             let formatted = formatTrackingDateWithOptionalTime(occ.deadlineLabel, slotKey: occ.slotKey, offer: row.offer)
             let label = formatted.isEmpty ? "待确认报名" : "\(formatted) 报名截止"
@@ -360,7 +370,7 @@ extension TrackedCampaignRow {
 
 private extension TrackedCampaignRow {
     var canRecordProgress: Bool {
-        !isStopped && offer.category == .taskCampaign && !phases.contains(.claimable)
+        !isStopped && !phases.contains(.history) && offer.category == .taskCampaign && !phases.contains(.claimable)
     }
 
     @MainActor
@@ -1337,7 +1347,7 @@ public struct TrackingDetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 RecordIdentityHeaderView(
                     issuer: IssuerRegistry.canonicalName(for: row.offer.issuer),
-                    subtitle: "\(offerCategoryDisplay(row.offer.category)) · \(formatTrackingShortDate(row.currentParticipation.createdAt))开始跟踪",
+                    subtitle: "\(offerCategoryDisplay(row.offer.category)) · \(formatTrackingShortDate(row.offer.trackedAt ?? row.currentParticipation.createdAt))开始跟踪",
                     onTapIssuer: {
                         store.openInstitution(IssuerRegistry.canonicalKey(for: row.offer.issuer))
                     }
@@ -1396,7 +1406,7 @@ public struct TrackingDetailView: View {
                 }
 
                 // Inline Reminders Card matching Tracking.dc.html
-                if !row.isStopped {
+                if !row.isStopped && !row.phases.contains(.history) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("提醒")
@@ -2098,6 +2108,7 @@ public struct TrackingDetailView: View {
 
     private func periodStatus(for row: TrackedCampaignRow, fitStatus: FitStatus?) -> (title: String, tone: SemanticTag.Tone) {
         if row.isStopped { return ("已停止", .neutral) }
+        if row.isHistoryOnly { return ("本期已结束", .neutral) }
         if let occurrence = row.openOccurrence {
             switch occurrence.enrollmentState {
             case .enrolled: return ("已报名", .positive)
@@ -2379,6 +2390,7 @@ public struct ManualProgressEditorSheet: View {
     let offerTitle: String
     private let currencyUnit: MeasureUnit
     private let supportsAutoSpendProgress: Bool
+    @State private var editingParticipationID: String?
     @Environment(\.dismiss) private var dismiss
 
     @State private var unitMode: UnitMode
@@ -2390,7 +2402,11 @@ public struct ManualProgressEditorSheet: View {
     @State private var errorMessage: String?
 
     public init(store: WorkspaceStore, offerId: String, offerTitle: String) {
-        let defaultDate = store.referenceDate.date(in: TimeZone.current.identifier) ?? Date()
+        let tracked = store.trackedCampaign(offerId: offerId)
+        let today = tracked.flatMap { row in
+            row.currentParticipation.subjectHoldingId == nil ? nil : store.referenceDate(in: CalendarPlanner.governingTimeZone(for: row.offer).identifier)
+        } ?? store.referenceDate
+        let defaultDate = today.date(in: TimeZone.current.identifier) ?? Date()
         self.init(store: store, offerId: offerId, offerTitle: offerTitle, cutoffDate: defaultDate)
     }
 
@@ -2401,6 +2417,7 @@ public struct ManualProgressEditorSheet: View {
         _cutoffDate = State(initialValue: cutoffDate)
 
         let tracked = store.trackedCampaign(offerId: offerId)
+        _editingParticipationID = State(initialValue: tracked?.currentParticipation.id)
         self.supportsAutoSpendProgress = (tracked?.currentParticipation.subjectHoldingId != nil)
             && !(tracked?.offer.planningRules?.tiers ?? []).isEmpty
         _autoSpendEnabled = State(initialValue: tracked?.offer.planningRules?.isAutoSpendProgressEnabled ?? true)
@@ -2665,7 +2682,8 @@ public struct ManualProgressEditorSheet: View {
         }
 
         do {
-            try store.recordProgress(offerId: offerId, label: finalLabel, value: qty, cutoffDate: civil)
+            try store.recordProgress(offerId: offerId, label: finalLabel, value: qty, cutoffDate: civil,
+                                     editingParticipationID: editingParticipationID)
             store.scheduleNotificationReconcile()
             dismiss()
         } catch {

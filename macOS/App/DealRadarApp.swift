@@ -7,9 +7,29 @@ import UserNotifications
 @MainActor
 final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     static weak var attachedStore: WorkspaceStore?
+    private var businessDayTimer: Timer?
+
+    // The app can stay in the menu bar for months, including while the Mac sleeps or travels.
+    @objc private func refreshBusinessDay(_ sender: Any? = nil) {
+        businessDayTimer?.invalidate()
+        let now = Date()
+        let nextDay = ISO8601Timestamp.civilDate(from: now).addingDays(1)
+        if let midnight = nextDay.date(in: "Asia/Shanghai", hour: 0) {
+            let timer = Timer(fireAt: midnight, interval: 0, target: self,
+                              selector: #selector(refreshBusinessDay), userInfo: nil, repeats: false)
+            RunLoop.main.add(timer, forMode: .common)
+            businessDayTimer = timer
+        }
+        Self.attachedStore?.refreshCalendarDayIfNeeded()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshBusinessDay),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshBusinessDay),
+                                               name: .NSSystemClockDidChange, object: nil)
+        refreshBusinessDay()
         if NSApp.applicationIconImage == nil, let icon = AppIconMarkView.nsImage {
             NSApp.applicationIconImage = icon
         }
@@ -22,7 +42,12 @@ final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUs
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Self.attachedStore?.refreshCalendarDayIfNeeded()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        businessDayTimer?.invalidate()
         Self.attachedStore?.runtime?.stop()
     }
 

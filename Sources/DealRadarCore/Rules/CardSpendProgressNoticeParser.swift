@@ -257,7 +257,7 @@ public enum CardSpendProgressNoticeParser {
             return l != r ? l < r : $0.source.id < $1.source.id
         }
 
-        let targets = try walletRepository.fetchActiveCardScopedSpendTargets()
+        let targets = try walletRepository.fetchActiveCardScopedSpendTargets(asOf: referenceDate, now: now)
         guard !targets.participations.isEmpty else { return [] }
 
         var proposals: [WalletRepository.AutoSpendProposal] = []
@@ -274,11 +274,9 @@ public enum CardSpendProgressNoticeParser {
                       !tiers.isEmpty else {
                     continue
                 }
-                guard let bounds = CalendarPlanner.periodBounds(for: part.periodKey),
-                      notice.occurredDay >= bounds.start,
-                      notice.occurredDay <= bounds.end else {
-                    continue
-                }
+                guard notice.occurredDay <= referenceDate, part.acceptsSpend(on: notice.occurredDay, offer: offer) else { continue }
+                if notice.hasExactTimeOfDay, let cutoff = CalendarPlanner.offerValidityCutoff(for: offer),
+                   let occurred = ISO8601Timestamp.date(from: notice.occurredTimestamp), occurred >= cutoff { continue }
                 guard let deltaQuantity = matchedDeltaQuantity(for: notice, tiers: tiers) else {
                     continue
                 }
@@ -328,7 +326,7 @@ public enum CardSpendProgressNoticeParser {
         referenceDate: CivilDate = ISO8601Timestamp.civilDate(from: Date()),
         now: String = ISO8601Timestamp.string()
     ) throws -> [WalletRepository.AutoSpendCommitItem] {
-        let targets = try walletRepository.fetchActiveCardScopedSpendTargets()
+        let targets = try walletRepository.fetchActiveCardScopedSpendTargets(asOf: referenceDate, now: now)
         let eligibleParts = targets.participations.filter { part in
             if let filterOfferIds, !filterOfferIds.contains(part.offerId) { return false }
             guard let offer = targets.offersById[part.offerId],

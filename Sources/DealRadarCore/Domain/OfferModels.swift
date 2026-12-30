@@ -335,6 +335,8 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
     /// Whether matching bank spend/refund notices automatically append `.delta` progress snapshots
     /// for card-scoped spend tasks. Defaults to `true` when `nil`.
     public var autoTrackSpendProgress: Bool?
+    /// Verified calendar-month spend periods, independent of signup frequency and marketing text.
+    public var resetsSpendMonthly: Bool?
 
     public var isAutoSpendProgressEnabled: Bool {
         autoTrackSpendProgress ?? true
@@ -350,8 +352,10 @@ public struct OfferPlanningRules: Codable, Hashable, Sendable {
         periodQuota: PeriodQuota? = nil,
         dropSchedule: DropSchedule? = nil,
         tiers: [SpendTier]? = nil,
-        autoTrackSpendProgress: Bool? = nil
+        autoTrackSpendProgress: Bool? = nil,
+        resetsSpendMonthly: Bool? = nil
     ) {
+        self.resetsSpendMonthly = resetsSpendMonthly
         self.enrollmentMode = enrollmentMode
         self.enrollmentCycle = enrollmentCycle
         self.enrollmentDeadline = enrollmentDeadline

@@ -768,6 +768,12 @@ public struct PriorPeriodInlineNote: Hashable, Sendable {
     }
 }
 
+extension OfferPlanningRules {
+    var usesMonthlySpendLabels: Bool {
+        resetsSpendMonthly ?? ((enrollmentCycle ?? .monthly) == .monthly)
+    }
+}
+
 public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let offer: OfferRecord
     public let currentParticipation: ParticipationRecord
@@ -782,6 +788,16 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let isStopped: Bool
     public let fitStatus: FitStatus?
     public let nextDropSummary: String?
+
+    public var isHistoryOnly: Bool { phases == [.history] && priorPeriodNote == nil }
+
+    var canSetMonthlySpendReset: Bool {
+        !isStopped && currentParticipation.subjectHoldingId != nil && currentParticipation.periodKey.count == 7
+            && CalendarPlanner.periodBounds(for: currentParticipation.periodKey) != nil
+            && offer.planningRules?.tiers?.isEmpty == false && offer.trackingState == .explicitTracked
+            && currentParticipation.trackingSource == .explicit
+            && (CalendarPlanner.isLongTermDeadline(offer.deadline) || CalendarPlanner.offerValidityCutoff(for: offer) != nil)
+    }
 
     public var id: String { offer.id }
 

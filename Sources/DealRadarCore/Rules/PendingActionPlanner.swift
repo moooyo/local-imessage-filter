@@ -436,6 +436,7 @@ public enum PendingActionPlanner {
         )
         for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
             guard let offer = activeOffersByID[part.offerId],
+                  part.cardPeriod(for: offer, at: now) == .current,
                   let latest = BalanceCalculator.headlineProgressSnapshot(from: part.logs) else {
                 continue
             }
