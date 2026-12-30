@@ -266,7 +266,9 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
     public var reminderMuted: Bool
     /// Concrete due date of the cycle already marked paid by the user; automatically resets when the next month rolls over.
     public var paidForDueDate: CivilDate?
-    /// Timestamp (`SourceRecord.receivedAt`) of the latest official bank SMS that automatically synced this billing cycle.
+    /// An exact bank-confirmed due date replaces one occurrence, not the recurring rule.
+    public var observedDueDate: CivilDate?
+    /// Watermark of the latest accepted bank SMS, including confirmations with unchanged dates.
     public var lastSyncedSourceAt: String?
 
     public init(
@@ -276,6 +278,7 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
         note: String? = nil,
         reminderMuted: Bool = false,
         paidForDueDate: CivilDate? = nil,
+        observedDueDate: CivilDate? = nil,
         lastSyncedSourceAt: String? = nil
     ) {
         self.statementDay = statementDay.map { min(31, max(1, $0)) }
@@ -285,11 +288,12 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
         self.note = (trimmed?.isEmpty == false) ? trimmed : nil
         self.reminderMuted = reminderMuted
         self.paidForDueDate = paidForDueDate
+        self.observedDueDate = observedDueDate
         self.lastSyncedSourceAt = lastSyncedSourceAt
     }
 
     public var isEmpty: Bool {
-        statementDay == nil && dueRule == nil && !autoRepayEnabled && (note?.isEmpty ?? true)
+        statementDay == nil && dueRule == nil && observedDueDate == nil && !autoRepayEnabled && (note?.isEmpty ?? true)
     }
 
     /// Computes the next statement generation date on or after `today`.
@@ -301,29 +305,49 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
         return Self.clampedDate(year: ny, month: nm, day: day)
     }
 
-    /// Computes the current upcoming repayment due date on or after `today`.
+    /// A bank-confirmed date replaces the closest scheduled occurrence even across month boundaries.
+    /// Once it has passed, skip that occurrence rather than showing a second bill for the same cycle.
     public func currentDueDate(asOf today: CivilDate) -> CivilDate? {
-        guard let dueRule else { return nil }
+        let scheduled = scheduledDueDate(asOf: today)
+        guard let observedDueDate else { return scheduled }
+        let upcoming = observedDueDate >= today ? observedDueDate : nil
+        guard let scheduled else { return upcoming }
+        if scheduled == scheduledDueDate(nearestTo: observedDueDate) {
+            return upcoming ?? scheduledDueDate(asOf: scheduled.addingDays(1))
+        }
+        return min(scheduled, upcoming ?? scheduled)
+    }
+
+    mutating func applyObservedDueDate(_ due: CivilDate) {
+        if let paid = paidForDueDate {
+            // A corrected date does not undo payment of that bill, or settle the next one.
+            let sameCycle = scheduledDueDate(nearestTo: due).map { $0 == scheduledDueDate(nearestTo: paid) }
+                ?? (paid.year == due.year && paid.month == due.month)
+            if sameCycle { paidForDueDate = due }
+        }
+        observedDueDate = due
+    }
+
+    private func scheduledDueDate(nearestTo date: CivilDate) -> CivilDate? {
+        guard let next = scheduledDueDate(asOf: date) else { return nil }
+        // Adjacent monthly dates are at most 31 days apart. Compare civil days without DST shifts.
+        guard next != date, let previous = scheduledDueDate(asOf: next.addingDays(-31)),
+              let before = previous.date(in: "UTC"), let after = next.date(in: "UTC"),
+              let target = date.date(in: "UTC") else { return next }
+        return target.timeIntervalSince(before) <= after.timeIntervalSince(target) ? previous : next
+    }
+
+    private func scheduledDueDate(asOf today: CivilDate) -> CivilDate? {
         switch dueRule {
-        case .fixedDay(let rawDay):
-            let clamped = min(31, max(1, rawDay))
-            let thisMonth = Self.clampedDate(year: today.year, month: today.month, day: clamped)
+        case .fixedDay(let day):
+            let thisMonth = Self.clampedDate(year: today.year, month: today.month, day: day)
             if thisMonth >= today { return thisMonth }
             let (ny, nm) = Self.shiftMonth(year: today.year, month: today.month, delta: 1)
-            return Self.clampedDate(year: ny, month: nm, day: clamped)
-
+            return Self.clampedDate(year: ny, month: nm, day: day)
         case .daysAfterStatement(let rawOffset):
-            guard let stDay = statementDay else { return nil }
             let offset = max(1, rawOffset)
-            // Check previous month's statement, current month's statement, and next month's statement.
-            for delta in [-1, 0, 1] {
-                let (sy, sm) = Self.shiftMonth(year: today.year, month: today.month, delta: delta)
-                let stDate = Self.clampedDate(year: sy, month: sm, day: stDay)
-                let due = stDate.addingDays(offset)
-                if due >= today {
-                    return due
-                }
-            }
+            return nextStatementDate(asOf: today.addingDays(-offset))?.addingDays(offset)
+        case nil:
             return nil
         }
     }
@@ -353,6 +377,8 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
             case .daysAfterStatement(let offset):
                 parts.append("账单日后\(offset)天还款")
             }
+        } else if let observedDueDate {
+            parts.append("短信还款日 \(observedDueDate.isoString)")
         }
         if autoRepayEnabled {
             parts.append("自动还款")
@@ -384,6 +410,8 @@ public struct CardBillingCycle: Codable, Hashable, Sendable {
 public struct HoldingMetadata: Codable, Hashable, Sendable {
     public var annualFee: CardAnnualFee?
     public var billingCycle: CardBillingCycle?
+    /// Only explicit cardholder confirmation can fill this in.
+    public var isPrimaryCard: Bool?
 
     public init(annualFee: CardAnnualFee? = nil, billingCycle: CardBillingCycle? = nil) {
         self.annualFee = annualFee
@@ -391,7 +419,7 @@ public struct HoldingMetadata: Codable, Hashable, Sendable {
     }
 
     public var isEmpty: Bool {
-        annualFee == nil && billingCycle == nil
+        annualFee == nil && billingCycle == nil && isPrimaryCard == nil
     }
 }
 
@@ -529,6 +557,8 @@ public struct ProgressSnapshot: Codable, Hashable, Sendable {
     public let sourceBlock: String?
     public let createdAt: String
     public var deletedAt: String?
+    /// All channels reporting this automatic delta, including those received in other polls.
+    var spendEvidence: [AutoSpendEvidence]?
 
     public init(
         id: String? = nil,
@@ -590,6 +620,8 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     public var periodKey: String
     public var subjectHoldingId: String?
     public var enrollmentState: EnrollmentState
+    /// Earliest confirmed period signup, separate from the time tracking began.
+    public var enrollmentConfirmedAt: String?
     public var enrollmentLocked: Bool
     public var trackingEnabled: Bool
     public var trackingSource: ParticipationTrackingSource
@@ -608,6 +640,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         case periodKey = "period_key"
         case subjectHoldingId = "subject_holding_id"
         case enrollmentState = "enrollment_state"
+        case enrollmentConfirmedAt = "enrollment_confirmed_at"
         case enrollmentLocked = "enrollment_locked"
         case trackingEnabled = "tracking_enabled"
         case trackingSource = "tracking_source"
@@ -746,11 +779,30 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         resolvedQuotaUses(from: ids).map(\.encoded).sorted()
     }
 
+    mutating func setPeriodEnrollment(_ state: EnrollmentState, at time: String) {
+        if state != .enrolled {
+            enrollmentConfirmedAt = nil
+        } else if enrollmentState != .enrolled {
+            enrollmentConfirmedAt = time
+        }
+        enrollmentState = state
+    }
+
     mutating func setEnrollmentSource(_ id: String, present: Bool, now: String) {
         var ids = Set(sourceIds)
         guard ids.contains(id) != present else { return }
         if present { ids.insert(id) } else { ids.remove(id) }
         sourceIds = ids.sorted()
+    }
+
+    func hasSameProgress(as other: ParticipationRecord) -> Bool {
+        if logsJSON == other.logsJSON { return true }
+        return logs.elementsEqual(other.logs) { left, right in
+            var lhs = left, rhs = right
+            lhs.spendEvidence = nil
+            rhs.spendEvidence = nil
+            return lhs == rhs
+        }
     }
 
     mutating func appendProgress(_ snapshot: ProgressSnapshot) {

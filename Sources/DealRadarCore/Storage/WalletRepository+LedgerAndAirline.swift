@@ -249,19 +249,24 @@ extension WalletRepository {
         now: String,
         in db: Database
     ) throws -> [(record: EntitlementRecord, appliedQuantity: ScaledQuantity?)] {
-        guard let rules = offer.planningRules else { return [] }
+        guard let rules = offer.planningRules, rules.tiers?.contains(where: { $0.rewardQuantity != nil }) == true else { return [] }
         let linkedPools = try EntitlementRecord
             .filter(Column("deleted_at") == nil)
             .filter(Column("family") == WalletFamily.allowancePool.rawValue)
             .filter(Column("linked_offer_id") == offer.id)
             .fetchAll(db)
-            .filter { $0.rewardMetadata.rollingExpiryRule != nil }
+            .filter { pool in
+                guard pool.rewardMetadata.rollingExpiryRule != nil else { return false }
+                guard let card = participation.subjectHoldingId else { return pool.linkedHoldingIds.isEmpty }
+                return pool.linkedHoldingIds.isEmpty || pool.linkedHoldingIds.contains(card)
+            }
         guard !linkedPools.isEmpty else { return [] }
 
         let summary = BalanceCalculator.progressSummary(from: participation.logs)
-        let currentValue = summary.headline?.value
-        let earned = currentValue.flatMap { rules.earnedRewardQuantity(for: $0) }
-        let effectiveCutoff = summary.headline?.cutoffDate ?? fallbackCutoff
+        // A gap or achievement can lead the display, but is never a cumulative spend value.
+        let earned = summary.effectiveTotal.flatMap { rules.earnedRewardQuantity(for: $0) }
+        let effectiveCutoff = ([summary.latestTotal?.cutoffDate] + summary.appliedDeltas.map(\.cutoffDate))
+            .compactMap { $0 }.max() ?? fallbackCutoff
         let periodParts = participation.periodKey.split(separator: "-")
         let periodYear = (periodParts.count == 2 ? Int(periodParts[0]) : nil) ?? effectiveCutoff.year
         let periodMonthLabel = (periodParts.count == 2 ? Int(periodParts[1]).map { "\($0)月达标" } : nil) ?? "消费达标"

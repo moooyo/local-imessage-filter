@@ -2610,7 +2610,7 @@ public struct ManualProgressEditorSheet: View {
                         .font(DRFont.footnote)
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        Text("按尾号与同币种累加并扣减退款，保存金额可校准")
+                        Text(autoSpendHint)
                             .font(DRFont.caption)
                             .foregroundStyle(DRColor.dim)
                             .lineLimit(1)
@@ -2644,6 +2644,19 @@ public struct ManualProgressEditorSheet: View {
         .drOpaqueSheetSurface()
         .onChange(of: amountText) { _, _ in errorMessage = nil }
         .onChange(of: unitMode) { _, _ in errorMessage = nil }
+    }
+
+    private var autoSpendHint: String {
+        if let row = store.trackedCampaign(offerId: offerId),
+           row.offer.planningRules?.autoSpendRequiresPrimaryCard == true,
+           let card = store.holdings.first(where: { $0.id == row.currentParticipation.subjectHoldingId }) {
+            switch card.holdingMetadata.isPrimaryCard {
+            case nil: return "限主卡，可在卡片资料确认；不明确的交易不计入"
+            case false: return "仅限主卡，附属卡不自动累计"
+            case true: break
+            }
+        }
+        return "仅预估符合条件的消费和退款，可手动校准"
     }
 
     private func addMonetaryIncrement(_ delta: Double) {

@@ -18,6 +18,7 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
     public let occurredDay: CivilDate
     public let occurredTimestamp: String
     public let hasExactTimeOfDay: Bool
+    let channel: SpendChannelEvidence
 
     public init(
         last4: String,
@@ -28,7 +29,8 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
         merchantLabel: String?,
         occurredDay: CivilDate,
         occurredTimestamp: String,
-        hasExactTimeOfDay: Bool
+        hasExactTimeOfDay: Bool,
+        transaction: String = ""
     ) {
         self.last4 = last4
         self.issuerKey = issuerKey
@@ -39,6 +41,7 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
         self.occurredDay = occurredDay
         self.occurredTimestamp = occurredTimestamp
         self.hasExactTimeOfDay = hasExactTimeOfDay
+        channel = SpendChannelEvidence(transaction: transaction, merchant: merchantLabel)
     }
 
     public var signedAmountMinorUnits: Int64 {
@@ -227,7 +230,8 @@ public enum CardSpendProgressNoticeParser {
             merchantLabel: merchant,
             occurredDay: occurredDay,
             occurredTimestamp: occurredTimestamp,
-            hasExactTimeOfDay: hasExactTimeOfDay
+            hasExactTimeOfDay: hasExactTimeOfDay,
+            transaction: actionSlice
         )
     }
 
@@ -274,15 +278,13 @@ public enum CardSpendProgressNoticeParser {
                       !tiers.isEmpty else {
                     continue
                 }
-                guard notice.occurredDay <= referenceDate, part.acceptsSpend(on: notice.occurredDay, offer: offer) else { continue }
-                if notice.hasExactTimeOfDay, let cutoff = CalendarPlanner.offerValidityCutoff(for: offer),
-                   let occurred = ISO8601Timestamp.date(from: notice.occurredTimestamp), occurred >= cutoff { continue }
-                guard let deltaQuantity = matchedDeltaQuantity(for: notice, tiers: tiers) else {
+                guard part.acceptsAutoSpend(notice, offer: offer, card: holding, asOf: referenceDate),
+                      let deltaQuantity = matchedDeltaQuantity(for: notice, tiers: tiers) else {
                     continue
                 }
 
                 let originKey = "\(ProgressSnapshot.autoSpendOriginKeyPrefix)\(source.kind.rawValue):\(holding.id):\(part.periodKey):\(source.id)"
-                let label = formatAutoSpendLabel(notice: notice, delta: deltaQuantity)
+                let label = formatAutoSpendLabel(merchant: notice.merchantLabel, delta: deltaQuantity)
                 let snippet = String(source.rawText.replacingOccurrences(of: "\n", with: " ").prefix(140))
                 let sourceBlock = notice.hasExactTimeOfDay ? snippet : "[date-only] \(snippet)"
                 let snapshot = ProgressSnapshot(
@@ -301,7 +303,7 @@ public enum CardSpendProgressNoticeParser {
                         participationId: part.id,
                         snapshot: snapshot,
                         sourceKind: source.kind,
-                        hasExactTimeOfDay: notice.hasExactTimeOfDay,
+                        notice: notice,
                         sourceStreamKey: source.streamKey
                     )
                 )
@@ -359,7 +361,7 @@ public enum CardSpendProgressNoticeParser {
 
     // MARK: - Private Matching & Parsing Helpers
 
-    private static func matchHolding(
+    static func matchHolding(
         for notice: ParsedCardSpendNotice,
         in holdings: [HoldingRecord]
     ) -> HoldingRecord? {
@@ -373,7 +375,7 @@ public enum CardSpendProgressNoticeParser {
         return candidates.count == 1 ? candidates[0] : nil
     }
 
-    private static func matchedDeltaQuantity(
+    static func matchedDeltaQuantity(
         for notice: ParsedCardSpendNotice,
         tiers: [SpendTier]
     ) -> ScaledQuantity? {
@@ -387,8 +389,8 @@ public enum CardSpendProgressNoticeParser {
         return nil
     }
 
-    private static func formatAutoSpendLabel(
-        notice: ParsedCardSpendNotice,
+    static func formatAutoSpendLabel(
+        merchant: String?,
         delta: ScaledQuantity
     ) -> String {
         let prefix = delta.minorUnits >= 0 ? "+" : ""
@@ -398,12 +400,12 @@ public enum CardSpendProgressNoticeParser {
             }
             return "\(prefix)\(delta.formattedString)"
         }()
-        if let merchant = notice.merchantLabel, !merchant.isEmpty {
-            return notice.direction == .refund
+        if let merchant, !merchant.isEmpty {
+            return delta.minorUnits < 0
                 ? "退款·\(merchant) \(amountText)"
                 : "\(merchant) \(amountText)"
         }
-        return notice.direction == .refund
+        return delta.minorUnits < 0
             ? "消费退款 \(amountText)"
             : "刷卡消费 \(amountText)"
     }
@@ -678,7 +680,8 @@ public enum CardSpendProgressNoticeParser {
             return (fallbackDay, iso, true)
         }
 
-        return (fallbackDay, receivedAt, true)
+        // Receipt time is not proof that the swipe occurred after a same-day signup or baseline.
+        return (fallbackDay, receivedAt, false)
     }
 
     private static func inferYear(month: Int, near ref: CivilDate) -> Int {
@@ -731,10 +734,8 @@ public enum CardSpendProgressNoticeParser {
                 trimmed = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        while trimmed.hasSuffix("…") || trimmed.hasSuffix("...") || trimmed.hasSuffix("。") {
-            trimmed.removeLast()
-        }
-        trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An inline credit-limit footer can leave punctuation attached to a structured merchant.
+        trimmed = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "…。，,；;.").union(.whitespacesAndNewlines))
         guard trimmed.count >= 2 else { return nil }
         if trimmed.count > 24 {
             return String(trimmed.prefix(24))

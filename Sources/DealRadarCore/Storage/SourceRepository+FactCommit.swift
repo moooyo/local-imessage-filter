@@ -151,7 +151,8 @@ extension SourceRepository {
                         switch decision {
                         case .confirmEnrollment:
                             let row = try WalletRepository.applyEnrollment(offerId: offer.id, periodKey: period,
-                                subjectHoldingId: scope.holdingID, sourceId: current.id, slot: scope.slot, now: now, in: db)
+                                subjectHoldingId: scope.holdingID, sourceId: current.id, slot: scope.slot,
+                                receivedAt: current.receivedAt, now: now, in: db)
                             record.participationID = row.id
                             batchOwners[ownerKey, default: []].insert(offer.id)
                         case .recordProgress(let snapshot):

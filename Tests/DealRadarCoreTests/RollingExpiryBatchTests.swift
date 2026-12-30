@@ -28,7 +28,23 @@ struct RollingExpiryBatchTests {
         )
         let cibGrant = cibRule.grantDate(forPeriodKey: "2026-12", fallback: CivilDate(year: 2026, month: 12, day: 20))
         #expect(cibGrant == CivilDate(year: 2027, month: 1, day: 3))
-        #expect(cibRule.expiryDate(fromGrantDate: cibGrant) == CivilDate(year: 2027, month: 3, day: 4))
+        let lastDay = cibRule.expiryDate(fromGrantDate: cibGrant)
+        #expect(lastDay == CivilDate(year: 2027, month: 3, day: 3))
+        #expect(cibRule.expiryDate(fromGrantDate: .init(year: 2028, month: 1, day: 3)) == CivilDate(year: 2028, month: 3, day: 2))
+        let singleDay = RollingExpiryRule(grantSchedule: .immediate, expirySchedule: .daysAfterGrant(1))
+        #expect(singleDay.expiryDate(fromGrantDate: cibGrant) == cibGrant)
+
+        var pool = EntitlementRecord(family: .allowancePool, issuer: "兴业银行", title: "权益点", valueDisplay: "1 点",
+                                     rewardMetadata: .init(rollingExpiryRule: cibRule))
+        pool.buckets = [.init(label: "December", quantity: .init(minorUnits: 100, unit: .points), availableFrom: cibGrant,
+                              expiresAt: lastDay, kind: .redeemableExpiry, batchID: "dec")]
+        #expect(pool.resolvedRollingBatches(asOf: cibGrant).activeTotalMinorUnits == 100)
+        #expect(pool.resolvedRollingBatches(asOf: lastDay).activeTotalMinorUnits == 100)
+        #expect(pool.resolvedRollingBatches(asOf: lastDay.addingDays(1)).activeTotalMinorUnits == 0)
+        let zone = ISO8601Timestamp.shanghaiTimeZone
+        let reminders = CalendarPlanner.planReminders(offers: [], participations: [], entitlements: [pool],
+            now: lastDay.addingDays(-8).date(in: zone.identifier)!, localTimeZone: zone)
+        #expect(reminders.map { CalendarPlanner.civilDate(of: $0.fireDate, in: zone) }.sorted() == [lastDay.addingDays(-7), lastDay.addingDays(-1)])
     }
 
     @Test("Deterministic FIFO replay deducts earliest expiring batch, restores on undo, and rolls off expired points")

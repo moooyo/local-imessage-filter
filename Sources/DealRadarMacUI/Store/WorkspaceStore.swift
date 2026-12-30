@@ -3369,7 +3369,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             undoToken: token,
             secondaryAction: prevEnabled ? nil : .openReminder(offerId: offerId)
         )
-        scheduleNotificationReconcile()
         return token
     }
 
@@ -3475,52 +3474,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             origin: .manualMac,
             createdAt: now
         )
+        let updatedPools: [EntitlementRecord]
         do {
-            try walletRepo.recordManualProgress(snapshot, basedOn: part, now: now)
+            updatedPools = try walletRepo.recordManualProgressWithRewards(
+                snapshot, basedOn: part, asOf: referenceDate, now: now
+            ).updatedEntitlements
         } catch {
             throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
         }
 
         var syncedPoolSummary: String?
-        if let value, let rules = offer.planningRules {
-            let linkedRollingPools = entitlements.filter { ent in
-                ent.deletedAt == nil
-                    && ent.family == .allowancePool
-                    && ent.linkedOfferId == offerId
-                    && ent.rewardMetadata.rollingExpiryRule != nil
-            }
-            if !linkedRollingPools.isEmpty {
-                let earned = rules.earnedRewardQuantity(for: value)
-                let periodParts = part.periodKey.split(separator: "-")
-                let periodYear = (periodParts.count == 2 ? Int(periodParts[0]) : nil) ?? cutoff.year
-                let periodMonthLabel = (periodParts.count == 2 ? Int(periodParts[1]).map { "\($0)月达标" } : nil) ?? "消费达标"
-                let batchID = "spend:\(offerId):\(part.periodKey)"
-                for pool in linkedRollingPools {
-                    guard let rule = pool.rewardMetadata.rollingExpiryRule else { continue }
-                    let grantDate = rule.grantDate(forPeriodKey: part.periodKey, fallback: cutoff)
-                    let expDate = rule.expiryDate(fromGrantDate: grantDate)
-                    if let result = try? walletRepo.syncSpendEarnedRollingBatch(
-                        entitlementId: pool.id,
-                        batchID: batchID,
-                        label: periodMonthLabel,
-                        earnedQuantity: earned,
-                        availableFrom: grantDate,
-                        expiresAt: expDate,
-                        periodYear: periodYear,
-                        asOf: referenceDate,
-                        now: now
-                    ) {
-                        applyUpdatedEntitlement(result.record)
-                        if let applied = result.appliedQuantity, applied.minorUnits > 0 {
-                            if grantDate > referenceDate {
-                                syncedPoolSummary = "已自动关联 \(applied.formattedString)（\(grantDate.month)月\(grantDate.day)日到账 · \(expDate.month)月\(expDate.day)日过期）"
-                            } else {
-                                syncedPoolSummary = "已自动入账 \(applied.formattedString)（\(expDate.month)月\(expDate.day)日过期）"
-                            }
-                        }
-                    }
-                }
-            }
+        for pool in updatedPools {
+            applyUpdatedEntitlement(pool)
+            guard let batch = pool.buckets.first(where: { $0.batchID == "spend:\(offerId):\(part.periodKey)" }),
+                  let grant = batch.availableFrom, let expiry = batch.expiresAt else { continue }
+            syncedPoolSummary = "预计 \(batch.quantity.formattedString)（\(grant.month)月\(grant.day)日到账 · \(expiry.month)月\(expiry.day)日到期）"
         }
 
         reloadTrackingMutation(affectedOfferId: offerId)
@@ -3595,6 +3563,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             )) ?? []
             if synced.contains(where: { !$0.updatedRollingEntitlementIds.isEmpty }) {
                 reload()
+                scheduleNotificationReconcile()
             } else {
                 reloadTrackingMutation(affectedOfferId: offerId)
             }
@@ -3758,7 +3727,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             throw mapCoreError(error, defaultMessage: "录入新批次失败，请重试。")
         }
         applyUpdatedEntitlement(updated)
-        scheduleNotificationReconcile()
         activeToast = WorkspaceToast(message: "已录入 \(qty.formattedString)（\(expiresAt.month)月\(expiresAt.day)日过期）")
         return updated
     }
@@ -3812,9 +3780,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         last4: String?,
         region: String?,
         annualFee: CardAnnualFee?? = nil,
-        billingCycle: CardBillingCycle?? = nil
+        billingCycle: CardBillingCycle?? = nil,
+        isPrimaryCard: Bool?? = nil,
+        basedOn base: HoldingRecord? = nil
     ) throws {
-        guard let existing = holdings.first(where: { $0.id == id }) else {
+        guard let existing = base ?? holdings.first(where: { $0.id == id }), existing.id == id else {
             throw WorkspaceWriteError.recordNotFound("未找到对应卡片或账户。")
         }
         var draft = existing
@@ -3832,6 +3802,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         if let billingUpdate = billingCycle {
             draft.billingCycle = existing.kind == .card ? billingUpdate : nil
+        }
+        if let role = isPrimaryCard, existing.kind == .card {
+            draft.holdingMetadata.isPrimaryCard = role
         }
         do {
             _ = try walletRepo.saveHolding(draft, basedOn: existing, now: nextTimestamp())
@@ -4608,6 +4581,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         let undo = try offerRepo.softDeleteOffer(offerId: id, now: nextTimestamp(), undoTTLSeconds: 60)
         reload()
+        scheduleNotificationReconcile()
         if selectedOfferId == id {
             selectedOfferId = filteredDiscoveryOffers().first?.id
         }
@@ -4631,6 +4605,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public func restoreOffers(ids: [String]) throws {
         let restored = try offerRepo.restoreOffers(offerIds: ids, now: nextTimestamp())
         reload()
+        scheduleNotificationReconcile()
         activeToast = WorkspaceToast(message: "已恢复 \(restored.count) 条活动")
     }
 
@@ -5582,9 +5557,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         notificationReconcileTask = Task { @MainActor [weak self] in
             defer { self?.notificationReconcileTask = nil }
             while let self, let runtime = self.runtime {
-                self.needsAnotherNotificationReconcile = false
                 try? await Task.sleep(for: .milliseconds(300))
                 guard !Task.isCancelled else { break }
+                // Coalesce writes during the delay; only writes during the actual reconcile need another pass.
+                self.needsAnotherNotificationReconcile = false
                 await runtime.reconcileNotifications()
                 if !self.needsAnotherNotificationReconcile { break }
             }
@@ -6145,11 +6121,12 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
 
         case .manualProgress(let participationId, let snapshotId):
-            reverted = (try? walletRepo.softDeleteProgressSnapshot(participationId: participationId, snapshotId: snapshotId, now: now)) != nil
+            reverted = (try? walletRepo.softDeleteProgressSnapshot(participationId: participationId, snapshotId: snapshotId, asOf: referenceDate, now: now)) != nil
         }
 
         if reverted {
             reload()
+            scheduleNotificationReconcile()
             if consumedUndoIds.count >= 256 {
                 consumedUndoIds.removeAll(keepingCapacity: false)
             }
@@ -6264,6 +6241,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     private func reloadTrackingMutation(affectedOfferId: String) {
+        scheduleNotificationReconcile()
         reloadGeneration &+= 1
         let gen = reloadGeneration
         if let updatedOffer = try? offerRepo.fetchOffer(id: affectedOfferId) {
@@ -6318,6 +6296,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             offers.insert(updated, at: 0)
         }
         searchEngine.upsertOffer(updated, generation: gen)
+        if !favoriteOnly && updated.trackingState != .untracked { scheduleNotificationReconcile() }
         if favoriteOnly {
             // Toggling favorite never changes sidebar counts, institutions, pending, tracking, or wallet.
             let nextRev = revision + 1
@@ -6359,6 +6338,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     private func applyUpdatedEntitlement(_ updated: EntitlementRecord) {
+        scheduleNotificationReconcile()
         reloadGeneration &+= 1
         let gen = reloadGeneration
         if let idx = entitlements.firstIndex(where: { $0.id == updated.id }) {
@@ -6376,6 +6356,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     private func applyUpdatedUserProfile(_ updated: UserProfileRecord) {
+        scheduleNotificationReconcile()
         reloadGeneration &+= 1
         userProfile = updated
         invalidateDerivedCaches()
@@ -6387,6 +6368,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         var anyDataChanged = false
         if holdings != snap.holdings { holdings = snap.holdings; anyDataChanged = true }
         if userProfile != snap.userProfile { userProfile = snap.userProfile; anyDataChanged = true }
+        if participations != snap.participations { participations = snap.participations; anyDataChanged = true }
+        if entitlements != snap.entitlements { entitlements = snap.entitlements; anyDataChanged = true }
+        if anyDataChanged { scheduleNotificationReconcile() }
         if offers != snap.offers {
             // Selectively invalidate only offers whose `attachmentsJSON` changed or were removed,
             // avoiding flushing the whole `cachedPosterURLByOfferID` and re-running FileManager.fileExists().
@@ -6409,8 +6393,6 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             offers = snap.offers
             anyDataChanged = true
         }
-        if participations != snap.participations { participations = snap.participations; anyDataChanged = true }
-        if entitlements != snap.entitlements { entitlements = snap.entitlements; anyDataChanged = true }
         if pendingSources != snap.pendingSources { pendingSources = snap.pendingSources; anyDataChanged = true }
         if trashedOffers != snap.trashedOffers { trashedOffers = snap.trashedOffers; anyDataChanged = true }
         if trashedEntitlements != snap.trashedEntitlements { trashedEntitlements = snap.trashedEntitlements; anyDataChanged = true }

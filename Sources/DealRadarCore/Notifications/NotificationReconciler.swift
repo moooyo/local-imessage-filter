@@ -86,15 +86,25 @@ public struct NotificationReconcileSummary: Equatable, Sendable {
     }
 }
 
-/// Stable-ID diff reconciler for scheduled Mac notifications (`wallet:`, `airline:`, `occ:`, `payout:`).
+/// Stable-ID diff reconciler for scheduled Mac notifications.
 /// Runs deterministically on foreground launch and local mutations using a single atomic DB snapshot.
 public final class NotificationReconciler: Sendable {
+    /// Only the schedulable cases of `ActionEventIdentity.stableID` belong to this reconciler.
     public static let managedPrefixes = [
         "wallet:",
+        "wallet_batch:",
+        "annual_fee:",
+        "repayment:",
         "airline:",
         "occ:",
         "payout:",
     ]
+
+    private func managedRequests() async -> [PendingNotificationSnapshot] {
+        await client.pendingRequests().filter { request in
+            Self.managedPrefixes.contains { request.identifier.hasPrefix($0) }
+        }
+    }
 
     private let walletRepo: WalletRepository
     private let client: any NotificationCenterClient
@@ -126,10 +136,7 @@ public final class NotificationReconciler: Sendable {
             localTimeZone: localTimeZone
         )
 
-        let existingAll = await client.pendingRequests()
-        let existingManaged = existingAll.filter { snap in
-            Self.managedPrefixes.contains { snap.identifier.hasPrefix($0) }
-        }
+        let existingManaged = await managedRequests()
         let existingByID = Dictionary(uniqueKeysWithValues: existingManaged.map { ($0.identifier, $0) })
         let desiredByID = Dictionary(uniqueKeysWithValues: desired.map { ($0.stableID, $0) })
 
@@ -167,10 +174,7 @@ public final class NotificationReconciler: Sendable {
 
     /// Clears all Rewards Filter managed reminders.
     public func clearAllManagedReminders() async {
-        let existing = await client.pendingRequests()
-        let managedIDs = existing
-            .map(\.identifier)
-            .filter { id in Self.managedPrefixes.contains { id.hasPrefix($0) } }
+        let managedIDs = await managedRequests().map(\.identifier)
         await client.removePendingRequests(withIdentifiers: managedIDs)
     }
 }

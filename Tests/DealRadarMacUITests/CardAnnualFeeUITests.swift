@@ -7,6 +7,32 @@ import XCTest
 @MainActor
 final class CardAnnualFeeUITests: XCTestCase {
 
+    func testCardProfilePreservesObservedBillAndRejectsStaleOverwrites() throws {
+        let db = try DatabaseContainer(inMemory: true)
+        let wallet = WalletRepository(container: db)
+        let today = CivilDate(year: 2026, month: 12, day: 30)
+        let due = CivilDate(year: 2027, month: 1, day: 4)
+        var card = HoldingRecord(kind: .card, institution: "农业银行", name: "测试卡", last4: "1234")
+        card.billingCycle = .init(dueRule: .fixedDay(5), observedDueDate: due, lastSyncedSourceAt: "2026-12-18T01:00:00Z")
+        let original = try wallet.saveHolding(card)
+        let store = WorkspaceStore(container: db, fixedReferenceDate: today)
+        var form = CardBillingCycleFormState(from: original.billingCycle)
+        form.note = "备注"
+        let edited = try form.build().get()
+        try store.updateHolding(id: card.id, name: card.name, last4: card.last4, region: nil,
+                                billingCycle: .some(edited), isPrimaryCard: true, basedOn: original)
+        let saved = try XCTUnwrap(store.holdings.first)
+        XCTAssertEqual(saved.holdingMetadata.isPrimaryCard, true)
+        XCTAssertEqual(saved.billingCycle?.currentDueDate(asOf: today), due)
+        XCTAssertEqual(saved.billingCycle?.lastSyncedSourceAt, original.billingCycle?.lastSyncedSourceAt)
+        try store.toggleCardRepaymentPaid(holdingId: card.id)
+        XCTAssertThrowsError(try store.updateHolding(id: card.id, name: card.name, last4: card.last4, region: nil,
+                                                    isPrimaryCard: false, basedOn: saved))
+        XCTAssertEqual(try wallet.fetchHoldings().first?.billingCycle?.paidForDueDate, due)
+        form.dueValueText = "10"
+        XCTAssertNil(try form.build().get()?.observedDueDate)
+    }
+
     func testCardAnnualFeeFormStateRoundTripValidationAndLeapDayPreservation() throws {
         let refDay = CivilDate(year: 2026, month: 3, day: 1)
 

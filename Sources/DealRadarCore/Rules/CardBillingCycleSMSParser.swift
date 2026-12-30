@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 
 /// Parsed billing-cycle observation extracted deterministically from an official bank SMS.
 public struct ParsedCardBillingSMS: Equatable, Hashable, Sendable {
@@ -9,6 +10,9 @@ public struct ParsedCardBillingSMS: Equatable, Hashable, Sendable {
     public let dueDay: Int?
     /// Exact resolved due date when determinable from SMS text + `receivedAt`.
     public let resolvedDueDate: CivilDate?
+    /// Only a stated recurring schedule can replace a configured rule.
+    public let specifiesStatementRule: Bool
+    public let specifiesDueRule: Bool
 
     public init(
         last4: String,
@@ -16,7 +20,9 @@ public struct ParsedCardBillingSMS: Equatable, Hashable, Sendable {
         statementDay: Int?,
         dueMonth: Int?,
         dueDay: Int?,
-        resolvedDueDate: CivilDate?
+        resolvedDueDate: CivilDate?,
+        specifiesStatementRule: Bool = false,
+        specifiesDueRule: Bool = false
     ) {
         self.last4 = last4
         self.issuerKey = issuerKey
@@ -24,6 +30,8 @@ public struct ParsedCardBillingSMS: Equatable, Hashable, Sendable {
         self.dueMonth = dueMonth
         self.dueDay = dueDay
         self.resolvedDueDate = resolvedDueDate
+        self.specifiesStatementRule = specifiesStatementRule
+        self.specifiesDueRule = specifiesDueRule
     }
 }
 
@@ -85,12 +93,12 @@ public enum CardBillingCycleSMSParser {
 
     /// e.g. `到期还款日为10月17日`, `最后还款日12月15日`, `还款日05月07日`, `还款日已改为每月25日`, `还款日为次月3日`
     private static let explicitDueDateRegex = try! NSRegularExpression(
-        pattern: #"(?:到期[还還]款日|最[后後][还還]款日|[还還]款日|[缴繳]款到期日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?(?:每月|次月|下月)?\s*(?:(?:\d{2,4}[年./-])?(\d{1,2})[月./-])?(\d{1,2})[日号號]"#
+        pattern: #"(?:到期[还還]款日|最[后後][还還]款日|[还還]款日|[缴繳]款到期日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?\s*(?:每月|次月|下月)?\s*(?:(?:(\d{2,4})[年./-])?(\d{1,2})[月./-])?(\d{1,2})[日号號]"#
     )
 
     /// e.g. `12月15日是您尾号9234信用卡到期还款日`
     private static let leadingDueDateRegex = try! NSRegularExpression(
-        pattern: #"(\d{1,2})[月./-](\d{1,2})[日号號]\s*是您[^。\n]{0,20}(?:到期[还還]款日|最[后後][还還]款日|[还還]款日)"#
+        pattern: #"(?:(\d{2,4})[年./-])?(\d{1,2})[月./-](\d{1,2})[日号號]\s*是您[^。\n]{0,20}(?:到期[还還]款日|最[后後][还還]款日|[还還]款日)"#
     )
 
     /// e.g. `每月還款將會於7天後到期`
@@ -120,8 +128,10 @@ public enum CardBillingCycleSMSParser {
 
         let issuerKey = detectIssuerKey(text: text, senderId: source.senderId)
         let receivedCivil = ISO8601Timestamp.civilDate(from: source.receivedAt)
-        let statementDay = extractStatementDay(from: text)
-        let (dueMonth, dueDay, resolvedDueDate) = extractDueDate(from: text, receivedCivil: receivedCivil)
+        let (statementDay, statementRule) = extractStatementDay(from: text)
+        let (dueMonth, dueDay, resolvedDueDate, dueRule) = extractDueDate(
+            from: text, receivedCivil: receivedCivil, statementRule: statementRule
+        )
 
         guard statementDay != nil || dueDay != nil else {
             return nil
@@ -132,7 +142,9 @@ public enum CardBillingCycleSMSParser {
             statementDay: statementDay,
             dueMonth: dueMonth,
             dueDay: dueDay,
-            resolvedDueDate: resolvedDueDate
+            resolvedDueDate: resolvedDueDate,
+            specifiesStatementRule: statementRule,
+            specifiesDueRule: dueRule
         )
     }
 
@@ -149,105 +161,60 @@ public enum CardBillingCycleSMSParser {
             .sorted { FieldClock.key($0.receivedAt) < FieldClock.key($1.receivedAt) }
         guard !smsSources.isEmpty else { return [] }
 
-        var parsedPairs: [(SourceRecord, ParsedCardBillingSMS)] = []
-        for src in smsSources {
-            if let obs = parse(src) {
-                parsedPairs.append((src, obs))
-            }
+        let observations = smsSources.compactMap { source in
+            parse(source).map { (source.receivedAt, $0) }
         }
-        guard !parsedPairs.isEmpty else { return [] }
+        guard !observations.isEmpty else { return [] }
 
-        var holdings = try walletRepository.fetchHoldings(activeOnly: true)
-        var outcomes: [CardBillingSMSSyncOutcome] = []
+        // Capture and background processing may see the same card concurrently. Match, compare the
+        // watermark and persist against the same snapshot, including any user edits made since parsing.
+        return try walletRepository.db.write { db in
+            var holdings = try HoldingRecord.filter(Column("active") == true).fetchAll(db)
+            var outcomes: [CardBillingSMSSyncOutcome] = []
+            for (receivedAt, observation) in observations {
+                guard let index = matchCardIndex(for: observation, in: holdings) else { continue }
+                let previous = holdings[index].billingCycle
+                guard let cycle = mergedBillingCycle(
+                    existing: previous, observation: observation, sourceReceivedAt: receivedAt
+                ) else { continue }
+                holdings[index].billingCycle = cycle
+                holdings[index].updatedAt = now
+                try holdings[index].update(db)
 
-        for (source, obs) in parsedPairs {
-            guard let idx = matchCardIndex(for: obs, in: holdings) else { continue }
-            let existing = holdings[idx]
-            guard let updatedCycle = mergedBillingCycle(
-                existing: existing.billingCycle,
-                observation: obs,
-                sourceReceivedAt: source.receivedAt
-            ) else {
-                continue
+                // Persist confirmations without reporting them as schedule changes to the UI.
+                if let previous, previous.statementDay == cycle.statementDay, previous.dueRule == cycle.dueRule,
+                   previous.paidForDueDate == cycle.paidForDueDate,
+                   let day = ISO8601Timestamp.civilDate(from: receivedAt),
+                   previous.currentDueDate(asOf: day) == cycle.currentDueDate(asOf: day) { continue }
+                outcomes.append(CardBillingSMSSyncOutcome(
+                    holdingId: holdings[index].id, holdingName: holdings[index].name, updatedCycle: cycle
+                ))
             }
-            var draft = existing
-            draft.billingCycle = updatedCycle
-            let saved = try walletRepository.saveHolding(draft, basedOn: existing, now: now)
-            holdings[idx] = saved
-            outcomes.append(
-                CardBillingSMSSyncOutcome(
-                    holdingId: saved.id,
-                    holdingName: saved.name,
-                    updatedCycle: updatedCycle
-                )
-            )
+            return outcomes
         }
-        return outcomes
     }
 
-    /// Computes an updated `CardBillingCycle` if the observation adds missing fields or changes existing dates.
-    /// Returns `nil` when the SMS is older than `lastSyncedSourceAt` or produces no material change.
+    /// A newer confirmation advances the watermark even if the due date is unchanged.
     public static func mergedBillingCycle(
         existing: CardBillingCycle?,
         observation: ParsedCardBillingSMS,
         sourceReceivedAt: String
     ) -> CardBillingCycle? {
         if let prevSync = existing?.lastSyncedSourceAt,
-           FieldClock.key(sourceReceivedAt) < FieldClock.key(prevSync) {
-            return nil
-        }
+           FieldClock.key(sourceReceivedAt) <= FieldClock.key(prevSync) { return nil }
 
         var next = existing ?? CardBillingCycle()
-        var changed = false
-
-        // 1. Update statement day when newly discovered or explicitly changed.
-        if let newStDay = observation.statementDay, newStDay != next.statementDay {
-            next.statementDay = newStDay
-            changed = true
+        if let day = observation.statementDay, next.statementDay == nil || observation.specifiesStatementRule {
+            next.statementDay = day
         }
-
-        // 2. Update repayment due rule when newly discovered or changed beyond normal ±1 day month/holiday variance.
-        if let observedDueDay = observation.dueDay {
-            switch next.dueRule {
-            case nil:
-                next.dueRule = .fixedDay(observedDueDay)
-                changed = true
-
-            case .fixedDay(let oldDay):
-                if observedDueDay != oldDay {
-                    next.dueRule = .fixedDay(observedDueDay)
-                    changed = true
-                }
-
-            case .daysAfterStatement(let oldOffset):
-                // Preserve `.daysAfterStatement` when the observed due date matches statement + offset within ±1 day.
-                if let stDay = next.statementDay, let observedFullDate = observation.resolvedDueDate {
-                    let probe = CardBillingCycle(statementDay: stDay, dueRule: .daysAfterStatement(oldOffset))
-                    let probeRef = observedFullDate.addingDays(-5)
-                    if let expected = probe.currentDueDate(asOf: probeRef) {
-                        let diff = abs(dayDistance(from: expected, to: observedFullDate))
-                        if diff >= 2 {
-                            // Genuine change in due rule!
-                            if let computedOffset = inferStatementOffset(statementDay: stDay, dueDate: observedFullDate) {
-                                next.dueRule = .daysAfterStatement(computedOffset)
-                            } else {
-                                next.dueRule = .fixedDay(observedDueDay)
-                            }
-                            changed = true
-                        }
-                    } else {
-                        next.dueRule = .fixedDay(observedDueDay)
-                        changed = true
-                    }
-                } else if observation.resolvedDueDate == nil {
-                    // Explicit fixed-day rule change (e.g., "还款日已调整为每月20日")
-                    next.dueRule = .fixedDay(observedDueDay)
-                    changed = true
-                }
-            }
+        // Even the first dated bill is not evidence that every month falls on that day.
+        if let day = observation.dueDay, observation.specifiesDueRule {
+            next.dueRule = .fixedDay(day)
+            next.observedDueDate = nil
         }
-
-        guard changed else { return nil }
+        if let due = observation.resolvedDueDate {
+            next.applyObservedDueDate(due)
+        }
         next.lastSyncedSourceAt = sourceReceivedAt
         return next
     }
@@ -305,97 +272,74 @@ public enum CardBillingCycleSMSParser {
         return nil
     }
 
-    private static func extractStatementDay(from text: String) -> Int? {
+    private static func describesSchedule(_ clause: String) -> Bool {
+        ["每月", "调整", "变更", "變更", "改为", "改為"].contains(where: clause.contains)
+    }
+
+    private static func extractStatementDay(from text: String) -> (day: Int?, recurring: Bool) {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-        if let m = statementRangeRegex.firstMatch(in: text, range: full),
-           let day = Int(ns.substring(with: m.range(at: 1))), (1...31).contains(day) {
-            return day
-        }
         if let m = explicitStatementDayRegex.firstMatch(in: text, range: full),
            let day = Int(ns.substring(with: m.range(at: 1))), (1...31).contains(day) {
-            return day
+            return (day, describesSchedule(ns.substring(with: m.range)))
         }
-        return nil
+        if let m = statementRangeRegex.firstMatch(in: text, range: full),
+           let day = Int(ns.substring(with: m.range(at: 1))), (1...31).contains(day) {
+            return (day, false)
+        }
+        return (nil, false)
     }
 
     private static func extractDueDate(
-        from text: String,
-        receivedCivil: CivilDate?
-    ) -> (month: Int?, day: Int?, resolved: CivilDate?) {
+        from text: String, receivedCivil: CivilDate?, statementRule: Bool
+    ) -> (month: Int?, day: Int?, resolved: CivilDate?, recurring: Bool) {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-
-        if let m = explicitDueDateRegex.firstMatch(in: text, range: full) {
-            let monthVal: Int? = m.range(at: 1).location != NSNotFound
-                ? Int(ns.substring(with: m.range(at: 1)))
-                : nil
-            let dayVal = Int(ns.substring(with: m.range(at: 2)))
-            if let dayVal, (1...31).contains(dayVal) {
-                let validMonth = monthVal.flatMap { (1...12).contains($0) ? $0 : nil }
-                let resolved = validMonth.flatMap { resolveCivilDate(month: $0, day: dayVal, near: receivedCivil) }
-                return (validMonth, dayVal, resolved)
+        if let m = explicitDueDateRegex.firstMatch(in: text, range: full) ?? leadingDueDateRegex.firstMatch(in: text, range: full),
+           let day = Int(ns.substring(with: m.range(at: 3))), (1...31).contains(day) {
+            if m.range(at: 2).location != NSNotFound {
+                let year = m.range(at: 1).location == NSNotFound ? nil : Int(ns.substring(with: m.range(at: 1)))
+                if let month = Int(ns.substring(with: m.range(at: 2))),
+                   let due = resolveCivilDate(year: year, month: month, day: day, near: receivedCivil) {
+                    return (month, day, due, false)
+                }
+            } else {
+                let clause = ns.substring(with: m.range)
+                let followingMonth = clause.contains("次月") || clause.contains("下月")
+                if describesSchedule(clause) || (statementRule && followingMonth) {
+                    return (nil, day, nil, true)
+                }
+                if followingMonth, let ref = receivedCivil {
+                    let month = ref.month % 12 + 1
+                    if let due = resolveCivilDate(year: nil, month: month, day: day, near: ref) {
+                        return (month, day, due, false)
+                    }
+                }
             }
         }
-
-        if let m = leadingDueDateRegex.firstMatch(in: text, range: full),
-           let monthVal = Int(ns.substring(with: m.range(at: 1))), (1...12).contains(monthVal),
-           let dayVal = Int(ns.substring(with: m.range(at: 2))), (1...31).contains(dayVal) {
-            let resolved = resolveCivilDate(month: monthVal, day: dayVal, near: receivedCivil)
-            return (monthVal, dayVal, resolved)
-        }
-
         if let receivedCivil,
            let m = relativeDueDaysRegex.firstMatch(in: text, range: full),
            let offset = Int(ns.substring(with: m.range(at: 1))), (1...35).contains(offset) {
             let due = receivedCivil.addingDays(offset)
-            return (due.month, due.day, due)
+            return (due.month, due.day, due, false)
         }
-
-        return (nil, nil, nil)
+        return (nil, nil, nil, false)
     }
 
-    private static func resolveCivilDate(month: Int, day: Int, near ref: CivilDate?) -> CivilDate? {
-        guard let ref else { return nil }
-        var year = ref.year
-        // Handle Dec statement with Jan due date (e.g., Dec 18 -> Jan 4 next year).
-        if month < ref.month && (ref.month - month) >= 6 {
-            year += 1
-        } else if month > ref.month && (month - ref.month) >= 6 {
-            year -= 1
+    private static func resolveCivilDate(year: Int?, month: Int, day: Int, near ref: CivilDate?) -> CivilDate? {
+        guard (1...12).contains(month) else { return nil }
+        let resolvedYear: Int
+        if let year {
+            resolvedYear = year < 100 ? year + 2000 : year
+        } else if let ref {
+            // E.g. a December statement with January repayment.
+            let delta = month - ref.month
+            resolvedYear = ref.year + (delta <= -6 ? 1 : delta >= 6 ? -1 : 0)
+        } else {
+            return nil
         }
-        return CivilDate(year: year, month: month, day: min(day, daysInMonth(year: year, month: month)))
-    }
-
-    private static func inferStatementOffset(statementDay: Int, dueDate: CivilDate) -> Int? {
-        for delta in [-1, 0] {
-            let total = dueDate.year * 12 + (dueDate.month - 1) + delta
-            let sy = Int(floor(Double(total) / 12.0))
-            let sm = total - sy * 12 + 1
-            let st = CivilDate(year: sy, month: sm, day: min(statementDay, daysInMonth(year: sy, month: sm)))
-            let diff = dayDistance(from: st, to: dueDate)
-            if (10...35).contains(diff) {
-                return diff
-            }
-        }
-        return nil
-    }
-
-    private static func daysInMonth(year: Int, month: Int) -> Int {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        guard let d = cal.date(from: DateComponents(year: year, month: month, day: 1)),
-              let range = cal.range(of: .day, in: .month, for: d) else { return 28 }
-        return range.count
-    }
-
-    private static func dayDistance(from start: CivilDate, to end: CivilDate) -> Int {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        guard let d1 = cal.date(from: DateComponents(year: start.year, month: start.month, day: start.day)),
-              let d2 = cal.date(from: DateComponents(year: end.year, month: end.month, day: end.day)) else {
-            return 0
-        }
-        return cal.dateComponents([.day], from: d1, to: d2).day ?? 0
+        let due = CivilDate(year: resolvedYear, month: month, day: day)
+        guard let instant = due.date(), ISO8601Timestamp.civilDate(from: instant) == due else { return nil }
+        return due
     }
 }

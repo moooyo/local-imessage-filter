@@ -139,8 +139,7 @@ public enum RollingExpirySchedule: Codable, Hashable, Sendable {
     /// Valid until day `day` (inclusive) of the month following the grant date
     /// (e.g., CITIC 36+1: granted in month M -> expires on day 5 of month M+1 inclusive).
     case nextMonthDay(Int)
-    /// Valid for `days` calendar days from the grant date
-    /// (e.g., CIB Xingqingnian: granted Jan 3 -> expires +60 days = Mar 4).
+    /// The grant date is day one. The returned date is the last usable day.
     case daysAfterGrant(Int)
     /// Valid until the last day of `months` months after the grant month.
     case monthsEndAfterGrant(Int)
@@ -199,7 +198,7 @@ public struct RollingExpiryRule: Codable, Hashable, Sendable {
             let clampedDay = min(max(1, rawDay), Self.daysInMonth(year: nextYear, month: nextMonth))
             return CivilDate(year: nextYear, month: nextMonth, day: clampedDay)
         case .daysAfterGrant(let days):
-            return grantDate.addingDays(max(1, days))
+            return grantDate.addingDays(max(1, days) - 1)
         case .monthsEndAfterGrant(let months):
             let (targetYear, targetMonth) = Self.shiftMonth(year: grantDate.year, month: grantDate.month, delta: max(1, months))
             return CivilDate(year: targetYear, month: targetMonth, day: Self.daysInMonth(year: targetYear, month: targetMonth))
@@ -218,7 +217,7 @@ public struct RollingExpiryRule: Codable, Hashable, Sendable {
         case .nextMonthDay(let day):
             parts.append("到账后至次月\(day)日(含)有效")
         case .daysAfterGrant(let days):
-            parts.append("自发放日起\(days)天有效")
+            parts.append("自发放日（含）起\(days)天有效")
         case .monthsEndAfterGrant(let months):
             parts.append("有效期\(months)个月(至月末)")
         }

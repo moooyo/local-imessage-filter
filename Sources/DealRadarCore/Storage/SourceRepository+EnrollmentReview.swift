@@ -44,7 +44,7 @@ extension SourceRepository {
                     let key = "enrollment:" + slot
                     row.occurrenceStates[key] = .init(status: .enrolled, updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
                 } else {
-                    row.enrollmentState = .enrolled
+                    row.setPeriodEnrollment(.enrolled, at: source.receivedAt)
                     row.enrollmentLocked = true
                 }
                 if row.trackingSource == .none && !CalendarPlanner.isCampaignExplicitlyStopped(current) {
@@ -274,6 +274,7 @@ extension SourceRepository {
                                                            updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
             } else if row.enrollmentState != undo.previous?.enrollmentState {
                 row.enrollmentState = undo.previous?.enrollmentState ?? .notEnrolled
+                row.enrollmentConfirmedAt = undo.previous?.enrollmentConfirmedAt
                 row.enrollmentLocked = undo.previous?.enrollmentLocked ?? false
             }
             try WalletRepository.revertAutomaticTracking(

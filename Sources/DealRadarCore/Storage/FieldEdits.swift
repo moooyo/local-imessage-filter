@@ -73,12 +73,14 @@ public enum LocalMerge {
                    existing.progressKind == item.progressKind || existing.value == nil || item.value == nil {
                     if existing.value == nil, item.value != nil { value = item }
                     if item.value == nil, existing.value != nil { value = existing }
+                    let evidence = value.spendEvidence ?? existing.spendEvidence ?? item.spendEvidence
                     value = ProgressSnapshot(
                         id: value.id, originKey: value.originKey, label: value.label,
                         value: value.value ?? existing.value ?? item.value, progressKind: value.progressKind,
                         cutoffDate: value.cutoffDate ?? existing.cutoffDate ?? item.cutoffDate, origin: value.origin,
                         sourceId: value.sourceId, sourceBlock: value.sourceBlock, createdAt: value.createdAt
                     )
+                    value.spendEvidence = evidence
                 }
                 value.deletedAt = FieldClock.latest(existing.deletedAt, item.deletedAt)
                 byKey[key] = value
@@ -163,6 +165,11 @@ public enum LocalMerge {
         } else if local.enrollmentState != incoming.enrollmentState,
                   local.enrollmentState == .notEnrolled || incoming.enrollmentState == .notEnrolled {
             merged.enrollmentState = local.enrollmentState == .notEnrolled ? incoming.enrollmentState : local.enrollmentState
+        }
+        if merged.enrollmentState != .enrolled {
+            merged.enrollmentConfirmedAt = nil
+        } else if local.enrollmentState != .enrolled || (!local.enrollmentLocked && incoming.enrollmentLocked) {
+            merged.enrollmentConfirmedAt = incoming.enrollmentConfirmedAt
         }
         merged.enrollmentLocked = local.enrollmentLocked || incoming.enrollmentLocked
 

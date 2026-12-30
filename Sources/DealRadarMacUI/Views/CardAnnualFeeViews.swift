@@ -773,6 +773,7 @@ public struct WalletCardListRowView: View {
     private func compactSubtitle(nextDue: CivilDate?, today: CivilDate) -> String {
         if showRepaymentMode {
             if let cycle = holding.billingCycle {
+                if let due = cycle.observedDueDate, due == cycle.currentDueDate(asOf: today) { return "本期还款日来自银行短信" }
                 return cycle.formattedRuleSummary
             }
             return holding.institution
@@ -1104,7 +1105,7 @@ public struct WalletCardDetailView: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("下次账单还款日")
+                    Text(due != nil && due == cycle.observedDueDate ? "本期还款日（银行短信）" : "下次账单还款日")
                         .font(DRFont.captionStrong)
                         .foregroundStyle(DRColor.dim)
                     Text(verbatim: heroText)
@@ -1127,7 +1128,7 @@ public struct WalletCardDetailView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
-                    Text("账单规则")
+                    Text(cycle.dueRule == nil ? "账单信息" : "常规账单规则")
                         .font(DRFont.caption)
                         .foregroundStyle(DRColor.dim)
                     Spacer(minLength: 8)
@@ -1254,7 +1255,7 @@ public struct WalletCardDetailView: View {
             Rectangle().fill(DRColor.line).frame(height: 1)
 
             HStack {
-                Text("每月自动顺延计算")
+                Text(cycle.dueRule == nil ? "未设置常规还款日" : "按常规日期顺延")
                     .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                 Spacer()
@@ -1283,7 +1284,8 @@ public struct WalletCardDetailView: View {
                 Text(verbatim: "本期账单将于 \(dueStr) 到期还款（\(days == 0 ? "今天" : "还剩 \(days) 天")）")
                     .font(DRFont.footnoteStrong)
                     .foregroundStyle(DRColor.ink)
-                Text(cycle.autoRepayEnabled ? "已标记自动还款，请提前核对还款卡余额" : cycle.formattedRuleSummary)
+                let subtitle = cycle.observedDueDate == due ? "本期还款日来自银行短信" : cycle.formattedRuleSummary
+                Text(cycle.autoRepayEnabled ? "已标记自动还款，请提前核对还款卡余额" : subtitle)
                     .font(DRFont.caption)
                     .foregroundStyle(DRColor.dim)
                     .lineLimit(1)
@@ -2339,6 +2341,8 @@ public struct CardBillingCycleFormState: Equatable {
     public var note: String = ""
     public var preservedPaidForDueDate: CivilDate?
     public var preservedLastSyncedSourceAt: String?
+    private var observedDueDate: CivilDate?
+    private var originalDueRule: RepaymentDueRule?
 
     public init(from cycle: CardBillingCycle? = nil) {
         guard let cycle else { return }
@@ -2361,6 +2365,8 @@ public struct CardBillingCycleFormState: Equatable {
         self.note = cycle.note ?? ""
         self.preservedPaidForDueDate = cycle.paidForDueDate
         self.preservedLastSyncedSourceAt = cycle.lastSyncedSourceAt
+        self.observedDueDate = cycle.observedDueDate
+        self.originalDueRule = cycle.dueRule
     }
 
     public struct ValidationError: Error, LocalizedError, Equatable, Sendable {
@@ -2406,6 +2412,7 @@ public struct CardBillingCycleFormState: Equatable {
             note: note,
             reminderMuted: reminderMuted,
             paidForDueDate: preservedPaidForDueDate,
+            observedDueDate: rule == originalDueRule ? observedDueDate : nil,
             lastSyncedSourceAt: preservedLastSyncedSourceAt
         )
         return .success(cycle.isEmpty ? nil : cycle)

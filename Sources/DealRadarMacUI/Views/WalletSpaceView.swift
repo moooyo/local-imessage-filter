@@ -2859,6 +2859,7 @@ public struct HoldingProfileEditorSheet: View {
     @State private var region: String
     @State private var annualFeeForm: CardAnnualFeeFormState
     @State private var billingCycleForm: CardBillingCycleFormState
+    @State private var isPrimaryCard: Bool?
     @State private var showImpactAlert = false
     @State private var errorMessage: String?
 
@@ -2870,6 +2871,7 @@ public struct HoldingProfileEditorSheet: View {
         _region = State(initialValue: holding.region ?? "")
         _annualFeeForm = State(initialValue: CardAnnualFeeFormState(from: holding.annualFee, referenceDate: store.referenceDate))
         _billingCycleForm = State(initialValue: CardBillingCycleFormState(from: holding.billingCycle))
+        _isPrimaryCard = State(initialValue: holding.holdingMetadata.isPrimaryCard)
     }
 
     private var isCard: Bool { holding.kind == .card }
@@ -2952,7 +2954,9 @@ public struct HoldingProfileEditorSheet: View {
                             last4: suffix,
                             region: region,
                             annualFee: feeUpdate,
-                            billingCycle: billingUpdate
+                            billingCycle: billingUpdate,
+                            isPrimaryCard: isCard ? .some(isPrimaryCard) : nil,
+                            basedOn: holding
                         )
                         dismiss()
                     } catch {
@@ -2993,6 +2997,17 @@ public struct HoldingProfileEditorSheet: View {
                     )
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
+                }
+                if isCard {
+                    profileRow("主附卡") {
+                        Picker("主附卡", selection: $isPrimaryCard) {
+                            Text("未确认").tag(nil as Bool?)
+                            Text("主卡").tag(true as Bool?)
+                            Text("附属卡").tag(false as Bool?)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                    }
                 }
                 profileRow("地区 / 备注") {
                     TextField("地区 / 备注", text: $region, prompt: Text("选填，如中国内地"))

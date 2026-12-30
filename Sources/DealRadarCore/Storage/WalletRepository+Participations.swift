@@ -156,7 +156,7 @@ extension WalletRepository {
                 rec.trackingEnabled = true
                 rec.trackingSource = .explicit
             }
-            rec.enrollmentState = state
+            rec.setPeriodEnrollment(state, at: now)
             rec.enrollmentLocked = true
         }
     }
@@ -165,7 +165,7 @@ extension WalletRepository {
     @discardableResult
     static func applyEnrollment(
         offerId: String, periodKey: String, subjectHoldingId: String?, sourceId: String,
-        slot: String?, now: String, in db: Database
+        slot: String?, receivedAt: String, now: String, in db: Database
     ) throws -> ParticipationRecord {
         try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
                                 now: now, in: db) { rec in
@@ -176,9 +176,9 @@ extension WalletRepository {
                 let id = OccurrenceIdentity(participationID: rec.id, offerID: offerId, periodKey: periodKey,
                                             kind: .enrollmentWindow, slotKey: slot)
                 guard rec.occurrenceState(for: id) == nil else { return }
-                rec.setOccurrenceState(.enrolled, for: id, now: now)
+                rec.setOccurrenceState(.enrolled, for: id, now: receivedAt)
             } else {
-                rec.enrollmentState = .enrolled
+                rec.setPeriodEnrollment(.enrolled, at: receivedAt)
             }
             if rec.trackingSource == .none {
                 rec.trackingEnabled = true
@@ -482,19 +482,27 @@ extension WalletRepository {
         basedOn base: ParticipationRecord,
         now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
+        try recordManualProgressWithRewards(snapshot, basedOn: base, now: now).participation
+    }
+
+    public func recordManualProgressWithRewards(
+        _ snapshot: ProgressSnapshot, basedOn base: ParticipationRecord,
+        asOf referenceDay: CivilDate? = nil, now: String = ISO8601Timestamp.string()
+    ) throws -> (participation: ParticipationRecord, updatedEntitlements: [EntitlementRecord]) {
         guard snapshot.origin.isUserConfirmed, snapshot.deletedAt == nil else {
             throw WriteConflict.invalidQuantity
         }
         return try db.write { db in
-            if base.subjectHoldingId != nil, CalendarPlanner.periodBounds(for: base.periodKey) != nil {
-                guard let offer = try OfferRecord.fetchOne(db, key: base.offerId),
-                      let day = snapshot.cutoffDate ?? ISO8601Timestamp.civilDate(from: now),
-                      base.acceptsSpend(on: day, offer: offer) else { throw WriteConflict.stale("period_key") }
-            }
-            return try Self.upsertParticipation(offerId: base.offerId, periodKey: base.periodKey,
+            guard let offer = try OfferRecord.fetchOne(db, key: base.offerId), offer.deletedAt == nil,
+                  let today = referenceDay ?? ISO8601Timestamp.civilDate(from: now) else { throw WriteConflict.inactive }
+            let cutoff = snapshot.cutoffDate ?? today
+            if base.subjectHoldingId != nil, CalendarPlanner.periodBounds(for: base.periodKey) != nil,
+               !base.acceptsSpend(on: cutoff, offer: offer) { throw WriteConflict.stale("period_key") }
+            let row = try Self.upsertParticipation(offerId: base.offerId, periodKey: base.periodKey,
                                                 subjectHoldingId: base.subjectHoldingId, now: now, in: db) { rec in
                 guard rec.trackingEnabled, rec.enrollmentState != .skipped else { throw WriteConflict.inactive }
-                guard base.id == rec.id, base.logs == rec.logs,
+                // Additional delivery-channel evidence alone does not invalidate an open editor.
+                guard base.id == rec.id, base.hasSameProgress(as: rec),
                       base.trackingEnabled == rec.trackingEnabled,
                       base.trackingSource == rec.trackingSource,
                       base.trackingGeneration == rec.trackingGeneration else {
@@ -502,6 +510,9 @@ extension WalletRepository {
                 }
                 rec.appendProgress(snapshot)
             }
+            let pools = try Self.syncLinkedRollingPoolsInTransaction(for: offer, participation: row,
+                fallbackCutoff: cutoff, asOf: today, origin: .manualMac, now: now, in: db)
+            return (row, pools.map(\.record))
         }
     }
 
@@ -511,8 +522,17 @@ extension WalletRepository {
         snapshot: ProgressSnapshot, now: String, in db: Database
     ) throws -> ParticipationRecord {
         guard snapshot.origin == .official, snapshot.deletedAt == nil else { throw WriteConflict.invalidQuantity }
-        return try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
-                                       now: now, in: db) { $0.appendProgress(snapshot) }
+        let row = try upsertParticipation(offerId: offerId, periodKey: periodKey, subjectHoldingId: subjectHoldingId,
+                                          now: now, in: db) { $0.appendProgress(snapshot) }
+        try syncOfficialSpendProgress(row, now: now, in: db)
+        return row
+    }
+
+    static func syncOfficialSpendProgress(_ row: ParticipationRecord, now: String, in db: Database) throws {
+        guard let offer = try OfferRecord.fetchOne(db, key: row.offerId), offer.deletedAt == nil,
+              let today = ISO8601Timestamp.civilDate(from: now) else { return }
+        try syncLinkedRollingPoolsInTransaction(for: offer, participation: row, fallbackCutoff: today,
+                                                asOf: today, origin: .official, now: now, in: db)
     }
 
     /// Consistent read snapshot of active holdings and card-scoped tracked spend participations
@@ -558,7 +578,7 @@ extension WalletRepository {
         public let participationId: String
         public let snapshot: ProgressSnapshot
         public let sourceKind: SourceKind
-        public let hasExactTimeOfDay: Bool
+        public let notice: ParsedCardSpendNotice
         /// Optional stream identifier (e.g. `wxdb:gh_7288643f1fe1` vs `wxdb:gh_3dfda90e39d6`) so duplicate notices
         /// for the same swipe arriving across a bank official account and WeChat Pay are suppressed without
         /// collapsing back-to-back same-amount transactions from the same official account.
@@ -568,13 +588,13 @@ extension WalletRepository {
             participationId: String,
             snapshot: ProgressSnapshot,
             sourceKind: SourceKind,
-            hasExactTimeOfDay: Bool,
+            notice: ParsedCardSpendNotice,
             sourceStreamKey: String? = nil
         ) {
             self.participationId = participationId
             self.snapshot = snapshot
             self.sourceKind = sourceKind
-            self.hasExactTimeOfDay = hasExactTimeOfDay
+            self.notice = notice
             self.sourceStreamKey = sourceStreamKey
         }
     }
@@ -600,6 +620,8 @@ extension WalletRepository {
         guard !proposals.isEmpty else { return [] }
         let grouped = Dictionary(grouping: proposals, by: \.participationId)
         return try db.write { db in
+            let cards = try HoldingRecord.filter(Column("active") == true).fetchAll(db)
+            let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
             var outcomes: [AutoSpendCommitItem] = []
             for (participationId, batch) in grouped.sorted(by: { $0.key < $1.key }) {
                 guard var rec = try ParticipationRecord.fetchOne(db, key: participationId),
@@ -607,76 +629,32 @@ extension WalletRepository {
                       let holdingId = rec.subjectHoldingId,
                       let offer = try OfferRecord.fetchOne(db, key: rec.offerId),
                       offer.deletedAt == nil,
-                      !offer.trackingState.isExplicitlyStopped,
-                      offer.planningRules?.isAutoSpendProgressEnabled == true else {
+                      let tiers = offer.planningRules?.tiers, !tiers.isEmpty,
+                      !profile.ignoredSeriesKeys.contains(offer.effectiveSeriesKey),
+                      let subject = cards.first(where: { $0.id == holdingId }),
+                      CalendarPlanner.evaluateEffectiveFit(offer: offer, holdings: [subject], profile: profile) == .eligible else {
                     continue
                 }
 
-                var logs = rec.logs
-                var existingKeys = Set(logs.map(\.mergeKey))
-                var applied: [ProgressSnapshot] = []
-                var newSourceIds = Set(rec.sourceIds)
-
-                // Resolve stream keys for existing `wx_official` auto-spend snapshots so duplicate swipes
-                // reported by both a bank official account and WeChat Pay (`微信支付`) are suppressed while
-                // preserving genuine back-to-back same-amount swipes from the same official account.
-                var streamKeyBySourceId: [String: String] = [:]
-                let existingOfficialSourceIds = Array(Set(
-                    logs.compactMap { log -> String? in
-                        guard log.deletedAt == nil,
-                              log.isAutoSpendDelta,
-                              Self.autoSpendChannel(fromOriginKey: log.originKey) == .wxOfficial,
-                              let sid = log.sourceId,
-                              !sid.isEmpty else {
-                            return nil
-                        }
-                        return sid
-                    }
-                ))
-                if !existingOfficialSourceIds.isEmpty {
-                    let placeholders = Array(repeating: "?", count: existingOfficialSourceIds.count).joined(separator: ",")
-                    let rows = try Row.fetchAll(
-                        db,
-                        sql: "SELECT id, stream_key FROM sources WHERE id IN (\(placeholders))",
-                        arguments: StatementArguments(existingOfficialSourceIds)
-                    )
-                    for row in rows {
-                        if let sid: String = row["id"], let sk: String = row["stream_key"], !sk.isEmpty {
-                            streamKeyBySourceId[sid] = sk
-                        }
-                    }
-                }
-
+                var eligible: [AutoSpendProposal] = []
                 for item in batch {
                     let snap = item.snapshot
                     guard snap.isAutoSpendDelta, snap.deletedAt == nil,
-                          let day = snap.cutoffDate, rec.acceptsSpend(on: day, offer: offer) else { continue }
-                    guard !existingKeys.contains(snap.mergeKey) else { continue }
-                    if Self.isCrossChannelDuplicateAutoSpend(
-                        candidate: snap,
-                        candidateKind: item.sourceKind,
-                        candidateStreamKey: item.sourceStreamKey,
-                        candidateHasExactTime: item.hasExactTimeOfDay,
-                        existingLogs: logs,
-                        streamKeyBySourceId: streamKeyBySourceId
-                    ) {
-                        continue
-                    }
-                    logs.append(snap)
-                    existingKeys.insert(snap.mergeKey)
-                    if let sid = snap.sourceId, !sid.isEmpty {
-                        newSourceIds.insert(sid)
-                        if let sk = item.sourceStreamKey, !sk.isEmpty {
-                            streamKeyBySourceId[sid] = sk
-                        }
-                    }
-                    applied.append(snap)
+                          let card = CardSpendProgressNoticeParser.matchHolding(for: item.notice, in: cards),
+                          rec.acceptsAutoSpend(item.notice, offer: offer, card: card, asOf: referenceDay),
+                          snap.cutoffDate == item.notice.occurredDay, snap.createdAt == item.notice.occurredTimestamp,
+                          let amount = CardSpendProgressNoticeParser.matchedDeltaQuantity(for: item.notice, tiers: tiers),
+                          snap.value == amount else { continue }
+                    eligible.append(item)
                 }
 
-                guard !applied.isEmpty else { continue }
-                rec.logs = logs
-                rec.sourceIds = Array(newSourceIds).sorted()
+                let original = rec
+                guard let applied = try Self.pairAutoSpend(eligible, participation: &rec, holdingId: holdingId, in: db) else { continue }
                 try rec.update(db)
+                // A second channel normally adds only evidence, but a precise transaction time
+                // can move a date-only delta past a same-day baseline, in either direction.
+                if applied.isEmpty, BalanceCalculator.progressSummary(from: original.logs).effectiveTotal
+                    == BalanceCalculator.progressSummary(from: rec.logs).effectiveTotal { continue }
 
                 let updatedPools = try Self.syncLinkedRollingPoolsInTransaction(
                     for: offer,
@@ -735,65 +713,11 @@ extension WalletRepository {
         }
     }
 
-    /// Detects the same bank transaction arriving across distinct channels (`messages` <-> `wx_official`)
-    /// or distinct official-account streams (e.g. a bank official account <-> `微信支付`) without collapsing
-    /// genuinely separate same-stream back-to-back transactions.
-    static func isCrossChannelDuplicateAutoSpend(
-        candidate: ProgressSnapshot,
-        candidateKind: SourceKind,
-        candidateStreamKey: String? = nil,
-        candidateHasExactTime: Bool,
-        existingLogs: [ProgressSnapshot],
-        streamKeyBySourceId: [String: String] = [:]
-    ) -> Bool {
-        guard let candidateValue = candidate.value,
-              let candidateDay = candidate.cutoffDate else {
-            return false
-        }
-        let candidateDate = ISO8601Timestamp.date(from: candidate.createdAt)
-        let normCandidateStream = candidateStreamKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        for existing in existingLogs where existing.deletedAt == nil && existing.isAutoSpendDelta {
-            guard existing.value == candidateValue,
-                  existing.cutoffDate == candidateDay,
-                  let existingKind = Self.autoSpendChannel(fromOriginKey: existing.originKey) else {
-                continue
-            }
-            let isDistinctSourceChannel: Bool = {
-                if existingKind != candidateKind { return true }
-                guard candidateKind == .wxOfficial,
-                      let cStream = normCandidateStream, !cStream.isEmpty,
-                      let existingSourceId = existing.sourceId,
-                      let eStream = streamKeyBySourceId[existingSourceId], !eStream.isEmpty else {
-                    return false
-                }
-                return eStream != cStream
-            }()
-            guard isDistinctSourceChannel else { continue }
-            let existingHasExactTime = !(existing.sourceBlock?.hasPrefix("[date-only]") ?? false)
-            if !candidateHasExactTime || !existingHasExactTime {
-                // One channel omits time-of-day (e.g. CCB refund SMS "12月10日" vs delayed official notice):
-                // same card, signed amount, currency, and transaction civil date across distinct channels.
-                return true
-            }
-            if let t1 = candidateDate, let t2 = ISO8601Timestamp.date(from: existing.createdAt),
-               abs(t1.timeIntervalSince(t2)) <= 300 {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func autoSpendChannel(fromOriginKey key: String?) -> SourceKind? {
-        guard let key, key.hasPrefix(ProgressSnapshot.autoSpendOriginKeyPrefix) else { return nil }
-        let rest = key.dropFirst(ProgressSnapshot.autoSpendOriginKeyPrefix.count)
-        guard let sep = rest.firstIndex(of: ":") else { return nil }
-        return SourceKind(rawValue: String(rest[..<sep]))
-    }
-
     @discardableResult
     public func softDeleteProgressSnapshot(
         participationId: String,
         snapshotId: String,
+        asOf referenceDay: CivilDate? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
         try db.write { db in
@@ -807,6 +731,11 @@ extension WalletRepository {
             logs[idx].deletedAt = now
             rec.logs = logs
             try rec.update(db)
+            if let offer = try OfferRecord.fetchOne(db, key: rec.offerId), offer.deletedAt == nil,
+               let today = referenceDay ?? ISO8601Timestamp.civilDate(from: now) {
+                try Self.syncLinkedRollingPoolsInTransaction(for: offer, participation: rec,
+                    fallbackCutoff: logs[idx].cutoffDate ?? today, asOf: today, origin: .manualMac, now: now, in: db)
+            }
             return rec
         }
     }

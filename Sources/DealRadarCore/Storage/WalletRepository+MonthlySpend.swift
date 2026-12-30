@@ -30,9 +30,7 @@ extension ParticipationRecord {
     }
 
     fileprivate var confirmedSignup: Bool {
-        enrollmentState == .enrolled || occurrenceStates.contains {
-            $0.key.hasPrefix(OccurrenceKind.enrollmentWindow.rawValue + ":") && $0.value.status == .enrolled
-        }
+        enrollmentState == .enrolled || confirmedSignupAt != nil
     }
 }
 
@@ -86,12 +84,18 @@ extension WalletRepository {
                     ($0.periodKey == "one_time" || $0.periodKey < month) && $0.enrollmentState != .skipped && $0.confirmedSignup
                 }
                 // Fresh period identity, no copied logs, quota uses, alarms, or receipt provenance.
-                seeds.append(ParticipationRecord(
+                var seed = ParticipationRecord(
                     offerId: offer.id, periodKey: month, subjectHoldingId: cardID,
                     enrollmentState: enrolled ? .enrolled : .notEnrolled,
                     trackingEnabled: true, trackingSource: .explicit, trackingGeneration: 1,
                     reminderLevel: last.reminderLevel, createdAt: ISO8601Timestamp.string(from: instant)
-                ))
+                )
+                if enrolled, let bounds = CalendarPlanner.periodBounds(for: month),
+                   let start = bounds.start.date(in: CalendarPlanner.governingTimeZone(for: offer).identifier, hour: 0) {
+                    // A prior one-time signup covers the full month, including notices before first launch.
+                    seed.enrollmentConfirmedAt = ISO8601Timestamp.string(from: start)
+                }
+                seeds.append(seed)
             }
         }
         return seeds

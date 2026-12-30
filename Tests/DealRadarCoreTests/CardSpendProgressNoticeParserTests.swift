@@ -360,12 +360,12 @@ struct CardSpendProgressNoticeParserTests {
         #expect(summary.headline?.value?.minorUnits == 605_860)
         #expect(summary.includesAutoSpendEstimate)
 
-        // Rolling pool automatically received 3 points batch for 2027-01-03 -> 2027-03-04.
+        // January 3 is day one of the 60-day batch.
         let updatedPool = try #require(try walletRepo.fetchEntitlement(id: pool.id))
         let batch = try #require(updatedPool.buckets.first { $0.batchID == "spend:offer-cib-7031:2026-12" })
         #expect(batch.quantity.minorUnits == 300)
         #expect(batch.availableFrom == CivilDate(year: 2027, month: 1, day: 3))
-        #expect(batch.expiresAt == CivilDate(year: 2027, month: 3, day: 4))
+        #expect(batch.expiresAt == CivilDate(year: 2027, month: 3, day: 3))
 
         // Idempotent rescan adds nothing twice.
         let rescanAgain = try CardSpendProgressNoticeParser.rescanStoredBankNotices(
@@ -564,8 +564,11 @@ struct CardSpendProgressNoticeParserTests {
         )
 
         let summary = BalanceCalculator.progressSummary(from: [baseline, earlierSameDay, laterSameDay, nextDay])
-        #expect(summary.appliedDeltas.count == 2)
-        #expect(summary.effectiveTotal?.minorUnits == 717_156 + 99_650 + 1_700)
+        #expect(summary.appliedDeltas.map(\.id) == [laterSameDay.id, nextDay.id])
+        let expected: Int64 = 717_156 + 99_650 + 1_700
+        let total = try #require(summary.effectiveTotal)
+        #expect(total.unit == .cny)
+        #expect(total.minorUnits == expected)
         #expect(summary.includesAutoSpendEstimate)
 
         // Newer manual calibration on Dec 22 supersedes all prior auto-spend deltas.

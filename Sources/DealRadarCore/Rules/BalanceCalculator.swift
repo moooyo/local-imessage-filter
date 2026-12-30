@@ -69,7 +69,7 @@ public enum BalanceCalculator {
                 } else if deltaDay == totalDay {
                     // Auto-spend notices carry exact transaction timestamps: apply same-day transactions
                     // strictly occurring after a live user-confirmed baseline recorded on the same day.
-                    if delta.isAutoSpendDelta,
+                    if delta.isAutoSpendDelta, delta.sourceBlock?.hasPrefix("[date-only]") != true,
                        baselineCreatedDay == totalDay,
                        FieldClock.key(delta.createdAt) > baselineCreatedKey {
                         appliedDeltas.append(delta)

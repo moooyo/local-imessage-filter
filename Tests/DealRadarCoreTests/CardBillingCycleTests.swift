@@ -226,7 +226,12 @@ struct CardBillingCycleTests {
         let firstSync = try CardBillingCycleSMSParser.syncHoldings(from: [cmbSMS1], walletRepository: repo)
         #expect(firstSync.count == 1)
         #expect(firstSync.first?.updatedCycle.statementDay == 15)
-        #expect(firstSync.first?.updatedCycle.dueRule == .fixedDay(3))
+        let firstBill = try #require(firstSync.first?.updatedCycle)
+        let jan3 = CivilDate(year: 2027, month: 1, day: 3)
+        #expect(firstBill.observedDueDate == jan3)
+        #expect(firstBill.currentDueDate(asOf: jan3) == jan3)
+        #expect(firstBill.currentDueDate(asOf: jan3.addingDays(1)) == nil)
+        #expect(firstBill.dueRule == nil)
         #expect(firstSync.first?.updatedCycle.autoRepayEnabled == true)
         #expect(firstSync.first?.updatedCycle.note == "绑定招行一卡通")
 
@@ -252,8 +257,7 @@ struct CardBillingCycleTests {
         #expect(storedCMB.billingCycle?.statementDay == 25)
         #expect(storedCMB.billingCycle?.dueRule == .fixedDay(13))
 
-        // 4. CITIC with `.daysAfterStatement(19)`: normal month-length shift (Dec 15) keeps `.daysAfterStatement(19)` unchanged,
-        //    whereas a genuine shift (e.g., Dec 20) updates cleanly.
+        // 4. Neither confirmation nor a different dated bill changes the configured statement offset.
         let citicNormal = SourceRecord(
             kind: .messages,
             streamKey: "sms:95558",
@@ -274,6 +278,80 @@ struct CardBillingCycleTests {
         )
         let citicSync = try CardBillingCycleSMSParser.syncHoldings(from: [citicChanged], walletRepository: repo)
         #expect(citicSync.count == 1)
-        #expect(citicSync.first?.updatedCycle.dueRule == .daysAfterStatement(25))
+        let changed = try #require(citicSync.first?.updatedCycle)
+        #expect(changed.dueRule == .daysAfterStatement(19))
+        #expect(changed.currentDueDate(asOf: CivilDate(year: 2027, month: 2, day: 13)) == CivilDate(year: 2027, month: 2, day: 20))
+        #expect(changed.currentDueDate(asOf: CivilDate(year: 2027, month: 2, day: 21)) == CivilDate(year: 2027, month: 3, day: 17))
+    }
+
+    private func bill(_ clause: String, received: String) -> SourceRecord {
+        SourceRecord(kind: .messages, streamKey: "sms:95599", upstreamId: received, senderId: "95599",
+                     receivedAt: received, rawText: "【中国农业银行】您尾号1234的信用卡\(clause)。")
+    }
+
+    @Test("Unchanged confirmations advance the watermark without generating a visible update")
+    func confirmationProtectsAgainstLateReplay() throws {
+        let repo = WalletRepository(container: try DatabaseContainer(inMemory: true))
+        var card = HoldingRecord(kind: .card, institution: "农业银行", name: "测试卡", last4: "1234")
+        card.billingCycle = CardBillingCycle(dueRule: .fixedDay(3))
+        try repo.saveHolding(card)
+        let first = bill("到期还款日1月3日", received: "2026-12-15T03:00:00Z")
+        let later = bill("到期还款日1月3日", received: "2026-12-25T03:00:00Z")
+        let stale = bill("到期还款日已调整为每月12日", received: "2026-12-20T03:00:00Z")
+        let tie = bill("到期还款日1月12日", received: "2026-12-25T11:00:00+08:00")
+        for batch in [[first], [later], [stale, later, tie]] {
+            #expect(try CardBillingCycleSMSParser.syncHoldings(from: batch, walletRepository: repo).isEmpty)
+        }
+        let saved = try #require(try repo.fetchHoldings().first?.billingCycle)
+        #expect(saved.lastSyncedSourceAt == later.receivedAt)
+        #expect(saved.observedDueDate == CivilDate(year: 2027, month: 1, day: 3))
+        #expect(saved.dueRule == .fixedDay(3))
+    }
+
+    @Test("One bank-confirmed date moves both reminders, not the following month's repayment")
+    func oneBillMovesOnlyItsOwnReminders() throws {
+        let repo = WalletRepository(container: try DatabaseContainer(inMemory: true))
+        var card = HoldingRecord(kind: .card, institution: "农业银行", name: "测试卡", last4: "1234")
+        card.billingCycle = CardBillingCycle(dueRule: .fixedDay(5))
+        try repo.saveHolding(card)
+        let sms = bill("到期还款日1月4日", received: "2026-12-18T03:00:00Z")
+        #expect(try CardBillingCycleSMSParser.syncHoldings(from: [sms, sms], walletRepository: repo).count == 1)
+        let stored = try #require(try repo.fetchHoldings().first)
+        let cycle = try #require(stored.billingCycle)
+        let jan4 = CivilDate(year: 2027, month: 1, day: 4)
+        #expect(cycle.dueRule == .fixedDay(5))
+        #expect(cycle.currentDueDate(asOf: jan4) == jan4)
+        #expect(cycle.currentDueDate(asOf: jan4.addingDays(1)) == CivilDate(year: 2027, month: 2, day: 5))
+        let reminders = CalendarPlanner.planReminders(
+            offers: [], participations: [], entitlements: [], holdings: [stored],
+            now: try #require(jan4.addingDays(-6).date()), horizonDays: 10, localTimeZone: ISO8601Timestamp.shanghaiTimeZone
+        )
+        #expect(reminders.map { ISO8601Timestamp.civilDate(from: $0.fireDate) }.sorted() == [jan4.addingDays(-3), jan4.addingDays(-1)])
+    }
+
+    @Test("A shifted month-end bill remains paid without silencing the next cycle")
+    func correctedPaymentCrossesShortMonth() throws {
+        let feb29 = CivilDate(year: 2028, month: 2, day: 29)
+        let original = CardBillingCycle(statementDay: 31, dueRule: .fixedDay(31), autoRepayEnabled: true,
+                                        note: "测试", reminderMuted: true, paidForDueDate: feb29)
+        let sms = bill("本期账单日为2月29日，到期还款日已调整为3月1日", received: "2028-02-28T03:00:00Z")
+        let observation = try #require(CardBillingCycleSMSParser.parse(sms))
+        let updated = try #require(CardBillingCycleSMSParser.mergedBillingCycle(
+            existing: original, observation: observation, sourceReceivedAt: sms.receivedAt
+        ))
+        #expect(updated.statementDay == 31)
+        #expect(updated.dueRule == .fixedDay(31))
+        #expect(updated.currentDueDate(asOf: feb29) == feb29.addingDays(1))
+        #expect(updated.isPaidForCurrentCycle(asOf: feb29))
+        #expect(!updated.isPaidForCurrentCycle(asOf: feb29.addingDays(2)))
+        #expect(updated.currentDueDate(asOf: feb29.addingDays(2)) == CivilDate(year: 2028, month: 3, day: 31))
+        #expect(updated.autoRepayEnabled && updated.reminderMuted && updated.note == original.note)
+        let nextSMS = bill("到期还款日已调整为每月15日", received: "2028-03-05T03:00:00Z")
+        let nextObservation = try #require(CardBillingCycleSMSParser.parse(nextSMS))
+        let next = try #require(CardBillingCycleSMSParser.mergedBillingCycle(
+            existing: updated, observation: nextObservation, sourceReceivedAt: nextSMS.receivedAt
+        ))
+        #expect(next.dueRule == .fixedDay(15))
+        #expect(next.observedDueDate == nil)
     }
 }

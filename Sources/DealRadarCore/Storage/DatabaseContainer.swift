@@ -495,6 +495,9 @@ public final class DatabaseContainer: Sendable {
                 CREATE INDEX idx_travel_transfers_city ON travel_transfer_entries(city, station_code);
             """)
         }
+        migrator.registerMigration("v8_enrollment_confirmation_time") { db in
+            try db.execute(sql: "ALTER TABLE participations ADD COLUMN enrollment_confirmed_at TEXT")
+        }
         return migrator
     }
 }

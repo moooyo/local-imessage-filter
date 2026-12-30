@@ -155,7 +155,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                                     updatedAt: FieldClock.next(now, after: row.occurrenceStates[key]?.updatedAt))
                             }
                         } else if row.enrollmentState == .enrolled {
-                            row.enrollmentState = .notEnrolled
+                            row.setPeriodEnrollment(.notEnrolled, at: now)
                         }
                     }
                     if !proofs.contains(where: { $0.sourceID == sourceID }), !row.logs.contains(where: { $0.sourceId == sourceID }) {
@@ -164,6 +164,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 } else if let logID, let index = row.logs.firstIndex(where: { $0.id == logID && $0.origin == .official }) {
                     guard row.logs[index].deletedAt == nil else { return false }
                     row.logs[index].deletedAt = now
+                    try WalletRepository.syncOfficialSpendProgress(row, now: now, in: db)
                     pending.logID = nil
                 }
                 if category == .enrollment || logID != nil {
@@ -238,6 +239,7 @@ public struct ReceiptFact: Codable, Sendable, Equatable, FetchableRecord, Persis
                 if merged != before {
                     row.logs = merged
                     try row.update(db)
+                    try WalletRepository.syncOfficialSpendProgress(row, now: now, in: db)
                 }
             }
         case .confirmEnrollment: break
