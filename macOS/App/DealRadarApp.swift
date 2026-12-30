@@ -9,13 +9,19 @@ final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUs
     static weak var attachedStore: WorkspaceStore?
     private var businessDayTimer: Timer?
 
-    // The app can stay in the menu bar for months, including while the Mac sleeps or travels.
+    // The app can stay in the menu bar for months, including while the Mac sleeps or travels across time zones.
     @objc private func refreshBusinessDay(_ sender: Any? = nil) {
         businessDayTimer?.invalidate()
         let now = Date()
-        let nextDay = ISO8601Timestamp.civilDate(from: now).addingDays(1)
-        if let midnight = nextDay.date(in: "Asia/Shanghai", hour: 0) {
-            let timer = Timer(fireAt: midnight, interval: 0, target: self,
+        let localTZ = TimeZone.autoupdatingCurrent
+        let nextLocalMidnight = CalendarPlanner.civilDate(of: now, in: localTZ)
+            .addingDays(1)
+            .date(in: localTZ.identifier, hour: 0)
+        let nextShanghaiMidnight = ISO8601Timestamp.civilDate(from: now)
+            .addingDays(1)
+            .date(in: "Asia/Shanghai", hour: 0)
+        if let earliestMidnight = [nextLocalMidnight, nextShanghaiMidnight].compactMap({ $0 }).min() {
+            let timer = Timer(fireAt: earliestMidnight, interval: 0, target: self,
                               selector: #selector(refreshBusinessDay), userInfo: nil, repeats: false)
             RunLoop.main.add(timer, forMode: .common)
             businessDayTimer = timer
@@ -23,12 +29,21 @@ final class DealRadarNotificationDelegate: NSObject, NSApplicationDelegate, UNUs
         Self.attachedStore?.refreshCalendarDayIfNeeded()
     }
 
+    @objc private func handleSystemDidWake(_ notification: Notification) {
+        Self.attachedStore?.runtime?.notifySystemDidWake()
+        refreshBusinessDay()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshBusinessDay),
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(handleSystemDidWake),
                                                           name: NSWorkspace.didWakeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refreshBusinessDay),
                                                name: .NSSystemClockDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshBusinessDay),
+                                               name: .NSSystemTimeZoneDidChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshBusinessDay),
+                                               name: .NSCalendarDayChanged, object: nil)
         refreshBusinessDay()
         if NSApp.applicationIconImage == nil, let icon = AppIconMarkView.nsImage {
             NSApp.applicationIconImage = icon

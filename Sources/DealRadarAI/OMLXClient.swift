@@ -256,20 +256,23 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 return .offline(reason: "HTTP \(code)")
             }
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let list = obj["data"] as? [[String: Any]] {
-                let ids = list.compactMap { $0["id"] as? String }
-                if !ids.isEmpty {
-                    if !ids.contains(cfg.model) {
-                        return .modelMissing(expected: cfg.model, loadedModels: ids)
-                    }
-                    if let decModel = cfg.decisionModel, !ids.contains(decModel) {
-                        return .modelMissing(expected: decModel, loadedModels: ids)
-                    }
-                }
-                return .ready(loadedModels: ids)
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = obj["data"] as? [[String: Any]] else {
+                return .offline(reason: "invalid_models_response")
             }
-            return .ready(loadedModels: [])
+            let ids = list.compactMap {
+                ($0["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            guard !ids.isEmpty else {
+                return .offline(reason: "empty_models_list")
+            }
+            if !ids.contains(cfg.model) {
+                return .modelMissing(expected: cfg.model, loadedModels: ids)
+            }
+            if let decModel = cfg.decisionModel, !ids.contains(decModel) {
+                return .modelMissing(expected: decModel, loadedModels: ids)
+            }
+            return .ready(loadedModels: ids)
         } catch {
             return .offline(reason: error.localizedDescription)
         }
@@ -296,15 +299,20 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
                 return .offline(reason: "HTTP \(code)")
             }
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let list = obj["data"] as? [[String: Any]] {
-                let ids = list.compactMap { $0["id"] as? String }
-                if !ids.isEmpty && !ids.contains(decModel) {
-                    return .modelMissing(expected: decModel, loadedModels: ids)
-                }
-                return .ready(loadedModels: ids)
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = obj["data"] as? [[String: Any]] else {
+                return .offline(reason: "invalid_models_response")
             }
-            return .ready(loadedModels: [])
+            let ids = list.compactMap {
+                ($0["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            guard !ids.isEmpty else {
+                return .offline(reason: "empty_models_list")
+            }
+            if !ids.contains(decModel) {
+                return .modelMissing(expected: decModel, loadedModels: ids)
+            }
+            return .ready(loadedModels: ids)
         } catch {
             return .offline(reason: error.localizedDescription)
         }
@@ -391,7 +399,7 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
                     throw OMLXClientError.networkError("non_http_response")
                 }
                 if !(200..<300).contains(http.statusCode) {
-                    let snippet = String(data: data.prefix(512), encoding: .utf8) ?? ""
+                    let snippet = String(decoding: data.prefix(512), as: UTF8.self)
                     let err = OMLXClientError.httpError(statusCode: http.statusCode, body: snippet)
                     // Never retry deterministic structured_output_failed (handled once by caller without response_format).
                     let isDeterministicSchemaRejection = (http.statusCode == 502 && snippet.contains("structured_output_failed"))
@@ -514,20 +522,42 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
 
     private static let thinkBlockRegex = try! NSRegularExpression(
         pattern: #"<think>.*?</think>"#,
-        options: [.dotMatchesLineSeparators]
+        options: [.dotMatchesLineSeparators, .caseInsensitive]
+    )
+    private static let unclosedThinkRegex = try! NSRegularExpression(
+        pattern: #"<think>.*$"#,
+        options: [.dotMatchesLineSeparators, .caseInsensitive]
     )
     private static let codeFenceRegex = try! NSRegularExpression(
         pattern: #"```(?:json)?\s*(.*?)```"#,
         options: [.dotMatchesLineSeparators]
     )
 
-    /// Removes `<think>...</think>` reasoning blocks emitted by local reasoning models.
+    /// Removes `<think>...</think>` reasoning blocks, prefix-injected `...</think>` headers
+    /// (when the server chat template injected `<think>` in the prompt), and trailing unclosed `<think>...`.
     public static func stripThinkingBlocks(_ raw: String) -> String {
-        thinkBlockRegex.stringByReplacingMatches(
-            in: raw,
-            range: NSRange(raw.startIndex..<raw.endIndex, in: raw),
+        guard raw.range(of: "<think>", options: .caseInsensitive) != nil
+                || raw.range(of: "</think>", options: .caseInsensitive) != nil else {
+            return raw
+        }
+        var s = raw
+        if let closeRange = s.range(of: "</think>", options: .caseInsensitive) {
+            let openRange = s.range(of: "<think>", options: .caseInsensitive)
+            if openRange == nil || closeRange.lowerBound < openRange!.lowerBound {
+                s = String(s[closeRange.upperBound...])
+            }
+        }
+        s = thinkBlockRegex.stringByReplacingMatches(
+            in: s,
+            range: NSRange(s.startIndex..<s.endIndex, in: s),
             withTemplate: ""
         )
+        s = unclosedThinkRegex.stringByReplacingMatches(
+            in: s,
+            range: NSRange(s.startIndex..<s.endIndex, in: s),
+            withTemplate: ""
+        )
+        return s
     }
 
     /// Strips `<think>...</think>` blocks and markdown code fences before decoding JSON payloads.
@@ -543,7 +573,18 @@ public final class OMLXClient: AIInferenceTransport, AIDecisionTransport, @unche
            (try? JSONSerialization.jsonObject(with: direct)) != nil {
             return direct
         }
-        for (openCh, closeCh): (Character, Character) in [("[", "]"), ("{", "}")] {
+        let pairs: [(Character, Character)]
+        switch (s.firstIndex(of: "["), s.firstIndex(of: "{")) {
+        case let (arrIdx?, objIdx?) where objIdx < arrIdx:
+            pairs = [("{", "}"), ("[", "]")]
+        case (nil, _?):
+            pairs = [("{", "}")]
+        case (_?, nil):
+            pairs = [("[", "]")]
+        default:
+            pairs = [("[", "]"), ("{", "}")]
+        }
+        for (openCh, closeCh) in pairs {
             if let i = s.firstIndex(of: openCh), let j = s.lastIndex(of: closeCh), j > i {
                 let slice = String(s[i...j])
                 if let candidate = slice.data(using: .utf8),

@@ -42,13 +42,26 @@ public struct CardBillingSMSSyncOutcome: Equatable, Sendable {
     public let updatedCycle: CardBillingCycle
 }
 
+/// Detailed report of a billing-cycle SMS sync pass, distinguishing visible schedule changes from
+/// silent watermark-only confirmations persisted to SQLite.
+public struct CardBillingSMSSyncReport: Equatable, Sendable {
+    public let visibleChanges: [CardBillingSMSSyncOutcome]
+    public let persistedHoldingIds: [String]
+
+    public var didPersistAnyHolding: Bool {
+        !persistedHoldingIds.isEmpty
+    }
+}
+
 /// Zero-AI deterministic parser that extracts exact credit-card statement days and repayment due dates
 /// from official personal bank SMS (`SourceRecord.kind == .messages`) and updates matching cards in `WalletRepository`
 /// whenever dates are newly discovered or have changed.
 public enum CardBillingCycleSMSParser {
     private static let excludedKeywords: [String] = [
         "归还个贷", "个人贷款", "贷款于", "贷款，", "本息金额",
-        "首期还款日", "分期付款成功", "借记卡", "储蓄卡", "验证码", "驗證碼",
+        "首期还款日", "首期到期还款日", "分期付款成功",
+        "账单分期", "现金分期", "消费分期", "分期还款",
+        "借记卡", "储蓄卡", "验证码", "驗證碼",
         "账单查询服务", "开通账单查询", "已逾期"
     ]
 
@@ -58,27 +71,9 @@ public enum CardBillingCycleSMSParser {
         "缴款到期", "繳款到期", "每月還款將會於", "每月还款将会于"
     ]
 
-    private static let shortcodeIssuerMap: [(suffix: String, key: String)] = [
-        ("95555", "cmb"),
-        ("95599", "abc"),
-        ("95533", "ccb"),
-        ("95558", "citic"),
-        ("95508", "cgb"),
-        ("95588", "icbc"),
-        ("95561", "cib"),
-        ("95566", "boc"),
-        ("95559", "bocom"),
-        ("95528", "spdb"),
-        ("95511", "pingan"),
-        ("95595", "ceb"),
-        ("95568", "cmbc"),
-        ("95577", "hxb"),
-        ("95580", "psbc"),
-    ]
-
     private static let last4Regexes: [NSRegularExpression] = [
-        try! NSRegularExpression(pattern: #"(?:尾[号號](?:[为為])?|卡末|結尾(?:號碼)?|结尾(?:号码)?|卡[号號][末后](?:4|四)位)\s*[:：]?\s*(\d{4})(?!\d)"#),
-        try! NSRegularExpression(pattern: #"(?:信用卡|賬戶|账户|帳戶)\s*[（(]?\s*(?:尾[号號]|-)?\s*(\d{4})\s*[）)]?(?!\d)"#),
+        try! NSRegularExpression(pattern: #"(?:尾[号號](?:[为為])?|卡末|結尾(?:號碼)?|结尾(?:号码)?|卡[号號][末后](?:4|四)位)\s*[:：]?\s*[（(]?\s*(\d{4})(?!\d|年)"#),
+        try! NSRegularExpression(pattern: #"(?:信用卡|賬戶|账户|帳戶)\s*[（(]?\s*(?:尾[号號]|-)?\s*(\d{4})(?!\d|年)\s*[）)]?(?!\d|年)"#),
     ]
 
     /// e.g. `本期账单（9月5日—10月4日）`, `账单周期(2月25日-3月24日)`
@@ -86,19 +81,24 @@ public enum CardBillingCycleSMSParser {
         pattern: #"(?:账单|帳單|结单|結單)[^。\n]{0,12}[（(]\s*(?:\d{2,4}[年./-])?\d{1,2}[月./-]\d{1,2}日?\s*[—–\-~至到]\s*(?:\d{2,4}[年./-])?\d{1,2}[月./-](\d{1,2})日?\s*[）)]"#
     )
 
-    /// e.g. `账单日为每月15日`, `账单日已调整为20日`, `结单日12月18日`
+    /// e.g. `账单日为每月15日`, `账单日：15日`, `账单日已调整为20日`, `结单日12月18日`, `账单日：2026-11-15`, `账单日11/15`
     private static let explicitStatementDayRegex = try! NSRegularExpression(
-        pattern: #"(?:账单日|帳單日|结单日|結單日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?(?:每月)?\s*(?:(?:\d{2,4}[年./-])?\d{1,2}[月./-])?(\d{1,2})[日号號]"#
+        pattern: #"(?:账单日|帳單日|结单日|結單日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?\s*[:：]?\s*(?:每月)?\s*(?:(?:\d{2,4}[年./-])?(\d{1,2})[./-](\d{1,2})(?!\d|元)[日号號]?|(?:(?:\d{2,4}年)?(\d{1,2})月)?(\d{1,2})[日号號])"#
     )
 
-    /// e.g. `到期还款日为10月17日`, `最后还款日12月15日`, `还款日05月07日`, `还款日已改为每月25日`, `还款日为次月3日`
+    /// e.g. `到期还款日为10月17日`, `到期还款日：11月15日`, `最后还款日12月15日`, `还款日05月07日`, `还款日已改为每月25日`, `还款日为次月3日`
     private static let explicitDueDateRegex = try! NSRegularExpression(
-        pattern: #"(?:到期[还還]款日|最[后後][还還]款日|[还還]款日|[缴繳]款到期日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?\s*(?:每月|次月|下月)?\s*(?:(?:(\d{2,4})[年./-])?(\d{1,2})[月./-])?(\d{1,2})[日号號]"#
+        pattern: #"(?:到期[还還]款日|最[后後][还還]款日|[还還]款日|[缴繳]款到期日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?\s*[:：]?\s*(?:每月|次月|下月)?\s*(?:(?:(\d{2,4})[年./-])?(\d{1,2})[月./-])?(\d{1,2})[日号號]"#
     )
 
-    /// e.g. `12月15日是您尾号9234信用卡到期还款日`
+    /// e.g. `最后还款日为2026-11-19`, `到期还款日11/19`, `到期还款日：2026.11.19`
+    private static let explicitNumericDueDateRegex = try! NSRegularExpression(
+        pattern: #"(?:到期[还還]款日|最[后後][还還]款日|[还還]款日|[缴繳]款到期日)(?:已)?(?:[为為是]|调整[为為]|变更[为為]|變更[为為]|改[为為])?\s*[:：]?\s*(?:(\d{2,4})[./-])?(\d{1,2})[./-](\d{1,2})(?!\d|元)[日号號]?"#
+    )
+
+    /// e.g. `12月15日是您尾号9234信用卡到期还款日`, `2026-11-19是您尾号9234信用卡到期还款日`
     private static let leadingDueDateRegex = try! NSRegularExpression(
-        pattern: #"(?:(\d{2,4})[年./-])?(\d{1,2})[月./-](\d{1,2})[日号號]\s*是您[^。\n]{0,20}(?:到期[还還]款日|最[后後][还還]款日|[还還]款日)"#
+        pattern: #"(?:(\d{2,4})[年./-])?(\d{1,2})[月./-](\d{1,2})[日号號]?\s*是您[^。\n]{0,20}(?:到期[还還]款日|最[后後][还還]款日|[还還]款日)"#
     )
 
     /// e.g. `每月還款將會於7天後到期`
@@ -156,21 +156,37 @@ public enum CardBillingCycleSMSParser {
         walletRepository: WalletRepository,
         now: String = ISO8601Timestamp.string()
     ) throws -> [CardBillingSMSSyncOutcome] {
+        try syncHoldingsReport(from: sources, walletRepository: walletRepository, now: now).visibleChanges
+    }
+
+    /// Scans a batch of sources chronologically, returning both visible schedule changes and all holding IDs
+    /// whose rows were persisted (including silent watermark-only confirmations).
+    public static func syncHoldingsReport(
+        from sources: [SourceRecord],
+        walletRepository: WalletRepository,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> CardBillingSMSSyncReport {
         let smsSources = sources
             .filter { $0.kind == .messages }
             .sorted { FieldClock.key($0.receivedAt) < FieldClock.key($1.receivedAt) }
-        guard !smsSources.isEmpty else { return [] }
+        guard !smsSources.isEmpty else {
+            return CardBillingSMSSyncReport(visibleChanges: [], persistedHoldingIds: [])
+        }
 
         let observations = smsSources.compactMap { source in
             parse(source).map { (source.receivedAt, $0) }
         }
-        guard !observations.isEmpty else { return [] }
+        guard !observations.isEmpty else {
+            return CardBillingSMSSyncReport(visibleChanges: [], persistedHoldingIds: [])
+        }
 
         // Capture and background processing may see the same card concurrently. Match, compare the
         // watermark and persist against the same snapshot, including any user edits made since parsing.
         return try walletRepository.db.write { db in
             var holdings = try HoldingRecord.filter(Column("active") == true).fetchAll(db)
             var outcomes: [CardBillingSMSSyncOutcome] = []
+            var persistedIds: [String] = []
+            var seenPersisted = Set<String>()
             for (receivedAt, observation) in observations {
                 guard let index = matchCardIndex(for: observation, in: holdings) else { continue }
                 let previous = holdings[index].billingCycle
@@ -180,6 +196,9 @@ public enum CardBillingCycleSMSParser {
                 holdings[index].billingCycle = cycle
                 holdings[index].updatedAt = now
                 try holdings[index].update(db)
+                if seenPersisted.insert(holdings[index].id).inserted {
+                    persistedIds.append(holdings[index].id)
+                }
 
                 // Persist confirmations without reporting them as schedule changes to the UI.
                 if let previous, previous.statementDay == cycle.statementDay, previous.dueRule == cycle.dueRule,
@@ -190,7 +209,7 @@ public enum CardBillingCycleSMSParser {
                     holdingId: holdings[index].id, holdingName: holdings[index].name, updatedCycle: cycle
                 ))
             }
-            return outcomes
+            return CardBillingSMSSyncReport(visibleChanges: outcomes, persistedHoldingIds: persistedIds)
         }
     }
 
@@ -213,7 +232,12 @@ public enum CardBillingCycleSMSParser {
             next.observedDueDate = nil
         }
         if let due = observation.resolvedDueDate {
-            next.applyObservedDueDate(due)
+            // Do not regress an observed due date backward to an older bill date.
+            if let cur = next.observedDueDate, due < cur {
+                // Keep the newer observed due date intact.
+            } else {
+                next.applyObservedDueDate(due)
+            }
         }
         next.lastSyncedSourceAt = sourceReceivedAt
         return next
@@ -224,7 +248,9 @@ public enum CardBillingCycleSMSParser {
     private static func matchCardIndex(for obs: ParsedCardBillingSMS, in holdings: [HoldingRecord]) -> Int? {
         let candidates = holdings.indices.filter { idx in
             let h = holdings[idx]
-            guard h.active, h.kind == .card, h.last4 == obs.last4 else { return false }
+            guard h.active, h.kind == .card,
+                  h.cardType == .credit || h.cardType == nil,
+                  h.last4 == obs.last4 else { return false }
             if let key = obs.issuerKey {
                 return IssuerRegistry.canonicalKey(for: h.institution) == key
             }
@@ -255,10 +281,15 @@ public enum CardBillingCycleSMSParser {
                 return known.key
             }
         }
-        if let sender = senderId {
+        if let sender = senderId?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+            if let matched = IssuerRegistry.matchSenderShortcode(sender), matched.domain == .bank {
+                return matched.key
+            }
             let digits = sender.filter(\.isNumber)
-            for item in shortcodeIssuerMap where digits.hasSuffix(item.suffix) {
-                return item.key
+            if digits.hasPrefix("86"),
+               let matched = IssuerRegistry.matchSenderShortcode(String(digits.dropFirst(2))),
+               matched.domain == .bank {
+                return matched.key
             }
         }
         // Fallback: prefix scan for HK banks without Chinese brackets (e.g. `招商永隆銀行：...`, `滙豐：...`)
@@ -279,9 +310,20 @@ public enum CardBillingCycleSMSParser {
     private static func extractStatementDay(from text: String) -> (day: Int?, recurring: Bool) {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-        if let m = explicitStatementDayRegex.firstMatch(in: text, range: full),
-           let day = Int(ns.substring(with: m.range(at: 1))), (1...31).contains(day) {
-            return (day, describesSchedule(ns.substring(with: m.range)))
+        if let m = explicitStatementDayRegex.firstMatch(in: text, range: full) {
+            if m.range(at: 2).location != NSNotFound {
+                let month = Int(ns.substring(with: m.range(at: 1)))
+                if let month, (1...12).contains(month),
+                   let day = Int(ns.substring(with: m.range(at: 2))), (1...31).contains(day) {
+                    return (day, describesSchedule(ns.substring(with: m.range)))
+                }
+            } else if m.range(at: 4).location != NSNotFound {
+                let monthOK = m.range(at: 3).location == NSNotFound
+                    || (Int(ns.substring(with: m.range(at: 3))).map { (1...12).contains($0) } ?? false)
+                if monthOK, let day = Int(ns.substring(with: m.range(at: 4))), (1...31).contains(day) {
+                    return (day, describesSchedule(ns.substring(with: m.range)))
+                }
+            }
         }
         if let m = statementRangeRegex.firstMatch(in: text, range: full),
            let day = Int(ns.substring(with: m.range(at: 1))), (1...31).contains(day) {
@@ -295,8 +337,14 @@ public enum CardBillingCycleSMSParser {
     ) -> (month: Int?, day: Int?, resolved: CivilDate?, recurring: Bool) {
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-        if let m = explicitDueDateRegex.firstMatch(in: text, range: full) ?? leadingDueDateRegex.firstMatch(in: text, range: full),
-           let day = Int(ns.substring(with: m.range(at: 3))), (1...31).contains(day) {
+        let candidateMatches = [explicitDueDateRegex, explicitNumericDueDateRegex, leadingDueDateRegex]
+            .compactMap { $0.firstMatch(in: text, range: full) }
+            .sorted { $0.range.location < $1.range.location }
+        for m in candidateMatches {
+            guard m.range(at: 3).location != NSNotFound,
+                  let day = Int(ns.substring(with: m.range(at: 3))), (1...31).contains(day) else {
+                continue
+            }
             if m.range(at: 2).location != NSNotFound {
                 let year = m.range(at: 1).location == NSNotFound ? nil : Int(ns.substring(with: m.range(at: 1)))
                 if let month = Int(ns.substring(with: m.range(at: 2))),

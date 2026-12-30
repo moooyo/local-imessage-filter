@@ -182,7 +182,15 @@ public enum FactAndExtractCodec {
             let anchor = item.src.trimmingCharacters(in: .whitespacesAndNewlines)
             let blockText = blocksById[anchor] ?? source.rawText
             let snapped = snapEvidenceQuote(item.evidenceQuote, in: blockText)
-            guard snapped != item.evidenceQuote else { return item }
+            let normCutoff = normalizeFactDate(item.cutoffDate)
+            let normExpires = normalizeFactDate(item.expiresAt)
+            let normPayout = normalizeFactDate(item.payoutDeadline)
+            guard snapped != item.evidenceQuote
+                    || normCutoff != item.cutoffDate
+                    || normExpires != item.expiresAt
+                    || normPayout != item.payoutDeadline else {
+                return item
+            }
             return FactReadItem(
                 src: item.src,
                 category: item.category,
@@ -194,30 +202,64 @@ public enum FactAndExtractCodec {
                 amount: item.amount,
                 unit: item.unit,
                 progressKind: item.progressKind,
-                cutoffDate: item.cutoffDate,
+                cutoffDate: normCutoff,
                 credentialCode: item.credentialCode,
-                expiresAt: item.expiresAt,
+                expiresAt: normExpires,
                 period: item.period,
                 cardLast4: item.cardLast4,
                 rewardKind: item.rewardKind,
-                payoutDeadline: item.payoutDeadline,
+                payoutDeadline: normPayout,
                 evidenceQuote: snapped
             )
         }
     }
 
+    private static let nonISOFactDateRegex = try! NSRegularExpression(
+        pattern: #"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$"#
+    )
+
+    /// Normalizes fact date fields (`expiresAt`, `payoutDeadline`, `cutoffDate`) from non-ISO Chinese,
+    /// dot, or slash formats (`2027年1月1日`, `2027.01.31`, `2027/01/31`) to `YYYY-MM-DD`, while
+    /// preserving valid ISO-8601 timestamps and rejecting impossible calendar dates (`2026-02-29`, `4月31日`).
+    public static func normalizeFactDate(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let civil = CivilDate(isoString: trimmed) {
+            return civil.isoString
+        }
+        if ISO8601Timestamp.date(from: trimmed) != nil {
+            return trimmed
+        }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if let m = nonISOFactDateRegex.firstMatch(in: trimmed, range: range),
+           let ry = Range(m.range(at: 1), in: trimmed),
+           let rm = Range(m.range(at: 2), in: trimmed),
+           let rd = Range(m.range(at: 3), in: trimmed),
+           let y = Int(trimmed[ry]),
+           let mo = Int(trimmed[rm]),
+           let d = Int(trimmed[rd]),
+           (1900...2200).contains(y),
+           (1...12).contains(mo),
+           (1...CivilDate.daysInMonth(year: y, month: mo)).contains(d) {
+            return CivilDate(year: y, month: mo, day: d).isoString
+        }
+        return nil
+    }
+
     /// Reconciles CJK/ASCII spacing drift (e.g. Qwen3.5 emitting `"12 月"` or `"200 元"` for `"12月"`/`"200元"`)
     /// back to the exact verbatim slice in `blockText` without relaxing character-level fidelity.
-    /// Returns the original trimmed quote unchanged when zero or multiple whitespace-insensitive slices match.
+    /// Returns `nil` for whitespace-only quotes, snaps repeated occurrences when every matched verbatim
+    /// slice is identical, and preserves the trimmed quote unchanged when zero or conflicting slices match.
     public static func snapEvidenceQuote(_ quote: String?, in blockText: String) -> String? {
         guard let raw = quote?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return quote
+            return nil
         }
         if blockText.contains(raw) {
             return raw
         }
         let target = Array(raw.filter { !$0.isWhitespace })
-        guard !target.isEmpty else { return raw }
+        guard !target.isEmpty else { return nil }
 
         // Single-pass O(N + M) whitespace-skipping matcher (zero dynamic NSRegularExpression compilation).
         // Records non-whitespace character indices in `blockText` and searches for `target`.
@@ -238,7 +280,7 @@ public enum FactAndExtractCodec {
         let m = target.count
         guard nonWSChars.count >= m else { return raw }
 
-        var matchedRange: Range<String.Index>?
+        var matchedSlice: String?
         let lastStart = nonWSChars.count - m
         var pos = 0
         while pos <= lastStart {
@@ -248,13 +290,17 @@ public enum FactAndExtractCodec {
                     k += 1
                 }
                 if k == m {
-                    if matchedRange != nil {
-                        // Ambiguous (multiple matches): preserve original trimmed quote unchanged.
-                        return raw
-                    }
                     let startIdx = nonWSIndices[pos]
                     let endIdx = blockText.index(after: nonWSIndices[pos + m - 1])
-                    matchedRange = startIdx..<endIdx
+                    let slice = String(blockText[startIdx..<endIdx])
+                    if let existing = matchedSlice {
+                        if existing != slice {
+                            // Ambiguous (distinct verbatim slices match): preserve original trimmed quote unchanged.
+                            return raw
+                        }
+                    } else {
+                        matchedSlice = slice
+                    }
                     pos += m
                     continue
                 }
@@ -262,8 +308,7 @@ public enum FactAndExtractCodec {
             pos += 1
         }
 
-        guard let matchedRange else { return raw }
-        return String(blockText[matchedRange])
+        return matchedSlice ?? raw
     }
 
     // MARK: - 3. Extract(Fit) Flat DNF (20/20 verified)

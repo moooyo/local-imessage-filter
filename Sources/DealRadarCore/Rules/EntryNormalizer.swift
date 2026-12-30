@@ -16,11 +16,11 @@ public enum EntryNormalizer {
         if let host = comps.host {
             comps.host = host.lowercased()
         }
-        while comps.path.count > 1 && comps.path.hasSuffix("/") {
-            comps.path.removeLast()
+        while comps.percentEncodedPath.count > 1 && comps.percentEncodedPath.hasSuffix("/") {
+            comps.percentEncodedPath.removeLast()
         }
-        if comps.path == "/" {
-            comps.path = ""
+        if comps.percentEncodedPath == "/" {
+            comps.percentEncodedPath = ""
         }
         return comps.string ?? trimmed
     }

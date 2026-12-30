@@ -1000,7 +1000,7 @@ struct ReceiptAndLifecycleAutomationTests {
             ProgressSnapshot(label: "B delta", value: ScaledQuantity(minorUnits: 200_000, unit: .cny), progressKind: .delta, cutoffDate: CivilDate(year: 2026, month: 12, day: 10), origin: .manualMac, createdAt: t1),
             basedOn: pB, asOf: CivilDate(year: 2026, month: 12, day: 15), now: t1
         ).participation
-        #expect(try h.wallet.fetchEntitlement(id: poolB.id)?.buckets.map(\.batchID) == ["spend:\(offerB.id):\(period)"])
+        #expect(try h.wallet.fetchEntitlement(id: poolB.id)?.buckets.map(\.batchID) == ["spend:\(offerB.id):\(period):\(card.id)"])
         #expect(try h.wallet.fetchEntitlement(id: poolB.id)?.buckets.first?.quantity.minorUnits == 100)
 
         // Receipt-less claim on offerA and voucher on offerB in 2026-11 -> merge must reconcile 2026-11 even with zero ReceiptFacts!
@@ -1041,10 +1041,10 @@ struct ReceiptAndLifecycleAutomationTests {
 
         // Rolling batch migrated from offerB -> offerA AND consolidated ¥4000 -> 2 points!
         let migratedPool = try #require(try h.wallet.fetchEntitlement(id: poolB.id))
-        #expect(migratedPool.buckets.map(\.batchID) == ["spend:\(offerA.id):\(period)"])
+        #expect(migratedPool.buckets.map(\.batchID) == ["spend:\(offerA.id):\(period):\(card.id)"])
         #expect(migratedPool.buckets.first?.quantity.minorUnits == 200)
-        #expect(migratedPool.ledger.contains { $0.originKey == "rolling-grant:spend:\(offerA.id):\(period)" && $0.deletedAt == nil })
-        #expect(!migratedPool.ledger.contains { $0.originKey == "rolling-grant:spend:\(offerB.id):\(period)" })
+        #expect(migratedPool.ledger.contains { $0.originKey == "rolling-grant:spend:\(offerA.id):\(period):\(card.id)" && $0.deletedAt == nil })
+        #expect(!migratedPool.ledger.contains { $0.originKey == "rolling-grant:spend:\(offerB.id):\(period):\(card.id)" })
 
         // Receipt-less 2026-11 claim reconciled to .fulfilled!
         #expect(try h.wallet.fetchEntitlement(id: claimNovA.id)?.state == .fulfilled)
@@ -1091,7 +1091,7 @@ struct ReceiptAndLifecycleAutomationTests {
                 amount: 2000, unit: .cny, progressKind: .total, cutoffDate: "2026-12-10", period: period, cardLast4: "1111"
             )
             _ = try h.sources.commitFacts([.init(fact: progFact, target: origOffer)], source: moveSrc, now: t1)
-            #expect(try h.wallet.fetchEntitlement(id: stayPool.id)?.buckets.map(\.batchID) == ["spend:\(origOffer.id):\(period)"])
+            #expect(try h.wallet.fetchEntitlement(id: stayPool.id)?.buckets.map(\.batchID) == ["spend:\(origOffer.id):\(period):\(card.id)"])
 
             // Also add a moving rolling pool attributed exclusively to src-move with a spend batch.
             let movePool = EntitlementRecord(

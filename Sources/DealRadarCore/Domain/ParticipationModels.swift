@@ -661,6 +661,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         periodKey: String,
         subjectHoldingId: String? = nil,
         enrollmentState: EnrollmentState = .notEnrolled,
+        enrollmentConfirmedAt: String? = nil,
         enrollmentLocked: Bool = false,
         trackingEnabled: Bool = false,
         trackingSource: ParticipationTrackingSource? = nil,
@@ -682,6 +683,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
         self.periodKey = periodKey
         self.subjectHoldingId = subjectHoldingId
         self.enrollmentState = enrollmentState
+        self.enrollmentConfirmedAt = enrollmentState == .enrolled ? (enrollmentConfirmedAt ?? createdAt) : nil
         self.enrollmentLocked = enrollmentLocked
         self.trackingEnabled = trackingEnabled
         self.trackingSource = trackingSource ?? (trackingEnabled ? .explicit : .none)
@@ -783,7 +785,7 @@ public struct ParticipationRecord: Codable, Hashable, Sendable, FetchableRecord,
     mutating func setPeriodEnrollment(_ state: EnrollmentState, at time: String) {
         if state != .enrolled {
             enrollmentConfirmedAt = nil
-        } else if enrollmentState != .enrolled {
+        } else if enrollmentState != .enrolled || enrollmentConfirmedAt == nil {
             enrollmentConfirmedAt = time
         }
         enrollmentState = state

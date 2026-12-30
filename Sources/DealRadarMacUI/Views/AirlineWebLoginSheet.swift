@@ -116,6 +116,7 @@ public struct AirlineWebLoginSheet: View {
     @State private var nativeStatusText: String?
     @State private var verificationHint: String?
     @State private var detectedSMSCode: AirlineSMSVerificationCodeMatch?
+    @State private var otpChallengeStartedAt: Date = Date()
     @State private var nativeLoginTask: Task<Void, Never>?
     @State private var smsPollTask: Task<Void, Never>?
 
@@ -229,6 +230,8 @@ public struct AirlineWebLoginSheet: View {
         .task {
             guard !hasLoadedInitialURL else { return }
             hasLoadedInitialURL = true
+            otpChallengeStartedAt = Date()
+            detectedSMSCode = nil
 
             if let notice = target.initialNotice, !notice.isEmpty {
                 statusMessage = notice
@@ -890,6 +893,8 @@ public struct AirlineWebLoginSheet: View {
         statusMessage = nil
         isErrorStatus = false
         verificationHint = nil
+        otpChallengeStartedAt = Date()
+        detectedSMSCode = nil
         userInitiatedSubmission = true
         isSubmittingNativeLogin = true
         nativeStatusText = "正在连接\(canonicalIssuer)官方登录页…"
@@ -942,10 +947,27 @@ public struct AirlineWebLoginSheet: View {
                 : (livePreview?.memberNumber != nil)
             let returnedToPortal = sawLoginURL && hasSubmitted && !onLogin && !webView.isLoading
             if !onLogin && !currentRaw.isEmpty && (hasLiveData || returnedToPortal) {
+                autoSaveTask?.cancel()
+                autoSaveTask = nil
                 nativeStatusText = "登录成功，正在保存本机登录态…"
                 try? await Task.sleep(for: .milliseconds(1100))
                 if Task.isCancelled || didDismissAfterSuccess { return }
-                await extractAndSync(automatic: true)
+                while isExtracting && !Task.isCancelled && !didDismissAfterSuccess {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+                if Task.isCancelled || didDismissAfterSuccess { return }
+                let extractionOutcome = await extractAndSync(automatic: true)
+                if didDismissAfterSuccess || Task.isCancelled { return }
+                if let plan = AirlineWebLoginSheetPolicy.interactiveFallbackAfterNativeExtractionFailure(
+                    outcome: extractionOutcome,
+                    canonicalIssuer: canonicalIssuer
+                ) {
+                    if let message = plan.statusMessage {
+                        statusMessage = message
+                        isErrorStatus = plan.isErrorStatus
+                    }
+                    switchToInteractiveWeb(hint: plan.hint)
+                }
                 return
             }
 
@@ -1030,10 +1052,17 @@ public struct AirlineWebLoginSheet: View {
         stopSMSCodePolling()
         smsPollTask = Task { @MainActor in
             while !Task.isCancelled && !didDismissAfterSuccess {
-                if let match = await store.latestAirlineSMSVerificationCode(forIssuer: canonicalIssuer) {
-                    if detectedSMSCode?.code != match.code {
-                        detectedSMSCode = match
-                    }
+                let challengeStart = otpChallengeStartedAt
+                let polled = await store.latestAirlineSMSVerificationCode(
+                    forIssuer: canonicalIssuer,
+                    since: challengeStart
+                )
+                let resolved = AirlineWebLoginSheetPolicy.resolveDetectedSMSCode(
+                    polledMatch: polled,
+                    challengeStartedAt: challengeStart
+                )
+                if detectedSMSCode != resolved {
+                    detectedSMSCode = resolved
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
@@ -1102,18 +1131,18 @@ public struct AirlineWebLoginSheet: View {
 
     private func scheduleAutoSaveIfReady(triggerURL: String?, fromCapturedData: Bool) {
         guard !didDismissAfterSuccess, !isExtracting else { return }
-        if presentationMode == .nativeForm && !userInitiatedSubmission {
-            return
-        }
         let raw = triggerURL ?? addressText
-        guard !raw.isEmpty, !isLoginOrAuthURL(raw) else { return }
-
-        if !target.isOnboarding && !sawLoginPage && !userInitiatedSubmission {
-            return
-        }
+        let shouldSchedule = AirlineWebLoginSheetPolicy.shouldScheduleAutoSave(
+            isNativeFormMode: presentationMode == .nativeForm,
+            userInitiatedSubmission: userInitiatedSubmission,
+            sawLoginPage: sawLoginPage,
+            isOnLoginOrAuthURL: isLoginOrAuthURL(raw),
+            urlString: raw,
+            lastAutoSaveAttemptURL: lastAutoSaveAttemptURL,
+            fromCapturedData: fromCapturedData
+        )
+        guard shouldSchedule else { return }
         if !fromCapturedData {
-            guard sawLoginPage || userInitiatedSubmission else { return }
-            guard lastAutoSaveAttemptURL != raw else { return }
             lastAutoSaveAttemptURL = raw
         }
 
@@ -1121,7 +1150,7 @@ public struct AirlineWebLoginSheet: View {
         autoSaveTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1200))
             guard !Task.isCancelled, !didDismissAfterSuccess, !isExtracting else { return }
-            await extractAndSync(automatic: true)
+            _ = await extractAndSync(automatic: true)
         }
     }
 
@@ -1139,14 +1168,15 @@ public struct AirlineWebLoginSheet: View {
         }
     }
 
-    private func extractAndSync(automatic: Bool) async {
-        guard !isExtracting, !didDismissAfterSuccess else { return }
+    @discardableResult
+    private func extractAndSync(automatic: Bool) async -> AirlineWebLoginSheetPolicy.NativeExtractionOutcome {
+        guard !isExtracting, !didDismissAfterSuccess else { return .skipped }
         guard let webView = holder.webView else {
             if !automatic {
                 statusMessage = "登录视图尚未就绪，请稍后重试。"
                 isErrorStatus = true
             }
-            return
+            return .failed("登录视图尚未就绪")
         }
         autoSaveTask?.cancel()
         autoSaveTask = nil
@@ -1173,7 +1203,7 @@ public struct AirlineWebLoginSheet: View {
                 statusMessage = "尚未检测到\(canonicalIssuer)的登录 Cookie 或 Token，请确认已完成登录后重试。"
                 isErrorStatus = true
             }
-            return
+            return .missingCredential
         }
 
         guard cred.hasDirectAPIEndpoints else {
@@ -1184,7 +1214,7 @@ public struct AirlineWebLoginSheet: View {
                 statusMessage = "已读取到 Cookie，但尚未捕获里程接口（共截获 \(rawCount) 条请求）；请点上方「里程页」打开积分/里程详情后再试。"
                 isErrorStatus = true
             }
-            return
+            return .missingEndpoints
         }
 
         let outcome: AirlineDirectAPIRefreshOutcome
@@ -1221,6 +1251,7 @@ public struct AirlineWebLoginSheet: View {
                 AirlineWebScraper.saveLastCapturedURL(url, for: uuid)
             }
             dismiss()
+            return .succeeded
         case .tokenExpired(let reason), .needsWebLogin(let reason):
             if automatic {
                 statusMessage = nil
@@ -1228,6 +1259,7 @@ public struct AirlineWebLoginSheet: View {
                 statusMessage = "\(reason)。请确认已完成登录或在页面进入个人里程页后再试。"
                 isErrorStatus = true
             }
+            return .authRequired(reason)
         case .failed(let message):
             if automatic {
                 statusMessage = nil
@@ -1235,6 +1267,7 @@ public struct AirlineWebLoginSheet: View {
                 statusMessage = message
                 isErrorStatus = true
             }
+            return .failed(message)
         }
     }
 
@@ -1256,6 +1289,8 @@ public struct AirlineWebLoginSheet: View {
         autoSaveTask?.cancel()
         autoSaveTask = nil
         lastAutoSaveAttemptURL = nil
+        otpChallengeStartedAt = Date()
+        detectedSMSCode = nil
         capturedRequests.removeAll()
         livePreview = nil
         sawLoginPage = false

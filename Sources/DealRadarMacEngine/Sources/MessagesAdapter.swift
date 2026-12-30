@@ -451,30 +451,42 @@ public final class MessagesAdapter: SourceAdapter, @unchecked Sendable {
     }
 
     /// Queries the most recent inbound messages from `chat.db` (read-only) for an airline login SMS
-    /// verification code received within `withinSeconds` of `now`.
+    /// verification code received within `withinSeconds` of `now` and no earlier than `since`.
     public func latestAirlineVerificationCode(
         forIssuer issuerName: String,
         withinSeconds: TimeInterval = 180,
+        since: Date? = nil,
         now: Date = Date()
     ) -> AirlineSMSVerificationCodeMatch? {
         guard FileManager.default.isReadableFile(atPath: chatDBURL.path) else { return nil }
-        let cutoff = now.addingTimeInterval(-max(10, withinSeconds))
+        let windowCutoff = now.addingTimeInterval(-max(10, withinSeconds))
+        let effectiveCutoff = since.map { max(windowCutoff, $0) } ?? windowCutoff
         let match: AirlineSMSVerificationCodeMatch?? = try? withReadOnlyDB { db -> AirlineSMSVerificationCodeMatch? in
-            let sql = """
+            let sqlWithTapbackFilter = """
+                SELECT m.text, m.attributedBody, m.date, COALESCE(h.id, '') AS sender
+                FROM message m
+                LEFT JOIN handle h ON h.ROWID = m.handle_id
+                WHERE m.is_from_me = 0 AND COALESCE(m.associated_message_type, 0) = 0
+                ORDER BY m.ROWID DESC
+                LIMIT 80;
+            """
+            let sqlWithoutTapbackColumn = """
                 SELECT m.text, m.attributedBody, m.date, COALESCE(h.id, '') AS sender
                 FROM message m
                 LEFT JOIN handle h ON h.ROWID = m.handle_id
                 WHERE m.is_from_me = 0
                 ORDER BY m.ROWID DESC
-                LIMIT 12;
+                LIMIT 80;
             """
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            let prepared = sqlite3_prepare_v2(db, sqlWithTapbackFilter, -1, &stmt, nil) == SQLITE_OK
+                || sqlite3_prepare_v2(db, sqlWithoutTapbackColumn, -1, &stmt, nil) == SQLITE_OK
+            guard prepared, let stmt else { return nil }
             defer { sqlite3_finalize(stmt) }
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let rawDate = sqlite3_column_int64(stmt, 2)
                 let msgDate = Self.date(fromAppleTimestamp: rawDate)
-                if msgDate < cutoff { continue }
+                if msgDate < effectiveCutoff { continue }
                 let plainText: String = {
                     if let cText = sqlite3_column_text(stmt, 0) {
                         let s = String(cString: cText).trimmingCharacters(in: .whitespacesAndNewlines)

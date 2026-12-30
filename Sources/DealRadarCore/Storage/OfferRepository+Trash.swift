@@ -78,24 +78,37 @@ extension OfferRepository {
         }
     }
 
+    /// Collects all attachment SHA-256 hashes still referenced anywhere in SQLite (`sources`, `offers`, `entitlements`).
+    public static func collectReferencedAttachmentHashes(in db: Database) throws -> Set<String> {
+        try DatabaseContainer.collectReferencedAttachmentHashes(in: db)
+    }
+
     /// Permanently hard-deletes a single offer, cascading linked `participations` and retiring
     /// `receipt_facts` while strictly preserving independent owned `entitlements`.
-    public func purgeOffer(offerId: String) throws {
-        try db.write { db in
+    /// When `attachmentStore` is provided, reclaims orphaned attachment files on disk after commit.
+    public func purgeOffer(offerId: String, attachmentStore: AttachmentStore? = nil) throws {
+        let referencedHashes: Set<String>? = try db.write { db in
             guard let offer = try OfferRecord.fetchOne(db, key: offerId) else {
                 throw OfferRepositoryError.offerNotFound(offerId)
             }
             try Self.hardDeleteOffer(offer, in: db)
+            guard attachmentStore != nil else { return nil }
+            return try Self.collectReferencedAttachmentHashes(in: db)
+        }
+        if let attachmentStore, let referencedHashes {
+            try attachmentStore.reclaimUnreferencedAttachments(referencedHashes: referencedHashes)
         }
     }
 
     /// Atomically purges all soft-deleted offers and all soft-deleted entitlements from 30-day trash,
     /// preserving all active independent entitlements.
+    /// When `attachmentStore` is provided, reclaims orphaned attachment files on disk after commit.
     @discardableResult
     public func emptyTrash(
-        now: String = ISO8601Timestamp.string()
+        now: String = ISO8601Timestamp.string(),
+        attachmentStore: AttachmentStore? = nil
     ) throws -> (offersPurged: Int, entitlementsPurged: Int) {
-        try db.write { db in
+        let (counts, referencedHashes): ((Int, Int), Set<String>?) = try db.write { db in
             let trashedOffers = try OfferRecord
                 .filter(Column("deleted_at") != nil)
                 .fetchAll(db)
@@ -106,16 +119,29 @@ extension OfferRepository {
                 .fetchAll(db)
             try Self.purgeEntitlementsBatch(trashedEntitlements, in: db, now: now)
 
-            return (offersPurged: trashedOffers.count, entitlementsPurged: trashedEntitlements.count)
+            let total = trashedOffers.count + trashedEntitlements.count
+            let refs = (attachmentStore != nil && total > 0)
+                ? try Self.collectReferencedAttachmentHashes(in: db)
+                : nil
+            return ((trashedOffers.count, trashedEntitlements.count), refs)
         }
+        if let attachmentStore, let referencedHashes {
+            try attachmentStore.reclaimUnreferencedAttachments(referencedHashes: referencedHashes)
+        }
+        return (offersPurged: counts.0, entitlementsPurged: counts.1)
     }
 
     /// Hard-deletes trash offers and independently trashed entitlements at or before the supplied retention cutoff,
     /// cascading offer purge to linked `participations` while strictly preserving active independent owned `entitlements` (Q1/B6/Q3).
+    /// When `attachmentStore` is provided, reclaims orphaned attachment files on disk after commit.
     @discardableResult
-    public func purgeExpiredTrash(olderThan cutoffDate: Date, now: String = ISO8601Timestamp.string()) throws -> Int {
+    public func purgeExpiredTrash(
+        olderThan cutoffDate: Date,
+        now: String = ISO8601Timestamp.string(),
+        attachmentStore: AttachmentStore? = nil
+    ) throws -> Int {
         let cutoffISO = ISO8601Timestamp.string(from: cutoffDate)
-        return try db.write { db in
+        let (purgedCount, referencedHashes): (Int, Set<String>?) = try db.write { db in
             let expiredOffers = try OfferRecord
                 .filter(sql: "deleted_at IS NOT NULL AND julianday(deleted_at) <= julianday(?)", arguments: [cutoffISO])
                 .fetchAll(db)
@@ -126,8 +152,16 @@ extension OfferRepository {
                 .fetchAll(db)
             try Self.purgeEntitlementsBatch(expiredEntitlements, in: db, now: now)
 
-            return expiredOffers.count + expiredEntitlements.count
+            let total = expiredOffers.count + expiredEntitlements.count
+            let refs = (attachmentStore != nil && total > 0)
+                ? try Self.collectReferencedAttachmentHashes(in: db)
+                : nil
+            return (total, refs)
         }
+        if let attachmentStore, let referencedHashes {
+            try attachmentStore.reclaimUnreferencedAttachments(referencedHashes: referencedHashes)
+        }
+        return purgedCount
     }
 
     private static func hardDeleteOffersBatch(_ offers: [OfferRecord], in db: Database) throws {
@@ -147,6 +181,7 @@ extension OfferRepository {
         let ids = entitlements.map(\.id)
         let scopes = try WalletRepository.detachRewardLinks(for: entitlements, in: db)
         try ReceiptFact.retire(entitlementIDs: Set(ids), in: db)
+        try WalletRepository.pruneTravelProgramEntitlementLinks(ids, in: db, now: now)
         try EntitlementRecord
             .filter(keys: ids)
             .deleteAll(db)

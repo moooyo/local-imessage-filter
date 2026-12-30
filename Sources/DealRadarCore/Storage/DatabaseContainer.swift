@@ -497,8 +497,110 @@ public final class DatabaseContainer: Sendable {
         }
         migrator.registerMigration("v8_enrollment_confirmation_time") { db in
             try db.execute(sql: "ALTER TABLE participations ADD COLUMN enrollment_confirmed_at TEXT")
+            try Self.backfillEnrollmentConfirmationTimes(in: db)
+        }
+        migrator.registerMigration("v9_backfill_enrollment_confirmation_time") { db in
+            try Self.backfillEnrollmentConfirmationTimes(in: db)
         }
         return migrator
+    }
+
+    private static func backfillEnrollmentConfirmationTimes(in db: Database) throws {
+        try db.execute(sql: """
+            UPDATE participations
+            SET enrollment_confirmed_at = COALESCE(
+                NULLIF(created_at, ''),
+                CASE WHEN length(period_key) = 7 AND substr(period_key, 5, 1) = '-'
+                     THEN period_key || '-01T00:00:00.000Z'
+                     ELSE '1970-01-01T00:00:00.000Z'
+                END
+            )
+            WHERE enrollment_state = 'enrolled' AND enrollment_confirmed_at IS NULL
+        """)
+    }
+
+    /// Collects all normalized lowercase SHA-256 attachment hashes referenced anywhere in SQLite
+    /// (`sources`, active or trashed `offers`, and active or trashed `entitlements`) for safe orphan cleanup.
+    public func collectReferencedAttachmentHashes() throws -> Set<String> {
+        try writer.read { db in
+            try Self.collectReferencedAttachmentHashes(in: db)
+        }
+    }
+
+    /// Collects all normalized lowercase SHA-256 attachment hashes referenced inside `db`.
+    public static func collectReferencedAttachmentHashes(in db: Database) throws -> Set<String> {
+        var hashes = Set<String>()
+        func record(_ raw: String?) {
+            guard let raw else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return }
+            hashes.insert(trimmed)
+            if let dot = trimmed.firstIndex(of: ".") {
+                let stem = String(trimmed[..<dot])
+                if !stem.isEmpty { hashes.insert(stem) }
+            }
+        }
+
+        let sourceRows = try Row.fetchAll(
+            db,
+            sql: "SELECT asset_hashes_json, vision_codes_json FROM sources WHERE asset_hashes_json != '[]' OR vision_codes_json != '[]'"
+        )
+        for row in sourceRows {
+            let assetsJSON: String = row["asset_hashes_json"] ?? "[]"
+            if assetsJSON != "[]" {
+                for hash in CoreJSON.decode([String].self, from: assetsJSON, default: []) {
+                    record(hash)
+                }
+            }
+            let codesJSON: String = row["vision_codes_json"] ?? "[]"
+            if codesJSON != "[]" {
+                for region in CoreJSON.decode([VisionCodeRegion].self, from: codesJSON, default: []) {
+                    record(region.assetHash)
+                }
+            }
+        }
+
+        let offerRows = try Row.fetchAll(
+            db,
+            sql: "SELECT attachments_json, evidence_json, entries_json FROM offers WHERE attachments_json != '[]' OR evidence_json != '[]' OR entries_json != '[]'"
+        )
+        for row in offerRows {
+            let attachJSON: String = row["attachments_json"] ?? "[]"
+            if attachJSON != "[]" {
+                for ref in CoreJSON.decode([AttachmentRef].self, from: attachJSON, default: []) {
+                    record(ref.sha256)
+                }
+            }
+            let evJSON: String = row["evidence_json"] ?? "[]"
+            if evJSON != "[]" {
+                for ev in CoreJSON.decode([OfferEvidence].self, from: evJSON, default: []) {
+                    record(ev.assetHash)
+                }
+            }
+            let entriesJSON: String = row["entries_json"] ?? "[]"
+            if entriesJSON != "[]" {
+                for entry in CoreJSON.decode([OfferEntry].self, from: entriesJSON, default: []) {
+                    for attr in entry.attributions {
+                        record(attr.previewImageHash)
+                    }
+                }
+            }
+        }
+
+        let entRows = try Row.fetchAll(
+            db,
+            sql: "SELECT attachments_json FROM entitlements WHERE attachments_json != '[]'"
+        )
+        for row in entRows {
+            let attachJSON: String = row["attachments_json"] ?? "[]"
+            if attachJSON != "[]" {
+                for ref in CoreJSON.decode([AttachmentRef].self, from: attachJSON, default: []) {
+                    record(ref.sha256)
+                }
+            }
+        }
+
+        return hashes
     }
 }
 

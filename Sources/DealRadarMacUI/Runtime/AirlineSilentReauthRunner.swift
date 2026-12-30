@@ -108,8 +108,9 @@ public enum AirlineSilentReauthRunner {
             // Only inspect / autofill when the page has settled.
             guard !webView.isLoading else { continue }
 
-            // Run `inspectPageStateScript` even before `hasSubmittedForm` so explicit errors,
-            // CAPTCHA modals, or verification prompts on SPA/modal logins surface immediately.
+            // Run `inspectPageStateScript` even before `hasSubmittedForm` so CAPTCHA overlays
+            // and SMS-only prompts surface immediately; pre-submit `.error` states are deferred
+            // inside `AirlineSilentReauthState` until autofill checks agreements and submits.
             let rawState = try? await webView.evaluateJavaScript(AirlineWebLoginAutomator.inspectPageStateScript) as? String
             switch state.evaluatePageState(
                 AirlineWebLoginAutomator.parsePageState(rawState),

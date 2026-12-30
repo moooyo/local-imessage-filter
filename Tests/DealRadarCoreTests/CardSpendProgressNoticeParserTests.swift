@@ -362,7 +362,7 @@ struct CardSpendProgressNoticeParserTests {
 
         // January 3 is day one of the 60-day batch.
         let updatedPool = try #require(try walletRepo.fetchEntitlement(id: pool.id))
-        let batch = try #require(updatedPool.buckets.first { $0.batchID == "spend:offer-cib-7031:2026-12" })
+        let batch = try #require(updatedPool.buckets.first { $0.batchID == "spend:offer-cib-7031:2026-12:card-cib-7031" })
         #expect(batch.quantity.minorUnits == 300)
         #expect(batch.availableFrom == CivilDate(year: 2027, month: 1, day: 3))
         #expect(batch.expiresAt == CivilDate(year: 2027, month: 3, day: 3))
@@ -393,7 +393,7 @@ struct CardSpendProgressNoticeParserTests {
         let afterRefund = try #require(try walletRepo.fetchParticipations(offerId: offer.id).first { $0.id == part.id })
         #expect(BalanceCalculator.progressSummary(from: afterRefund.logs).effectiveTotal?.minorUnits == 505_860)
         let poolAfterRefund = try #require(try walletRepo.fetchEntitlement(id: pool.id))
-        #expect(poolAfterRefund.buckets.first { $0.batchID == "spend:offer-cib-7031:2026-12" }?.quantity.minorUnits == 200)
+        #expect(poolAfterRefund.buckets.first { $0.batchID == "spend:offer-cib-7031:2026-12:card-cib-7031" }?.quantity.minorUnits == 200)
 
         // Clearing auto-spend on per-task opt-out restores manual ¥63.60 baseline and removes unearned rolling points.
         let cleared = try walletRepo.clearAutoSpendProgressSnapshots(

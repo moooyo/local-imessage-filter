@@ -218,7 +218,8 @@ extension CalendarPlanner {
             guard let offer = offerByID[part.offerId] else { continue }
             if !forDetailDisplay {
                 guard part.trackingEnabled, part.enrollmentState != .skipped,
-                      !isCampaignExplicitlyStopped(offer) else { continue }
+                      !isCampaignExplicitlyStopped(offer),
+                      isSubjectHoldingActive(part.subjectHoldingId, in: holdings) else { continue }
             }
 
             // Early-exit historical participations whose period bounds cannot overlap [startDate, endDate]
@@ -456,6 +457,14 @@ extension CalendarPlanner {
             if let lt = lhs.exactTime, let rt = rhs.exactTime, lt != rt { return lt < rt }
             return lhs.identity.stableID < rhs.identity.stableID
         }
+    }
+
+    /// Returns `false` when a card-scoped participation references a deactivated or deleted holding.
+    /// When `holdings` is empty (e.g. planner unit tests using default `holdings: []`), returns `true`.
+    static func isSubjectHoldingActive(_ subjectHoldingId: String?, in holdings: [HoldingRecord]) -> Bool {
+        guard let holdingID = subjectHoldingId, !holdingID.isEmpty else { return true }
+        if holdings.isEmpty { return true }
+        return holdings.contains { $0.id == holdingID && $0.active }
     }
 
     // MARK: - Quota Scoping (Shared with WalletRepository & Reminders)

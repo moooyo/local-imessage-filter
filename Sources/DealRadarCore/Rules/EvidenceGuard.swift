@@ -202,13 +202,21 @@ public enum EvidenceGuard {
         let canonicalIssuer = IssuerRegistry.canonicalName(for: item.issuer)
         guard !canonicalIssuer.isEmpty else { return [] }
 
+        let activeHoldingIds = Set(holdings.filter(\.active).map(\.id))
         var candidates = candidateEntitlements
             .filter { ent in
-                ent.deletedAt == nil
-                    && ent.family == .allowancePool
-                    && ent.state == .available
-                    && !ent.isFormerlyLimitedAllowancePool
-                    && IssuerRegistry.canonicalName(for: ent.issuer) == canonicalIssuer
+                guard ent.deletedAt == nil,
+                      ent.family == .allowancePool,
+                      ent.state == .available,
+                      !ent.isFormerlyLimitedAllowancePool,
+                      IssuerRegistry.canonicalName(for: ent.issuer) == canonicalIssuer else {
+                    return false
+                }
+                if !holdings.isEmpty, !ent.linkedHoldingIds.isEmpty,
+                   activeHoldingIds.isDisjoint(with: ent.linkedHoldingIds) {
+                    return false
+                }
+                return true
             }
             .sorted { $0.id < $1.id }
 

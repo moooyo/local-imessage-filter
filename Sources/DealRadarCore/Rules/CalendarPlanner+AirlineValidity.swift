@@ -14,7 +14,8 @@ extension CalendarPlanner {
     /// - Never invents dates from missing validity fields or conflates `tierExpiresAt` with a qualification cutoff.
     public static func planAirlineValidityEvents(
         entitlements: [EntitlementRecord],
-        localTimeZone: TimeZone = .current
+        localTimeZone: TimeZone = .current,
+        asOf referenceInstant: Date? = nil
     ) -> [AirlineValidityEvent] {
         var seenEntitlementIDs = Set<String>()
         var events: [AirlineValidityEvent] = []
@@ -27,11 +28,15 @@ extension CalendarPlanner {
             guard !meta.sessionNeedsReauth else { continue }
 
             let tzID: String
-            if let configured = meta.accountTimeZone, TimeZone(identifier: configured) != nil {
+            let accountTZ: TimeZone
+            if let configured = meta.accountTimeZone, let resolvedTZ = TimeZone(identifier: configured) {
                 tzID = configured
+                accountTZ = resolvedTZ
             } else {
                 tzID = localTimeZone.identifier
+                accountTZ = localTimeZone
             }
+            let minLocalDate = referenceInstant.map { civilDate(of: $0, in: accountTZ) }
 
             let buckets = ent.buckets
 
@@ -40,6 +45,7 @@ extension CalendarPlanner {
                 var redeemGroups: [AirlineEventIdentity: (miles: Int64, buckets: [EntitlementBucket])] = [:]
                 for bucket in buckets where bucket.kind == .redeemableExpiry {
                     guard bucket.quantity.minorUnits > 0, let expDate = bucket.expiresAt else { continue }
+                    if let minLocalDate, expDate < minLocalDate { continue }
                     let identity = AirlineEventIdentity(
                         entitlementID: ent.id,
                         localDate: expDate,
@@ -82,6 +88,7 @@ extension CalendarPlanner {
 
             for bucket in buckets {
                 guard let expDate = bucket.expiresAt else { continue }
+                if let minLocalDate, expDate < minLocalDate { continue }
                 switch bucket.kind {
                 case .redeemableExpiry:
                     continue
@@ -107,7 +114,8 @@ extension CalendarPlanner {
                 }
             }
 
-            if let cutoffDate = meta.qualifyingEvaluationCutoff {
+            if let cutoffDate = meta.qualifyingEvaluationCutoff,
+               minLocalDate.map({ cutoffDate >= $0 }) ?? true {
                 var acc = qualByDate[cutoffDate] ?? QualAccumulator()
                 acc.hasEvaluationCutoff = true
                 qualByDate[cutoffDate] = acc

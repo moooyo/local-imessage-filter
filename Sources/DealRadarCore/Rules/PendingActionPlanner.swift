@@ -434,6 +434,7 @@ public enum PendingActionPlanner {
                 .map { ($0.id, $0) }
         )
         for part in participations where part.trackingEnabled && part.enrollmentState != .skipped {
+            guard CalendarPlanner.isSubjectHoldingActive(part.subjectHoldingId, in: holdings) else { continue }
             guard let offer = activeOffersByID[part.offerId] else { continue }
             if part.subjectHoldingId != nil {
                 guard part.cardPeriod(for: offer, at: now) == .current else { continue }

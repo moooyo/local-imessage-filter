@@ -381,8 +381,19 @@ public enum DiscoverCodec {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         var normalized = trimmed == "微信" ? "微信支付" : trimmed
 
+        // Match whole-string known issuers BEFORE splitting on "+", "/", "×", "&", "、"
+        // so branded names like "BOC Pay+" resolve to `bochk` ("中银香港") instead of splitting into "BOC Pay" -> "中国银行".
+        let directKnown = IssuerRegistry.matchKnownIssuer(rawIssuer: normalized)
+        if let known = directKnown {
+            if known.domain == .bank || known.domain == .airline {
+                return known.canonicalName
+            }
+            normalized = known.canonicalName
+        }
+
         // Trim leaked card-product suffixes from open-world bank names (e.g. "哈尔滨银行运通超然白金卡" -> "哈尔滨银行").
-        if normalized.count > 6,
+        if directKnown == nil,
+           normalized.count > 6,
            normalized.hasSuffix("卡"),
            !normalized.contains("/"),
            !normalized.contains("×"),
@@ -396,9 +407,10 @@ public enum DiscoverCodec {
 
         // Collapse composite labels like "银联/农业银行", "中国建设银行×美团", "京东/平安银行",
         // or "瑞幸咖啡 × 浙商银行" to their single sponsoring bank.
-        if normalized.contains("/") || normalized.contains("×") || normalized.contains("+") || normalized.contains("、") {
+        if directKnown == nil,
+           (normalized.contains("/") || normalized.contains("×") || normalized.contains("+") || normalized.contains("&") || normalized.contains("、")) {
             let parts = normalized
-                .split(whereSeparator: { ["/", "×", "+", "、"].contains(String($0)) })
+                .split(whereSeparator: { ["/", "×", "+", "&", "、"].contains(String($0)) })
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             let matchedIssuers = parts.compactMap { IssuerRegistry.matchKnownIssuer(rawIssuer: $0) }
@@ -484,17 +496,35 @@ public enum DiscoverCodec {
     private static let lotteryGimmickMarkers = [
         "抽奖", "有机会抽", "抽最高", "至高抽", "盲盒", "开运签", "瓜分", "锦鲤", "转盘", "砸金蛋",
     ]
-    private static let guaranteedMarkers = [
-        "保底", "必得", "至少", "最低可得", "100%中奖",
-    ]
+    private static let guaranteedRewardAmountRegex = try! NSRegularExpression(
+        pattern: #"(?:保底|必得|至少|最低)(?:可得|可获|得|获|送|返|领|中|赠)?\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*元"#
+    )
     private static let minFloorRangeRegex = try! NSRegularExpression(
-        pattern: #"(?:(\d+(?:\.\d+)?)\s*[-~～至到]\s*\d+(?:\.\d+)?\s*元|最低\s*(\d+(?:\.\d+)?)\s*元)"#
+        pattern: #"(?:[¥￥]\s*)?(\d+(?:\.\d+)?)\s*元?\s*[-~～至到]\s*(?:[¥￥]\s*)?\d+(?:\.\d+)?\s*元"#
+    )
+    private static let spendThresholdPrefixRegex = try! NSRegularExpression(
+        pattern: #"(?:满|消费满?|单笔(?:消费|满)?|累计(?:消费|满)?|刷卡满?|交易满?|付款满?|支付满?|充值满?|存款满?|转入满?|定存|资产满?|达标满?|门槛|购满|购买满?|实付满?|订单满?|至少消费|最低消费)\s*$"#
+    )
+    private static let spendThresholdSuffixRegex = try! NSRegularExpression(
+        pattern: #"^\s*(?:消费(?!券)|可用|起用|门槛|达标|以上|即可|后可)"#
     )
     private static let concreteDealAlongsideLotteryRegex = try! NSRegularExpression(
         pattern: #"(?:满\d+(?:\.\d+)?元?(?:立减|减|返现?|送|得|赠)\d+|\d+倍积分|多倍积分|双倍积分|超值\d+(?:\.\d+)?元(?:微信|支付宝)?(?:立减金|刷卡金|代金券))"#
     )
     private static let paidInstallmentOrCashAdvanceMarkers = [
         "取现手续费", "透支转账", "账单分期", "现金分期", "分期利率", "年化利率",
+    ]
+    private static let installmentExclusionPrefixRegex = try! NSRegularExpression(
+        pattern: #"(?:不含|不包含|不包括|除(?:了)?|非)[^。；;！!\n]{0,24}?(?:(?:账单分期|现金分期|分期利率|分期)(?:[、,，/及和与或\s]{1,3}(?:账单分期|现金分期|分期利率|分期))*)"#
+    )
+    private static let installmentExclusionSuffixRegex = try! NSRegularExpression(
+        pattern: #"(?:(?:账单分期|现金分期|分期利率|分期)(?:[、,，/及和与或\s]{1,3}(?:账单分期|现金分期|分期利率|分期))*)\s*(?:不计入|不算|除外|不参与|不享受)"#
+    )
+    private static let depositSavingsPromoMarkers = [
+        "定期存款", "存款达标", "新增存款", "定存", "大额存单", "特色存款", "储蓄存款",
+    ]
+    private static let loanRateMarkers = [
+        "消费贷", "信用贷", "网贷", "借款", "闪电贷", "融e借", "借呗", "网商贷", "贷款", "分期",
     ]
     private static let pureZeroInterestMarkers = [
         "分期免息", "免息分期", "0利息", "0分期利息", "零利息",
@@ -633,6 +663,9 @@ public enum DiscoverCodec {
         return titleRemainder.count <= 2 && benefitRemainder.count <= 2
     }
 
+    private static let fullDateDeadlineRegex = try! NSRegularExpression(
+        pattern: #"^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?$"#
+    )
     private static let yearMonthDeadlineRegex = try! NSRegularExpression(
         pattern: #"^(\d{4})[-/.年](\d{1,2})月?$"#
     )
@@ -712,7 +745,7 @@ public enum DiscoverCodec {
         }
 
         // 4. Paid installment / cash-advance / overdraft promos and pure zero-interest installments (D4-A)
-        if paidInstallmentOrCashAdvanceMarkers.contains(where: { combined.contains($0) }) {
+        if hasPaidInstallmentOrCashAdvancePromo(in: combined) {
             return nil
         }
         if pureZeroInterestMarkers.contains(where: { combined.contains($0) }),
@@ -740,6 +773,7 @@ public enum DiscoverCodec {
         // 8. Category reconciliation (D3-A + points_bonus precedence)
         var resolvedCategory = card.category
         let titleBenefit = "\(title) \(benefit)"
+        let titleBenefitPath = "\(title) \(benefit) \(card.path ?? "")"
         let tbRange = NSRange(titleBenefit.startIndex..<titleBenefit.endIndex, in: titleBenefit)
 
         if resolvedCategory == .cardApply {
@@ -748,10 +782,10 @@ public enum DiscoverCodec {
             let isExistingUpgrade = (titleBenefit.contains("升级白金卡") || titleBenefit.contains("升级为白金卡"))
                 && !titleBenefit.contains("新户") && !titleBenefit.contains("新客") && !titleBenefit.contains("首次办卡")
             let isPaymentFirstBind = paymentFirstBindMarkers.contains(where: { titleBenefit.contains($0) })
-                && !["新办", "办理", "申请", "申卡", "核卡", "开卡", "首刷"].contains(where: { titleBenefit.contains($0) })
+                && !["新办", "办理", "申请", "申卡", "核卡", "开卡", "首刷"].contains(where: { titleBenefitPath.contains($0) })
 
-            let hasNewCardEvent = newCardApplyEventMarkers.contains(where: { titleBenefit.contains($0) })
-                || (titleBenefit.contains("激活") && ["立减金", "刷卡金", "红包", "券包", "年费", "会籍", "礼"].contains(where: { titleBenefit.contains($0) }))
+            let hasNewCardEvent = newCardApplyEventMarkers.contains(where: { titleBenefitPath.contains($0) })
+                || (titleBenefitPath.contains("激活") && ["立减金", "刷卡金", "红包", "券包", "年费", "会籍", "礼"].contains(where: { titleBenefitPath.contains($0) }))
 
             if isDebitOrDeposit || isExistingUpgrade {
                 resolvedCategory = .taskCampaign
@@ -764,7 +798,7 @@ public enum DiscoverCodec {
                     ? .directDiscount
                     : .taskCampaign
             } else if !hasNewCardEvent {
-                if activeCampaignFallbackMarkers.contains(where: { titleBenefit.contains($0) }) {
+                if activeCampaignFallbackMarkers.contains(where: { titleBenefitPath.contains($0) }) {
                     resolvedCategory = .taskCampaign
                 } else {
                     return nil
@@ -830,20 +864,64 @@ public enum DiscoverCodec {
         )
     }
 
-    private static func hasGuaranteedFloorAtLeast5CNY(in text: String) -> Bool {
-        if guaranteedMarkers.contains(where: { text.contains($0) }) {
+    private static func hasPaidInstallmentOrCashAdvancePromo(in text: String) -> Bool {
+        var scrubbed = text
+        scrubbed = installmentExclusionPrefixRegex.stringByReplacingMatches(
+            in: scrubbed,
+            range: NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed),
+            withTemplate: ""
+        )
+        scrubbed = installmentExclusionSuffixRegex.stringByReplacingMatches(
+            in: scrubbed,
+            range: NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed),
+            withTemplate: ""
+        )
+        let isDepositSavingsRate = depositSavingsPromoMarkers.contains(where: { scrubbed.contains($0) })
+            && !loanRateMarkers.contains(where: { scrubbed.contains($0) })
+        for marker in paidInstallmentOrCashAdvanceMarkers {
+            if marker == "年化利率" && isDepositSavingsRate {
+                continue
+            }
+            if scrubbed.contains(marker) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasSpendContextAround(_ matchRange: Range<String.Index>, in text: String) -> Bool {
+        let prefixStart = text.index(matchRange.lowerBound, offsetBy: -10, limitedBy: text.startIndex) ?? text.startIndex
+        let prefix = String(text[prefixStart..<matchRange.lowerBound])
+        if spendThresholdPrefixRegex.firstMatch(in: prefix, range: NSRange(prefix.startIndex..<prefix.endIndex, in: prefix)) != nil {
             return true
         }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        for match in minFloorRangeRegex.matches(in: text, range: range) {
-            for group in [1, 2] {
-                let nsRange = match.range(at: group)
-                if nsRange.location != NSNotFound,
-                   let r = Range(nsRange, in: text),
-                   let floor = Double(text[r]),
-                   floor >= 5.0 {
-                    return true
-                }
+        let suffixEnd = text.index(matchRange.upperBound, offsetBy: 6, limitedBy: text.endIndex) ?? text.endIndex
+        let suffix = String(text[matchRange.upperBound..<suffixEnd])
+        return spendThresholdSuffixRegex.firstMatch(in: suffix, range: NSRange(suffix.startIndex..<suffix.endIndex, in: suffix)) != nil
+    }
+
+    private static func hasGuaranteedFloorAtLeast5CNY(in text: String) -> Bool {
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in guaranteedRewardAmountRegex.matches(in: text, range: fullRange) {
+            guard let fullMatchRange = Range(match.range, in: text),
+                  let amountRange = Range(match.range(at: 1), in: text),
+                  let floor = Double(text[amountRange]),
+                  floor >= 5.0 else {
+                continue
+            }
+            if !hasSpendContextAround(fullMatchRange, in: text) {
+                return true
+            }
+        }
+        for match in minFloorRangeRegex.matches(in: text, range: fullRange) {
+            guard let fullMatchRange = Range(match.range, in: text),
+                  let amountRange = Range(match.range(at: 1), in: text),
+                  let floor = Double(text[amountRange]),
+                  floor >= 5.0 else {
+                continue
+            }
+            if !hasSpendContextAround(fullMatchRange, in: text) {
+                return true
             }
         }
         return false
@@ -894,10 +972,26 @@ public enum DiscoverCodec {
             return trimmed
         }
         let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if let m = fullDateDeadlineRegex.firstMatch(in: trimmed, range: range),
+           let ry = Range(m.range(at: 1), in: trimmed),
+           let rm = Range(m.range(at: 2), in: trimmed),
+           let rd = Range(m.range(at: 3), in: trimmed),
+           let y = Int(trimmed[ry]),
+           let mo = Int(trimmed[rm]),
+           let d = Int(trimmed[rd]) {
+            guard (1900...2200).contains(y),
+                  (1...12).contains(mo),
+                  (1...CivilDate.daysInMonth(year: y, month: mo)).contains(d) else {
+                return nil
+            }
+            let civil = CivilDate(year: y, month: mo, day: d)
+            return repairHallucinatedDeadlineYear(civil, reference: refDate).isoString
+        }
         if let m = yearMonthDeadlineRegex.firstMatch(in: trimmed, range: range),
            let ry = Range(m.range(at: 1), in: trimmed),
            let rm = Range(m.range(at: 2), in: trimmed),
-           let y = Int(trimmed[ry]), let mo = Int(trimmed[rm]), (1...12).contains(mo) {
+           let y = Int(trimmed[ry]), let mo = Int(trimmed[rm]),
+           (1900...2200).contains(y), (1...12).contains(mo) {
             let eom = endOfMonthCivilDate(year: y, month: mo)
             return repairHallucinatedDeadlineYear(eom, reference: refDate).isoString
         }
@@ -909,16 +1003,19 @@ public enum DiscoverCodec {
            let rm = Range(m.range(at: 1), in: trimmed),
            let rd = Range(m.range(at: 2), in: trimmed),
            let mo = Int(trimmed[rm]), let d = Int(trimmed[rd]),
-           (1...12).contains(mo), (1...31).contains(d) {
-            let year = (refDate.month >= 11 && mo <= 2) ? refDate.year + 1 : refDate.year
+           (1...12).contains(mo) {
+            let year = (refDate.month >= 11 && mo <= 3) ? refDate.year + 1 : refDate.year
+            guard (1...CivilDate.daysInMonth(year: year, month: mo)).contains(d) else {
+                return nil
+            }
             return CivilDate(year: year, month: mo, day: d).isoString
         }
         return nil
     }
 
     /// Corrects LLM prior-year hallucinations when a source omits the explicit year (e.g. a Dec 2026
-    /// message saying "至12月31日" extracted as `2025-12-31`, or a Dec 2026 promo for Jan 2027 extracted
-    /// as `2026-01-31`). Genuine recent-past expiries (e.g. 1-2 months ago in the same year) stay untouched.
+    /// message saying "至12月31日" extracted as `2025-12-31`, or a Dec 2026 promo for Q1 2027 extracted
+    /// as `2026-03-31`). Genuine recent-past expiries (e.g. 1-2 months ago in the same year) stay untouched.
     private static func repairHallucinatedDeadlineYear(_ civil: CivilDate, reference: CivilDate?) -> CivilDate {
         guard let ref = reference,
               let civilInstant = civil.date(hour: 12, minute: 0),
@@ -930,7 +1027,7 @@ public enum DiscoverCodec {
 
         // Case A: Prior calendar year (e.g. 2025-12-31 on a 2026-12-07 message -> 2026-12-31).
         if civil.year == ref.year - 1 {
-            let maxDay = lastDayOfMonth(year: ref.year, month: civil.month)
+            let maxDay = CivilDate.daysInMonth(year: ref.year, month: civil.month)
             let shifted = CivilDate(year: ref.year, month: civil.month, day: min(civil.day, maxDay))
             if let shiftedInstant = shifted.date(hour: 12, minute: 0) {
                 let shiftedDaysFromRef = shiftedInstant.timeIntervalSince(refInstant) / 86_400.0
@@ -940,28 +1037,18 @@ public enum DiscoverCodec {
             }
         }
 
-        // Case B: Late-year message (Nov/Dec) referencing Jan/Feb of the upcoming year, hallucinated as same year.
-        if civil.year == ref.year && ref.month >= 11 && civil.month <= 2 {
+        // Case B: Late-year message (Nov/Dec) referencing Q1 (Jan/Feb/Mar) of the upcoming year, hallucinated as same year.
+        if civil.year == ref.year && ref.month >= 11 && civil.month <= 3 {
             let nextYear = ref.year + 1
-            let maxDay = lastDayOfMonth(year: nextYear, month: civil.month)
+            let maxDay = CivilDate.daysInMonth(year: nextYear, month: civil.month)
             return CivilDate(year: nextYear, month: civil.month, day: min(civil.day, maxDay))
         }
 
         return civil
     }
 
-    private static func lastDayOfMonth(year: Int, month: Int) -> Int {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
-        guard let start = cal.date(from: DateComponents(year: year, month: month, day: 1)),
-              let dayRange = cal.range(of: .day, in: .month, for: start) else {
-            return 28
-        }
-        return dayRange.count
-    }
-
     private static func endOfMonthCivilDate(year: Int, month: Int) -> CivilDate {
-        CivilDate(year: year, month: month, day: lastDayOfMonth(year: year, month: month))
+        CivilDate(year: year, month: month, day: CivilDate.daysInMonth(year: year, month: month))
     }
 
     private static func endOfMonthISO(year: Int, month: Int) -> String {
@@ -989,15 +1076,20 @@ public enum DiscoverCodec {
         sourceText: String? = nil,
         hasPosterImages: Bool = false
     ) throws -> [DiscoverCard] {
-        // Validate non-blank required fields before publication.
-        for card in decoded {
-            guard !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !card.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !card.benefit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw OMLXClientError.decodeFailed("blank_required_discover_field")
+        guard !decoded.isEmpty else { return [] }
+        // Drop isolated blank-field junk elements when valid sibling offers exist, while still
+        // throwing `blank_required_discover_field` if 0 valid cards remain from a non-empty array.
+        var hadBlankRequiredField = false
+        let nonBlank = decoded.filter { card in
+            let validRequired = !card.issuer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !card.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !card.benefit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !validRequired {
+                hadBlankRequiredField = true
             }
+            return validRequired
         }
-        return decoded.compactMap {
+        let valid = nonBlank.compactMap {
             normalizeAndFilterCard(
                 $0,
                 receivedAt: receivedAt,
@@ -1005,5 +1097,9 @@ public enum DiscoverCodec {
                 hasPosterImages: hasPosterImages
             )
         }
+        if valid.isEmpty && hadBlankRequiredField {
+            throw OMLXClientError.decodeFailed("blank_required_discover_field")
+        }
+        return valid
     }
 }

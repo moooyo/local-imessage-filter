@@ -83,7 +83,7 @@ public enum IssuerRegistry {
                         aliases: ["邮储银行", "邮储", "邮政储蓄银行", "邮储信用卡", "邮政信用卡", "邮政银行", "psbc"],
                         smsShortcodes: ["95580"]),
         CanonicalIssuer(key: "bosc", canonicalName: "上海银行", domain: .bank,
-                        aliases: ["上行", "上海银行信用卡", "bosc"],
+                        aliases: ["上行", "上行信用卡", "上海银行信用卡", "bosc"],
                         smsShortcodes: ["95594"]),
         CanonicalIssuer(key: "bob", canonicalName: "北京银行", domain: .bank,
                         aliases: ["北银", "北银信用卡", "北京银行信用卡", "bob"],
@@ -328,7 +328,7 @@ public enum IssuerRegistry {
 
         // Collapse bank-branded campaign labels like "建设银行社保卡福利日" into their sponsoring bank
         // while keeping multi-issuer co-brands ("京东/平安银行", "中国银行 × 海南航空") untouched.
-        if !trimmed.contains("/") && !trimmed.contains("×") && !trimmed.contains("+") && !trimmed.contains("、") {
+        if !trimmed.contains("/") && !trimmed.contains("×") && !trimmed.contains("+") && !trimmed.contains("&") && !trimmed.contains("、") {
             for bank in bankPrefixCandidates where appStripped.hasPrefix(bank.prefix) {
                 return bank.issuer
             }
@@ -353,11 +353,37 @@ public enum IssuerRegistry {
     )
 
     private static let channelSuffixes: [String] = [
-        "手机银行", "网上银行", "信用卡中心", "信用卡", "借记卡",
+        "手机银行", "网上银行", "信用卡中心", "官方APP", "官方App", "官方app",
+        "信用卡", "借记卡", "储蓄卡",
         "掌银", "动卡空间", "掌上生活", "买单吧", "发现精彩", "口袋银行",
         "缤纷生活", "阳光惠生活", "全民生活", "华彩生活", "工银e生活",
         "建行生活", "兴业生活", "浦大喜奔", "小程序", "APP", "App", "app",
     ]
+
+    private static let openWorldChannelSuffixes: [String] = [
+        "信用卡中心", "手机银行", "网上银行", "官方APP", "官方App", "官方app",
+        "信用卡", "借记卡", "储蓄卡", "APP", "App", "app",
+    ]
+
+    private static func normalizeOpenWorldIssuer(_ trimmed: String) -> String {
+        var current = stripParentheticalAnnotations(trimmed)
+        if current.isEmpty {
+            current = trimmed
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for suffix in openWorldChannelSuffixes where current.count > suffix.count && current.hasSuffix(suffix) {
+                let candidate = String(current.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.count >= 2 {
+                    current = candidate
+                    changed = true
+                    break
+                }
+            }
+        }
+        return current
+    }
 
     private static func stripParentheticalAnnotations(_ raw: String) -> String {
         guard raw.contains("(") || raw.contains("（") else { return raw }
@@ -401,7 +427,7 @@ public enum IssuerRegistry {
             return known.domain
         }
         // Skip composite co-brand strings (e.g. "京东/平安银行", "中国银行 × 海南航空") from spawning duplicate categories.
-        if trimmed.contains("/") || trimmed.contains("×") || trimmed.contains("+") || trimmed.contains("、") {
+        if trimmed.contains("/") || trimmed.contains("×") || trimmed.contains("+") || trimmed.contains("&") || trimmed.contains("、") {
             return nil
         }
         let lower = trimmed.lowercased()
@@ -423,7 +449,10 @@ public enum IssuerRegistry {
     public static func canonicalName(for rawIssuer: String) -> String {
         let trimmed = rawIssuer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        return matchKnownIssuer(rawIssuer: trimmed)?.canonicalName ?? trimmed
+        if let known = matchKnownIssuer(rawIssuer: trimmed) {
+            return known.canonicalName
+        }
+        return normalizeOpenWorldIssuer(trimmed)
     }
 
     public static func canonicalKey(for rawIssuer: String) -> String {
@@ -432,7 +461,7 @@ public enum IssuerRegistry {
         if let known = matchKnownIssuer(rawIssuer: trimmed) {
             return known.key
         }
-        return normalizeKey(trimmed)
+        return normalizeKey(normalizeOpenWorldIssuer(trimmed))
     }
 
     /// Returns all known aliases (including canonical name and key) for search query expansion.
@@ -518,10 +547,20 @@ public enum IssuerRegistry {
         }
     }
 
+    /// Common 2-character Chinese words that remain valid for exact `matchKnownIssuer` lookup
+    /// when supplied as an explicit issuer name, but are too ambiguous for unanchored substring
+    /// matching in free text (e.g. "发送上行短信", "平安夜立减", "水电燃气民生缴费").
+    private static let ambiguousFreeTextAliases: Set<String> = [
+        "上行", "平安", "民生", "华夏", "东亚", "吉祥", "春秋",
+    ]
+
     private static let textAliases: [(key: String, aliases: Set<String>)] = allIssuers.map { issuer in
         let aliases = ([issuer.canonicalName] + issuer.aliases)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { $0.count >= 4 || ($0.count >= 2 && !$0.allSatisfy(\.isASCII)) }
+            .filter {
+                !ambiguousFreeTextAliases.contains($0)
+                    && ($0.count >= 4 || ($0.count >= 2 && !$0.allSatisfy(\.isASCII)))
+            }
         return (key: issuer.key, aliases: Set(aliases))
     }
 
@@ -541,22 +580,35 @@ public enum IssuerRegistry {
     }
 
     public static func matchSenderShortcode(_ sender: String) -> CanonicalIssuer? {
-        let digits = sender.filter(\.isNumber)
-        guard digits.count >= 5 else { return nil }
-        if let exact = shortcodeLookup[digits] { return exact }
-        if digits.hasPrefix("86"), let matched = shortcodeLookup[String(digits.dropFirst(2))] {
-            return matched
+        let rawDigits = sender.filter(\.isNumber)
+        guard rawDigits.count >= 5 else { return nil }
+        if let exact = shortcodeLookup[rawDigits] { return exact }
+
+        let digits: String
+        if rawDigits.hasPrefix("0086"), rawDigits.count >= 9 {
+            digits = String(rawDigits.dropFirst(4))
+        } else if rawDigits.hasPrefix("86"), rawDigits.count >= 7 {
+            digits = String(rawDigits.dropFirst(2))
+        } else {
+            digits = rawDigits
         }
-        if digits.hasPrefix("106") {
-            for entry in sortedShortcodes where digits.hasSuffix(entry.code) {
-                return entry.issuer
+        if let exact = shortcodeLookup[digits] { return exact }
+
+        if digits.hasPrefix("106"), digits.count >= 9 {
+            // Search strictly after the 4-digit `106x` carrier/SP prefix so `1069` never steals `9`
+            // to false-match `95555` / `95588` on unrelated SP numbers like `106955551234`.
+            let afterCarrier = String(digits.dropFirst(4))
+            for entry in sortedShortcodes where afterCarrier.hasSuffix(entry.code) {
+                let lead = afterCarrier.count - entry.code.count
+                if lead <= 6 {
+                    return entry.issuer
+                }
             }
-            let afterPrefix = String(digits.dropFirst(3))
             for entry in sortedShortcodes where entry.code.count >= 5 {
-                if let range = afterPrefix.range(of: entry.code) {
-                    let lead = afterPrefix.distance(from: afterPrefix.startIndex, to: range.lowerBound)
-                    let trail = afterPrefix.distance(from: range.upperBound, to: afterPrefix.endIndex)
-                    if lead <= 5 && trail <= 4 {
+                if let range = afterCarrier.range(of: entry.code) {
+                    let lead = afterCarrier.distance(from: afterCarrier.startIndex, to: range.lowerBound)
+                    let trail = afterCarrier.distance(from: range.upperBound, to: afterCarrier.endIndex)
+                    if lead <= 6 && trail <= 6 && digits.count <= 20 {
                         return entry.issuer
                     }
                 }
@@ -637,16 +689,17 @@ public enum IssuerRegistry {
     }
 
     private static let orderedURLRegex = try! NSRegularExpression(
-        pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'*+,;=%]+"#
+        pattern: #"https?://[A-Za-z0-9\-._~:/?#\[@!$&*+,;=%]+"#
     )
 
     public static func extractOrderedURLs(from text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
         var urls: [String] = []
+        let trimSet = CharacterSet(charactersIn: #".,;:!?，。；：！？)）】]'">"#)
         for match in orderedURLRegex.matches(in: text, range: nsRange) {
             if let r = Range(match.range, in: text) {
-                let cleaned = String(text[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?，。；：！？)）】"))
+                let cleaned = String(text[r]).trimmingCharacters(in: trimSet)
                 if !cleaned.isEmpty && !urls.contains(cleaned) {
                     urls.append(cleaned)
                 }

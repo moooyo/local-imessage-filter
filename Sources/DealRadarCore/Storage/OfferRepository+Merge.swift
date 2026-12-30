@@ -105,6 +105,9 @@ extension OfferRepository {
                 var moved = Self.consolidatePeriod(existing, with: bPart, offer: target, choice: trackingChoice)
                 moved.id = targetPartID
                 moved.offerId = target.id
+                if existing != nil {
+                    try WalletRepository.deduplicateConsolidatedAutoSpend(participation: &moved, in: db)
+                }
                 try moved.save(db)
                 consolidatedParts.append(moved)
                 participationIDMap[bPart.id] = (targetPartID, moved.subjectHoldingId)
@@ -150,13 +153,15 @@ extension OfferRepository {
         }
     }
 
-    /// Rewrites `"spend:\(oldOfferId):<period>"` buckets and `"rolling-grant:spend:\(oldOfferId):<period>"`
-    /// ledger entries on a rolling allowance pool to `newOfferId` during offer merge or split.
+    /// Rewrites `"spend:\(oldOfferId):<period>[:<holdingId>]"` buckets and
+    /// `"rolling-grant:spend:\(oldOfferId):<period>[:<holdingId>]"` ledger entries on a rolling allowance pool
+    /// to `newOfferId` during offer merge or split.
     static func migrateRollingSpendBatches(
         on pool: inout EntitlementRecord,
         from oldOfferId: String,
         to newOfferId: String,
         excludedPeriods: Set<String> = [],
+        excludedBatchSuffixes: Set<String> = [],
         asOf referenceDay: CivilDate,
         now: String
     ) -> Bool {
@@ -164,6 +169,12 @@ extension OfferRepository {
         let oldBatchPrefix = "spend:\(oldOfferId):"
         let oldLogPrefix = "rolling-grant:spend:\(oldOfferId):"
         var changed = false
+
+        func isExcluded(suffix: String) -> Bool {
+            if excludedBatchSuffixes.contains(suffix) { return true }
+            let periodKey = suffix.split(separator: ":", maxSplits: 1).first.map(String.init) ?? suffix
+            return excludedPeriods.contains(periodKey)
+        }
 
         let existingBuckets = pool.buckets
         let existingNewBatchIDs = Set(existingBuckets.compactMap { bucket -> String? in
@@ -181,12 +192,12 @@ extension OfferRepository {
                 migratedBuckets.append(bucket)
                 continue
             }
-            let periodKey = String(bid.dropFirst(oldBatchPrefix.count))
+            let suffix = String(bid.dropFirst(oldBatchPrefix.count))
             changed = true
-            if excludedPeriods.contains(periodKey) {
+            if isExcluded(suffix: suffix) {
                 continue
             }
-            let newBatchID = "spend:\(newOfferId):\(periodKey)"
+            let newBatchID = "spend:\(newOfferId):\(suffix)"
             if existingNewBatchIDs.contains(newBatchID) {
                 continue
             }
@@ -214,8 +225,8 @@ extension OfferRepository {
                 migratedLogs.append(log)
                 continue
             }
-            let periodKey = String(ok.dropFirst(oldLogPrefix.count))
-            if excludedPeriods.contains(periodKey) {
+            let suffix = String(ok.dropFirst(oldLogPrefix.count))
+            if isExcluded(suffix: suffix) {
                 var tombstoned = log
                 if tombstoned.deletedAt == nil {
                     tombstoned.deletedAt = now
@@ -225,7 +236,7 @@ extension OfferRepository {
                 continue
             }
             changed = true
-            let newOriginKey = "rolling-grant:spend:\(newOfferId):\(periodKey)"
+            let newOriginKey = "rolling-grant:spend:\(newOfferId):\(suffix)"
             let rewritten = EntitlementLogEntry(
                 originKey: newOriginKey,
                 kind: log.kind,
@@ -360,12 +371,19 @@ extension OfferRepository {
         ) {
             let aVal = target[keyPath: path]
             let bVal = absorbed[keyPath: path]
+            let aLocked = trackLock && aTS[key] != nil
+            let bLocked = trackLock && bTS[key] != nil
             if aVal == bVal {
                 if trackLock { keepLatestStamp(key) }
+            } else if aLocked && bLocked {
+                resolveConflict(key, path, display: display)
+            } else if aLocked {
+                mergedTS[key] = aTS[key]
+            } else if bLocked {
+                target[keyPath: path] = bVal
+                mergedTS[key] = advanceStamp(key)
             } else if aVal != nil && bVal == nil {
-                if trackLock && (aTS[key] != nil || bTS[key] != nil) {
-                    mergedTS[key] = advanceStamp(key)
-                }
+                // Neither locked; retain target's non-nil value.
             } else if aVal == nil && bVal != nil {
                 target[keyPath: path] = bVal
                 if trackLock { mergedTS[key] = advanceStamp(key) }

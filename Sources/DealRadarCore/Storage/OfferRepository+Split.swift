@@ -396,6 +396,13 @@ extension OfferRepository {
             let movedPeriods = Set(movingParts.map(\.periodKey))
             let stayingPeriods = Set(stayingParts.map(\.periodKey))
             let stayingOnlyPeriods = stayingPeriods.subtracting(movedPeriods)
+            let batchSuffix: (ParticipationRecord) -> String = { part in
+                if let card = part.subjectHoldingId, !card.isEmpty {
+                    return "\(part.periodKey):\(card)"
+                }
+                return part.periodKey
+            }
+            let stayingOnlySuffixes = Set(stayingParts.map(batchSuffix)).subtracting(movingParts.map(batchSuffix))
 
             // Re-point unambiguous entitlements in place (single transfer, never duplicated)
             // and migrate rolling spend batch identities onto the split offer.
@@ -412,6 +419,7 @@ extension OfferRepository {
                     from: offerId,
                     to: newOfferID,
                     excludedPeriods: stayingOnlyPeriods,
+                    excludedBatchSuffixes: stayingOnlySuffixes,
                     asOf: referenceDay,
                     now: now
                 )
@@ -430,54 +438,80 @@ extension OfferRepository {
                         in: db
                     )
                 }
-                // Clean up or resync rolling pools left behind on `original` for any period whose participation moved.
+                // Clean up or resync rolling pools left behind on `original` for any period/card whose participation moved.
                 let stayingRollingPools = try EntitlementRecord
                     .filter(Column("deleted_at") == nil)
                     .filter(Column("family") == WalletFamily.allowancePool.rawValue)
                     .filter(Column("linked_offer_id") == offerId)
                     .fetchAll(db)
-                    .filter(\.usesRollingBatches)
+                    .filter { $0.usesRollingBatches && !$0.isFormerlyLimitedAllowancePool }
                 for pool in stayingRollingPools {
+                    for moved in movedParts {
+                        let period = moved.periodKey
+                        let staleBatchIDs: [String] = {
+                            var ids = [WalletRepository.rollingSpendBatchID(
+                                offerId: offerId,
+                                periodKey: period,
+                                subjectHoldingId: moved.subjectHoldingId
+                            )]
+                            let legacyID = "spend:\(offerId):\(period)"
+                            if !ids.contains(legacyID) {
+                                let hasCompatibleStaying = stayingParts.contains { part in
+                                    guard part.periodKey == period else { return false }
+                                    guard let card = part.subjectHoldingId else { return pool.isUnrestrictedAllowancePool }
+                                    return pool.isUnrestrictedAllowancePool || pool.linkedHoldingIds.contains(card)
+                                }
+                                if !hasCompatibleStaying {
+                                    ids.append(legacyID)
+                                }
+                            }
+                            return ids
+                        }()
+                        let hasExactStaying = stayingParts.contains {
+                            $0.periodKey == period && $0.subjectHoldingId == moved.subjectHoldingId
+                        }
+                        if !hasExactStaying {
+                            let parts = period.split(separator: "-")
+                            let year = (parts.count == 2 ? Int(parts[0]) : nil) ?? referenceDay.year
+                            for staleID in staleBatchIDs {
+                                let freshPool = try EntitlementRecord.fetchOne(db, key: pool.id) ?? pool
+                                let logKey = "rolling-grant:\(staleID)"
+                                let hasStaleBatch = freshPool.buckets.contains { $0.kind == .redeemableExpiry && $0.batchID == staleID }
+                                    || freshPool.ledger.contains { $0.originKey == logKey && $0.deletedAt == nil }
+                                if hasStaleBatch {
+                                    try WalletRepository.syncSpendEarnedRollingBatchInTransaction(
+                                        entitlementId: pool.id,
+                                        batchID: staleID,
+                                        label: "",
+                                        earnedQuantity: nil,
+                                        availableFrom: referenceDay,
+                                        expiresAt: referenceDay,
+                                        periodYear: year,
+                                        asOf: referenceDay,
+                                        origin: .official,
+                                        now: now,
+                                        in: db
+                                    )
+                                }
+                            }
+                        }
+                    }
                     for period in movedPeriods.sorted() {
                         let compatibleStaying = stayingParts.filter { part in
                             guard part.periodKey == period else { return false }
-                            guard let card = part.subjectHoldingId else { return pool.linkedHoldingIds.isEmpty }
-                            return pool.linkedHoldingIds.isEmpty || pool.linkedHoldingIds.contains(card)
+                            guard let card = part.subjectHoldingId else { return pool.isUnrestrictedAllowancePool }
+                            return pool.isUnrestrictedAllowancePool || pool.linkedHoldingIds.contains(card)
                         }
-                        if !compatibleStaying.isEmpty {
-                            for part in compatibleStaying {
-                                try WalletRepository.syncLinkedRollingPoolsInTransaction(
-                                    for: original,
-                                    participation: part,
-                                    fallbackCutoff: referenceDay,
-                                    asOf: referenceDay,
-                                    origin: .official,
-                                    now: now,
-                                    in: db
-                                )
-                            }
-                        } else {
-                            let batchID = "spend:\(offerId):\(period)"
-                            let logKey = "rolling-grant:\(batchID)"
-                            let hasStaleBatch = pool.buckets.contains { $0.kind == .redeemableExpiry && $0.batchID == batchID }
-                                || pool.ledger.contains { $0.originKey == logKey && $0.deletedAt == nil }
-                            if hasStaleBatch {
-                                let parts = period.split(separator: "-")
-                                let year = (parts.count == 2 ? Int(parts[0]) : nil) ?? referenceDay.year
-                                try WalletRepository.syncSpendEarnedRollingBatchInTransaction(
-                                    entitlementId: pool.id,
-                                    batchID: batchID,
-                                    label: "",
-                                    earnedQuantity: nil,
-                                    availableFrom: referenceDay,
-                                    expiresAt: referenceDay,
-                                    periodYear: year,
-                                    asOf: referenceDay,
-                                    origin: .official,
-                                    now: now,
-                                    in: db
-                                )
-                            }
+                        for part in compatibleStaying {
+                            try WalletRepository.syncLinkedRollingPoolsInTransaction(
+                                for: original,
+                                participation: part,
+                                fallbackCutoff: referenceDay,
+                                asOf: referenceDay,
+                                origin: .official,
+                                now: now,
+                                in: db
+                            )
                         }
                     }
                 }

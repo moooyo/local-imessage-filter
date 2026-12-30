@@ -65,7 +65,9 @@ public final class LiveNotificationCenterClient: NotificationCenterClient, @unch
         content.sound = .default
         content.userInfo = reminder.routingUserInfo
         content.interruptionLevel = reminder.isMustGrab ? .timeSensitive : .active
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: reminder.fireDate)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        let comps = cal.dateComponents([.timeZone, .year, .month, .day, .hour, .minute, .second], from: reminder.fireDate)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
         let req = UNNotificationRequest(identifier: reminder.stableID, content: content, trigger: trigger)
         try await center.add(req)
@@ -87,8 +89,9 @@ public struct NotificationReconcileSummary: Equatable, Sendable {
 }
 
 /// Stable-ID diff reconciler for scheduled Mac notifications.
-/// Runs deterministically on foreground launch and local mutations using a single atomic DB snapshot.
-public final class NotificationReconciler: Sendable {
+/// Serializes overlapping runs end-to-end (non-reentrant across awaits) so stale snapshots can never
+/// resurrect muted/completed/deleted reminders, and prioritizes high-stakes reminders within the OS 64-request budget.
+public actor NotificationReconciler {
     /// Only the schedulable cases of `ActionEventIdentity.stableID` belong to this reconciler.
     public static let managedPrefixes = [
         "wallet:",
@@ -100,14 +103,13 @@ public final class NotificationReconciler: Sendable {
         "payout:",
     ]
 
-    private func managedRequests() async -> [PendingNotificationSnapshot] {
-        await client.pendingRequests().filter { request in
-            Self.managedPrefixes.contains { request.identifier.hasPrefix($0) }
-        }
-    }
+    /// `UNUserNotificationCenter` enforces a 64 pending local notification ceiling per app.
+    public static let maxScheduledNotifications = 64
 
     private let walletRepo: WalletRepository
     private let client: any NotificationCenterClient
+    private var isReconciling = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         walletRepository: WalletRepository,
@@ -117,15 +119,79 @@ public final class NotificationReconciler: Sendable {
         self.client = client
     }
 
+    private func acquireSerialSlot() async {
+        if !isReconciling {
+            isReconciling = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func releaseSerialSlot() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            isReconciling = false
+        }
+    }
+
+    private func managedRequests() async -> [PendingNotificationSnapshot] {
+        await client.pendingRequests().filter { request in
+            Self.managedPrefixes.contains { request.identifier.hasPrefix($0) }
+        }
+    }
+
+    private static func priorityTier(for reminder: ScheduledReminder, now: Date) -> Int {
+        if reminder.isMustGrab { return 0 }
+        let id = reminder.stableID
+        let isFinancialOrObligation = id.hasPrefix("repayment:")
+            || id.hasPrefix("annual_fee:")
+            || id.hasPrefix("airline:")
+            || id.hasPrefix("payout:")
+        if isFinancialOrObligation || reminder.fireDate <= now.addingTimeInterval(48 * 3600) {
+            return 1
+        }
+        return 2
+    }
+
+    private static func selectWithinBudget(
+        _ reminders: [ScheduledReminder],
+        now: Date,
+        limit: Int
+    ) -> [ScheduledReminder] {
+        let cap = max(1, limit)
+        var seen = Set<String>()
+        let unique = reminders.filter { seen.insert($0.stableID).inserted }
+        guard unique.count > cap else { return unique }
+        let prioritized = unique.sorted { lhs, rhs in
+            let lt = priorityTier(for: lhs, now: now)
+            let rt = priorityTier(for: rhs, now: now)
+            if lt != rt { return lt < rt }
+            if lhs.fireDate != rhs.fireDate { return lhs.fireDate < rhs.fireDate }
+            return lhs.stableID < rhs.stableID
+        }
+        return Array(prioritized.prefix(cap)).sorted { lhs, rhs in
+            if lhs.fireDate != rhs.fireDate { return lhs.fireDate < rhs.fireDate }
+            return lhs.stableID < rhs.stableID
+        }
+    }
+
     @discardableResult
     public func reconcile(
         now: Date = Date(),
         horizonDays: Int = 30,
-        localTimeZone: TimeZone = .current
+        localTimeZone: TimeZone = .autoupdatingCurrent,
+        maxScheduledCount: Int = NotificationReconciler.maxScheduledNotifications
     ) async throws -> NotificationReconcileSummary {
+        await acquireSerialSlot()
+        defer { releaseSerialSlot() }
+
         let snapshot = try walletRepo.fetchNotificationSnapshot()
 
-        let desired = CalendarPlanner.planReminders(
+        let planned = CalendarPlanner.planReminders(
             offers: snapshot.offers,
             participations: snapshot.participations,
             entitlements: snapshot.entitlements,
@@ -135,12 +201,13 @@ public final class NotificationReconciler: Sendable {
             horizonDays: horizonDays,
             localTimeZone: localTimeZone
         )
+        let desired = Self.selectWithinBudget(planned, now: now, limit: maxScheduledCount)
 
         let existingManaged = await managedRequests()
-        let existingByID = Dictionary(uniqueKeysWithValues: existingManaged.map { ($0.identifier, $0) })
-        let desiredByID = Dictionary(uniqueKeysWithValues: desired.map { ($0.stableID, $0) })
+        let existingByID = Dictionary(existingManaged.map { ($0.identifier, $0) }, uniquingKeysWith: { first, _ in first })
+        let desiredByID = Dictionary(desired.map { ($0.stableID, $0) }, uniquingKeysWith: { first, _ in first })
 
-        // Remove stale, completed, skipped, muted, or expired managed reminders
+        // Remove stale, completed, skipped, muted, evicted, or expired managed reminders
         let toRemove = existingManaged
             .map(\.identifier)
             .filter { desiredByID[$0] == nil }
@@ -174,6 +241,8 @@ public final class NotificationReconciler: Sendable {
 
     /// Clears all Rewards Filter managed reminders.
     public func clearAllManagedReminders() async {
+        await acquireSerialSlot()
+        defer { releaseSerialSlot() }
         let managedIDs = await managedRequests().map(\.identifier)
         await client.removePendingRequests(withIdentifiers: managedIDs)
     }

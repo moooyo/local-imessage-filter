@@ -372,7 +372,7 @@ public enum TravelBenefitDocumentParser {
                     warnings: ["无法读取 \(filename)，请确认文件未损坏且有读取权限。"]
                 )
             }
-            let delimiter: Character = ext == "tsv" ? "\t" : detectDelimiter(in: raw)
+            let delimiter: Character = ext == "tsv" ? "\t" : (detectDelimiter(in: raw) ?? ",")
             let rows = parseDelimitedRows(raw, delimiter: delimiter)
             var draft = buildDraftFromTable(rows: rows, kind: kind, filename: filename, method: "表格精确解析（\(ext.uppercased())）")
             draft.rules = draft.rules.merged(with: extractRulesHeuristically(from: raw))
@@ -381,11 +381,7 @@ public enum TravelBenefitDocumentParser {
         case "xlsx":
             do {
                 let sheets = try XLSXSimpleReader.readSheets(from: url)
-                let allRows = sheets.flatMap(\.rows)
-                var draft = buildDraftFromTable(rows: allRows, kind: kind, filename: filename, method: "Excel 表格精确解析（.xlsx）")
-                let combinedText = allRows.map { $0.joined(separator: " ") }.joined(separator: "\n")
-                draft.rules = draft.rules.merged(with: extractRulesHeuristically(from: combinedText))
-                return draft
+                return buildDraftFromXLSXSheets(sheets, kind: kind, filename: filename)
             } catch {
                 return TravelBenefitParseDraft(
                     kind: kind, sourceFilename: filename,
@@ -511,38 +507,36 @@ public enum TravelBenefitDocumentParser {
     ) async -> TravelBenefitParseDraft {
         let heuristicRules = extractRulesHeuristically(from: rawText)
 
-        // 1. Check for numbered multi-page bank lounge/transfer handbooks (e.g. `1.北京首都国际机场` ... `52．湛江吴川国际机场`)
+        // 1. Check for numbered multi-page bank lounge handbooks (e.g. `1.北京首都国际机场` ... `52．湛江吴川国际机场`)
         if kind == .lounge {
             let handbook = parseNumberedLoungeHandbook(rawText, filename: filename, baseMethod: baseMethod)
-            if handbook.lounges.count >= 3 {
+            if handbook.lounges.count >= 2 {
                 var merged = handbook
                 merged.rules = merged.rules.merged(with: heuristicRules)
                 return merged
             }
         }
 
-        // 2. Check if the text is clearly tabular (tabs / CSV / pipe-delimited / aligned columns)
-        let delimiter = detectDelimiter(in: rawText)
-        let tableRows = parseDelimitedRows(rawText, delimiter: delimiter)
-        if tableRows.count >= 2, tableRows.contains(where: { $0.count >= 3 }) {
-            var draft = buildDraftFromTable(rows: tableRows, kind: kind, filename: filename, method: "\(baseMethod)（表格精确解析）")
+        // 2. Check if the text has genuine tabular structure (avoid misclassifying comma-bearing prose as CSV)
+        if let detected = detectGenuineTable(in: rawText, kind: kind) {
+            var draft = buildDraftFromTable(rows: detected.rows, kind: kind, filename: filename, method: "\(baseMethod)（表格精确解析）")
             draft.rules = draft.rules.merged(with: heuristicRules)
             if draft.entryCount > 0 {
-                // For large structured tables, deterministic extraction avoids 4B LLM row drops.
+                // For structured tables, deterministic extraction avoids 4B LLM row drops.
                 return draft
             }
         }
 
-        // 2. Try deterministic line-pattern parsing (common Chinese bank prose / list format)
+        // 3. Try deterministic line-pattern parsing (common Chinese bank prose / list format)
         var deterministicLounges: [TravelLoungeDraft] = []
         var deterministicTransfers: [TravelTransferDraft] = []
         if kind == .transfer {
             deterministicTransfers = parseTransferProseLines(rawText)
         } else {
-            deterministicLounges = parseLoungeProseLines(rawText)
+            deterministicLounges = disambiguateCollidingLounges(parseLoungeProseLines(rawText))
         }
 
-        // 3. When local oMLX AI transport is available, run AI structured extraction for prose / screenshots
+        // 4. When local oMLX AI transport is available, run AI structured extraction for prose / screenshots
         if let aiTransport {
             do {
                 let aiResult = try await TravelBenefitRuleCodec.extract(
@@ -553,11 +547,48 @@ public enum TravelBenefitDocumentParser {
                     transport: aiTransport
                 )
                 let mergedRules = heuristicRules.merged(with: aiResult.rules)
-                let lounges = aiResult.lounges.isEmpty ? deterministicLounges : aiResult.lounges
-                let transfers = aiResult.transfers.isEmpty ? deterministicTransfers : aiResult.transfers
-                let warnings: [String] = (kind == .lounge ? lounges.isEmpty : transfers.isEmpty)
-                    ? ["已提取通用规则，但未识别出明确的城市/站点条目，可在下方手动核对或补充。"]
-                    : []
+                var warnings = aiResult.warnings
+
+                let lounges: [TravelLoungeDraft]
+                let transfers: [TravelTransferDraft]
+
+                switch kind {
+                case .lounge:
+                    if aiResult.lounges.isEmpty {
+                        lounges = deterministicLounges
+                        if !deterministicLounges.isEmpty && aiResult.hasIncompleteChunks {
+                            warnings.append("本机 AI 部分分段未完整返回，已保留离线规则识别的 \(deterministicLounges.count) 条贵宾厅记录，请核对。")
+                        }
+                    } else if !deterministicLounges.isEmpty && (aiResult.lounges.count < deterministicLounges.count || aiResult.hasIncompleteChunks) {
+                        lounges = disambiguateCollidingLounges(
+                            mergeLoungeDrafts(ai: aiResult.lounges, deterministic: deterministicLounges)
+                        )
+                        let reason = aiResult.hasIncompleteChunks ? "，且部分分段解析异常" : ""
+                        warnings.append("本机 AI 返回 \(aiResult.lounges.count) 条记录（离线规则识别 \(deterministicLounges.count) 条\(reason)），已合并保留离线识别条目，请核对。")
+                    } else {
+                        lounges = disambiguateCollidingLounges(aiResult.lounges)
+                    }
+                    transfers = []
+
+                case .transfer:
+                    if aiResult.transfers.isEmpty {
+                        transfers = deterministicTransfers
+                        if !deterministicTransfers.isEmpty && aiResult.hasIncompleteChunks {
+                            warnings.append("本机 AI 部分分段未完整返回，已保留离线规则识别的 \(deterministicTransfers.count) 条接送机记录，请核对。")
+                        }
+                    } else if !deterministicTransfers.isEmpty && (aiResult.transfers.count < deterministicTransfers.count || aiResult.hasIncompleteChunks) {
+                        transfers = mergeTransferDrafts(ai: aiResult.transfers, deterministic: deterministicTransfers)
+                        let reason = aiResult.hasIncompleteChunks ? "，且部分分段解析异常" : ""
+                        warnings.append("本机 AI 返回 \(aiResult.transfers.count) 条记录（离线规则识别 \(deterministicTransfers.count) 条\(reason)），已合并保留离线识别条目，请核对。")
+                    } else {
+                        transfers = aiResult.transfers
+                    }
+                    lounges = []
+                }
+
+                if (kind == .lounge ? lounges.isEmpty : transfers.isEmpty) && warnings.isEmpty {
+                    warnings.append("已提取通用规则，但未识别出明确的城市/站点条目，可在下方手动核对或补充。")
+                }
                 return TravelBenefitParseDraft(
                     kind: kind,
                     sourceFilename: filename,
@@ -565,7 +596,7 @@ public enum TravelBenefitDocumentParser {
                     lounges: lounges,
                     transfers: transfers,
                     rules: mergedRules,
-                    warnings: warnings
+                    warnings: deduplicateStrings(warnings)
                 )
             } catch {
                 // Fall back cleanly to deterministic extraction if local oMLX is offline or busy
@@ -585,7 +616,7 @@ public enum TravelBenefitDocumentParser {
             }
         }
 
-        // 4. Pure offline deterministic result
+        // 5. Pure offline deterministic result
         var warnings: [String] = []
         if (kind == .lounge ? deterministicLounges.isEmpty : deterministicTransfers.isEmpty) && heuristicRules.isEmpty {
             warnings.append("未识别到结构化列头或常见城市/机场条目。建议上传 Excel/CSV 表格，或按「城市 | 机场 | 支持区域」格式粘贴。")
@@ -603,6 +634,95 @@ public enum TravelBenefitDocumentParser {
 
     // MARK: - Deterministic Table Column Mapping
 
+    private static func buildDraftFromXLSXSheets(
+        _ sheets: [XLSXSimpleReader.Sheet],
+        kind: TravelBenefitKind,
+        filename: String
+    ) -> TravelBenefitParseDraft {
+        let baseMethod = "Excel 表格精确解析（.xlsx）"
+        var combinedRules = TravelProgramRules()
+        var headedSheets: [(sheet: XLSXSimpleReader.Sheet, score: Int)] = []
+        var unheadedSheets: [XLSXSimpleReader.Sheet] = []
+
+        for sheet in sheets {
+            let nonEmptyRows = sheet.rows
+                .map { $0.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } }
+                .filter { $0.contains(where: { !$0.isEmpty }) }
+            guard !nonEmptyRows.isEmpty else { continue }
+
+            let sheetText = nonEmptyRows.map { $0.joined(separator: " ") }.joined(separator: "\n")
+            combinedRules = combinedRules.merged(with: extractRulesHeuristically(from: sheetText))
+
+            let (_, bestScore) = locateHeaderRow(in: nonEmptyRows, kind: kind)
+            if bestScore >= 2 {
+                headedSheets.append((sheet: sheet, score: bestScore))
+            } else {
+                unheadedSheets.append(sheet)
+            }
+        }
+
+        var combinedLounges: [TravelLoungeDraft] = []
+        var combinedTransfers: [TravelTransferDraft] = []
+        var warnings: [String] = []
+        var contributingSheets = 0
+
+        if !headedSheets.isEmpty {
+            // Parse each data worksheet independently with its own header & column map;
+            // skip cover/rules sheets that have no recognized table header or valid data rows.
+            for item in headedSheets {
+                let draft = buildDraftFromTable(rows: item.sheet.rows, kind: kind, filename: filename, method: baseMethod)
+                guard draft.entryCount > 0 else { continue }
+                contributingSheets += 1
+                combinedLounges.append(contentsOf: draft.lounges)
+                combinedTransfers.append(contentsOf: draft.transfers)
+            }
+            if contributingSheets == 0 {
+                warnings.append("未在工作表中识别出有效的数据行，请核对文件内容。")
+            }
+        } else {
+            for sheet in unheadedSheets {
+                let draft = buildDraftFromTable(rows: sheet.rows, kind: kind, filename: filename, method: baseMethod)
+                guard draft.entryCount > 0 else { continue }
+                contributingSheets += 1
+                combinedLounges.append(contentsOf: draft.lounges)
+                combinedTransfers.append(contentsOf: draft.transfers)
+                warnings.append(contentsOf: draft.warnings)
+            }
+            if contributingSheets == 0 {
+                warnings.append("表格内容为空或未识别出有效站点行。")
+            }
+        }
+
+        combinedLounges = disambiguateCollidingLounges(combinedLounges)
+        let entryCount = kind == .lounge ? combinedLounges.count : combinedTransfers.count
+        let entryUnit = kind == .lounge ? "个贵宾厅" : "条接送机线路"
+        let sheetSuffix = contributingSheets > 1 ? "（\(contributingSheets) 个工作表）" : ""
+
+        return TravelBenefitParseDraft(
+            kind: kind,
+            sourceFilename: filename,
+            parseMethodSummary: "\(baseMethod)\(sheetSuffix) · 识别 \(entryCount) \(entryUnit)",
+            lounges: combinedLounges,
+            transfers: combinedTransfers,
+            rules: combinedRules,
+            warnings: deduplicateStrings(warnings)
+        )
+    }
+
+    private static func locateHeaderRow(in nonEmptyRows: [[String]], kind: TravelBenefitKind) -> (index: Int, bestScore: Int) {
+        let headerScanLimit = min(8, nonEmptyRows.count)
+        var headerIndex = 0
+        var bestScore = -1
+        for i in 0..<headerScanLimit {
+            let score = scoreHeaderRow(nonEmptyRows[i], kind: kind)
+            if score > bestScore {
+                bestScore = score
+                headerIndex = i
+            }
+        }
+        return (headerIndex, bestScore)
+    }
+
     static func buildDraftFromTable(
         rows: [[String]],
         kind: TravelBenefitKind,
@@ -616,18 +736,7 @@ public enum TravelBenefitDocumentParser {
             return TravelBenefitParseDraft(kind: kind, sourceFilename: filename, parseMethodSummary: method, warnings: ["表格内容为空。"])
         }
 
-        // Locate header row within first 8 rows
-        let headerScanLimit = min(8, nonEmptyRows.count)
-        var headerIndex = 0
-        var bestScore = -1
-        for i in 0..<headerScanLimit {
-            let score = scoreHeaderRow(nonEmptyRows[i], kind: kind)
-            if score > bestScore {
-                bestScore = score
-                headerIndex = i
-            }
-        }
-
+        let (headerIndex, bestScore) = locateHeaderRow(in: nonEmptyRows, kind: kind)
         let headers = nonEmptyRows[headerIndex]
         let dataRows = bestScore >= 2 ? Array(nonEmptyRows.dropFirst(headerIndex + 1)) : nonEmptyRows
         let colMap = resolveColumnMap(headers: bestScore >= 2 ? headers : [], kind: kind)
@@ -641,7 +750,8 @@ public enum TravelBenefitDocumentParser {
         case .lounge:
             var lounges: [TravelLoungeDraft] = []
             var lastCity = ""
-            var lastStation = ""
+            var lastNormalizedCity = ""
+            var lastStation: String? = nil
             var lastCountry = "中国内地"
             for row in dataRows {
                 let country = cell(row, colMap["country"]) ?? lastCountry
@@ -658,12 +768,24 @@ public enum TravelBenefitDocumentParser {
                 let featuresRaw = cell(row, colMap["features"])
                 let notes = cell(row, colMap["notes"])
 
-                // Carry forward merged Excel cells for city/station when lounge name is present
-                let city = rawCity.isEmpty ? (rawLounge.isEmpty ? "" : lastCity) : rawCity
-                let station = rawStation.isEmpty ? (rawLounge.isEmpty ? "" : lastStation) : rawStation
-                if !rawCity.isEmpty { lastCity = rawCity }
-                if !rawStation.isEmpty { lastStation = rawStation }
+                // Carry forward merged Excel cells for city/station when lounge content is present,
+                // but reset `lastStation` whenever `rawCity` changes to a new city with an empty station.
+                let hasLoungeContent = !rawLounge.isEmpty || !(location ?? "").isEmpty
+                if !rawCity.isEmpty {
+                    let normalizedIncomingCity = TravelLocationCatalog.normalizeCity(rawCity, stationName: rawStation)
+                    if !lastNormalizedCity.isEmpty && normalizedIncomingCity != lastNormalizedCity && rawStation.isEmpty {
+                        lastStation = nil
+                    }
+                    lastCity = rawCity
+                    lastNormalizedCity = normalizedIncomingCity
+                }
+                if !rawStation.isEmpty {
+                    lastStation = rawStation
+                }
                 if let c = cell(row, colMap["country"]), !c.isEmpty { lastCountry = c }
+
+                let city = rawCity.isEmpty ? (hasLoungeContent ? lastCity : "") : rawCity
+                let station = rawStation.isEmpty ? (hasLoungeContent ? (lastStation ?? "") : "") : rawStation
 
                 let resolvedCity = TravelLocationCatalog.normalizeCity(city, stationName: station)
                 let resolvedStation = station.isEmpty ? (resolvedCity.isEmpty ? "" : "\(resolvedCity)机场") : station
@@ -686,6 +808,7 @@ public enum TravelBenefitDocumentParser {
                     notes: notes
                 ))
             }
+            lounges = disambiguateCollidingLounges(lounges)
             return TravelBenefitParseDraft(
                 kind: .lounge,
                 sourceFilename: filename,
@@ -790,7 +913,7 @@ public enum TravelBenefitDocumentParser {
             return TravelBenefitParseDraft(kind: .lounge, sourceFilename: filename, parseMethodSummary: baseMethod)
         }
 
-        // First pass: identify strictly increasing top-level numbered airport/station sections
+        // First pass: identify top-level numbered airport/station sections (supporting multi-part restarts at 1)
         var preambleLines: [String] = []
         var sections: [HandbookSection] = []
         var currentNum: Int?
@@ -798,44 +921,103 @@ public enum TravelBenefitDocumentParser {
         var currentLines: [String] = []
         var lastTopNum = 0
         var awaitingClosingParen = false
+        var headingContinuationCount = 0
+        var pendingDividerLines: [String] = []
+        var currentSectionHasPostLocationField = false
+        var lastBodyLineWasCategoryHeader = false
+
+        func isValidHeadingTransition(num: Int, candidateTitle: String) -> Bool {
+            let isSubLounge = isSubLoungeDescription(candidateTitle)
+            let isMonotonicNext = num > lastTopNum && num <= lastTopNum + 5
+            if isMonotonicNext {
+                if lastTopNum == 0 { return !isSubLounge }
+                if lastBodyLineWasCategoryHeader && isSubLounge { return false }
+                return !isSubLounge
+            }
+            // Allow numbering to restart at 1 for multi-part handbooks (e.g. Domestic 1..52 -> Overseas 1..15 / HSR 1..30)
+            if num == 1 && lastTopNum >= 1 && !isSubLounge {
+                if !pendingDividerLines.isEmpty {
+                    return true
+                }
+                let sameStation = stripParentheticalSuffix(candidateTitle) == stripParentheticalSuffix(currentHeading)
+                if !sameStation && !lastBodyLineWasCategoryHeader && (lastTopNum >= 2 || currentSectionHasPostLocationField) {
+                    return true
+                }
+            }
+            return false
+        }
 
         for line in rawLines {
             if awaitingClosingParen {
-                currentHeading += line
-                if line.contains("）") || line.contains(")") {
+                let isNextHeading: Bool = {
+                    guard let parsed = parseTopLevelStationHeading(line, headingRegex: headingRegex) else { return false }
+                    return isValidHeadingTransition(num: parsed.num, candidateTitle: parsed.title)
+                }()
+                if headingContinuationCount >= 2
+                    || isHandbookFieldLabel(line)
+                    || isBulletStart(line)
+                    || isHandbookPartDivider(line)
+                    || isNextHeading {
+                    // Stop waiting for a missing closing parenthesis so body lines and subsequent headings are never swallowed.
                     awaitingClosingParen = false
-                }
-                continue
-            }
-
-            if let match = headingRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-               match.numberOfRanges >= 3,
-               let numRange = Range(match.range(at: 1), in: line),
-               let titleRange = Range(match.range(at: 2), in: line),
-               let num = Int(line[numRange]) {
-                let candidateTitle = String(line[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let isStationLike = candidateTitle.contains("机场") || candidateTitle.contains("高铁") || candidateTitle.hasSuffix("站")
-                let hasColon = candidateTitle.contains("：") || candidateTitle.contains(":")
-                let isMonotonicNext = num > lastTopNum && num <= lastTopNum + 5
-
-                if isMonotonicNext && isStationLike && !hasColon {
-                    if let prevNum = currentNum {
-                        sections.append(HandbookSection(number: prevNum, rawHeading: currentHeading, bodyLines: currentLines))
+                } else {
+                    currentHeading += line
+                    headingContinuationCount += 1
+                    let openParens = currentHeading.filter { $0 == "（" || $0 == "(" }.count
+                    let closeParens = currentHeading.filter { $0 == "）" || $0 == ")" }.count
+                    if closeParens >= openParens {
+                        awaitingClosingParen = false
                     }
-                    lastTopNum = num
-                    currentNum = num
-                    currentHeading = candidateTitle
-                    currentLines = []
-                    let openParens = candidateTitle.filter { $0 == "（" || $0 == "(" }.count
-                    let closeParens = candidateTitle.filter { $0 == "）" || $0 == ")" }.count
-                    awaitingClosingParen = openParens > closeParens
                     continue
                 }
+            }
+
+            if let parsed = parseTopLevelStationHeading(line, headingRegex: headingRegex),
+               isValidHeadingTransition(num: parsed.num, candidateTitle: parsed.title) {
+                if let prevNum = currentNum {
+                    sections.append(HandbookSection(number: prevNum, rawHeading: currentHeading, bodyLines: currentLines))
+                }
+                pendingDividerLines.removeAll()
+                lastTopNum = parsed.num
+                currentNum = parsed.num
+                currentHeading = parsed.title
+                currentLines = []
+                currentSectionHasPostLocationField = false
+                lastBodyLineWasCategoryHeader = false
+                headingContinuationCount = 0
+                let openParens = parsed.title.filter { $0 == "（" || $0 == "(" }.count
+                let closeParens = parsed.title.filter { $0 == "）" || $0 == ")" }.count
+                awaitingClosingParen = openParens > closeParens
+                continue
             }
 
             if currentNum == nil {
                 preambleLines.append(line)
             } else {
+                if isHandbookPartDivider(line) {
+                    pendingDividerLines.append(line)
+                    continue
+                }
+                if !pendingDividerLines.isEmpty {
+                    currentLines.append(contentsOf: pendingDividerLines)
+                    pendingDividerLines.removeAll()
+                }
+                if stripPrefixLabel(line, labels: [
+                    "服务时间", "营业时间", "开放时间",
+                    "使用方式", "预约方式", "使用规则",
+                    "服务内容", "服务设施", "权益内容",
+                    "携带宾客礼遇", "携伴规则", "携伴礼遇", "随行人员",
+                    "备注", "注意事项", "温馨提示",
+                ]) != nil {
+                    currentSectionHasPostLocationField = true
+                }
+                if let locRest = stripPrefixLabel(line, labels: ["贵宾室位置", "贵宾厅位置", "休息室位置", "位置"]) {
+                    lastBodyLineWasCategoryHeader = locRest.isEmpty
+                } else if isBulletStart(line) && (line.hasSuffix("：") || line.hasSuffix(":")) {
+                    lastBodyLineWasCategoryHeader = true
+                } else {
+                    lastBodyLineWasCategoryHeader = false
+                }
                 currentLines.append(line)
             }
         }
@@ -852,6 +1034,7 @@ public enum TravelBenefitDocumentParser {
         for section in sections {
             lounges.append(contentsOf: parseHandbookSection(section))
         }
+        lounges = disambiguateCollidingLounges(lounges)
 
         var extraNotes: [String] = []
         let preambleText = joinCJKLines(preambleLines)
@@ -870,16 +1053,92 @@ public enum TravelBenefitDocumentParser {
         )
     }
 
+    private static func parseTopLevelStationHeading(
+        _ line: String,
+        headingRegex: NSRegularExpression
+    ) -> (num: Int, title: String)? {
+        guard let match = headingRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              match.numberOfRanges >= 3,
+              let numRange = Range(match.range(at: 1), in: line),
+              let titleRange = Range(match.range(at: 2), in: line),
+              let num = Int(line[numRange]) else {
+            return nil
+        }
+        let candidateTitle = String(line[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidateTitle.isEmpty else { return nil }
+        let hasColon = candidateTitle.contains("：") || candidateTitle.contains(":")
+        guard !hasColon else { return nil }
+        let baseTitle = stripParentheticalSuffix(candidateTitle)
+        let lowerBase = baseTitle.lowercased()
+        let isStationLike = baseTitle.contains("机场")
+            || baseTitle.contains("高铁")
+            || baseTitle.hasSuffix("站")
+            || lowerBase.contains("airport")
+            || lowerBase.contains("station")
+        guard isStationLike else { return nil }
+        return (num, candidateTitle)
+    }
+
+    private static func stripParentheticalSuffix(_ raw: String) -> String {
+        if let openIdx = raw.firstIndex(where: { $0 == "（" || $0 == "(" }) {
+            return String(raw[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isSubLoungeDescription(_ title: String) -> Bool {
+        let base = stripParentheticalSuffix(title)
+        if base.count > 26 { return true }
+        let detailTokens = [
+            "航站楼", "登机口", "安检", "休息室", "贵宾厅", "贵宾室",
+            "出发大厅", "候车室", "到达厅", "对面", "旁边", "左转", "右转", "楼层",
+        ]
+        return detailTokens.contains(where: { base.contains($0) })
+    }
+
+    private static func isHandbookFieldLabel(_ line: String) -> Bool {
+        stripPrefixLabel(line, labels: [
+            "贵宾室位置", "贵宾厅位置", "休息室位置", "位置",
+            "服务时间", "营业时间", "开放时间",
+            "使用方式", "预约方式", "使用规则",
+            "服务内容", "服务设施", "权益内容",
+            "携带宾客礼遇", "携伴规则", "携伴礼遇", "随行人员",
+            "备注", "注意事项", "温馨提示",
+        ]) != nil
+    }
+
+    private static func isHandbookPartDivider(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 36 else { return false }
+        guard !isBulletStart(trimmed), !isHandbookFieldLabel(trimmed) else { return false }
+        if trimmed.contains("：") || trimmed.contains(":") { return false }
+        let patterns = [
+            #"^[一二三四五六七八九十]+[、\.．\s].{1,24}$"#,
+            #"^第[一二三四五六七八九十\d]+[部分篇章节]"#,
+            #"(?i)^(?:part|section)\s+\d+"#,
+            #"^(?:国内|境内|境外|国际|海外|港澳台|高铁|铁路|火车站|机场).{0,14}(?:机场|高铁|高铁站|车站|贵宾厅|贵宾室|休息室|名录|列表|站点|部分)$"#,
+        ]
+        for pattern in patterns {
+            if firstMatch(in: trimmed, pattern: pattern) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func parseHandbookSection(_ section: HandbookSection) -> [TravelLoungeDraft] {
-        // Parse heading: "湛江吴川国际机场（广东）" or "大连周水子机场（仅限大连分行...）"
+        // Parse heading: "湛江吴川国际机场（广东）" or "大连周水子机场（仅限大连分行...）" (also tolerating missing closing paren)
         var stationName = section.rawHeading
         var headingNote: String?
-        if let openIdx = section.rawHeading.firstIndex(where: { $0 == "（" || $0 == "(" }),
-           let closeIdx = section.rawHeading.lastIndex(where: { $0 == "）" || $0 == ")" }),
-           closeIdx > openIdx {
+        if let openIdx = section.rawHeading.firstIndex(where: { $0 == "（" || $0 == "(" }) {
             stationName = String(section.rawHeading[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let inside = String(section.rawHeading[section.rawHeading.index(after: openIdx)..<closeIdx])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let tailStart = section.rawHeading.index(after: openIdx)
+            let inside: String
+            if let closeIdx = section.rawHeading.lastIndex(where: { $0 == "）" || $0 == ")" }), closeIdx > openIdx {
+                inside = String(section.rawHeading[tailStart..<closeIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                inside = String(section.rawHeading[tailStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             if !inside.isEmpty && !provinceNames.contains(inside) {
                 headingNote = inside
             }
@@ -901,46 +1160,80 @@ public enum TravelBenefitDocumentParser {
 
         var activeField: FieldKey = .location
         var inLocationBlock = false
+        var inlineHoursIndex: Int? = nil
+        var capturingSectionHours = false
 
         for line in section.bodyLines {
             if let rest = stripPrefixLabel(line, labels: ["贵宾室位置", "贵宾厅位置", "休息室位置", "位置"]) {
                 activeField = .location
                 inLocationBlock = true
+                inlineHoursIndex = nil
+                capturingSectionHours = false
                 if !rest.isEmpty { locationLines.append(rest) }
             } else if let rest = stripPrefixLabel(line, labels: ["服务时间", "营业时间", "开放时间"]) {
+                // Always switch `activeField = .hours` so wrapped multi-line hours populate `openHours`
+                // instead of being concatenated onto `locationDetail`.
+                activeField = .hours
                 if inLocationBlock && !locationLines.isEmpty {
                     // Keep inline per-category 服务时间 inside locationLines so multi-group airports (Shenzhen/Xi'an) preserve it
                     locationLines.append("__HOURS__:\(rest)")
-                    if hoursLines.isEmpty && !rest.isEmpty { hoursLines.append(rest) }
+                    inlineHoursIndex = locationLines.count - 1
+                    if hoursLines.isEmpty {
+                        capturingSectionHours = true
+                        if !rest.isEmpty { hoursLines.append(rest) }
+                    } else {
+                        capturingSectionHours = false
+                    }
                 } else {
-                    activeField = .hours
+                    inlineHoursIndex = nil
+                    capturingSectionHours = true
                     if !rest.isEmpty { hoursLines.append(rest) }
                 }
             } else if let rest = stripPrefixLabel(line, labels: ["使用方式", "预约方式", "使用规则"]) {
                 inLocationBlock = false
+                inlineHoursIndex = nil
+                capturingSectionHours = false
                 activeField = .usage
                 if !rest.isEmpty { usageLines.append(rest) }
             } else if let rest = stripPrefixLabel(line, labels: ["服务内容", "服务设施", "权益内容"]) {
                 inLocationBlock = false
+                inlineHoursIndex = nil
+                capturingSectionHours = false
                 activeField = .service
                 if !rest.isEmpty { serviceLines.append(rest) }
             } else if let rest = stripPrefixLabel(line, labels: ["携带宾客礼遇", "携伴规则", "携伴礼遇", "随行人员"]) {
                 inLocationBlock = false
+                inlineHoursIndex = nil
+                capturingSectionHours = false
                 activeField = .guest
                 if !rest.isEmpty { guestLines.append(rest) }
             } else if let rest = stripPrefixLabel(line, labels: ["备注", "注意事项", "温馨提示"]) {
                 inLocationBlock = false
+                inlineHoursIndex = nil
+                capturingSectionHours = false
                 activeField = .remark
                 if !rest.isEmpty { remarkLines.append(rest) }
             } else {
-                // If line starts with a new ◆ bullet while previously on inline hours, stay in location block
+                // If line starts with a new ◆ bullet while previously on inline hours, return to location block
                 if inLocationBlock && isBulletStart(line) {
+                    activeField = .location
+                    inlineHoursIndex = nil
+                    capturingSectionHours = false
                     locationLines.append(line)
                     continue
                 }
                 switch activeField {
-                case .location: locationLines.append(line)
-                case .hours: hoursLines.append(line)
+                case .location:
+                    locationLines.append(line)
+                case .hours:
+                    if let idx = inlineHoursIndex {
+                        let existingRest = String(locationLines[idx].dropFirst("__HOURS__:".count))
+                        let joined = existingRest.isEmpty ? line : joinCJKLines([existingRest, line])
+                        locationLines[idx] = "__HOURS__:\(joined)"
+                    }
+                    if capturingSectionHours || inlineHoursIndex == nil {
+                        hoursLines.append(line)
+                    }
                 case .usage: usageLines.append(line)
                 case .service: serviceLines.append(line)
                 case .guest: guestLines.append(line)
@@ -1403,7 +1696,246 @@ public enum TravelBenefitDocumentParser {
         )
     }
 
+    // MARK: - Lounge Collision Disambiguation & Deterministic/AI Merge
+
+    static func disambiguateCollidingLounges(_ lounges: [TravelLoungeDraft]) -> [TravelLoungeDraft] {
+        guard lounges.count >= 2 else { return lounges }
+        var result = lounges
+
+        var indicesByKey: [String: [Int]] = [:]
+        for (idx, lounge) in result.enumerated() {
+            let key = TravelLoungeEntryRecord.makeDedupKey(
+                city: lounge.city,
+                stationName: lounge.stationName,
+                terminal: lounge.terminal,
+                loungeName: lounge.loungeName
+            )
+            indicesByKey[key, default: []].append(idx)
+        }
+
+        var usedKeys = Set(indicesByKey.keys)
+
+        for (_, indices) in indicesByKey where indices.count >= 2 {
+            let distinctDetails = Set(indices.compactMap {
+                result[$0].locationDetail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty })
+            // Leave literal duplicates (same or empty locationDetail) untouched so repository dedup still collapses them.
+            guard distinctDetails.count >= 2 else { continue }
+
+            let details = indices.map { result[$0].locationDetail ?? "" }
+            let commonPrefix = adjustedCommonPrefix(of: details)
+
+            var usedNamesInGroup = Set<String>()
+            for (position, idx) in indices.enumerated() {
+                let original = result[idx]
+                let detail = original.locationDetail ?? ""
+                let rawSuffix: String
+                if !commonPrefix.isEmpty, detail.hasPrefix(commonPrefix) {
+                    rawSuffix = String(detail.dropFirst(commonPrefix.count))
+                } else {
+                    rawSuffix = detail
+                }
+                let trimmedSuffix = rawSuffix.trimmingCharacters(in: CharacterSet(charactersIn: " \t，,、。；;：:·-（）()"))
+                let conciseSuffix: String
+                if !trimmedSuffix.isEmpty {
+                    conciseSuffix = trimmedSuffix.count > 24 ? String(trimmedSuffix.prefix(24)) + "…" : trimmedSuffix
+                } else if !detail.isEmpty {
+                    conciseSuffix = detail.count > 24 ? "…" + String(detail.suffix(24)) : detail
+                } else {
+                    conciseSuffix = "\(position + 1)"
+                }
+
+                var candidateName: String
+                if original.loungeName.hasSuffix("…") {
+                    if let sepRange = original.loungeName.range(of: " · ") {
+                        let prefixHead = String(original.loungeName[..<sepRange.lowerBound])
+                        candidateName = "\(prefixHead) · \(conciseSuffix)"
+                    } else if let terminal = original.terminal, !terminal.isEmpty {
+                        candidateName = "\(terminal) · \(conciseSuffix)"
+                    } else {
+                        candidateName = conciseSuffix
+                    }
+                } else {
+                    candidateName = "\(original.loungeName)（\(conciseSuffix)）"
+                }
+
+                var candidateKey = TravelLoungeEntryRecord.makeDedupKey(
+                    city: original.city,
+                    stationName: original.stationName,
+                    terminal: original.terminal,
+                    loungeName: candidateName
+                )
+                if usedNamesInGroup.contains(candidateName.lowercased()) || usedKeys.contains(candidateKey) {
+                    // Try trailing portion of locationDetail when differing characters appear past char 24 of suffix.
+                    let tailSlice = detail.count > 24 ? "…" + String(detail.suffix(24)) : detail
+                    if !tailSlice.isEmpty && tailSlice != conciseSuffix {
+                        let tailCandidate = original.loungeName.hasSuffix("…")
+                            ? (original.terminal.map { "\($0) · \(tailSlice)" } ?? tailSlice)
+                            : "\(original.loungeName)（\(tailSlice)）"
+                        let tailKey = TravelLoungeEntryRecord.makeDedupKey(
+                            city: original.city,
+                            stationName: original.stationName,
+                            terminal: original.terminal,
+                            loungeName: tailCandidate
+                        )
+                        if !usedNamesInGroup.contains(tailCandidate.lowercased()) && !usedKeys.contains(tailKey) {
+                            candidateName = tailCandidate
+                            candidateKey = tailKey
+                        }
+                    }
+                }
+                var ordinal = 2
+                let baseCandidate = candidateName
+                while usedNamesInGroup.contains(candidateName.lowercased()) || usedKeys.contains(candidateKey) {
+                    candidateName = "\(baseCandidate)（\(ordinal)）"
+                    candidateKey = TravelLoungeEntryRecord.makeDedupKey(
+                        city: original.city,
+                        stationName: original.stationName,
+                        terminal: original.terminal,
+                        loungeName: candidateName
+                    )
+                    ordinal += 1
+                }
+
+                usedNamesInGroup.insert(candidateName.lowercased())
+                usedKeys.insert(candidateKey)
+                result[idx].loungeName = candidateName
+            }
+        }
+        return result
+    }
+
+    private static func adjustedCommonPrefix(of strings: [String]) -> String {
+        let nonEmpty = strings.filter { !$0.isEmpty }
+        guard var prefix = nonEmpty.first, nonEmpty.count >= 2 else { return "" }
+        for s in nonEmpty.dropFirst() {
+            prefix = String(zip(prefix, s).prefix(while: { $0 == $1 }).map(\.0))
+            if prefix.isEmpty { return "" }
+        }
+        // Avoid splitting mid-number or mid-ASCII-word (e.g. "12号" vs "15号" -> keep "12号"/"15号" intact)
+        while let last = prefix.last, last.isASCII && (last.isNumber || last.isLetter) {
+            prefix.removeLast()
+        }
+        return prefix
+    }
+
+    private static func mergeTransferDrafts(
+        ai: [TravelTransferDraft],
+        deterministic: [TravelTransferDraft]
+    ) -> [TravelTransferDraft] {
+        var merged = ai
+        for det in deterministic {
+            if let matchIdx = merged.firstIndex(where: { transfersMatch($0, det) }) {
+                let existing = merged[matchIdx]
+                merged[matchIdx] = TravelTransferDraft(
+                    id: existing.id,
+                    countryRegion: existing.countryRegion == "中国内地" ? det.countryRegion : existing.countryRegion,
+                    city: existing.city.isEmpty ? det.city : existing.city,
+                    stationName: existing.stationName.isEmpty ? det.stationName : existing.stationName,
+                    stationCode: existing.stationCode ?? det.stationCode,
+                    stationKind: existing.stationKind,
+                    supportedAreas: existing.supportedAreas.isEmpty ? det.supportedAreas : existing.supportedAreas,
+                    excludedAreas: existing.excludedAreas.isEmpty ? det.excludedAreas : existing.excludedAreas,
+                    distanceLimitKm: existing.distanceLimitKm ?? det.distanceLimitKm,
+                    vehicleTypes: existing.vehicleTypes.isEmpty ? det.vehicleTypes : existing.vehicleTypes,
+                    bookingLeadTime: existing.bookingLeadTime ?? det.bookingLeadTime,
+                    surchargeNote: existing.surchargeNote ?? det.surchargeNote,
+                    notes: existing.notes ?? det.notes
+                )
+            } else {
+                merged.append(det)
+            }
+        }
+        return merged
+    }
+
+    private static func transfersMatch(_ lhs: TravelTransferDraft, _ rhs: TravelTransferDraft) -> Bool {
+        if TravelTransferEntryRecord.makeDedupKey(city: lhs.city, stationName: lhs.stationName)
+            == TravelTransferEntryRecord.makeDedupKey(city: rhs.city, stationName: rhs.stationName) {
+            return true
+        }
+        if let lc = lhs.stationCode, let rc = rhs.stationCode, !lc.isEmpty, lc == rc, lhs.city == rhs.city {
+            return true
+        }
+        return false
+    }
+
+    private static func mergeLoungeDrafts(
+        ai: [TravelLoungeDraft],
+        deterministic: [TravelLoungeDraft]
+    ) -> [TravelLoungeDraft] {
+        var merged = ai
+        for det in deterministic {
+            if let matchIdx = merged.firstIndex(where: { loungesMatch($0, det) }) {
+                let existing = merged[matchIdx]
+                merged[matchIdx] = TravelLoungeDraft(
+                    id: existing.id,
+                    countryRegion: existing.countryRegion == "中国内地" ? det.countryRegion : existing.countryRegion,
+                    city: existing.city.isEmpty ? det.city : existing.city,
+                    stationName: existing.stationName.isEmpty ? det.stationName : existing.stationName,
+                    stationCode: existing.stationCode ?? det.stationCode,
+                    stationKind: existing.stationKind,
+                    terminal: existing.terminal ?? det.terminal,
+                    loungeName: existing.loungeName.isEmpty ? det.loungeName : existing.loungeName,
+                    locationDetail: existing.locationDetail ?? det.locationDetail,
+                    securityArea: existing.securityArea == .unknown ? det.securityArea : existing.securityArea,
+                    domesticOrInternational: existing.domesticOrInternational ?? det.domesticOrInternational,
+                    openHours: existing.openHours ?? det.openHours,
+                    features: existing.features.isEmpty ? det.features : existing.features,
+                    guestRule: existing.guestRule ?? det.guestRule,
+                    notes: existing.notes ?? det.notes
+                )
+            } else {
+                merged.append(det)
+            }
+        }
+        return merged
+    }
+
+    private static func loungesMatch(_ lhs: TravelLoungeDraft, _ rhs: TravelLoungeDraft) -> Bool {
+        if TravelLoungeEntryRecord.makeDedupKey(
+            city: lhs.city, stationName: lhs.stationName, terminal: lhs.terminal, loungeName: lhs.loungeName
+        ) == TravelLoungeEntryRecord.makeDedupKey(
+            city: rhs.city, stationName: rhs.stationName, terminal: rhs.terminal, loungeName: rhs.loungeName
+        ) {
+            return true
+        }
+        let sameStation = (lhs.stationCode != nil && lhs.stationCode == rhs.stationCode)
+            || (lhs.city == rhs.city && lhs.stationName == rhs.stationName)
+        guard sameStation else { return false }
+        let terminalCompatible = lhs.terminal == nil || rhs.terminal == nil || lhs.terminal == rhs.terminal
+        guard terminalCompatible else { return false }
+        let ln = lhs.loungeName.lowercased()
+        let rn = rhs.loungeName.lowercased()
+        return ln.contains(rn) || rn.contains(ln)
+    }
+
+    private static func deduplicateStrings(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        return items.filter { seen.insert($0).inserted }
+    }
+
     // MARK: - Column Scoring & Header Matching
+
+    private static func isPlausibleHeaderCell(_ cell: String) -> Bool {
+        let trimmed = cell.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
+        if trimmed.contains("。") || trimmed.contains("！") || trimmed.contains("？") {
+            return false
+        }
+        // Reject prose "label: value" fragments like "预约须知: 提前6小时"
+        if let colonIdx = trimmed.firstIndex(where: { $0 == ":" || $0 == "：" }) {
+            let after = trimmed[trimmed.index(after: colonIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty {
+                return false
+            }
+        }
+        // Reject numeric rule phrases like "提前6小时" or "免费65公里"
+        if firstMatch(in: trimmed, pattern: #"\d+\s*(?:小时|分钟|天|公里|km|KM|元|¥|次|点|人)"#) != nil {
+            return false
+        }
+        return true
+    }
 
     private static func scoreHeaderRow(_ row: [String], kind: TravelBenefitKind) -> Int {
         let keywords: [String] = kind == .lounge
@@ -1411,6 +1943,7 @@ public enum TravelBenefitDocumentParser {
             : ["城市", "机场", "站点", "支持区域", "覆盖", "服务范围", "不含", "公里", "里程", "车型", "预约", "city", "airport", "area"]
         var hits = 0
         for cell in row {
+            guard isPlausibleHeaderCell(cell) else { continue }
             let lower = cell.lowercased()
             if keywords.contains(where: { lower.contains($0) }) {
                 hits += 1
@@ -1433,23 +1966,23 @@ public enum TravelBenefitDocumentParser {
             let h = raw.lowercased().replacingOccurrences(of: " ", with: "")
             if map["country"] == nil && (h.contains("国家") || h.contains("境内") || h.contains("country")) {
                 map["country"] = idx
-            } else if map["city"] == nil && (h == "城市" || h.contains("所在城市") || h == "地区" || h == "city") {
-                map["city"] = idx
-            } else if map["code"] == nil && (h.contains("三字码") || h.contains("iata") || h.contains("机场代码")) {
+            } else if map["code"] == nil && (h.contains("三字码") || h.contains("iata") || h.contains("机场代码") || h.contains("城市代码")) {
                 map["code"] = idx
+            } else if map["city"] == nil && (h.contains("城市") || h == "地区" || h.contains("city")) && !h.contains("不含") && !h.contains("除外") {
+                map["city"] = idx
             } else if map["station"] == nil && (h.contains("机场") || h.contains("高铁") || h.contains("车站") || h.contains("站点") || h.contains("airport") || h.contains("station")) {
                 map["station"] = idx
             } else if kind == .lounge {
                 if map["terminal"] == nil && (h.contains("航站楼") || h.contains("楼宇") || h.contains("terminal")) {
                     map["terminal"] = idx
-                } else if map["lounge"] == nil && (h.contains("贵宾厅") || h.contains("贵宾室") || h.contains("休息室") || h.contains("厅名") || h.contains("lounge")) {
+                } else if map["location"] == nil && (h.contains("位置") || h.contains("地址") || h.contains("指引") || h.contains("location")) {
+                    map["location"] = idx
+                } else if map["lounge"] == nil && (h.contains("贵宾厅") || h.contains("贵宾室") || h.contains("休息室") || h.contains("厅名") || h.contains("lounge") || (h.contains("贵宾") && !h.contains("时间"))) {
                     map["lounge"] = idx
                 } else if map["security"] == nil && (h.contains("安检")) {
                     map["security"] = idx
                 } else if map["domestic"] == nil && (h.contains("国内") || h.contains("国际") || h.contains("航班类型")) {
                     map["domestic"] = idx
-                } else if map["location"] == nil && (h.contains("位置") || h.contains("地址") || h.contains("指引") || h.contains("location")) {
-                    map["location"] = idx
                 } else if map["hours"] == nil && (h.contains("营业") || h.contains("开放") || h.contains("服务时间") || h.contains("hours")) {
                     map["hours"] = idx
                 } else if map["guest"] == nil && (h.contains("携伴") || h.contains("带人")) {
@@ -1493,14 +2026,102 @@ public enum TravelBenefitDocumentParser {
         return String(data: data, encoding: .utf16)
     }
 
-    private static func detectDelimiter(in text: String) -> Character {
-        let sampleLines = text.components(separatedBy: .newlines).prefix(8).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    static func detectDelimiter(in text: String) -> Character? {
+        let sampleLines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .prefix(12)
+        guard !sampleLines.isEmpty else { return nil }
         let tabCount = sampleLines.reduce(0) { $0 + $1.filter { $0 == "\t" }.count }
         let pipeCount = sampleLines.reduce(0) { $0 + $1.filter { $0 == "|" }.count }
         let commaCount = sampleLines.reduce(0) { $0 + $1.filter { $0 == "," }.count }
         if tabCount >= sampleLines.count { return "\t" }
         if pipeCount >= sampleLines.count * 2 && pipeCount > commaCount { return "|" }
-        return ","
+        if commaCount >= sampleLines.count * 2 { return "," }
+        return nil
+    }
+
+    /// Detects whether arbitrary pasted/PDF text is a genuine structured table rather than prose with commas.
+    static func detectGenuineTable(
+        in text: String,
+        kind: TravelBenefitKind
+    ) -> (delimiter: Character, rows: [[String]])? {
+        let candidates: [Character] = ["\t", "|", ","]
+        var bestMatch: (delimiter: Character, rows: [[String]], headerScore: Int, priority: Int)?
+
+        for (priority, delimiter) in candidates.enumerated() {
+            guard text.contains(delimiter) else { continue }
+            let rawRows = parseDelimitedRows(text, delimiter: delimiter)
+            let nonEmpty = rawRows
+                .map { $0.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } }
+                .filter { $0.contains(where: { !$0.isEmpty }) }
+            guard nonEmpty.count >= 2 else { continue }
+
+            // Criterion A: Recognized header row (bestScore >= 2) with at least one location column and data rows.
+            let (headerIdx, bestScore) = locateHeaderRow(in: nonEmpty, kind: kind)
+            if bestScore >= 2 {
+                let headerRow = nonEmpty[headerIdx]
+                let dataRows = Array(nonEmpty.dropFirst(headerIdx + 1))
+                let colMap = resolveColumnMap(headers: headerRow, kind: kind)
+                let hasLocationColumn = colMap["city"] != nil || colMap["station"] != nil
+                let hasStructuredData = dataRows.contains(where: { $0.count >= 2 })
+                if headerRow.count >= 3 && hasLocationColumn && hasStructuredData {
+                    let candidate = (delimiter: delimiter, rows: rawRows, headerScore: bestScore, priority: priority)
+                    if bestMatch == nil || candidate.headerScore > bestMatch!.headerScore {
+                        bestMatch = candidate
+                    }
+                    continue
+                }
+            }
+
+            // Criterion B: Headerless multi-row table with consistent delimiter counts and short non-prose cells.
+            let wideRows = nonEmpty.filter { $0.count >= 3 }
+            guard wideRows.count >= 2, wideRows.count * 2 >= nonEmpty.count else { continue }
+
+            let colCounts = wideRows.map(\.count)
+            var freq: [Int: Int] = [:]
+            for c in colCounts { freq[c, default: 0] += 1 }
+            guard let modeCols = freq.max(by: { $0.value < $1.value })?.key else { continue }
+            let consistentCount = colCounts.filter { abs($0 - modeCols) <= 1 }.count
+            guard consistentCount * 4 >= wideRows.count * 3 else { continue }
+
+            let looksLikeProse = wideRows.contains { row in
+                let col0 = row[0]
+                let col1 = row[1]
+                if col0.count > 18 || col1.count > 36 { return true }
+                let prosePunct = CharacterSet(charactersIn: ":：。！？")
+                if col0.rangeOfCharacter(from: prosePunct) != nil { return true }
+                if col1.rangeOfCharacter(from: CharacterSet(charactersIn: "。！？")) != nil { return true }
+                if row.contains(where: { $0.contains("。") }) { return true }
+                return false
+            }
+            if looksLikeProse { continue }
+
+            let totalCells = wideRows.reduce(0) { $0 + $1.count }
+            let totalChars = wideRows.reduce(0) { sum, row in sum + row.reduce(0) { $0 + $1.count } }
+            guard totalCells > 0, (totalChars / totalCells) <= 30 else { continue }
+
+            if delimiter == "," {
+                // For headerless comma-separated lines, require real travel location signals in col 0 / col 1
+                // so natural-language comma lists never get misclassified as CSV.
+                let hasTravelSignal = wideRows.contains { row in
+                    let c0 = TravelLocationCatalog.normalizeCity(row[0], stationName: row[1])
+                    let c1 = row[1].lowercased()
+                    let isKnownCity = TravelLocationCatalog.airports.contains(where: { $0.city == c0 })
+                    let isStation = c1.contains("机场") || c1.contains("高铁") || c1.hasSuffix("站") || c1.contains("airport") || c1.contains("station")
+                    return isKnownCity || isStation
+                }
+                guard hasTravelSignal else { continue }
+            }
+
+            let candidate = (delimiter: delimiter, rows: rawRows, headerScore: 0, priority: priority)
+            if bestMatch == nil {
+                bestMatch = candidate
+            }
+        }
+
+        return bestMatch.map { ($0.delimiter, $0.rows) }
     }
 
     static func parseDelimitedRows(_ text: String, delimiter: Character) -> [[String]] {
@@ -1756,7 +2377,7 @@ enum XLSXSimpleReader {
         let sharedStrings = entries["xl/sharedStrings.xml"].map(parseSharedStrings) ?? []
         let sheetPaths = entries.keys
             .filter { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }
-            .sorted()
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         guard !sheetPaths.isEmpty else { throw ReaderError.invalidArchive }
         return sheetPaths.compactMap { path in
             guard let xmlData = entries[path] else { return nil }
@@ -1862,26 +2483,42 @@ enum XLSXSimpleReader {
             var strings: [String] = []
             var inSI = false
             var inT = false
+            var rubyDepth = 0
             var current = ""
 
+            private func localName(_ elementName: String) -> String {
+                if let colon = elementName.lastIndex(of: ":") {
+                    return String(elementName[elementName.index(after: colon)...])
+                }
+                return elementName
+            }
+
             func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-                if elementName == "si" {
+                let name = localName(elementName)
+                if name == "si" {
                     inSI = true
+                    rubyDepth = 0
                     current = ""
-                } else if inSI && elementName == "t" {
+                } else if inSI && name == "rPh" {
+                    rubyDepth += 1
+                } else if inSI && rubyDepth == 0 && name == "t" {
                     inT = true
                 }
             }
 
             func parser(_ parser: XMLParser, foundCharacters string: String) {
-                if inT { current.append(string) }
+                if inT && rubyDepth == 0 { current.append(string) }
             }
 
             func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-                if elementName == "t" {
+                let name = localName(elementName)
+                if name == "t" {
                     inT = false
-                } else if elementName == "si" {
+                } else if name == "rPh" {
+                    rubyDepth = max(0, rubyDepth - 1)
+                } else if name == "si" {
                     inSI = false
+                    rubyDepth = 0
                     strings.append(current)
                 }
             }
@@ -1902,40 +2539,55 @@ enum XLSXSimpleReader {
             var currentCellType = ""
             var inV = false
             var inInlineT = false
+            var rubyDepth = 0
             var buffer = ""
 
             init(sharedStrings: [String]) {
                 self.sharedStrings = sharedStrings
             }
 
+            private func localName(_ elementName: String) -> String {
+                if let colon = elementName.lastIndex(of: ":") {
+                    return String(elementName[elementName.index(after: colon)...])
+                }
+                return elementName
+            }
+
             func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-                if elementName == "row" {
+                let name = localName(elementName)
+                if name == "row" {
                     currentCells = [:]
                     currentColIndex = 0
-                } else if elementName == "c" {
+                } else if name == "c" {
                     currentCellType = attributeDict["t"] ?? ""
                     if let ref = attributeDict["r"], let col = columnIndex(from: ref) {
                         currentColIndex = col
                     }
+                    rubyDepth = 0
                     buffer = ""
-                } else if elementName == "v" {
+                } else if name == "rPh" {
+                    rubyDepth += 1
+                } else if name == "v" {
                     inV = true
                     buffer = ""
-                } else if elementName == "t" {
+                } else if name == "t" && rubyDepth == 0 {
                     inInlineT = true
                 }
             }
 
             func parser(_ parser: XMLParser, foundCharacters string: String) {
-                if inV || inInlineT { buffer.append(string) }
+                if inV || (inInlineT && rubyDepth == 0) { buffer.append(string) }
             }
 
             func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-                if elementName == "v" {
+                let name = localName(elementName)
+                if name == "v" {
                     inV = false
-                } else if elementName == "t" {
+                } else if name == "t" {
                     inInlineT = false
-                } else if elementName == "c" {
+                } else if name == "rPh" {
+                    rubyDepth = max(0, rubyDepth - 1)
+                } else if name == "c" {
                     let value: String
                     if currentCellType == "s", let idx = Int(buffer.trimmingCharacters(in: .whitespacesAndNewlines)),
                        idx >= 0, idx < sharedStrings.count {
@@ -1945,7 +2597,8 @@ enum XLSXSimpleReader {
                     }
                     currentCells[currentColIndex] = value
                     currentColIndex += 1
-                } else if elementName == "row" {
+                    rubyDepth = 0
+                } else if name == "row" {
                     if let maxCol = currentCells.keys.max() {
                         var line = [String](repeating: "", count: maxCol + 1)
                         for (col, val) in currentCells { line[col] = val }

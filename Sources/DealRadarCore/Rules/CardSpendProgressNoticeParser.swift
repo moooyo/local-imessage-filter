@@ -18,6 +18,7 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
     public let occurredDay: CivilDate
     public let occurredTimestamp: String
     public let hasExactTimeOfDay: Bool
+    public let receivedAt: String?
     let channel: SpendChannelEvidence
 
     public init(
@@ -30,7 +31,9 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
         occurredDay: CivilDate,
         occurredTimestamp: String,
         hasExactTimeOfDay: Bool,
-        transaction: String = ""
+        transaction: String = "",
+        receivedAt: String? = nil,
+        isWeChatPayNotice: Bool = false
     ) {
         self.last4 = last4
         self.issuerKey = issuerKey
@@ -41,7 +44,12 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
         self.occurredDay = occurredDay
         self.occurredTimestamp = occurredTimestamp
         self.hasExactTimeOfDay = hasExactTimeOfDay
-        channel = SpendChannelEvidence(transaction: transaction, merchant: merchantLabel)
+        self.receivedAt = receivedAt
+        channel = SpendChannelEvidence(
+            transaction: transaction,
+            merchant: merchantLabel,
+            explicitMethod: isWeChatPayNotice ? .weChat : nil
+        )
     }
 
     public var signedAmountMinorUnits: Int64 {
@@ -54,40 +62,49 @@ public struct ParsedCardSpendNotice: Equatable, Hashable, Sendable {
 /// (`1A` / `2A`), deduplicates cross-channel (`messages` <-> `wx_official`) notifications for the same transaction,
 /// and atomically synchronizes linked rolling-expiry points batches (`3A`).
 public enum CardSpendProgressNoticeParser {
-    private static let excludedMarkers: [String] = [
+    /// Always disqualify the entire notice regardless of footer position.
+    private static let fullTextExcludedMarkers: [String] = [
         "mp.weixin.qq.com",
         "验证码", "驗證碼", "动态码", "校验码", "动态密码", "确认码", "授权码",
+        "交易失败提醒", "交易未成功", "失败类型",
+        "积分余额提醒",
+    ]
+
+    /// Checked on the pre-footer action slice (and structured `交易类型` line) so promotional footers after
+    /// `可用额度`/`点击` never drop real spend notices.
+    private static let actionExcludedMarkers: [String] = [
         "拒收请回复", "退订请回复", "拒收回复", "诚邀您参与", "点击报名", "先到先得", "限时优惠", "名额有限",
-        "账单分期", "现金分期", "分期利息", "分期还款", "可申请办理", "最低还款", "临时额度", "临额调整", "可临时提额", "预授信",
+        "账单分期", "现金分期", "消费分期", "分期利息", "分期还款", "可申请办理", "最低还款", "临时额度", "临额调整", "可临时提额", "预授信",
         "本期账单", "账单金额", "账单人民币", "应还款额", "到期还款日", "最后还款日", "还款成功", "还款交易提醒", "账单已还清", "仍需还款",
         "存款", "朝朝宝", "转数快", "跨行转账", "自动转入", "非柜面支出限额",
         "刷卡金转入", "刷卡金返还", "刷卡金撤销", "返现撤销", "返现扣回", "返现退回", "刷卡金退回", "刷卡金扣回", "立返金撤销",
-        "交易失败提醒", "交易未成功", "失败类型",
-        "积分余额提醒", "消费达标", "消费满", "笔笔返", "已活动达标",
+        "消费达标", "消费满", "笔笔返", "已活动达标",
     ]
 
-    private static let unsupportedCurrencyMarkers: [String] = [
-        "EUR", "JPY", "GBP", "AUD", "CAD", "SGD", "TWD", "KRW", "CHF", "THB", "MYR",
-        "欧元", "日元", "英镑", "澳元", "加元", "新币", "新加坡元", "台币", "新台币", "韩元", "泰铢",
+    private static let nonSpendTypeMarkers: [String] = [
+        "取现", "取現", "提现", "提現", "年费", "年費", "自动还款", "自動還款", "溢缴款", "溢繳款",
     ]
 
-    private static let shortcodeIssuerMap: [(suffix: String, key: String)] = [
-        ("95555", "cmb"),
-        ("95599", "abc"),
-        ("95533", "ccb"),
-        ("95558", "citic"),
-        ("95508", "cgb"),
-        ("95588", "icbc"),
-        ("95561", "cib"),
-        ("95566", "boc"),
-        ("95559", "bocom"),
-        ("95528", "spdb"),
-        ("95511", "pingan"),
-        ("95595", "ceb"),
-        ("95568", "cmbc"),
-        ("95577", "hxb"),
-        ("95580", "psbc"),
+    private static let unsupportedChineseCurrencyMarkers: [String] = [
+        "欧元", "歐元", "日元", "日圓", "英镑", "英鎊", "澳元", "加元",
+        "新币", "新加坡元", "台币", "新台币", "新台幣", "韩元", "韓元", "泰铢", "泰銖",
+        "瑞郎", "瑞士法郎", "纽元", "新西兰元", "马币", "€", "£",
     ]
+
+    /// Unsupported prefixed/postfixed dollar currencies rejected before bare `$` can match `.usd`.
+    private static let unsupportedDollarRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:(?<![A-Za-z])(?:SG|NT|TW|AU|CA|NZ|MX|S|A|C)\$\s*[-+]?\d|\d\s*(?:SG|NT|TW|AU|CA|NZ|MX|S|A|C)\$(?![A-Za-z]))"#
+    )
+
+    /// Word-boundary ISO currency codes adjacent to an amount or currency delimiter (never matching merchant names like AUDI / AUDIO / ACADEMY / ARCADE / EUROPE).
+    private static let unsupportedISOAdjacentRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?:(?<![A-Za-z])(?:EUR|JPY|GBP|AUD|CAD|SGD|TWD|KRW|CHF|THB|MYR|NZD|MXN)(?![A-Za-z])\s*[-+]?\d|\d\s*[（(]?\s*(?<![A-Za-z])(?:EUR|JPY|GBP|AUD|CAD|SGD|TWD|KRW|CHF|THB|MYR|NZD|MXN)(?![A-Za-z]))"#
+    )
+
+    /// Standalone word-boundary ISO currency code check used only on amount-only fragments (e.g. `交易金额：...`).
+    private static let unsupportedISOStandaloneRegex = try! NSRegularExpression(
+        pattern: #"(?i)(?<![A-Za-z])(?:EUR|JPY|GBP|AUD|CAD|SGD|TWD|KRW|CHF|THB|MYR|NZD|MXN)(?![A-Za-z])"#
+    )
 
     private static let bankContextKeywords: [String] = [
         "信用卡", "广发卡", "龙卡", "运通卡", "联名卡", "白金卡", "银行卡",
@@ -104,42 +121,47 @@ public enum CardSpendProgressNoticeParser {
     private static let last4Regexes: [NSRegularExpression] = [
         try! NSRegularExpression(pattern: #"(?:尾[号號](?:[为為])?|卡末|結尾(?:號碼)?|结尾(?:号码)?|卡[号號][末后](?:4|四)位)\s*[:：]?\s*[（(]?\s*(\d{4})(?!\d)"#),
         try! NSRegularExpression(pattern: #"您\s*(\d{4})\s*的(?:信用|借记|储蓄)?卡"#),
-        try! NSRegularExpression(pattern: #"(?:信用卡|广发卡|龙卡|银联卡)\s*[（(]?\s*(?:尾[号號]|-)?\s*(\d{4})\s*[）)]?(?!\d)"#),
+        try! NSRegularExpression(pattern: #"(?:信用卡|广发卡|龙卡|银联卡)\s*[（(]?\s*(?:尾[号號]|-)?\s*(\d{4})(?!\d|年)\s*[）)]?(?!\d|年)"#),
         try! NSRegularExpression(pattern: #"(?:】|\s|^)(\d{4})\s*卡片"#),
     ]
+
+    private static let structuredTypeLineRegex = try! NSRegularExpression(
+        pattern: #"交易类型[：:]\s*([^\r\n]+)"#
+    )
 
     private static let structuredAmountLineRegex = try! NSRegularExpression(
         pattern: #"交易金额[：:]\s*([^\r\n。；]+)"#
     )
 
     private static let structuredRefundTypeRegex = try! NSRegularExpression(
-        pattern: #"交易类型[：:]\s*[^\r\n]*(?:退款|退货|退税|撤销)"#
+        pattern: #"交易类型[：:]\s*[^\r\n]*(?:退款|退货|退税|撤[销消]|冲正|退回)"#
     )
 
     private static let inlineRefundRegex = try! NSRegularExpression(
-        pattern: #"(?:消费退货(?:/退税)?|消费退款(?:/退税)?|消费撤销|交易撤销|退货|退款)\s*(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|¥|￥|\$)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
+        pattern: #"(?:消费退货(?:/退税)?|消费退款(?:/退税)?|消费撤[销消]|交易撤[销消]|消费冲正|交易冲正|消费退回|退货|退款|冲正|退回|撤[销消])\s*(?:(-)\s*)?(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|HK\$|US\$|RMB|¥|￥|(?<![A-Za-z])\$)\s*)?(?:(-)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
     )
 
     private static let inlineSpendRegex = try! NSRegularExpression(
-        pattern: #"(?:支出\([^)\r\n]*消费[^)\r\n]*\)|卡付款交易\s*[:：]?|(?<=信用卡結尾\d{4})有|(?<=信用卡结尾\d{4})有|消费)\s*(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|¥|￥|\$)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
+        pattern: #"(?:支出\([^)\r\n]*消费[^)\r\n]*\)|卡付款交易\s*[:：]?|(?<=信用卡結尾\d{4})有|(?<=信用卡结尾\d{4})有|消费)\s*(?:(-)\s*)?(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|HK\$|US\$|RMB|¥|￥|(?<![A-Za-z])\$)\s*)?(?:(-)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
     )
 
     /// WeChat Pay official-account payment notice (`微信支付`):
     /// e.g. `已支付¥996.50 — 使用广发银行信用卡(2102)支付¥996.50 优惠...`
     private static let wechatPayCardSpendRegex = try! NSRegularExpression(
-        pattern: #"使用([^\s()（）]{2,20}?)(?:信用卡|银行卡)\s*[（(]\s*(\d{4})\s*[）)]\s*支付\s*(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|¥|￥|\$)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
+        pattern: #"使用([^\s()（）]{2,20}?)(?:信用卡|银行卡)\s*[（(]\s*(\d{4})\s*[）)]\s*支付\s*(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|HK\$|US\$|RMB|¥|￥|(?<![A-Za-z])\$)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
     )
 
     private static let structuredTimeLineRegex = try! NSRegularExpression(
         pattern: #"交易时间[：:]\s*([^\r\n]+)"#
     )
 
+    /// Captures ONLY the currency+amount after `結尾/结尾 \d{4}` so card `last4` is never parsed as the spend amount.
     private static let hsbcInlineSpendRegex = try! NSRegularExpression(
-        pattern: #"(?:結尾(?:號碼)?|结尾(?:号码)?)\s*\d{4}[^\r\n]{0,20}(?:CNY|USD|HKD)\s*(\d[\d,]*(?:\.\d{1,2})?)"#
+        pattern: #"(?:結尾(?:號碼)?|结尾(?:号码)?)\s*\d{4}[^\r\n]{0,20}((?:-\s*)?(?:CNY|USD|HKD|HK\$|US\$|RMB|人民币|人民幣|美元|港币|港幣|¥|￥|(?<![A-Za-z])\$)\s*(?:-\s*)?\d[\d,]*(?:\.\d{1,2})?)"#
     )
 
     private static let amountTokenRegex = try! NSRegularExpression(
-        pattern: #"(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|¥|￥|\$)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
+        pattern: #"(?:(-)\s*)?(?:(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|HK\$|US\$|RMB|¥|￥|(?<![A-Za-z])\$)\s*)?(?:(-)\s*)?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:[（(]?\s*(人民币|人民幣|美元|港币|港幣|CNY|USD|HKD|RMB|元)\s*[）)]?)?"#
     )
 
     private static let isoDateTimeRegex = try! NSRegularExpression(
@@ -178,17 +200,43 @@ public enum CardSpendProgressNoticeParser {
     ]
 
     /// Deterministically parses a personal bank spend or refund notice (`messages` or `wx_official`).
-    /// Returns `nil` for non-bank messages, articles, marketing, OTPs, statements, repayments, or unsupported currencies.
+    /// Returns `nil` for non-bank messages, debit-card alerts, articles, marketing, OTPs, statements, repayments,
+    /// non-spend transaction types, or unsupported currencies.
     public static func parse(_ source: SourceRecord) -> ParsedCardSpendNotice? {
         guard source.kind == .messages || source.kind == .wxOfficial else { return nil }
         let text = source.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        if excludedMarkers.contains(where: { text.contains($0) }) {
+        if fullTextExcludedMarkers.contains(where: { text.contains($0) }) {
             return nil
         }
 
+        // Reject explicit debit-card notices when no credit-card context is present.
+        if (text.contains("借记卡") || text.contains("储蓄卡") || text.contains("借記卡") || text.contains("儲蓄卡"))
+            && !text.contains("信用卡") {
+            return nil
+        }
+
+        // Trim trailing balance / promotional footer BEFORE checking promotional excluded markers so real
+        // large-spend notices carrying installment or campaign footers after `可用额度`/`点击` are preserved.
+        let actionSlice = sliceBeforeBalanceFooter(text)
         let ns = text as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
+        let structuredTypeLine: String? = {
+            if let m = structuredTypeLineRegex.firstMatch(in: text, range: fullRange),
+               m.range(at: 1).location != NSNotFound {
+                return ns.substring(with: m.range(at: 1))
+            }
+            return nil
+        }()
+        if actionExcludedMarkers.contains(where: { actionSlice.contains($0) })
+            || (structuredTypeLine.map({ line in actionExcludedMarkers.contains(where: { line.contains($0) }) }) ?? false) {
+            return nil
+        }
+        if hasExcludedNonSpendType(in: actionSlice)
+            || (structuredTypeLine.map(hasExcludedNonSpendType(in:)) ?? false) {
+            return nil
+        }
+
         if orderSuffixFalsePositiveRegex.firstMatch(in: text, range: fullRange) != nil {
             return nil
         }
@@ -199,11 +247,10 @@ public enum CardSpendProgressNoticeParser {
 
         guard let last4 = extractLast4(from: text) else { return nil }
 
-        // Trim trailing balance / promotional footer so we never accidentally capture available credit limits.
-        let actionSlice = sliceBeforeBalanceFooter(text)
         guard let (direction, amountMinorUnits, currency) = extractAmountAndDirection(
             fullText: text,
-            actionSlice: actionSlice
+            actionSlice: actionSlice,
+            structuredTypeLine: structuredTypeLine
         ) else {
             return nil
         }
@@ -220,6 +267,11 @@ public enum CardSpendProgressNoticeParser {
             receivedAt: source.receivedAt
         )
         let merchant = extractMerchant(from: text)
+        let isWeChatPayNotice = source.kind == .wxOfficial && (
+            IssuerRegistry.canonicalKey(for: source.senderId ?? "") == "wechatpay"
+                || source.streamKey == "wxdb:gh_3dfda90e39d6"
+                || wechatPayCardSpendRegex.firstMatch(in: text, range: fullRange) != nil
+        )
 
         return ParsedCardSpendNotice(
             last4: last4,
@@ -231,7 +283,9 @@ public enum CardSpendProgressNoticeParser {
             occurredDay: occurredDay,
             occurredTimestamp: occurredTimestamp,
             hasExactTimeOfDay: hasExactTimeOfDay,
-            transaction: actionSlice
+            transaction: actionSlice,
+            receivedAt: source.receivedAt,
+            isWeChatPayNotice: isWeChatPayNotice
         )
     }
 
@@ -366,7 +420,9 @@ public enum CardSpendProgressNoticeParser {
         in holdings: [HoldingRecord]
     ) -> HoldingRecord? {
         let candidates = holdings.filter { h in
-            guard h.active, h.kind == .card, h.last4 == notice.last4 else { return false }
+            guard h.active, h.kind == .card,
+                  h.cardType == .credit || h.cardType == nil,
+                  h.last4 == notice.last4 else { return false }
             if let key = notice.issuerKey {
                 return IssuerRegistry.canonicalKey(for: h.institution) == key
             }
@@ -420,9 +476,14 @@ public enum CardSpendProgressNoticeParser {
             }
         }
         if let sender = senderId?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+            if let matched = IssuerRegistry.matchSenderShortcode(sender), matched.domain == .bank {
+                return matched.key
+            }
             let digits = sender.filter(\.isNumber)
-            for item in shortcodeIssuerMap where digits.hasSuffix(item.suffix) {
-                return item.key
+            if digits.hasPrefix("86"),
+               let matched = IssuerRegistry.matchSenderShortcode(String(digits.dropFirst(2))),
+               matched.domain == .bank {
+                return matched.key
             }
             if let known = IssuerRegistry.matchKnownIssuer(rawIssuer: sender), known.domain == .bank {
                 return known.key
@@ -443,6 +504,39 @@ public enum CardSpendProgressNoticeParser {
             return "hsbc"
         }
         return nil
+    }
+
+    private static func hasExcludedNonSpendType(in text: String) -> Bool {
+        if nonSpendTypeMarkers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        if (text.contains("预授权") || text.contains("預授權"))
+            && !text.contains("预授权完成") && !text.contains("預授權完成") {
+            return true
+        }
+        return false
+    }
+
+    private static func containsUnsupportedCurrency(in text: String, isAmountOnlyFragment: Bool = false) -> Bool {
+        if unsupportedChineseCurrencyMarkers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        let ns = text as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        if unsupportedDollarRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        if unsupportedISOAdjacentRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        if isAmountOnlyFragment && unsupportedISOStandaloneRegex.firstMatch(in: text, range: range) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static func hasRefundKeyword(in text: String) -> Bool {
+        ["冲正", "退回", "退款", "退货", "撤销", "撤消"].contains(where: { text.contains($0) })
     }
 
     private static func extractLast4(from text: String) -> String? {
@@ -471,7 +565,8 @@ public enum CardSpendProgressNoticeParser {
 
     private static func extractAmountAndDirection(
         fullText: String,
-        actionSlice: String
+        actionSlice: String,
+        structuredTypeLine: String?
     ) -> (ParsedCardSpendNotice.Direction, Int64, MeasureUnit)? {
         let nsFull = fullText as NSString
         let fullRange = NSRange(location: 0, length: nsFull.length)
@@ -480,8 +575,12 @@ public enum CardSpendProgressNoticeParser {
         if let amtLineMatch = structuredAmountLineRegex.firstMatch(in: fullText, range: fullRange),
            amtLineMatch.range(at: 1).location != NSNotFound {
             let amtLine = nsFull.substring(with: amtLineMatch.range(at: 1))
+            let typeText = structuredTypeLine ?? actionSlice
             let isRefund = structuredRefundTypeRegex.firstMatch(in: fullText, range: fullRange) != nil
-                || fullText.contains("消费退款") || fullText.contains("消费退货") || fullText.contains("消费撤销")
+                || hasRefundKeyword(in: typeText)
+                || fullText.contains("消费退款") || fullText.contains("消费退货")
+                || fullText.contains("消费撤销") || fullText.contains("消费撤消")
+                || fullText.contains("消费冲正") || fullText.contains("交易冲正")
             let isSpend = !isRefund && (
                 fullText.contains("消费")
                     || fullText.contains("预授权完成")
@@ -490,25 +589,25 @@ public enum CardSpendProgressNoticeParser {
                     || fullText.contains("成功交易")
             )
             guard isRefund || isSpend else { return nil }
-            guard let (minorUnits, currency) = parseAmountAndCurrency(from: amtLine) else { return nil }
-            return (isRefund ? .refund : .spend, minorUnits, currency)
+            guard let (minorUnits, currency, isNegative) = parseAmountAndCurrency(
+                from: amtLine,
+                isAmountOnlyFragment: true
+            ) else { return nil }
+            let direction: ParsedCardSpendNotice.Direction = (isRefund || isNegative) ? .refund : .spend
+            return (direction, minorUnits, currency)
         }
 
         // 1b. WeChat Pay official-account payment notice (`使用XXX银行信用卡(XXXX)支付¥...`).
-        if !fullText.contains("退款"),
-           !fullText.contains("退货"),
-           !fullText.contains("退回"),
-           !fullText.contains("撤销"),
+        if !hasRefundKeyword(in: actionSlice),
            let wxMatch = wechatPayCardSpendRegex.firstMatch(in: fullText, range: fullRange) {
             let matchedSlice = nsFull.substring(with: wxMatch.range)
-            let preCurrency = wxMatch.range(at: 3).location != NSNotFound ? nsFull.substring(with: wxMatch.range(at: 3)) : nil
-            let rawNumber = wxMatch.range(at: 4).location != NSNotFound
-                ? nsFull.substring(with: wxMatch.range(at: 4)).replacingOccurrences(of: ",", with: "")
-                : ""
-            let postCurrency = wxMatch.range(at: 5).location != NSNotFound ? nsFull.substring(with: wxMatch.range(at: 5)) : nil
-            if let decimal = Decimal(string: rawNumber), decimal > 0 {
-                let upperSlice = matchedSlice.uppercased()
-                if !unsupportedCurrencyMarkers.contains(where: { upperSlice.contains($0) || matchedSlice.contains($0) }),
+            if !containsUnsupportedCurrency(in: matchedSlice) {
+                let preCurrency = wxMatch.range(at: 3).location != NSNotFound ? nsFull.substring(with: wxMatch.range(at: 3)) : nil
+                let rawNumber = wxMatch.range(at: 4).location != NSNotFound
+                    ? nsFull.substring(with: wxMatch.range(at: 4)).replacingOccurrences(of: ",", with: "")
+                    : ""
+                let postCurrency = wxMatch.range(at: 5).location != NSNotFound ? nsFull.substring(with: wxMatch.range(at: 5)) : nil
+                if let decimal = Decimal(string: rawNumber), decimal > 0,
                    let unit = resolveCurrency(pre: preCurrency, post: postCurrency) {
                     let qty = ScaledQuantity(decimal: decimal, unit: unit)
                     if qty.minorUnits > 0, qty.minorUnits <= 10_000_000_000 {
@@ -521,56 +620,72 @@ public enum CardSpendProgressNoticeParser {
         let nsAction = actionSlice as NSString
         let actionRange = NSRange(location: 0, length: nsAction.length)
 
-        // 2. Inline bank SMS refund / reversal (checked before spend because "消费退货" contains "消费").
+        // 2. Inline bank SMS refund / reversal (checked before spend because "消费退货"/"消费冲正" contain "消费").
         if let match = inlineRefundRegex.firstMatch(in: actionSlice, range: actionRange) {
-            guard let (minorUnits, currency) = parseCapturedAmount(match: match, in: nsAction, context: actionSlice) else {
+            guard let (minorUnits, currency, _) = parseCapturedAmount(match: match, in: nsAction, context: actionSlice) else {
                 return nil
             }
             return (.refund, minorUnits, currency)
         }
 
-        // 3. Inline bank SMS spend.
+        // 3. Inline bank SMS spend (negative sign or reversal wording in actionSlice still resolves to `.refund`).
         if let match = inlineSpendRegex.firstMatch(in: actionSlice, range: actionRange) {
-            guard let (minorUnits, currency) = parseCapturedAmount(match: match, in: nsAction, context: actionSlice) else {
+            guard let (minorUnits, currency, isNegative) = parseCapturedAmount(match: match, in: nsAction, context: actionSlice) else {
                 return nil
             }
-            return (.spend, minorUnits, currency)
+            let direction: ParsedCardSpendNotice.Direction = (isNegative || hasRefundKeyword(in: actionSlice)) ? .refund : .spend
+            return (direction, minorUnits, currency)
         }
 
-        // 4. HSBC compact SMS format: `信用卡結尾7583有CNY1,541.00交易(CTRIP)`
-        if let match = hsbcInlineSpendRegex.firstMatch(in: actionSlice, range: actionRange) {
-            let matchedText = nsAction.substring(with: match.range)
-            guard let (minorUnits, currency) = parseAmountAndCurrency(from: matchedText) else { return nil }
-            return (.spend, minorUnits, currency)
+        // 4. HSBC compact SMS format: extract ONLY the currency+amount captured after `結尾/结尾 \d{4}`.
+        if let match = hsbcInlineSpendRegex.firstMatch(in: actionSlice, range: actionRange),
+           match.range(at: 1).location != NSNotFound {
+            guard !containsUnsupportedCurrency(in: actionSlice) else { return nil }
+            let amountFragment = nsAction.substring(with: match.range(at: 1))
+            guard let (minorUnits, currency, isNegative) = parseAmountAndCurrency(
+                from: amountFragment,
+                isAmountOnlyFragment: true
+            ) else { return nil }
+            let direction: ParsedCardSpendNotice.Direction = (isNegative || hasRefundKeyword(in: actionSlice)) ? .refund : .spend
+            return (direction, minorUnits, currency)
         }
 
         return nil
     }
 
-    private static func parseAmountAndCurrency(from fragment: String) -> (Int64, MeasureUnit)? {
-        let upper = fragment.uppercased()
-        if unsupportedCurrencyMarkers.contains(where: { upper.contains($0) || fragment.contains($0) }) {
+    private static func parseAmountAndCurrency(
+        from fragment: String,
+        isAmountOnlyFragment: Bool = false
+    ) -> (Int64, MeasureUnit, Bool)? {
+        if containsUnsupportedCurrency(in: fragment, isAmountOnlyFragment: isAmountOnlyFragment) {
             return nil
         }
         let ns = fragment as NSString
         let range = NSRange(location: 0, length: ns.length)
         guard let match = amountTokenRegex.firstMatch(in: fragment, range: range) else { return nil }
-        return parseCapturedAmount(match: match, in: ns, context: fragment)
+        return parseCapturedAmount(
+            match: match,
+            in: ns,
+            context: fragment,
+            isAmountOnlyFragment: isAmountOnlyFragment
+        )
     }
 
     private static func parseCapturedAmount(
         match: NSTextCheckingResult,
         in ns: NSString,
-        context: String
-    ) -> (Int64, MeasureUnit)? {
-        let upperContext = context.uppercased()
-        if unsupportedCurrencyMarkers.contains(where: { upperContext.contains($0) || context.contains($0) }) {
+        context: String,
+        isAmountOnlyFragment: Bool = false
+    ) -> (Int64, MeasureUnit, Bool)? {
+        if containsUnsupportedCurrency(in: context, isAmountOnlyFragment: isAmountOnlyFragment) {
             return nil
         }
-        let preCurrency = match.range(at: 1).location != NSNotFound ? ns.substring(with: match.range(at: 1)) : nil
-        guard match.range(at: 2).location != NSNotFound else { return nil }
-        let rawNumber = ns.substring(with: match.range(at: 2)).replacingOccurrences(of: ",", with: "")
-        let postCurrency = match.range(at: 3).location != NSNotFound ? ns.substring(with: match.range(at: 3)) : nil
+        let hasLeadingMinus = match.range(at: 1).location != NSNotFound
+        let preCurrency = match.range(at: 2).location != NSNotFound ? ns.substring(with: match.range(at: 2)) : nil
+        let hasInnerMinus = match.range(at: 3).location != NSNotFound
+        guard match.range(at: 4).location != NSNotFound else { return nil }
+        let rawNumber = ns.substring(with: match.range(at: 4)).replacingOccurrences(of: ",", with: "")
+        let postCurrency = match.range(at: 5).location != NSNotFound ? ns.substring(with: match.range(at: 5)) : nil
 
         guard let decimal = Decimal(string: rawNumber), decimal > 0 else { return nil }
         let qty = ScaledQuantity(decimal: decimal, unit: .cny)
@@ -578,14 +693,14 @@ public enum CardSpendProgressNoticeParser {
 
         let unit = resolveCurrency(pre: preCurrency, post: postCurrency)
         guard let unit else { return nil }
-        return (qty.minorUnits, unit)
+        return (qty.minorUnits, unit, hasLeadingMinus || hasInnerMinus)
     }
 
     private static func resolveCurrency(pre: String?, post: String?) -> MeasureUnit? {
         for token in [pre, post].compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }) where !token.isEmpty {
             let up = token.uppercased()
-            if up == "USD" || token == "美元" || token == "$" { return .usd }
-            if up == "HKD" || token == "港币" || token == "港幣" { return .hkd }
+            if up == "HKD" || up == "HK$" || token == "港币" || token == "港幣" { return .hkd }
+            if up == "USD" || up == "US$" || token == "美元" || token == "$" { return .usd }
             if up == "CNY" || up == "RMB" || token == "人民币" || token == "人民幣" || token == "¥" || token == "￥" || token == "元" {
                 return .cny
             }
@@ -605,7 +720,7 @@ public enum CardSpendProgressNoticeParser {
         if let m = isoDateTimeRegex.firstMatch(in: text, range: full),
            let year = Int(ns.substring(with: m.range(at: 1))), (2000...2100).contains(year),
            let month = Int(ns.substring(with: m.range(at: 2))), (1...12).contains(month),
-           let day = Int(ns.substring(with: m.range(at: 3))), (1...31).contains(day),
+           let day = Int(ns.substring(with: m.range(at: 3))), (1...CivilDate.daysInMonth(year: year, month: month)).contains(day),
            let hour = Int(ns.substring(with: m.range(at: 4))), (0...23).contains(hour),
            let minute = Int(ns.substring(with: m.range(at: 5))), (0...59).contains(minute) {
             let sec = (m.range(at: 6).location != NSNotFound ? Int(ns.substring(with: m.range(at: 6))) : nil) ?? 0
@@ -617,26 +732,30 @@ public enum CardSpendProgressNoticeParser {
         if let m = fullDateTimeRegex.firstMatch(in: text, range: full),
            let rawYear = Int(ns.substring(with: m.range(at: 1))),
            let month = Int(ns.substring(with: m.range(at: 2))), (1...12).contains(month),
-           let day = Int(ns.substring(with: m.range(at: 3))), (1...31).contains(day),
+           let day = Int(ns.substring(with: m.range(at: 3))),
            let hour = Int(ns.substring(with: m.range(at: 4))), (0...23).contains(hour),
            let minute = Int(ns.substring(with: m.range(at: 5))), (0...59).contains(minute) {
             let year = rawYear < 100 ? (2000 + rawYear) : rawYear
-            let sec = (m.range(at: 6).location != NSNotFound ? Int(ns.substring(with: m.range(at: 6))) : nil) ?? 0
-            let civil = CivilDate(year: year, month: month, day: day)
-            let iso = makeShanghaiTimestamp(day: civil, hour: hour, minute: minute, second: min(59, max(0, sec))) ?? receivedAt
-            return (civil, iso, true)
+            if (1...CivilDate.daysInMonth(year: year, month: month)).contains(day) {
+                let sec = (m.range(at: 6).location != NSNotFound ? Int(ns.substring(with: m.range(at: 6))) : nil) ?? 0
+                let civil = CivilDate(year: year, month: month, day: day)
+                let iso = makeShanghaiTimestamp(day: civil, hour: hour, minute: minute, second: min(59, max(0, sec))) ?? receivedAt
+                return (civil, iso, true)
+            }
         }
 
         if let m = monthDayTimeRegex.firstMatch(in: text, range: full),
            let month = Int(ns.substring(with: m.range(at: 1))), (1...12).contains(month),
-           let day = Int(ns.substring(with: m.range(at: 2))), (1...31).contains(day),
+           let day = Int(ns.substring(with: m.range(at: 2))),
            let hour = Int(ns.substring(with: m.range(at: 3))), (0...23).contains(hour),
            let minute = Int(ns.substring(with: m.range(at: 4))), (0...59).contains(minute) {
             let year = inferYear(month: month, near: fallbackDay)
-            let sec = (m.range(at: 5).location != NSNotFound ? Int(ns.substring(with: m.range(at: 5))) : nil) ?? 0
-            let civil = CivilDate(year: year, month: month, day: day)
-            let iso = makeShanghaiTimestamp(day: civil, hour: hour, minute: minute, second: min(59, max(0, sec))) ?? receivedAt
-            return (civil, iso, true)
+            if (1...CivilDate.daysInMonth(year: year, month: month)).contains(day) {
+                let sec = (m.range(at: 5).location != NSNotFound ? Int(ns.substring(with: m.range(at: 5))) : nil) ?? 0
+                let civil = CivilDate(year: year, month: month, day: day)
+                let iso = makeShanghaiTimestamp(day: civil, hour: hour, minute: minute, second: min(59, max(0, sec))) ?? receivedAt
+                return (civil, iso, true)
+            }
         }
 
         if let m = dayOnlyTimeRegex.firstMatch(in: text, range: full),
@@ -645,39 +764,62 @@ public enum CardSpendProgressNoticeParser {
            let minute = Int(ns.substring(with: m.range(at: 3))), (0...59).contains(minute) {
             var year = fallbackDay.year
             var month = fallbackDay.month
-            // Handle 1st-of-month delayed SMS referencing last day of previous month.
+            // Handle 1st-of-month delayed SMS referencing last day of previous month,
+            // and reverse month-boundary clock skew (e.g., Dec 31 receiving `01日00:00` -> Jan 1 next year).
             if day > fallbackDay.day + 15 {
                 month -= 1
                 if month == 0 {
                     month = 12
                     year -= 1
                 }
+            } else if fallbackDay.day > day + 15 {
+                month += 1
+                if month == 13 {
+                    month = 1
+                    year += 1
+                }
             }
-            let sec = (m.range(at: 4).location != NSNotFound ? Int(ns.substring(with: m.range(at: 4))) : nil) ?? 0
-            let civil = CivilDate(year: year, month: month, day: day)
-            let iso = makeShanghaiTimestamp(day: civil, hour: hour, minute: minute, second: min(59, max(0, sec))) ?? receivedAt
-            return (civil, iso, true)
+            if (1...CivilDate.daysInMonth(year: year, month: month)).contains(day) {
+                let sec = (m.range(at: 4).location != NSNotFound ? Int(ns.substring(with: m.range(at: 4))) : nil) ?? 0
+                let civil = CivilDate(year: year, month: month, day: day)
+                let iso = makeShanghaiTimestamp(day: civil, hour: hour, minute: minute, second: min(59, max(0, sec))) ?? receivedAt
+                return (civil, iso, true)
+            }
         }
 
         if let m = monthDayOnlyRegex.firstMatch(in: text, range: full),
            let month = Int(ns.substring(with: m.range(at: 1))), (1...12).contains(month),
-           let day = Int(ns.substring(with: m.range(at: 2))), (1...31).contains(day) {
+           let day = Int(ns.substring(with: m.range(at: 2))) {
             let year = inferYear(month: month, near: fallbackDay)
-            let civil = CivilDate(year: year, month: month, day: day)
-            let iso: String
-            if civil == fallbackDay {
-                iso = receivedAt
-            } else {
-                iso = makeShanghaiTimestamp(day: civil, hour: 12, minute: 0, second: 0) ?? receivedAt
+            if (1...CivilDate.daysInMonth(year: year, month: month)).contains(day) {
+                let civil = CivilDate(year: year, month: month, day: day)
+                let iso: String
+                if civil == fallbackDay {
+                    iso = receivedAt
+                } else {
+                    iso = makeShanghaiTimestamp(day: civil, hour: 12, minute: 0, second: 0) ?? receivedAt
+                }
+                return (civil, iso, false)
             }
-            return (civil, iso, false)
         }
 
         if let m = timeOnlyRegex.firstMatch(in: text, range: full),
            let hour = Int(ns.substring(with: m.range(at: 1))), (0...23).contains(hour),
            let minute = Int(ns.substring(with: m.range(at: 2))), (0...59).contains(minute) {
-            let iso = makeShanghaiTimestamp(day: fallbackDay, hour: hour, minute: minute, second: 0) ?? receivedAt
-            return (fallbackDay, iso, true)
+            var resolvedDay = fallbackDay
+            if let receivedDate = ISO8601Timestamp.date(from: receivedAt),
+               let candidateISO = makeShanghaiTimestamp(day: fallbackDay, hour: hour, minute: minute, second: 0),
+               let candidateDate = ISO8601Timestamp.date(from: candidateISO) {
+                // Midnight rollback: SMS arriving at 00:00:10 with "23:59" belongs to the previous civil day.
+                if candidateDate.timeIntervalSince(receivedDate) > 6 * 3600 {
+                    resolvedDay = fallbackDay.addingDays(-1)
+                } else if receivedDate.timeIntervalSince(candidateDate) > 23 * 3600 + 1800 {
+                    // Symmetric tiny clock skew across midnight: 23:59:50 receiving "00:00".
+                    resolvedDay = fallbackDay.addingDays(1)
+                }
+            }
+            let iso = makeShanghaiTimestamp(day: resolvedDay, hour: hour, minute: minute, second: 0) ?? receivedAt
+            return (resolvedDay, iso, true)
         }
 
         // Receipt time is not proof that the swipe occurred after a same-day signup or baseline.

@@ -65,11 +65,78 @@ public final class AttachmentStore: Sendable {
         try Data(contentsOf: fileURL(for: ref))
     }
 
+    /// Summary of orphaned files removed by `reclaimUnreferencedAttachments`.
+    public struct ReclaimReport: Equatable, Sendable {
+        public let removedAttachmentFiles: Int
+        public let removedStaleTempFiles: Int
+
+        public var totalRemoved: Int {
+            removedAttachmentFiles + removedStaleTempFiles
+        }
+    }
+
     public func removeIfPresent(sha256: String, ext: String) throws {
         let url = fileURL(sha256: sha256, ext: ext)
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// Removes attachment files whose SHA-256 stem is absent from `referencedHashes`, as well as leftover
+    /// `.tmp-*` staging files older than `staleTempAgeSeconds` (default 1 hour).
+    @discardableResult
+    public func reclaimUnreferencedAttachments(
+        referencedHashes: Set<String>,
+        staleTempAgeSeconds: TimeInterval = 3600,
+        now: Date = Date()
+    ) throws -> ReclaimReport {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directoryURL.path) else {
+            return ReclaimReport(removedAttachmentFiles: 0, removedStaleTempFiles: 0)
+        }
+        let keep = Set(
+            referencedHashes
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let entries = try fm.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: []
+        )
+        var removedAttachments = 0
+        var removedTemps = 0
+        for url in entries {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+            guard values?.isRegularFile == true else { continue }
+            let name = url.lastPathComponent
+            if name.hasPrefix(".tmp-") {
+                if let mtime = values?.contentModificationDate,
+                   now.timeIntervalSince(mtime) >= staleTempAgeSeconds {
+                    do {
+                        try fm.removeItem(at: url)
+                        removedTemps += 1
+                    } catch CocoaError.fileNoSuchFile {
+                        continue
+                    }
+                }
+                continue
+            }
+            if name.hasPrefix(".") { continue }
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            if !keep.contains(stem) && !keep.contains(name.lowercased()) {
+                do {
+                    try fm.removeItem(at: url)
+                    removedAttachments += 1
+                } catch CocoaError.fileNoSuchFile {
+                    continue
+                }
+            }
+        }
+        return ReclaimReport(
+            removedAttachmentFiles: removedAttachments,
+            removedStaleTempFiles: removedTemps
+        )
     }
 
     private func writeAtomicallyWithFsync(data: Data, tempURL: URL, destinationURL: URL) throws {

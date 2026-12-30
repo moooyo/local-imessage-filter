@@ -721,7 +721,9 @@ public final class SourceRepository: Sendable {
     }
 
     /// Requeues existing sources for reanalysis on the requested lane(s), clearing any prior `failure_reason`
-    /// using narrow column-only `UPDATE` statements.
+    /// using narrow column-only `UPDATE` statements. When `resetDiscover` is true, increments `sources.revision`
+    /// and synchronizes pending `receipt_facts.source_revision` so `OfferRepository.commitDiscovery` applies
+    /// corrected non-nil fields as a new source revision.
     @discardableResult
     public func requeueSourcesForReanalysis(
         ids: [String],
@@ -734,7 +736,10 @@ public final class SourceRepository: Sendable {
         guard !unique.isEmpty else { return 0 }
         return try db.write { db in
             var setClauses: [String] = []
-            if resetDiscover { setClauses.append("discover_status = 'pending'") }
+            if resetDiscover {
+                setClauses.append("discover_status = 'pending'")
+                setClauses.append("revision = revision + 1")
+            }
             if resetFact { setClauses.append("fact_status = 'pending'") }
             setClauses.append("failure_reason = NULL")
             setClauses.append("updated_at = ?")
@@ -752,6 +757,17 @@ public final class SourceRepository: Sendable {
                     arguments: StatementArguments(args)
                 )
                 total += db.changesCount
+                if resetDiscover {
+                    try db.execute(
+                        sql: """
+                            UPDATE receipt_facts
+                            SET source_revision = (SELECT revision FROM sources WHERE sources.id = receipt_facts.source_id),
+                                version = version + 1
+                            WHERE decision = 'pending' AND source_id IN (\(placeholders))
+                        """,
+                        arguments: StatementArguments(chunk)
+                    )
+                }
             }
             return total
         }

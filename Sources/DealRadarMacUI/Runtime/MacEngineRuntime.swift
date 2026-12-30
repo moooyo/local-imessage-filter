@@ -247,6 +247,7 @@ public final class MacEngineRuntime {
     @ObservationIgnored private var airlineConsecutiveAutoFailures: [String: Int] = [:]
     @ObservationIgnored private var airlineCredentialEpoch: [String: UInt64] = [:]
     @ObservationIgnored private var lastTrashPurgeDay: CivilDate?
+    @ObservationIgnored private var wakeNetworkGraceUntil: Date?
     @ObservationIgnored private var lastNotificationReconcileAt: Date?
     @ObservationIgnored private var onDataChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var onStatsChanged: (@MainActor () -> Void)?
@@ -507,6 +508,25 @@ public final class MacEngineRuntime {
         }
     }
 
+    /// Defers background network polling briefly after macOS wakes from sleep so Wi-Fi/DHCP can settle
+    /// instead of tripping immediate failure backoffs.
+    public func notifySystemDidWake(graceSeconds: TimeInterval = 12) {
+        let deadline = Date().addingTimeInterval(max(0, graceSeconds))
+        if let existing = wakeNetworkGraceUntil, existing > deadline { return }
+        wakeNetworkGraceUntil = deadline
+    }
+
+    private func waitForWakeNetworkGraceIfNeeded() async {
+        guard let deadline = wakeNetworkGraceUntil else { return }
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining > 0 {
+            try? await Task.sleep(for: .seconds(remaining))
+        }
+        if let current = wakeNetworkGraceUntil, current <= Date() {
+            wakeNetworkGraceUntil = nil
+        }
+    }
+
     /// Automatically hard-deletes 30-day expired trash items at most once per business day.
     @discardableResult
     public func purgeExpiredTrashIfDue(now: Date = Date(), retentionDays: Int = 30) async -> Int {
@@ -514,9 +534,10 @@ public final class MacEngineRuntime {
         if lastTrashPurgeDay == today { return 0 }
         let cutoff = now.addingTimeInterval(-TimeInterval(max(1, retentionDays)) * 86_400)
         let repo = self.offerRepo
+        let attachStore = self.attachmentStore
         let nowISO = ISO8601Timestamp.string(from: now)
         let purged = await Task.detached(priority: .utility) {
-            (try? repo.purgeExpiredTrash(olderThan: cutoff, now: nowISO)) ?? 0
+            (try? repo.purgeExpiredTrash(olderThan: cutoff, now: nowISO, attachmentStore: attachStore)) ?? 0
         }.value
         lastTrashPurgeDay = today
         if purged > 0 {
@@ -705,6 +726,9 @@ public final class MacEngineRuntime {
         if connectionChanged || !wxDBStatus.isAvailable {
             wxDBStatus = await wxDBAdapter.probeStatus()
         }
+        if wxDBStatus.isAvailable || connectionChanged {
+            wxDBConsecutiveFailures = 0
+        }
 
         if isStarted && !isPaused {
             startWxDBPollingIfEnabled()
@@ -767,6 +791,7 @@ public final class MacEngineRuntime {
                 let failureIndex = min(self?.wxDBConsecutiveFailures ?? 0, backoffSteps.count - 1)
                 let delaySeconds = backoffSteps[max(0, failureIndex)]
                 try? await Task.sleep(for: .seconds(delaySeconds))
+                await self?.waitForWakeNetworkGraceIfNeeded()
                 guard !Task.isCancelled,
                       let self,
                       !self.isPaused,
@@ -1056,21 +1081,25 @@ public final class MacEngineRuntime {
                     let targets = trivialTargets
                     let noticeBatch = trivialBankNoticeSources
                     let wRepo = self.walletRepo
-                    let (markedCount, syncedBilling, syncedSpend) = try await Task.detached(priority: .utility) {
-                        let synced = (try? CardBillingCycleSMSParser.syncHoldings(
+                    let (markedCount, billingReport, syncedSpend) = try await Task.detached(priority: .utility) {
+                        let report = try? CardBillingCycleSMSParser.syncHoldingsReport(
                             from: noticeBatch,
                             walletRepository: wRepo
-                        )) ?? []
+                        )
                         let spend = (try? CardSpendProgressNoticeParser.syncParticipations(
                             from: noticeBatch,
                             walletRepository: wRepo
                         )) ?? []
                         let done = try repo.markSourcesDoneBatch(targets)
-                        return (done, synced, spend)
+                        return (done, report, spend)
                     }.value
                     processedCount += markedCount
-                    if !syncedBilling.isEmpty || !syncedSpend.isEmpty {
-                        anyContentDeltaAcrossRun = true
+                    let didPersistBilling = billingReport?.didPersistAnyHolding ?? false
+                    let hasVisibleBilling = !(billingReport?.visibleChanges.isEmpty ?? true)
+                    if didPersistBilling || !syncedSpend.isEmpty {
+                        if hasVisibleBilling || !syncedSpend.isEmpty {
+                            anyContentDeltaAcrossRun = true
+                        }
                         onDataChanged?()
                     } else {
                         onStatsChanged?()
@@ -1362,7 +1391,7 @@ public final class MacEngineRuntime {
     @discardableResult
     public func reconcileNotifications(now: Date = Date()) async -> NotificationReconcileSummary? {
         do {
-            let summary = try await reconciler.reconcile(now: now, localTimeZone: .current)
+            let summary = try await reconciler.reconcile(now: now, localTimeZone: .autoupdatingCurrent)
             lastNotificationReconcileAt = now
             lastReconcileSummary = summary
             return summary
@@ -1411,10 +1440,13 @@ public final class MacEngineRuntime {
         airlineSilentAutoLoginDisabledIDs.remove(entitlementId)
     }
 
-    public func latestAirlineSMSVerificationCode(forIssuer issuerName: String) async -> AirlineSMSVerificationCodeMatch? {
+    public func latestAirlineSMSVerificationCode(
+        forIssuer issuerName: String,
+        since: Date? = nil
+    ) async -> AirlineSMSVerificationCodeMatch? {
         let adapter = self.messagesAdapter
         return await Task.detached(priority: .userInitiated) {
-            adapter.latestAirlineVerificationCode(forIssuer: issuerName, withinSeconds: 180)
+            adapter.latestAirlineVerificationCode(forIssuer: issuerName, withinSeconds: 180, since: since)
         }.value
     }
 
@@ -1470,6 +1502,7 @@ public final class MacEngineRuntime {
             while !Task.isCancelled {
                 // Check hourly for accounts whose per-account interval has elapsed.
                 try? await Task.sleep(for: .seconds(3600))
+                await self?.waitForWakeNetworkGraceIfNeeded()
                 guard !Task.isCancelled,
                       let self,
                       !self.isPaused,
@@ -1481,6 +1514,7 @@ public final class MacEngineRuntime {
             while !Task.isCancelled {
                 // Lightweight keep-alive every 10 minutes for short-idle airline web sessions (e.g. Air China).
                 try? await Task.sleep(for: .seconds(600))
+                await self?.waitForWakeNetworkGraceIfNeeded()
                 guard !Task.isCancelled,
                       let self,
                       !self.isPaused,
@@ -1527,25 +1561,48 @@ public final class MacEngineRuntime {
             }
         }.value
 
-        var expiredAny = false
+        var expiredIDs: [String] = []
         for id in candidateIDs {
             guard !Task.isCancelled else { break }
             guard !refreshingAirlineEntitlementIDs.contains(id) else { continue }
             let startEpoch = airlineCredentialEpoch[id, default: 0]
             refreshingAirlineEntitlementIDs.insert(id)
-            defer { refreshingAirlineEntitlementIDs.remove(id) }
             let outcome = await Task.detached(priority: .utility) {
                 try? await service.keepAliveAccount(entitlementId: id)
             }.value
+            refreshingAirlineEntitlementIDs.remove(id)
             guard airlineCredentialEpoch[id, default: 0] == startEpoch else { continue }
             if outcome == .expired {
-                expiredAny = true
+                expiredIDs.append(id)
             }
         }
 
-        if expiredAny {
-            onDataChanged?()
-            await reconcileNotifications()
+        if !expiredIDs.isEmpty {
+            // Immediately attempt silent re-auth for expired short-session accounts that have an unblocked
+            // Keychain login account instead of leaving validity notifications suppressed for up to 12 hours.
+            var remainingExpired = false
+            for id in expiredIDs {
+                guard !Task.isCancelled else { break }
+                let canSilent = !airlineSilentAutoLoginDisabledIDs.contains(id)
+                    && savedAirlineLoginAccountEntitlementIDs.contains(id)
+                    && (airlineNextAutoRetryAt[id].map { Date() >= $0 } ?? true)
+                if canSilent {
+                    let reauthOutcome = await refreshAirlineAccount(
+                        entitlementId: id,
+                        userInitiated: false,
+                        allowSilentAutoLogin: true
+                    )
+                    if case .success = reauthOutcome {
+                        continue
+                    }
+                    recordAirlineAutoFailureBackoff(for: id)
+                }
+                remainingExpired = true
+            }
+            if remainingExpired {
+                onDataChanged?()
+                await reconcileNotifications()
+            }
         }
     }
 
@@ -1643,6 +1700,9 @@ public final class MacEngineRuntime {
                                     markNeedsReauthOnAuthFailure: !hasLiveData
                                 ).outcome) ?? .failed("重登后同步失败")
                             }.value
+                            guard airlineCredentialEpoch[entitlementId, default: 0] == startEpoch else {
+                                return .failed("航司登录态已更新，已忽略旧的静默重登结果")
+                            }
                             if case .success(let snap, _, _) = replayOutcome {
                                 clearAirlineAutoFailureBackoff(for: entitlementId)
                                 let summary = snap.summaryNote.isEmpty ? "已静默续签并同步" : snap.summaryNote
@@ -1858,12 +1918,14 @@ public final class MacEngineRuntime {
                 if let nextRetry = retryAfterMap[ent.id], now < nextRetry {
                     continue
                 }
-                // Never poll an already-expired session every hour unless an unblocked login credential exists.
+                // Never poll an already-expired session every hour unless an unblocked login credential exists;
+                // when one DOES exist, recover promptly without waiting for the full 12-hour interval.
                 if ent.airlineMetadata.sessionNeedsReauth {
-                    guard !disabledSilentIDs.contains(ent.id),
-                          loginStore.load(entitlementId: ent.id) != nil else {
-                        continue
+                    if !disabledSilentIDs.contains(ent.id),
+                       loginStore.load(entitlementId: ent.id) != nil {
+                        due.append(ent.id)
                     }
+                    continue
                 }
                 if AirlineMileageAPIClient.isDueForScheduledRefresh(credential: cred, intervalHours: interval, now: now) {
                     due.append(ent.id)

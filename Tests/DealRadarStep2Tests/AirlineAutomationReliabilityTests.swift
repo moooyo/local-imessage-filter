@@ -736,7 +736,7 @@ struct AirlineAutomationReliabilityTests {
 
     // MARK: - 7. AirlineSilentReauthState Improvements
 
-    @Test("AirlineSilentReauthState survives slow SPA renders, catches pre-submit errors/CAPTCHAs, and rejects anonymous portal returns")
+    @Test("AirlineSilentReauthState survives slow SPA renders, defers pre-submit errors until submit while catching CAPTCHAs immediately, and rejects anonymous portal returns")
     func silentReauthStateMachineReliability() {
         // 7A. Slow SPA hydration (10+ waitingForForm ticks on non-login start URL) never exhausts autofill
         var spaState = AirlineSilentReauthState()
@@ -753,8 +753,13 @@ struct AirlineAutomationReliabilityTests {
         #expect(spaState.evaluateAutoFillStep(.submitted, canonicalIssuer: "中国东方航空") == .continuePolling)
         #expect(spaState.hasSubmittedForm == true)
 
-        // 7B. Pre-submit error and CAPTCHA surface immediately before hasSubmittedForm == true
+        // 7B. Pre-submit errors wait until autofill submits, while post-submit errors and pre-submit CAPTCHAs surface immediately
         var preErrState = AirlineSilentReauthState()
+        #expect(
+            preErrState.evaluatePageState(.error("请阅读并同意用户协议"), canonicalIssuer: "中国南方航空")
+                == .continuePolling
+        )
+        #expect(preErrState.evaluateAutoFillStep(.submitted, canonicalIssuer: "中国南方航空") == .continuePolling)
         #expect(
             preErrState.evaluatePageState(.error("密码输入错误"), canonicalIssuer: "中国南方航空")
                 == .invalidCredentials(message: "密码输入错误")

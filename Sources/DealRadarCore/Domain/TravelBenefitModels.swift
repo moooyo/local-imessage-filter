@@ -120,6 +120,96 @@ public struct TravelProgramRules: Codable, Hashable, Sendable {
         )
     }
 
+    public struct PreviewRuleEdits: Sendable {
+        public var kind: TravelBenefitKind
+        public var bookingLeadTime: String
+        public var cancellationPolicy: String
+        public var guestPolicy: String
+        public var pointsCostNote: String
+        public var vehicleTypesText: String
+        public var vehicleTypesEdited: Bool
+        public var distanceLimitKmText: String
+        public var distanceLimitKmEdited: Bool
+
+        public init(
+            kind: TravelBenefitKind,
+            bookingLeadTime: String = "",
+            cancellationPolicy: String = "",
+            guestPolicy: String = "",
+            pointsCostNote: String = "",
+            vehicleTypesText: String = "",
+            vehicleTypesEdited: Bool = false,
+            distanceLimitKmText: String = "",
+            distanceLimitKmEdited: Bool = false
+        ) {
+            self.kind = kind
+            self.bookingLeadTime = bookingLeadTime
+            self.cancellationPolicy = cancellationPolicy
+            self.guestPolicy = guestPolicy
+            self.pointsCostNote = pointsCostNote
+            self.vehicleTypesText = vehicleTypesText
+            self.vehicleTypesEdited = vehicleTypesEdited
+            self.distanceLimitKmText = distanceLimitKmText
+            self.distanceLimitKmEdited = distanceLimitKmEdited
+        }
+    }
+
+    /// Applies user edits from the import preview form. When `vehicleTypesEdited` or
+    /// `distanceLimitKmEdited` is true, clearing a field persists `[]` / `nil` instead of
+    /// silently reverting to the parsed baseline value.
+    public func applyingPreviewEdits(_ edits: PreviewRuleEdits) -> TravelProgramRules {
+        let parsedVehicles = edits.vehicleTypesText
+            .components(separatedBy: CharacterSet(charactersIn: "、，,/; "))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let trimmedDistance = edits.distanceLimitKmText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedVehicles: [String]
+        let resolvedDistance: Int?
+        let resolvedBookingLead: String?
+        let resolvedCancelPolicy: String?
+        let resolvedGuestPolicy: String?
+        let resolvedPointsCost: String?
+
+        switch edits.kind {
+        case .transfer:
+            resolvedVehicles = edits.vehicleTypesEdited
+                ? parsedVehicles
+                : (parsedVehicles.isEmpty ? vehicleTypes : parsedVehicles)
+            if edits.distanceLimitKmEdited {
+                resolvedDistance = trimmedDistance.isEmpty ? nil : Int(trimmedDistance)
+            } else {
+                resolvedDistance = Int(trimmedDistance) ?? defaultDistanceLimitKm
+            }
+            resolvedBookingLead = edits.bookingLeadTime
+            resolvedCancelPolicy = edits.cancellationPolicy
+            resolvedGuestPolicy = guestPolicy
+            resolvedPointsCost = pointsCostNote
+
+        case .lounge:
+            resolvedVehicles = edits.vehicleTypesEdited ? parsedVehicles : vehicleTypes
+            resolvedDistance = edits.distanceLimitKmEdited
+                ? (trimmedDistance.isEmpty ? nil : Int(trimmedDistance))
+                : defaultDistanceLimitKm
+            resolvedBookingLead = bookingLeadTime
+            resolvedCancelPolicy = cancellationPolicy
+            resolvedGuestPolicy = edits.guestPolicy
+            resolvedPointsCost = edits.pointsCostNote
+        }
+
+        return TravelProgramRules(
+            bookingLeadTime: resolvedBookingLead,
+            cancellationPolicy: resolvedCancelPolicy,
+            guestPolicy: resolvedGuestPolicy,
+            vehicleTypes: resolvedVehicles,
+            defaultDistanceLimitKm: resolvedDistance,
+            freeWaitMinutes: freeWaitMinutes,
+            overageFee: overageFee,
+            pointsCostNote: resolvedPointsCost,
+            extraNotes: extraNotes
+        )
+    }
+
     private static func clean(_ raw: String?) -> String? {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty == false) ? trimmed : nil
@@ -228,6 +318,40 @@ public struct TravelProgramRecord: Codable, Hashable, Identifiable, Sendable, Fe
             return "\(programName)（\(provider)）"
         }
         return programName
+    }
+
+    /// Filters out inactive, deleted, or otherwise unavailable holding and entitlement IDs.
+    public static func pruneLinks(
+        holdingIds: some Sequence<String>,
+        entitlementIds: some Sequence<String>,
+        validHoldingIds: Set<String>,
+        validEntitlementIds: Set<String>
+    ) -> PrunedTravelProgramLinks {
+        let keptHoldings = Array(Set(holdingIds).intersection(validHoldingIds)).sorted()
+        let keptEntitlements = Array(Set(entitlementIds).intersection(validEntitlementIds)).sorted()
+        return PrunedTravelProgramLinks(holdingIds: keptHoldings, entitlementIds: keptEntitlements)
+    }
+
+    public func prunedLinks(
+        validHoldingIds: Set<String>,
+        validEntitlementIds: Set<String>
+    ) -> PrunedTravelProgramLinks {
+        Self.pruneLinks(
+            holdingIds: linkedHoldingIds,
+            entitlementIds: linkedEntitlementIds,
+            validHoldingIds: validHoldingIds,
+            validEntitlementIds: validEntitlementIds
+        )
+    }
+}
+
+public struct PrunedTravelProgramLinks: Equatable, Sendable {
+    public let holdingIds: [String]
+    public let entitlementIds: [String]
+
+    public init(holdingIds: [String], entitlementIds: [String]) {
+        self.holdingIds = holdingIds
+        self.entitlementIds = entitlementIds
     }
 }
 
@@ -350,6 +474,35 @@ public struct TravelLoungeEntryRecord: Codable, Hashable, Identifiable, Sendable
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .joined(separator: "|")
     }
+
+    /// Merges non-empty incoming fields onto `self` without wiping existing details
+    /// when an incremental snippet omits them.
+    public func mergedIncremental(with incoming: TravelLoungeEntryRecord, now: String) -> TravelLoungeEntryRecord {
+        let resolvedCountry = (incoming.countryRegion.isEmpty || incoming.countryRegion == "中国内地")
+            ? countryRegion
+            : incoming.countryRegion
+        var merged = TravelLoungeEntryRecord(
+            id: id,
+            programId: programId,
+            countryRegion: resolvedCountry,
+            city: incoming.city.isEmpty ? city : incoming.city,
+            stationName: incoming.stationName.isEmpty ? stationName : incoming.stationName,
+            stationCode: incoming.stationCode ?? stationCode,
+            stationKind: incoming.stationKind,
+            terminal: incoming.terminal ?? terminal,
+            loungeName: incoming.loungeName.isEmpty ? loungeName : incoming.loungeName,
+            locationDetail: incoming.locationDetail ?? locationDetail,
+            securityArea: incoming.securityArea == .unknown ? securityArea : incoming.securityArea,
+            domesticOrInternational: incoming.domesticOrInternational ?? domesticOrInternational,
+            openHours: incoming.openHours ?? openHours,
+            features: incoming.features.isEmpty ? features : incoming.features,
+            guestRule: incoming.guestRule ?? guestRule,
+            notes: incoming.notes ?? notes,
+            updatedAt: now
+        )
+        merged.dedupKey = dedupKey
+        return merged
+    }
 }
 
 public struct TravelTransferEntryRecord: Codable, Hashable, Identifiable, Sendable, FetchableRecord, PersistableRecord {
@@ -453,6 +606,33 @@ public struct TravelTransferEntryRecord: Codable, Hashable, Identifiable, Sendab
         [city, stationName]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .joined(separator: "|")
+    }
+
+    /// Merges non-empty incoming fields onto `self` without wiping existing details
+    /// when an incremental snippet omits them.
+    public func mergedIncremental(with incoming: TravelTransferEntryRecord, now: String) -> TravelTransferEntryRecord {
+        let resolvedCountry = (incoming.countryRegion.isEmpty || incoming.countryRegion == "中国内地")
+            ? countryRegion
+            : incoming.countryRegion
+        var merged = TravelTransferEntryRecord(
+            id: id,
+            programId: programId,
+            countryRegion: resolvedCountry,
+            city: incoming.city.isEmpty ? city : incoming.city,
+            stationName: incoming.stationName.isEmpty ? stationName : incoming.stationName,
+            stationCode: incoming.stationCode ?? stationCode,
+            stationKind: incoming.stationKind,
+            supportedAreas: incoming.supportedAreas.isEmpty ? supportedAreas : incoming.supportedAreas,
+            excludedAreas: incoming.excludedAreas.isEmpty ? excludedAreas : incoming.excludedAreas,
+            distanceLimitKm: incoming.distanceLimitKm ?? distanceLimitKm,
+            vehicleTypes: incoming.vehicleTypes.isEmpty ? vehicleTypes : incoming.vehicleTypes,
+            bookingLeadTime: incoming.bookingLeadTime ?? bookingLeadTime,
+            surchargeNote: incoming.surchargeNote ?? surchargeNote,
+            notes: incoming.notes ?? notes,
+            updatedAt: now
+        )
+        merged.dedupKey = dedupKey
+        return merged
     }
 
     private static func dedupStrings(_ values: [String]) -> [String] {

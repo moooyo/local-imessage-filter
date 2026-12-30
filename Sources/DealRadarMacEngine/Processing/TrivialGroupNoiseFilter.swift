@@ -74,8 +74,12 @@ public enum TrivialGroupNoiseFilter {
         "剩余应还款", "账单已出", "还款成功", "自动还款", "最后还款日",
         "临额调整", "临时额度", "发起退款", "退款人民币",
         "分期还款", "账单分期", "现金分期",
-        "里程账单已出炉", "防骚扰服务提醒", "外卖已放",
+        "防骚扰服务提醒", "外卖已放",
         "到期还款日", "账单人民币应还款额", "当期本息金额", "归还本金",
+    ]
+
+    private static let mileageExpiryMarkers: [String] = [
+        "到期", "过期", "作废", "清零", "即将失效",
     ]
 
     private static let cloudOpsAlertMarkers: [String] = [
@@ -112,7 +116,39 @@ public enum TrivialGroupNoiseFilter {
         "权益", "红包", "免单", "积分", "赠送", "中奖", "领取",
         "报名", "核销", "代金券", "满减", "立返", "刷卡金", "返还",
         "抽奖", "免息券", "加赠", "首刷", "开卡礼", "新户礼", "新客礼",
+        "里程", "到期", "券码", "消费券", "卡券", "获赠", "发放",
+        "到账", "累计", "还差", "进度", "扣减", "贵宾厅", "龙腾",
+        "接送机", "剩余", "E卡", "年费", "礼券", "立返金",
     ]
+
+    private static let lowercaseECardRegex = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z])e卡"#
+    )
+
+    /// Routine repayment / statement / credit-limit phrases whose embedded substrings
+    /// (`里程`, `到期`, `剩余`) do not signify a card benefit, expiry alert, or reward receipt.
+    private static let routineNonBenefitCompoundPhrases: [String] = [
+        "里程账单已出炉",
+        "到期还款日",
+        "到期还款",
+        "剩余应还款",
+        "剩余应还",
+        "剩余可用额度",
+        "剩余额度",
+        "剩余本金",
+    ]
+
+    private static func hasSMSBenefitGuard(in text: String) -> Bool {
+        var scrubbed = text
+        for phrase in routineNonBenefitCompoundPhrases where scrubbed.contains(phrase) {
+            scrubbed = scrubbed.replacingOccurrences(of: phrase, with: "")
+        }
+        if smsBenefitGuardKeywords.contains(where: { scrubbed.contains($0) }) {
+            return true
+        }
+        let range = NSRange(scrubbed.startIndex..<scrubbed.endIndex, in: scrubbed)
+        return lowercaseECardRegex.firstMatch(in: scrubbed, range: range) != nil
+    }
 
     private static let deterministicFactPassRegex = try! NSRegularExpression(
         pattern: #"刷卡金转入|刷卡金返还|刷卡金撤销|返现撤销|返现扣回|返现退回|刷卡金退回|刷卡金扣回|立返金撤销|您已达标|您本月已达标|已满足.{0,24}达标条件|已报名成功|报名成功|立减金.{0,16}券码|券码为[A-Za-z0-9]{6,}|可获得.{0,8}返现"#
@@ -149,12 +185,15 @@ public enum TrivialGroupNoiseFilter {
         let isTxnNotice = text.contains("交易结果通知")
             || (text.contains("交易金额：") && text.contains("可用额度："))
         guard isTxnNotice else { return false }
-        return !smsBenefitGuardKeywords.contains(where: { text.contains($0) })
+        return !hasSMSBenefitGuard(in: text)
     }
 
     /// Conservative zero-AI bypass for cloud ops alerts, OTPs, parcel pickup codes, routine bank transaction/bill
     /// alerts, brokerage/fund notices, and carrier alerts containing zero reward/offer/milestone signals.
     public static func shouldSkipRoutineBankSMS(_ source: SourceRecord) -> Bool {
+        if shouldForceFactGatePass(source) {
+            return false
+        }
         guard source.kind == .messages else { return false }
         guard source.assetHashes.isEmpty, source.attachmentRetryAttempts == 0 else { return false }
         let text = source.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,9 +212,13 @@ public enum TrivialGroupNoiseFilter {
             return true
         }
 
-        let hasBenefitGuard = smsBenefitGuardKeywords.contains(where: { text.contains($0) })
-        if hasBenefitGuard {
+        if hasSMSBenefitGuard(in: text) {
             return false
+        }
+
+        // Skip routine monthly mileage statements only when they contain no expiring/forfeited mileage cue.
+        if text.contains("里程账单已出炉") {
+            return !mileageExpiryMarkers.contains(where: { text.contains($0) })
         }
 
         if routineBankSMSMarkers.contains(where: { text.contains($0) }) {

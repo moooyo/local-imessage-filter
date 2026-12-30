@@ -115,13 +115,27 @@ public enum VisionPosterAnalyzer {
         }
     }
 
-    /// Reads pixel dimensions from an already-created `CGImageSource` without re-parsing image headers.
+    /// Reads EXIF orientation from an already-created `CGImageSource` without decoding pixels.
+    private static func exifOrientation(of cgSource: CGImageSource) -> CGImagePropertyOrientation {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(cgSource, 0, nil) as? [CFString: Any],
+              let raw = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value,
+              let orientation = CGImagePropertyOrientation(rawValue: raw) else {
+            return .up
+        }
+        return orientation
+    }
+
+    /// Reads visually oriented pixel dimensions from an already-created `CGImageSource` without decompressing pixels.
     private static func pixelDimensions(of cgSource: CGImageSource) -> (width: Int, height: Int)? {
         guard let props = CGImageSourceCopyPropertiesAtIndex(cgSource, 0, nil) as? [CFString: Any],
-              let width = props[kCGImagePropertyPixelWidth] as? Int,
-              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
               width > 0, height > 0 else {
             return nil
+        }
+        if let rawOrientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value,
+           [5, 6, 7, 8].contains(rawOrientation) {
+            return (height, width)
         }
         return (width, height)
     }
@@ -135,7 +149,9 @@ public enum VisionPosterAnalyzer {
         guard let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
             return []
         }
+        let orientation = exifOrientation(of: cgSource)
         let cgImage: CGImage?
+        let handlerOrientation: CGImagePropertyOrientation
         if let dims = pixelDimensions(of: cgSource), min(dims.width, dims.height) > maxVisionQRShortEdge {
             let shortEdge = min(dims.width, dims.height)
             let longEdge = max(dims.width, dims.height)
@@ -146,13 +162,19 @@ public enum VisionPosterAnalyzer {
                 kCGImageSourceShouldCacheImmediately: false,
                 kCGImageSourceThumbnailMaxPixelSize: targetLongEdge,
             ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, options as CFDictionary)
-                ?? CGImageSourceCreateImageAtIndex(cgSource, 0, nil)
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, options as CFDictionary) {
+                cgImage = thumb
+                handlerOrientation = .up
+            } else {
+                cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, nil)
+                handlerOrientation = orientation
+            }
         } else {
             let options: [CFString: Any] = [
                 kCGImageSourceShouldCache: false,
             ]
             cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, options as CFDictionary)
+            handlerOrientation = orientation
         }
         guard let cgImage else {
             return []
@@ -160,7 +182,7 @@ public enum VisionPosterAnalyzer {
 
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.qr]
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: handlerOrientation, options: [:])
         try handler.perform([request])
 
         let observations = (request.results ?? []).compactMap { obs -> (payload: String, bbox: [Double])? in
@@ -243,13 +265,22 @@ public enum VisionPosterAnalyzer {
         "活动时间", "活动规则", "活动期间", "参与方式", "活动对象", "活动详情",
         "消费统计时间", "消费累计满", "暂未达标", "达标领奖时间",
         "每人限", "名额有限", "先到先得", "一图速览", "薅羊毛", "今日剩余",
-        "扫码参与", "如何参与", "报名", "领取攻略", "还款优惠",
+        "扫码参与", "扫码领券", "立即领券", "点击领券", "抢券",
+        "如何参与", "报名", "领取攻略", "还款优惠",
         "免费领取", "立即领取", "去领取", "立即购买", "立即抢购", "1元购", "0.01元购",
     ]
 
-    private static let officialCampaignGuardMarkers: [String] = campaignAcquisitionMarkers + [
-        "使用须知", "票券有效期", "使用说明", "使用限制", "适用银行卡", "有效期至",
+    private static let officialCouponRuleGuardMarkers: [String] = [
+        "使用须知", "票券有效期", "使用说明", "使用限制", "适用银行卡",
     ]
+
+    private static let officialCampaignGuardMarkers: [String] = campaignAcquisitionMarkers + officialCouponRuleGuardMarkers + [
+        "有效期至",
+    ]
+
+    private static let standaloneUseButtonRegex = try! NSRegularExpression(
+        pattern: #"(?<![^\s])使用(?=$|\s)"#
+    )
 
     private static let personalWalletBalanceChromeMarkers: [String] = [
         "可用额度（元）", "可用额度(元)", "现金金额（元）", "现金金额(元)",
@@ -283,20 +314,28 @@ public enum VisionPosterAnalyzer {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 10 else { return false }
 
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        let hasExplicitEndDate = explicitEndDateRegex.firstMatch(in: trimmed, range: fullRange) != nil
+
         // Personal already-owned voucher wallet / voucher detail screens often contain "有效期至" or "使用说明",
         // so evaluate them BEFORE the broad `officialCampaignGuardMarkers` bypass while still guarding against
-        // any real campaign acquisition markers ("活动规则", "报名", "免费领取", "先到先得", "今日剩余", etc.).
+        // real campaign acquisition markers ("活动规则", "扫码领券", "立即领券", "点击领券", "抢券", etc.).
         let hasCampaignAcquisitionCue = campaignAcquisitionMarkers.contains(where: { trimmed.contains($0) })
+        let hasOfficialCouponRuleGuard = officialCouponRuleGuardMarkers.contains(where: { trimmed.contains($0) })
         if !hasCampaignAcquisitionCue {
             // Pattern I1: WeChat Pay / Alipay personal already-claimed coupon wallet list
-            // ("优惠券 / 我的卡券" + "银行立减金 / 多笔立减优惠" + repeated "有效期至" / "使用" or "剩余可用").
-            let hasVoucherListHeader = trimmed.contains("优惠券") || trimmed.contains("我的卡券") || trimmed.contains("卡券包")
-            let hasBankVoucherRow = trimmed.contains("银行立减金") || trimmed.contains("多笔立减优惠") || trimmed.contains("立减金")
-            let expiryCount = trimmed.components(separatedBy: "有效期至").count - 1
-            let useActionCount = trimmed.components(separatedBy: "使用").count - 1
-            if hasVoucherListHeader && hasBankVoucherRow
-                && (expiryCount >= 2 || useActionCount >= 3 || trimmed.contains("剩余可用")) {
-                return true
+            // ("优惠券 / 我的卡券" + "银行立减金 / 多笔立减优惠" + repeated "有效期至" / standalone "使用" buttons or "剩余可用").
+            // Respects official coupon rule headers ("使用须知", "使用说明", "适用银行卡", ...) and explicit campaign end dates,
+            // and ignores prose mentions like "使用说明" / "使用微信支付".
+            if !hasOfficialCouponRuleGuard && !hasExplicitEndDate {
+                let hasVoucherListHeader = trimmed.contains("优惠券") || trimmed.contains("我的卡券") || trimmed.contains("卡券包")
+                let hasBankVoucherRow = trimmed.contains("银行立减金") || trimmed.contains("多笔立减优惠") || trimmed.contains("立减金")
+                let expiryCount = trimmed.components(separatedBy: "有效期至").count - 1
+                let useActionCount = standaloneUseButtonRegex.numberOfMatches(in: trimmed, range: fullRange)
+                if hasVoucherListHeader && hasBankVoucherRow
+                    && (expiryCount >= 2 || useActionCount >= 3 || trimmed.contains("剩余可用")) {
+                    return true
+                }
             }
             // Pattern I2: Bank-app single already-claimed voucher detail ("券详情 / 劵详情 / 卡券详情" + "立即使用"
             // + "有效日期 / 【有效期】 / 【使用细则】 / 我的卡券") with zero acquisition/claim path.
@@ -321,8 +360,7 @@ public enum VisionPosterAnalyzer {
         if officialCampaignGuardMarkers.contains(where: { trimmed.contains($0) }) {
             return false
         }
-        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
-        if explicitEndDateRegex.firstMatch(in: trimmed, range: fullRange) != nil {
+        if hasExplicitEndDate {
             return false
         }
 
@@ -400,7 +438,9 @@ public enum VisionPosterAnalyzer {
               let cgSource = CGImageSourceCreateWithData(imageData as CFData, nil) else {
             return false
         }
+        let orientation = exifOrientation(of: cgSource)
         let cgImage: CGImage?
+        let handlerOrientation: CGImagePropertyOrientation
         if let dims = pixelDimensions(of: cgSource), min(dims.width, dims.height) > 1200 {
             let maxEdge = max(dims.width, dims.height)
             let targetMax = Int(Double(maxEdge) * (1200.0 / Double(min(dims.width, dims.height))))
@@ -409,10 +449,17 @@ public enum VisionPosterAnalyzer {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: min(targetMax, 2400),
             ]
-            cgImage = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, opts as CFDictionary)
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, opts as CFDictionary) {
+                cgImage = thumb
+                handlerOrientation = .up
+            } else {
+                cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
+                handlerOrientation = orientation
+            }
         } else {
             let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
             cgImage = CGImageSourceCreateImageAtIndex(cgSource, 0, opts as CFDictionary)
+            handlerOrientation = orientation
         }
         guard let cgImage else { return false }
 
@@ -420,7 +467,7 @@ public enum VisionPosterAnalyzer {
         req.recognitionLevel = .accurate
         req.recognitionLanguages = ["zh-Hans", "en-US"]
         req.usesLanguageCorrection = false
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: handlerOrientation, options: [:])
         let matched: Bool
         do {
             try handler.perform([req])
@@ -522,22 +569,29 @@ public enum VisionPosterAnalyzer {
             return (rawData, isJPEGData(rawData) ? "image/jpeg" : "image/png")
         }
         let dims = pixelDimensions(of: cgSource)
+        let orientation = exifOrientation(of: cgSource)
+        let hasNonUpOrientation = (orientation != .up)
         let needsDownscale = dims.map { max($0.width, $0.height) > maxVLMPosterLongEdge } ?? false
-        if isJPEGData(rawData) && !needsDownscale {
+        if isJPEGData(rawData) && !needsDownscale && !hasNonUpOrientation {
             return (rawData, "image/jpeg")
         }
-        if isPNGData(rawData) && !needsDownscale && rawData.count <= passthroughPNGByteLimit {
+        if isPNGData(rawData) && !needsDownscale && !hasNonUpOrientation && rawData.count <= passthroughPNGByteLimit {
             return (rawData, "image/png")
         }
         let cgImage: CGImage?
-        if needsDownscale {
+        if needsDownscale || hasNonUpOrientation {
+            // Bake EXIF orientation into the pixel buffer even on non-downscaled images before JPEG transcode strips EXIF.
+            let targetLongEdge = needsDownscale
+                ? maxVLMPosterLongEdge
+                : (dims.map { max($0.width, $0.height) } ?? maxVLMPosterLongEdge)
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: false,
-                kCGImageSourceThumbnailMaxPixelSize: maxVLMPosterLongEdge,
+                kCGImageSourceThumbnailMaxPixelSize: targetLongEdge,
             ]
             cgImage = CGImageSourceCreateThumbnailAtIndex(cgSource, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(cgSource, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
         } else {
             let options: [CFString: Any] = [
                 kCGImageSourceShouldCache: false,

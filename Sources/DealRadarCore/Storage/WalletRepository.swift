@@ -187,10 +187,20 @@ public final class WalletRepository: Sendable {
     /// their referenced active offers, and active/pending entitlements (plus sibling voucher group units).
     func fetchNotificationSnapshot() throws -> WorkspaceSnapshot {
         try db.read { db in
+            let holdings = try HoldingRecord
+                .filter(Column("active") == true)
+                .order(Column("canonical_institution"), Column("name"))
+                .fetchAll(db)
+            let activeHoldingIDs = Set(holdings.map(\.id))
+
             let tracked = try ParticipationRecord
                 .filter(Column("tracking_enabled") == true && Column("enrollment_state") != EnrollmentState.skipped.rawValue)
                 .order(Column("period_key").desc, Column("created_at").desc)
                 .fetchAll(db)
+                .filter { part in
+                    guard let hid = part.subjectHoldingId else { return true }
+                    return activeHoldingIDs.contains(hid)
+                }
             let trackedOfferIDs = Array(Set(tracked.map(\.offerId)))
 
             var participationsByID = Dictionary(uniqueKeysWithValues: tracked.map { ($0.id, $0) })
@@ -213,6 +223,9 @@ public final class WalletRepository: Sendable {
                         arguments: StatementArguments(chunk)
                     )
                     for peer in quotaPeers where participationsByID[peer.id] == nil {
+                        if let hid = peer.subjectHoldingId, !activeHoldingIDs.contains(hid) {
+                            continue
+                        }
                         participationsByID[peer.id] = peer
                     }
                 }
@@ -250,10 +263,6 @@ public final class WalletRepository: Sendable {
             }
             let rawEntitlements = Array(rawEntitlementsByID.values)
             let entitlements = Self.sortProjectedEntitlements(Self.projectVoucherGroups(rawEntitlements))
-            let holdings = try HoldingRecord
-                .filter(Column("active") == true)
-                .order(Column("canonical_institution"), Column("name"))
-                .fetchAll(db)
             let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
             return WorkspaceSnapshot(
                 offers: offers,
@@ -360,9 +369,13 @@ public final class WalletRepository: Sendable {
         try db.write { db in
             if var current = try HoldingRecord.fetchOne(db, key: draft.id) {
                 guard let base else { throw WriteConflict.stale("holding") }
+                let wasActive = current.active
                 try current.applyChanges(from: draft, basedOn: base, now: now)
                 current.updatedAt = now
                 try current.update(db)
+                if wasActive && !current.active {
+                    try Self.deactivateHoldingRelationships(current.id, in: db, now: now)
+                }
                 return current
             }
             guard base == nil else { throw WriteConflict.inactive }
@@ -407,6 +420,66 @@ public final class WalletRepository: Sendable {
             """, arguments: [id])
         for var item in affected {
             try persistMembership(&item, holdingId: id, linked: false, in: db, now: now)
+        }
+        try deactivateCardScopedParticipations(holdingId: id, in: db, now: now)
+        try pruneTravelProgramHoldingLink(id, in: db, now: now)
+    }
+
+    /// Cleans up active tracking, travel program links, and allowance-pool eligibility when a holding transitions
+    /// from `active = true` to `active = false`.
+    static func deactivateHoldingRelationships(
+        _ id: String,
+        in db: Database,
+        now: String
+    ) throws {
+        try deactivateCardScopedParticipations(holdingId: id, in: db, now: now)
+        try pruneTravelProgramHoldingLink(id, in: db, now: now)
+        let affectedPools = try EntitlementRecord.fetchAll(db, sql: """
+            SELECT * FROM entitlements
+            WHERE family = ?
+              AND EXISTS (SELECT 1 FROM json_each(linked_holding_ids_json) WHERE value = ?)
+            """, arguments: [WalletFamily.allowancePool.rawValue, id])
+        for var pool in affectedPools {
+            try persistMembership(&pool, holdingId: id, linked: false, in: db, now: now)
+        }
+    }
+
+    static func deactivateCardScopedParticipations(
+        holdingId: String,
+        in db: Database,
+        now: String
+    ) throws {
+        let activeParts = try ParticipationRecord
+            .filter(Column("subject_holding_id") == holdingId && Column("tracking_enabled") == true)
+            .fetchAll(db)
+        guard !activeParts.isEmpty else { return }
+        let stopDate = ISO8601Timestamp.date(from: now)
+        for var part in activeParts {
+            part.trackingEnabled = false
+            part.trackingSource = .stopped
+            part.reminderLevel = .off
+            if let stopDate {
+                part.clearUnexecutedPersonalReminders(after: stopDate, now: now)
+            }
+            part.trackingGeneration += 1
+            try part.update(db)
+        }
+    }
+
+    static func pruneTravelProgramHoldingLink(
+        _ holdingId: String,
+        in db: Database,
+        now: String
+    ) throws {
+        let programs = try TravelProgramRecord.fetchAll(db, sql: """
+            SELECT * FROM travel_programs WHERE EXISTS (
+                SELECT 1 FROM json_each(linked_holding_ids_json) WHERE value = ?
+            )
+            """, arguments: [holdingId])
+        for var prog in programs {
+            prog.linkedHoldingIds = prog.linkedHoldingIds.filter { $0 != holdingId }
+            prog.updatedAt = now
+            try prog.update(db)
         }
     }
 

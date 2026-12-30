@@ -162,6 +162,7 @@ extension WalletRepository {
             Self.clearRewardLinks(on: &rec)
             rec.deletedAt = now
             try rec.update(db)
+            try Self.pruneTravelProgramEntitlementLinks([rec.id], in: db, now: now)
             for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
                 try Self.reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
             }
@@ -307,12 +308,22 @@ extension WalletRepository {
 
     /// Permanently hard-deletes an entitlement (Q3). Atomically shrinks any surviving voucher group
     /// under 1A rules; deleting the last member removes the group relation completely.
-    public func purgeEntitlement(id: String, now: String = ISO8601Timestamp.string()) throws {
-        try db.write { db in
+    /// When `attachmentStore` is provided, reclaims orphaned attachment files on disk after commit.
+    public func purgeEntitlement(
+        id: String,
+        now: String = ISO8601Timestamp.string(),
+        attachmentStore: AttachmentStore? = nil
+    ) throws {
+        let referencedHashes: Set<String>? = try db.write { db in
             guard try EntitlementRecord.fetchOne(db, key: id) != nil else {
                 throw WalletRepositoryError.entitlementNotFound(id)
             }
             try Self.purgeEntitlement(id: id, in: db, now: now)
+            guard attachmentStore != nil else { return nil }
+            return try DatabaseContainer.collectReferencedAttachmentHashes(in: db)
+        }
+        if let attachmentStore, let referencedHashes {
+            try attachmentStore.reclaimUnreferencedAttachments(referencedHashes: referencedHashes)
         }
     }
 
@@ -323,9 +334,31 @@ extension WalletRepository {
         }
         let scopes = try detachRewardLinks(for: [rec], in: db)
         try ReceiptFact.retire(entitlementID: rec.id, in: db)
+        try pruneTravelProgramEntitlementLinks([rec.id], in: db, now: now)
         try rec.delete(db)
         for scope in scopes.sorted(by: { ($0.offerId, $0.periodKey) < ($1.offerId, $1.periodKey) }) {
             try reconcileRewards(offerId: scope.offerId, periodKey: scope.periodKey, now: now, in: db)
+        }
+    }
+
+    static func pruneTravelProgramEntitlementLinks(
+        _ entitlementIds: [String],
+        in db: Database,
+        now: String
+    ) throws {
+        let targets = Set(entitlementIds)
+        guard !targets.isEmpty else { return }
+        let programs = try TravelProgramRecord
+            .filter(sql: "linked_entitlement_ids_json != '[]'")
+            .fetchAll(db)
+        for var prog in programs {
+            let existing = prog.linkedEntitlementIds
+            let filtered = existing.filter { !targets.contains($0) }
+            if filtered.count != existing.count {
+                prog.linkedEntitlementIds = filtered
+                prog.updatedAt = now
+                try prog.update(db)
+            }
         }
     }
 

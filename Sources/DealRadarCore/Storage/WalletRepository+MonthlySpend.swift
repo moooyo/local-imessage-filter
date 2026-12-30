@@ -50,6 +50,17 @@ extension WalletRepository {
         }
     }
 
+    private static func isMonthlyPeriodKey(_ key: String) -> Bool {
+        guard key.utf8.count == 7 else { return false }
+        let parts = key.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              parts[0].count == 4, parts[0].allSatisfy(\.isASCII), let year = Int(parts[0]), (1900...2200).contains(year),
+              parts[1].count == 2, parts[1].allSatisfy(\.isASCII), let month = Int(parts[1]), (1...12).contains(month) else {
+            return false
+        }
+        return CalendarPlanner.monthBounds(year: year, month: month) != nil
+    }
+
     private static func monthlySpendSeeds(in db: Database, at instant: Date) throws -> [ParticipationRecord] {
         let offers = try OfferRecord.fetchAll(db, sql: """
             SELECT * FROM offers WHERE id IN (
@@ -61,27 +72,35 @@ extension WalletRepository {
         guard !offers.isEmpty else { return [] }
         let profile = try UserProfileRecord.fetchOne(db, key: UserProfileRecord.defaultID) ?? UserProfileRecord()
         let holdings = try HoldingRecord.filter(Column("active") == true).fetchAll(db)
-        let cards = Set(holdings.filter { $0.kind == .card }.map(\.id))
+        let cardsById = Dictionary(uniqueKeysWithValues: holdings.filter { $0.kind == .card }.map { ($0.id, $0) })
         var seeds: [ParticipationRecord] = []
         for offer in offers {
             guard let rules = offer.planningRules, rules.resetsSpendMonthly == true,
                   rules.tiers?.isEmpty == false,
                   !profile.ignoredSeriesKeys.contains(offer.effectiveSeriesKey),
-                  CalendarPlanner.evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile) != .ineligible,
                   CalendarPlanner.isLongTermDeadline(offer.deadline) ||
                     CalendarPlanner.offerValidityCutoff(for: offer).map({ instant < $0 }) == true else { continue }
             let day = CalendarPlanner.civilDate(of: instant, in: CalendarPlanner.governingTimeZone(for: offer))
             let month = String(day.isoString.prefix(7))
+            let monthBounds = CalendarPlanner.periodBounds(for: month)
             let periods = try ParticipationRecord.filter(Column("offer_id") == offer.id)
                 .order(Column("period_key").desc).fetchAll(db)
             for (scope, history) in Dictionary(grouping: periods, by: \.subjectHoldingId) {
-                guard let cardID = scope, cards.contains(cardID),
+                guard let cardID = scope, let card = cardsById[cardID],
+                      CalendarPlanner.evaluateEffectiveFit(offer: offer, holdings: [card], profile: profile) != .ineligible,
                       let last = history.first(where: {
-                          $0.periodKey.count == 7 && $0.periodKey <= month && CalendarPlanner.periodBounds(for: $0.periodKey) != nil
+                          Self.isMonthlyPeriodKey($0.periodKey) && $0.periodKey <= month
                       }),
                       last.periodKey < month, last.trackingEnabled, last.trackingSource == .explicit else { continue }
-                let enrolled = rules.enrollmentCycle == .oneTime && history.contains {
-                    ($0.periodKey == "one_time" || $0.periodKey < month) && $0.enrollmentState != .skipped && $0.confirmedSignup
+                let enrolled = rules.enrollmentCycle == .oneTime && history.contains { part in
+                    guard part.enrollmentState != .skipped && part.confirmedSignup else { return false }
+                    if part.periodKey == "one_time" { return true }
+                    if Self.isMonthlyPeriodKey(part.periodKey) { return part.periodKey < month }
+                    if let targetStart = monthBounds?.start,
+                       let priorBounds = CalendarPlanner.periodBounds(for: part.periodKey) {
+                        return priorBounds.start < targetStart
+                    }
+                    return false
                 }
                 // Fresh period identity, no copied logs, quota uses, alarms, or receipt provenance.
                 var seed = ParticipationRecord(
@@ -90,7 +109,7 @@ extension WalletRepository {
                     trackingEnabled: true, trackingSource: .explicit, trackingGeneration: 1,
                     reminderLevel: last.reminderLevel, createdAt: ISO8601Timestamp.string(from: instant)
                 )
-                if enrolled, let bounds = CalendarPlanner.periodBounds(for: month),
+                if enrolled, let bounds = monthBounds,
                    let start = bounds.start.date(in: CalendarPlanner.governingTimeZone(for: offer).identifier, hour: 0) {
                     // A prior one-time signup covers the full month, including notices before first launch.
                     seed.enrollmentConfirmedAt = ISO8601Timestamp.string(from: start)

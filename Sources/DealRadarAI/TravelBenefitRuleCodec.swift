@@ -159,15 +159,31 @@ public struct TravelAIExtractionResult: Sendable {
     public var lounges: [TravelLoungeDraft]
     public var transfers: [TravelTransferDraft]
     public var rules: TravelProgramRules
+    public var warnings: [String]
+    public var failedChunkCount: Int
+    public var truncatedChunkCount: Int
+    public var totalChunkCount: Int
+
+    public var hasIncompleteChunks: Bool {
+        failedChunkCount > 0 || truncatedChunkCount > 0
+    }
 
     public init(
         lounges: [TravelLoungeDraft] = [],
         transfers: [TravelTransferDraft] = [],
-        rules: TravelProgramRules = TravelProgramRules()
+        rules: TravelProgramRules = TravelProgramRules(),
+        warnings: [String] = [],
+        failedChunkCount: Int = 0,
+        truncatedChunkCount: Int = 0,
+        totalChunkCount: Int = 0
     ) {
         self.lounges = lounges
         self.transfers = transfers
         self.rules = rules
+        self.warnings = warnings
+        self.failedChunkCount = failedChunkCount
+        self.truncatedChunkCount = truncatedChunkCount
+        self.totalChunkCount = totalChunkCount
     }
 }
 
@@ -247,28 +263,98 @@ public enum TravelBenefitRuleCodec {
     - securityArea 只能是 "airside"（安检后）、"landside"（安检前）或 "unknown"。
     """
 
+    /// Tolerates minor LLM JSON type drift for integer limits (e.g., `65`, `65.0`, `"65公里"`, `"60 km"`).
+    private struct TolerantInt: Decodable {
+        let value: Int?
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self.value = nil
+            } else if let intVal = try? container.decode(Int.self) {
+                self.value = intVal
+            } else if let doubleVal = try? container.decode(Double.self) {
+                self.value = Int(doubleVal.rounded())
+            } else if let stringVal = try? container.decode(String.self) {
+                self.value = Self.extractFirstInt(from: stringVal)
+            } else {
+                self.value = nil
+            }
+        }
+
+        private static func extractFirstInt(from raw: String) -> Int? {
+            guard let regex = try? NSRegularExpression(pattern: #"(\d+)"#),
+                  let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+                  match.numberOfRanges >= 2,
+                  let range = Range(match.range(at: 1), in: raw) else {
+                return nil
+            }
+            return Int(raw[range])
+        }
+    }
+
+    /// Tolerates minor LLM JSON type drift where an array field is emitted as a single delimited string.
+    private struct TolerantStringList: Decodable {
+        let values: [String]
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self.values = []
+            } else if let list = try? container.decode([String].self) {
+                self.values = list.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty }
+            } else if let single = try? container.decode(String.self) {
+                self.values = single
+                    .components(separatedBy: CharacterSet(charactersIn: "、，,/;；|\n"))
+                    .compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty }
+            } else {
+                self.values = []
+            }
+        }
+    }
+
+    /// Tolerates a single-string note emitted instead of `[String]` without breaking comma-bearing sentences.
+    private struct TolerantNoteList: Decodable {
+        let values: [String]
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if container.decodeNil() {
+                self.values = []
+            } else if let list = try? container.decode([String].self) {
+                self.values = list.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty }
+            } else if let single = try? container.decode(String.self) {
+                self.values = single
+                    .components(separatedBy: .newlines)
+                    .compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty }
+            } else {
+                self.values = []
+            }
+        }
+    }
+
     private struct RawRules: Decodable {
         let bookingLeadTime: String?
         let cancellationPolicy: String?
         let guestPolicy: String?
-        let vehicleTypes: [String]?
-        let defaultDistanceLimitKm: Int?
-        let freeWaitMinutes: Int?
+        let vehicleTypes: TolerantStringList?
+        let defaultDistanceLimitKm: TolerantInt?
+        let freeWaitMinutes: TolerantInt?
         let overageFee: String?
         let pointsCostNote: String?
-        let extraNotes: [String]?
+        let extraNotes: TolerantNoteList?
 
         func toModel() -> TravelProgramRules {
             TravelProgramRules(
                 bookingLeadTime: bookingLeadTime,
                 cancellationPolicy: cancellationPolicy,
                 guestPolicy: guestPolicy,
-                vehicleTypes: vehicleTypes ?? [],
-                defaultDistanceLimitKm: defaultDistanceLimitKm,
-                freeWaitMinutes: freeWaitMinutes,
+                vehicleTypes: vehicleTypes?.values ?? [],
+                defaultDistanceLimitKm: defaultDistanceLimitKm?.value,
+                freeWaitMinutes: freeWaitMinutes?.value,
                 overageFee: overageFee,
                 pointsCostNote: pointsCostNote,
-                extraNotes: extraNotes ?? []
+                extraNotes: extraNotes?.values ?? []
             )
         }
     }
@@ -279,10 +365,10 @@ public enum TravelBenefitRuleCodec {
         let stationName: String?
         let stationCode: String?
         let stationKind: String?
-        let supportedAreas: [String]?
-        let excludedAreas: [String]?
-        let distanceLimitKm: Int?
-        let vehicleTypes: [String]?
+        let supportedAreas: TolerantStringList?
+        let excludedAreas: TolerantStringList?
+        let distanceLimitKm: TolerantInt?
+        let vehicleTypes: TolerantStringList?
         let bookingLeadTime: String?
         let surchargeNote: String?
         let notes: String?
@@ -305,7 +391,7 @@ public enum TravelBenefitRuleCodec {
         let securityArea: String?
         let domesticOrInternational: String?
         let openHours: String?
-        let features: [String]?
+        let features: TolerantStringList?
         let guestRule: String?
         let notes: String?
     }
@@ -333,8 +419,14 @@ public enum TravelBenefitRuleCodec {
         var mergedRules = TravelProgramRules()
         var lounges: [TravelLoungeDraft] = []
         var transfers: [TravelTransferDraft] = []
+        var warnings: [String] = []
+        var failedChunkCount = 0
+        var truncatedChunkCount = 0
+        var transportFailures = 0
+        var firstTransportError: (any Error)?
 
         for (index, chunk) in chunks.enumerated() {
+            let chunkLabel = chunks.count > 1 ? "第 \(index + 1)/\(chunks.count) 段" : "文本"
             let promptPrefix = issuerHint.map { "银行/机构：\($0)\n" } ?? ""
             let userText = "\(promptPrefix)\(chunk.isEmpty ? "请解析附图中的\(kind.title)支持清单与规则。" : chunk)"
             let content: ChatMessageContent
@@ -354,13 +446,39 @@ public enum TravelBenefitRuleCodec {
                 maxTokens: 2048,
                 temperature: 0.0
             )
-            let resp = try await transport.send(req)
+            let resp: AIChatResponse
+            do {
+                resp = try await transport.send(req)
+            } catch {
+                transportFailures += 1
+                failedChunkCount += 1
+                if firstTransportError == nil {
+                    firstTransportError = error
+                }
+                warnings.append("本机 AI 处理\(chunkLabel)失败（\(error.localizedDescription)），该段内容未完成提取。")
+                continue
+            }
+
+            var chunkTruncated = false
+            if let finish = resp.finishReason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !finish.isEmpty,
+               finish != "stop" {
+                chunkTruncated = true
+                truncatedChunkCount += 1
+                warnings.append("本机 AI 在处理\(chunkLabel)时触发长度截断（\(finish)），部分站点或规则可能不完整。")
+            }
+
             let jsonString = extractJSONObject(from: OMLXClient.stripThinkingBlocks(resp.content))
-            guard let data = jsonString.data(using: .utf8) else { continue }
+            guard let data = jsonString.data(using: .utf8), !jsonString.isEmpty else {
+                failedChunkCount += 1
+                warnings.append("本机 AI 在\(chunkLabel)未返回可解析的 JSON 内容。")
+                continue
+            }
 
             switch kind {
             case .transfer:
-                if let decoded = try? JSONDecoder().decode(RawTransferPayload.self, from: data) {
+                do {
+                    let decoded = try JSONDecoder().decode(RawTransferPayload.self, from: data)
                     if let r = decoded.rules {
                         mergedRules = mergedRules.merged(with: r.toModel())
                     }
@@ -376,19 +494,27 @@ public enum TravelBenefitRuleCodec {
                             stationName: resolvedStation,
                             stationCode: item.stationCode,
                             stationKind: kindVal,
-                            supportedAreas: item.supportedAreas ?? [],
-                            excludedAreas: item.excludedAreas ?? [],
-                            distanceLimitKm: item.distanceLimitKm,
-                            vehicleTypes: item.vehicleTypes ?? [],
+                            supportedAreas: item.supportedAreas?.values ?? [],
+                            excludedAreas: item.excludedAreas?.values ?? [],
+                            distanceLimitKm: item.distanceLimitKm?.value,
+                            vehicleTypes: item.vehicleTypes?.values ?? [],
                             bookingLeadTime: item.bookingLeadTime,
                             surchargeNote: item.surchargeNote,
                             notes: item.notes
                         ))
                     }
+                } catch {
+                    failedChunkCount += 1
+                    if chunkTruncated {
+                        warnings.append("本机 AI 在\(chunkLabel)因输出截断导致 JSON 不完整，已跳过该段。")
+                    } else {
+                        warnings.append("本机 AI 返回的\(chunkLabel) JSON 解码失败，已跳过该段（\(error.localizedDescription)）。")
+                    }
                 }
 
             case .lounge:
-                if let decoded = try? JSONDecoder().decode(RawLoungePayload.self, from: data) {
+                do {
+                    let decoded = try JSONDecoder().decode(RawLoungePayload.self, from: data)
                     if let r = decoded.rules {
                         mergedRules = mergedRules.merged(with: r.toModel())
                     }
@@ -417,24 +543,57 @@ public enum TravelBenefitRuleCodec {
                             securityArea: area,
                             domesticOrInternational: item.domesticOrInternational,
                             openHours: item.openHours,
-                            features: item.features ?? [],
+                            features: item.features?.values ?? [],
                             guestRule: item.guestRule,
                             notes: item.notes
                         ))
+                    }
+                } catch {
+                    failedChunkCount += 1
+                    if chunkTruncated {
+                        warnings.append("本机 AI 在\(chunkLabel)因输出截断导致 JSON 不完整，已跳过该段。")
+                    } else {
+                        warnings.append("本机 AI 返回的\(chunkLabel) JSON 解码失败，已跳过该段（\(error.localizedDescription)）。")
                     }
                 }
             }
         }
 
-        return TravelAIExtractionResult(lounges: lounges, transfers: transfers, rules: mergedRules)
+        if transportFailures == chunks.count, let firstTransportError {
+            throw firstTransportError
+        }
+
+        return TravelAIExtractionResult(
+            lounges: lounges,
+            transfers: transfers,
+            rules: mergedRules,
+            warnings: warnings,
+            failedChunkCount: failedChunkCount,
+            truncatedChunkCount: truncatedChunkCount,
+            totalChunkCount: chunks.count
+        )
     }
 
     static func splitIntoChunks(_ text: String, limit: Int) -> [String] {
-        guard text.count > limit else { return [text] }
+        guard limit > 0, text.count > limit else { return [text] }
         let lines = text.components(separatedBy: .newlines)
         var chunks: [String] = []
         var current = ""
+
         for line in lines {
+            if line.count > limit {
+                if !current.isEmpty {
+                    chunks.append(current)
+                    current = ""
+                }
+                let pieces = splitOverlongLine(line, limit: limit)
+                if let lastPiece = pieces.last {
+                    chunks.append(contentsOf: pieces.dropLast())
+                    current = lastPiece
+                }
+                continue
+            }
+
             if !current.isEmpty && current.count + line.count + 1 > limit {
                 chunks.append(current)
                 current = line
@@ -446,10 +605,57 @@ public enum TravelBenefitRuleCodec {
         return chunks
     }
 
+    private static func splitOverlongLine(_ line: String, limit: Int) -> [String] {
+        let sentenceStops: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";"]
+        let clauseStops: Set<Character> = ["，", ",", "、", " ", "\t", "）", ")"]
+
+        var result: [String] = []
+        var remaining = line[...]
+
+        while remaining.count > limit {
+            let maxEnd = remaining.index(remaining.startIndex, offsetBy: limit)
+            let searchFloorOffset = max(1, limit / 3)
+            let searchFloor = remaining.index(remaining.startIndex, offsetBy: searchFloorOffset)
+
+            let splitIndex: Substring.Index
+            if let sentenceIdx = lastMatchingIndex(in: remaining[searchFloor..<maxEnd], matching: sentenceStops) {
+                splitIndex = remaining.index(after: sentenceIdx)
+            } else if let clauseIdx = lastMatchingIndex(in: remaining[searchFloor..<maxEnd], matching: clauseStops) {
+                splitIndex = remaining.index(after: clauseIdx)
+            } else {
+                splitIndex = maxEnd
+            }
+
+            let piece = String(remaining[..<splitIndex]).trimmingCharacters(in: .whitespaces)
+            if !piece.isEmpty {
+                result.append(piece)
+            }
+            remaining = remaining[splitIndex...].drop(while: { $0 == " " || $0 == "\t" })
+        }
+
+        let tail = String(remaining).trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty {
+            result.append(tail)
+        }
+        return result
+    }
+
+    private static func lastMatchingIndex(in slice: Substring, matching targets: Set<Character>) -> Substring.Index? {
+        var idx = slice.endIndex
+        while idx > slice.startIndex {
+            idx = slice.index(before: idx)
+            if targets.contains(slice[idx]) {
+                return idx
+            }
+        }
+        return nil
+    }
+
     static func extractJSONObject(from raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let start = trimmed.firstIndex(of: "{"),
-              let end = trimmed.lastIndex(of: "}") else {
+              let end = trimmed.lastIndex(of: "}"),
+              start <= end else {
             return trimmed
         }
         return String(trimmed[start...end])

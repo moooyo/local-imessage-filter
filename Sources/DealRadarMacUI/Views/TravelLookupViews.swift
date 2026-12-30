@@ -906,6 +906,7 @@ public struct TravelBenefitImportSheet: View {
     @State private var parseDraft: TravelBenefitParseDraft?
     @State private var importMode: TravelImportMode = .replaceProgram
     @State private var showLinkPicker = false
+    @State private var didUserEditLinks = false
     @State private var errorMessage: String?
 
     // Editable rules fields in preview step
@@ -915,6 +916,10 @@ public struct TravelBenefitImportSheet: View {
     @State private var ruleGuestPolicy: String = ""
     @State private var ruleCancelPolicy: String = ""
     @State private var rulePointsCost: String = ""
+    @State private var initialRuleDistanceKm: String = ""
+    @State private var initialRuleVehicles: String = ""
+    @State private var didEditRuleDistanceKm = false
+    @State private var didEditRuleVehicles = false
 
     private static let commonProviders = ["", "自营", "龙腾出行", "空港易行", "悦途", "Priority Pass", "盛大接送"]
 
@@ -925,12 +930,21 @@ public struct TravelBenefitImportSheet: View {
     ) {
         self.store = store
         self.initialProgram = existingProgram
+        let resolvedIssuer = existingProgram?.canonicalIssuer ?? "招商银行"
+        let validHoldingIds = Set(store.candidateHoldingsForTravelProgram(issuer: resolvedIssuer).map(\.id))
+        let validEntitlementIds = Set(store.candidateEntitlementsForTravelProgram(issuer: resolvedIssuer).map(\.id))
+        let prunedLinks = TravelProgramRecord.pruneLinks(
+            holdingIds: existingProgram?.linkedHoldingIds ?? [],
+            entitlementIds: existingProgram?.linkedEntitlementIds ?? [],
+            validHoldingIds: validHoldingIds,
+            validEntitlementIds: validEntitlementIds
+        )
         _kind = State(initialValue: existingProgram?.kind ?? initialKind)
-        _issuer = State(initialValue: existingProgram?.canonicalIssuer ?? "招商银行")
+        _issuer = State(initialValue: resolvedIssuer)
         _programName = State(initialValue: existingProgram?.programName ?? "")
         _provider = State(initialValue: existingProgram?.provider ?? "")
-        _selectedHoldingIds = State(initialValue: Set(existingProgram?.linkedHoldingIds ?? []))
-        _selectedEntitlementIds = State(initialValue: Set(existingProgram?.linkedEntitlementIds ?? []))
+        _selectedHoldingIds = State(initialValue: Set(prunedLinks.holdingIds))
+        _selectedEntitlementIds = State(initialValue: Set(prunedLinks.entitlementIds))
     }
 
     private var selectableIssuers: [CanonicalIssuer] {
@@ -971,6 +985,8 @@ public struct TravelBenefitImportSheet: View {
                 if parseDraft != nil {
                     Button("上一步") {
                         parseDraft = nil
+                        didEditRuleDistanceKm = false
+                        didEditRuleVehicles = false
                         errorMessage = nil
                     }
                     .buttonStyle(.drNeutral)
@@ -1014,6 +1030,12 @@ public struct TravelBenefitImportSheet: View {
         .frame(width: 560)
         .frame(maxHeight: .infinity, alignment: .top)
         .drOpaqueSheetSurface()
+        .onChange(of: issuer) { _, _ in
+            syncLinksForCurrentIssuerAndMatch()
+        }
+        .onChange(of: existingMatch?.id) { _, _ in
+            syncLinksForCurrentIssuerAndMatch()
+        }
     }
 
     // MARK: - Step 1: Upload & Metadata
@@ -1217,6 +1239,7 @@ public struct TravelBenefitImportSheet: View {
                                     ForEach(candidateCards, id: \.id) { card in
                                         let on = selectedHoldingIds.contains(card.id)
                                         toggleChip("\(card.name)\(card.last4.map { " ··\($0)" } ?? "")", selected: on) {
+                                            didUserEditLinks = true
                                             if on { selectedHoldingIds.remove(card.id) } else { selectedHoldingIds.insert(card.id) }
                                         }
                                     }
@@ -1230,6 +1253,7 @@ public struct TravelBenefitImportSheet: View {
                                     ForEach(candidateEntitlements, id: \.id) { ent in
                                         let on = selectedEntitlementIds.contains(ent.id)
                                         toggleChip("\(ent.title)（\(ent.valueDisplay)）", selected: on) {
+                                            didUserEditLinks = true
                                             if on { selectedEntitlementIds.remove(ent.id) } else { selectedEntitlementIds.insert(ent.id) }
                                         }
                                     }
@@ -1238,7 +1262,13 @@ public struct TravelBenefitImportSheet: View {
                         }
                         .padding(.top, 8)
                     } label: {
-                        let count = selectedHoldingIds.count + selectedEntitlementIds.count
+                        let activeLinks = TravelProgramRecord.pruneLinks(
+                            holdingIds: selectedHoldingIds,
+                            entitlementIds: selectedEntitlementIds,
+                            validHoldingIds: Set(candidateCards.map(\.id)),
+                            validEntitlementIds: Set(candidateEntitlements.map(\.id))
+                        )
+                        let count = activeLinks.holdingIds.count + activeLinks.entitlementIds.count
                         Text(count > 0 ? "已关联 \(count) 项卡包卡片/权益" : "可选：关联卡包卡片与权益余额")
                             .font(DRFont.footnoteStrong)
                             .foregroundStyle(DRColor.ink)
@@ -1308,10 +1338,20 @@ public struct TravelBenefitImportSheet: View {
                             formRow("默认里程") {
                                 TextField("公里", text: $ruleDistanceKm, prompt: Text("如 65（公里）"))
                                     .labelsHidden().textFieldStyle(.roundedBorder)
+                                    .onChange(of: ruleDistanceKm) { _, newValue in
+                                        if newValue != initialRuleDistanceKm {
+                                            didEditRuleDistanceKm = true
+                                        }
+                                    }
                             }
                             formRow("支持车型") {
                                 TextField("车型", text: $ruleVehicles, prompt: Text("如 舒适型、商务型"))
                                     .labelsHidden().textFieldStyle(.roundedBorder)
+                                    .onChange(of: ruleVehicles) { _, newValue in
+                                        if newValue != initialRuleVehicles {
+                                            didEditRuleVehicles = true
+                                        }
+                                    }
                             }
                             formRow("预约提前") {
                                 TextField("预约时效", text: $ruleBookingLead, prompt: Text("如 提前 6 小时预约"))
@@ -1482,8 +1522,31 @@ public struct TravelBenefitImportSheet: View {
         }
     }
 
+    private func syncLinksForCurrentIssuerAndMatch() {
+        let validHoldingIds = Set(store.candidateHoldingsForTravelProgram(issuer: issuer).map(\.id))
+        let validEntitlementIds = Set(store.candidateEntitlementsForTravelProgram(issuer: issuer).map(\.id))
+        if !didUserEditLinks, let matched = existingMatch {
+            let pruned = matched.prunedLinks(
+                validHoldingIds: validHoldingIds,
+                validEntitlementIds: validEntitlementIds
+            )
+            selectedHoldingIds = Set(pruned.holdingIds)
+            selectedEntitlementIds = Set(pruned.entitlementIds)
+        } else {
+            let pruned = TravelProgramRecord.pruneLinks(
+                holdingIds: selectedHoldingIds,
+                entitlementIds: selectedEntitlementIds,
+                validHoldingIds: validHoldingIds,
+                validEntitlementIds: validEntitlementIds
+            )
+            selectedHoldingIds = Set(pruned.holdingIds)
+            selectedEntitlementIds = Set(pruned.entitlementIds)
+        }
+    }
+
     private func runParse() {
         errorMessage = nil
+        syncLinksForCurrentIssuerAndMatch()
         isParsing = true
         let activeKind = kind
         let issuerHint = issuer
@@ -1498,13 +1561,19 @@ public struct TravelBenefitImportSheet: View {
         Task {
             let draft = await store.parseTravelBenefit(kind: activeKind, source: source, issuerHint: issuerHint)
             isParsing = false
-            parseDraft = draft
+            let initDist = draft.rules.defaultDistanceLimitKm.map(String.init) ?? ""
+            let initVehicles = draft.rules.vehicleTypes.joined(separator: "、")
+            initialRuleDistanceKm = initDist
+            initialRuleVehicles = initVehicles
+            didEditRuleDistanceKm = false
+            didEditRuleVehicles = false
             ruleBookingLead = draft.rules.bookingLeadTime ?? ""
-            ruleDistanceKm = draft.rules.defaultDistanceLimitKm.map(String.init) ?? ""
-            ruleVehicles = draft.rules.vehicleTypes.joined(separator: "、")
+            ruleDistanceKm = initDist
+            ruleVehicles = initVehicles
             ruleGuestPolicy = draft.rules.guestPolicy ?? ""
             ruleCancelPolicy = draft.rules.cancellationPolicy ?? ""
             rulePointsCost = draft.rules.pointsCostNote ?? ""
+            parseDraft = draft
             // Default to incremental merge for pasted snippets when updating an existing program; full replace for files/remote docs
             let isDocumentSource = (selectedFileURL != nil || resolvedRemoteURL != nil)
             importMode = (!isDocumentSource && existingMatch != nil) ? .mergeIncremental : .replaceProgram
@@ -1512,33 +1581,39 @@ public struct TravelBenefitImportSheet: View {
     }
 
     private func buildEditedRules(base: TravelProgramRules) -> TravelProgramRules {
-        let vehicles = ruleVehicles
-            .components(separatedBy: CharacterSet(charactersIn: "、，,/; "))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return TravelProgramRules(
-            bookingLeadTime: ruleBookingLead,
-            cancellationPolicy: ruleCancelPolicy,
-            guestPolicy: ruleGuestPolicy,
-            vehicleTypes: vehicles.isEmpty ? base.vehicleTypes : vehicles,
-            defaultDistanceLimitKm: Int(ruleDistanceKm.trimmingCharacters(in: .whitespacesAndNewlines)) ?? base.defaultDistanceLimitKm,
-            freeWaitMinutes: base.freeWaitMinutes,
-            overageFee: base.overageFee,
-            pointsCostNote: rulePointsCost,
-            extraNotes: base.extraNotes
+        base.applyingPreviewEdits(
+            TravelProgramRules.PreviewRuleEdits(
+                kind: kind,
+                bookingLeadTime: ruleBookingLead,
+                cancellationPolicy: ruleCancelPolicy,
+                guestPolicy: ruleGuestPolicy,
+                pointsCostNote: rulePointsCost,
+                vehicleTypesText: ruleVehicles,
+                vehicleTypesEdited: didEditRuleVehicles || ruleVehicles != initialRuleVehicles,
+                distanceLimitKmText: ruleDistanceKm,
+                distanceLimitKmEdited: didEditRuleDistanceKm || ruleDistanceKm != initialRuleDistanceKm
+            )
         )
     }
 
     private func commitImport(_ draft: TravelBenefitParseDraft) {
         do {
             let finalRules = buildEditedRules(base: draft.rules)
+            let validHoldingIds = Set(store.candidateHoldingsForTravelProgram(issuer: issuer).map(\.id))
+            let validEntitlementIds = Set(store.candidateEntitlementsForTravelProgram(issuer: issuer).map(\.id))
+            let prunedLinks = TravelProgramRecord.pruneLinks(
+                holdingIds: selectedHoldingIds,
+                entitlementIds: selectedEntitlementIds,
+                validHoldingIds: validHoldingIds,
+                validEntitlementIds: validEntitlementIds
+            )
             _ = try store.importTravelBenefit(
                 kind: kind,
                 issuer: issuer,
                 programName: programName,
                 provider: provider,
-                linkedHoldingIds: Array(selectedHoldingIds),
-                linkedEntitlementIds: Array(selectedEntitlementIds),
+                linkedHoldingIds: prunedLinks.holdingIds,
+                linkedEntitlementIds: prunedLinks.entitlementIds,
                 rules: finalRules,
                 sourceFilename: draft.sourceFilename ?? pastedImageName,
                 lounges: draft.lounges,
@@ -1595,17 +1670,38 @@ private struct TravelProgramLinkSheet: View {
     init(store: WorkspaceStore, program: TravelProgramRecord) {
         self.store = store
         self.program = program
-        _holdingIds = State(initialValue: Set(program.linkedHoldingIds))
-        _entitlementIds = State(initialValue: Set(program.linkedEntitlementIds))
+        let validHoldingIds = Set(store.candidateHoldingsForTravelProgram(issuer: program.issuer).map(\.id))
+        let validEntitlementIds = Set(store.candidateEntitlementsForTravelProgram(issuer: program.issuer).map(\.id))
+        let pruned = program.prunedLinks(
+            validHoldingIds: validHoldingIds,
+            validEntitlementIds: validEntitlementIds
+        )
+        _holdingIds = State(initialValue: Set(pruned.holdingIds))
+        _entitlementIds = State(initialValue: Set(pruned.entitlementIds))
     }
 
     var body: some View {
         let cards = store.candidateHoldingsForTravelProgram(issuer: program.issuer)
         let ents = store.candidateEntitlementsForTravelProgram(issuer: program.issuer)
+        let validHoldingIds = Set(cards.map(\.id))
+        let validEntitlementIds = Set(ents.map(\.id))
+        let activeSelection = TravelProgramRecord.pruneLinks(
+            holdingIds: holdingIds,
+            entitlementIds: entitlementIds,
+            validHoldingIds: validHoldingIds,
+            validEntitlementIds: validEntitlementIds
+        )
+        let activeCount = activeSelection.holdingIds.count + activeSelection.entitlementIds.count
 
         VStack(alignment: .leading, spacing: 14) {
-            Text("关联卡包卡片与权益")
-                .font(DRFont.sheetTitle)
+            HStack(alignment: .firstTextBaseline) {
+                Text("关联卡包卡片与权益")
+                    .font(DRFont.sheetTitle)
+                Spacer()
+                Text(activeCount > 0 ? "已关联 \(activeCount) 项" : "未关联")
+                    .font(DRFont.caption)
+                    .foregroundStyle(DRColor.dim)
+            }
             Text(verbatim: "\(program.canonicalIssuer) · \(program.displayTitle)")
                 .font(DRFont.footnote)
                 .foregroundStyle(DRColor.dim)
@@ -1677,10 +1773,18 @@ private struct TravelProgramLinkSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("保存关联") {
                     do {
+                        let pruned = TravelProgramRecord.pruneLinks(
+                            holdingIds: holdingIds,
+                            entitlementIds: entitlementIds,
+                            validHoldingIds: validHoldingIds,
+                            validEntitlementIds: validEntitlementIds
+                        )
+                        holdingIds = Set(pruned.holdingIds)
+                        entitlementIds = Set(pruned.entitlementIds)
                         try store.updateTravelProgramLinks(
                             programId: program.id,
-                            holdingIds: Array(holdingIds),
-                            entitlementIds: Array(entitlementIds)
+                            holdingIds: pruned.holdingIds,
+                            entitlementIds: pruned.entitlementIds
                         )
                         dismiss()
                     } catch {
@@ -1694,6 +1798,10 @@ private struct TravelProgramLinkSheet: View {
         .padding(22)
         .frame(width: 440)
         .drOpaqueSheetSurface()
+        .onAppear {
+            holdingIds.formIntersection(validHoldingIds)
+            entitlementIds.formIntersection(validEntitlementIds)
+        }
     }
 }
 

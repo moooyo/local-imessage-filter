@@ -56,6 +56,7 @@ public actor InferenceQueue {
     }
 
     private func acquire(priority: InferencePriority) async throws {
+        try Task.checkCancellation()
         if !isPaused && activeCount < maxConcurrency && waiters.isEmpty {
             activeCount += 1
             return
@@ -64,6 +65,10 @@ public actor InferenceQueue {
         nextWaiterID &+= 1
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
                 waiters.append(Waiter(id: waiterID, priority: priority, continuation: cont))
                 // Highest priority first; FIFO within the same priority tier.
                 waiters.sort { lhs, rhs in
@@ -74,6 +79,10 @@ public actor InferenceQueue {
             }
         } onCancel: {
             Task { await self.cancelWaiter(id: waiterID) }
+        }
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
         }
     }
 

@@ -285,6 +285,7 @@ public enum CalendarPlanner {
         // 3. Active personal reminders on tracked participations (matched to scheduled quiet-hours & target rules)
         if options.contains(.personalReminders) {
             for part in participations where part.trackingEnabled && part.enrollmentState != .skipped && part.personalRemindersJSON != "[]" {
+                guard isSubjectHoldingActive(part.subjectHoldingId, in: holdings) else { continue }
                 guard let offer = activeOffersByID[part.offerId],
                       !isCampaignExplicitlyStopped(offer) else { continue }
                 let fitStatus = evaluateEffectiveFit(offer: offer, holdings: holdings, profile: profile)

@@ -272,7 +272,12 @@ public final class PipelineOrchestrator: Sendable {
 
         // Load poster attachments off Swift's cooperative pool before JointGate so sources with readable posters
         // skip redundant `hasOffer` / `JointGate` work when neither predicate is needed (e.g., wx_group + poster).
-        var preloadedPosters: (attachments: [AttachmentRef], loadedPosters: [PosterImageMaterial], missingNames: [String])?
+        var preloadedPosters: (
+            attachments: [AttachmentRef],
+            loadedPosters: [PosterImageMaterial],
+            preDetectedCodes: [[VisionCodeRegion]],
+            missingNames: [String]
+        )?
         if source.discoverStatus == .pending && !discoverAlreadyShortCircuited {
             preloadedPosters = await loadPosterAttachmentsAsync(for: source)
         }
@@ -323,7 +328,7 @@ public final class PipelineOrchestrator: Sendable {
         // Lane 1: Discover (commits BEFORE same-source FactRead runs so mixed "receipt + new offer" resolves cleanly!)
         if source.discoverStatus == .pending && !discoverAlreadyShortCircuited {
             do {
-                let (posterAttachments, initialPosters, missingAttachmentNames) = preloadedPosters ?? ([], [], [])
+                let (posterAttachments, initialPosters, preDetectedCodes, missingAttachmentNames) = preloadedPosters ?? ([], [], [], [])
                 var loadedPosters = initialPosters
                 preloadedPosters = nil
                 if !hasTextMaterial {
@@ -372,7 +377,8 @@ public final class PipelineOrchestrator: Sendable {
                         let codesByPoster = await resolveVisionCodesByPoster(
                             for: source,
                             attachments: posterAttachments,
-                            loadedPosters: loadedPosters
+                            loadedPosters: loadedPosters,
+                            preDetectedCodes: preDetectedCodes
                         )
                         let baseText = OMLXClient.formatSourceInput(source)
                         let total = loadedPosters.count
@@ -1017,61 +1023,102 @@ public final class PipelineOrchestrator: Sendable {
 
     private func loadPosterAttachmentsAsync(
         for source: SourceRecord
-    ) async -> (attachments: [AttachmentRef], loadedPosters: [PosterImageMaterial], missingNames: [String]) {
-        guard !source.assetHashes.isEmpty else { return ([], [], []) }
+    ) async -> (
+        attachments: [AttachmentRef],
+        loadedPosters: [PosterImageMaterial],
+        preDetectedCodes: [[VisionCodeRegion]],
+        missingNames: [String]
+    ) {
+        guard !source.assetHashes.isEmpty else { return ([], [], [], []) }
         let store = self.attachmentStore
-        return await VisionPosterAnalyzer.runOffCooperativePool {
-            var attachments: [AttachmentRef] = []
-            var loadedPosters: [PosterImageMaterial] = []
-            var missingNames: [String] = []
-            let isWxDBMedia = (source.kind == .wxGroup || source.kind == .wxOfficial)
-                && source.streamKey.hasPrefix("wxdb:")
+        let isWxDBMedia = (source.kind == .wxGroup || source.kind == .wxOfficial)
+            && source.streamKey.hasPrefix("wxdb:")
+        let allowUnanchoredPreScanned = source.assetHashes.count == 1
+        var attachments: [AttachmentRef] = []
+        var loadedPosters: [PosterImageMaterial] = []
+        var preDetectedCodes: [[VisionCodeRegion]] = []
+        var missingNames: [String] = []
 
-            for rawFilename in source.assetHashes {
-                let trimmed = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                let parts = trimmed.split(separator: ".", maxSplits: 1)
-                guard parts.count == 2 else {
-                    missingNames.append(trimmed)
-                    continue
-                }
-                let ref = AttachmentRef(
-                    sha256: String(parts[0]),
-                    ext: String(parts[1]),
-                    role: .poster,
-                    sourceId: source.id
-                )
-                if let imgData = try? store.readData(for: ref), !imgData.isEmpty {
-                    if isWxDBMedia && (!VisionPosterAnalyzer.isDecodableImage(imgData) || VisionPosterAnalyzer.isUnreadableThumbnail(imgData)) {
-                        continue
-                    }
-                    if source.kind != .manual && source.kind != .poster && VisionPosterAnalyzer.isCheckoutScreenshot(imgData, assetHash: ref.sha256) {
-                        continue
-                    }
-                    attachments.append(ref)
-                    loadedPosters.append(
-                        PosterImageMaterial(
-                            assetHash: ref.sha256,
-                            filename: ref.filename,
-                            imageData: imgData
-                        )
-                    )
-                } else {
-                    attachments.append(ref)
-                    missingNames.append(ref.filename)
-                }
-            }
-            return (attachments, loadedPosters, missingNames)
+        enum RawLoadOutcome: Sendable {
+            case accepted(Data)
+            case skipped
+            case missing
         }
+
+        for rawFilename in source.assetHashes {
+            let trimmed = rawFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(separator: ".", maxSplits: 1)
+            guard parts.count == 2 else {
+                missingNames.append(trimmed)
+                continue
+            }
+            let ref = AttachmentRef(
+                sha256: String(parts[0]),
+                ext: String(parts[1]),
+                role: .poster,
+                sourceId: source.id
+            )
+            let loadOutcome: RawLoadOutcome = await VisionPosterAnalyzer.runOffCooperativePool {
+                guard let imgData = try? store.readData(for: ref), !imgData.isEmpty else {
+                    return .missing
+                }
+                if isWxDBMedia && (!VisionPosterAnalyzer.isDecodableImage(imgData) || VisionPosterAnalyzer.isUnreadableThumbnail(imgData)) {
+                    return .skipped
+                }
+                if source.kind != .manual && source.kind != .poster && VisionPosterAnalyzer.isCheckoutScreenshot(imgData, assetHash: ref.sha256) {
+                    return .skipped
+                }
+                return .accepted(imgData)
+            }
+            switch loadOutcome {
+            case .missing:
+                attachments.append(ref)
+                missingNames.append(ref.filename)
+            case .skipped:
+                continue
+            case .accepted(let rawData):
+                // Run Vision QR detection on raw uncrushed attachment bytes BEFORE `vlmEncodedImage`
+                // downscales tall posters (e.g. 1080x8000 -> 276x2048), preserving `maxVisionQRShortEdge = 1600` legibility.
+                let hasPreScanned = source.visionCodes.contains {
+                    $0.belongsToAsset(
+                        hash: ref.sha256,
+                        filename: ref.filename,
+                        allowUnanchoredFallback: allowUnanchoredPreScanned
+                    )
+                }
+                let detected: [VisionCodeRegion]
+                if hasPreScanned {
+                    detected = []
+                } else {
+                    detected = (try? await VisionPosterAnalyzer.detectSquareQRCodesAsync(
+                        in: rawData,
+                        assetHash: ref.sha256
+                    )) ?? []
+                }
+                let material = await VisionPosterAnalyzer.runOffCooperativePool {
+                    PosterImageMaterial(
+                        assetHash: ref.sha256,
+                        filename: ref.filename,
+                        imageData: rawData
+                    )
+                }
+                attachments.append(ref)
+                loadedPosters.append(material)
+                preDetectedCodes.append(detected)
+            }
+        }
+        return (attachments, loadedPosters, preDetectedCodes, missingNames)
     }
 
-    /// Resolves Vision-detected QR/MP regions per poster upfront (running off-pool Vision fallback for images
-    /// materialized via direct retry or manual import without pre-scanned codes) so each QR poster executes
+    /// Resolves Vision-detected QR/MP regions per poster upfront (reusing raw-bytes detections from
+    /// `loadPosterAttachmentsAsync`, with off-pool raw-attachment fallback if needed) so each QR poster executes
     /// Discover + QR attribution in a single VLM pass with strict per-image code isolation.
     private func resolveVisionCodesByPoster(
         for source: SourceRecord,
         attachments: [AttachmentRef],
-        loadedPosters: [PosterImageMaterial]
+        loadedPosters: [PosterImageMaterial],
+        preDetectedCodes: [[VisionCodeRegion]] = []
     ) async -> [[VisionCodeRegion]] {
         guard !loadedPosters.isEmpty else { return [] }
         let allowUnanchoredFallback = attachments.count == 1 && loadedPosters.count == 1
@@ -1079,7 +1126,7 @@ public final class PipelineOrchestrator: Sendable {
         var result: [[VisionCodeRegion]] = []
         result.reserveCapacity(loadedPosters.count)
 
-        for poster in loadedPosters {
+        for (index, poster) in loadedPosters.enumerated() {
             var codesForPoster = allVisionCodes.filter {
                 $0.belongsToAsset(
                     hash: poster.assetHash,
@@ -1087,12 +1134,29 @@ public final class PipelineOrchestrator: Sendable {
                     allowUnanchoredFallback: allowUnanchoredFallback
                 )
             }
-            if codesForPoster.isEmpty,
-               let detected = try? await VisionPosterAnalyzer.detectSquareQRCodesAsync(in: poster.imageData, assetHash: poster.assetHash),
-               !detected.isEmpty {
-                let beforeCount = allVisionCodes.count
-                allVisionCodes = VisionCodeRegion.merging(allVisionCodes, with: detected)
-                codesForPoster = Array(allVisionCodes.dropFirst(beforeCount))
+            if codesForPoster.isEmpty {
+                let detected: [VisionCodeRegion]
+                if index < preDetectedCodes.count, !preDetectedCodes[index].isEmpty {
+                    detected = preDetectedCodes[index]
+                } else {
+                    let rawForFallback: Data = {
+                        if let ref = attachments.first(where: { $0.sha256 == poster.assetHash && $0.filename == poster.filename }),
+                           let raw = try? attachmentStore.readData(for: ref),
+                           !raw.isEmpty {
+                            return raw
+                        }
+                        return poster.imageData
+                    }()
+                    detected = (try? await VisionPosterAnalyzer.detectSquareQRCodesAsync(
+                        in: rawForFallback,
+                        assetHash: poster.assetHash
+                    )) ?? []
+                }
+                if !detected.isEmpty {
+                    let beforeCount = allVisionCodes.count
+                    allVisionCodes = VisionCodeRegion.merging(allVisionCodes, with: detected)
+                    codesForPoster = Array(allVisionCodes.dropFirst(beforeCount))
+                }
             }
             result.append(codesForPoster)
         }

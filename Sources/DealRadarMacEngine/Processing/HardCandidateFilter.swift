@@ -170,7 +170,7 @@ public enum HardCandidateFilter {
             self.offer = offer
             let matchedIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: offer.issuer)
             self.canonicalIssuerKey = matchedIssuer?.key ?? IssuerRegistry.canonicalKey(for: offer.issuer)
-            self.primaryIssuerDomain = matchedIssuer?.domain
+            self.primaryIssuerDomain = matchedIssuer?.domain ?? IssuerRegistry.inferDomain(for: offer.issuer)
             self.sourceIds = Set(offer.sourceIds)
             self.splitFromSourceIds = Set(offer.splitFromSourceIds)
             self.splitFromIds = Set(offer.splitFromIds)
@@ -184,10 +184,18 @@ public enum HardCandidateFilter {
             self.allEntityKeys = prov.union(offer.entityKeys)
             self.issuerProtected = offer.isFieldProtected("issuer")
             self.cardType = HardCandidateFilter.inferOfferCardType(offer)
-            self.explicitRegion = HardCandidateFilter.inferExplicitRegion(from: "\(offer.title) \(offer.path ?? "")")
+            self.explicitRegion = HardCandidateFilter.inferExplicitRegion(from: "\(offer.title) \(offer.benefit) \(offer.path ?? "")")
             self.publishedDate = ISO8601Timestamp.date(from: offer.publishedAt)
             self.isLongTerm = CalendarPlanner.isLongTermDeadline(offer.deadline)
-            self.deadlineEndDate = offer.deadline.flatMap { CivilDate(isoString: $0)?.date(hour: 23, minute: 59) }
+            self.deadlineEndDate = offer.deadline.flatMap { raw -> Date? in
+                guard let parsed = CalendarPlanner.parseDeadline(raw) else { return nil }
+                switch parsed {
+                case .dateOnly(let civil):
+                    return civil.date(hour: 23, minute: 59)
+                case .timed(let instant):
+                    return instant
+                }
+            }
 
             var specific = Set<String>()
             var generic = Set<String>()
@@ -245,7 +253,7 @@ public enum HardCandidateFilter {
         guard !targetKeys.isEmpty else { return [] }
         let targetMatchedIssuer = IssuerRegistry.matchKnownIssuer(rawIssuer: target.issuer)
         let targetPrimaryKey = targetMatchedIssuer?.key ?? IssuerRegistry.canonicalKey(for: target.issuer)
-        let targetPrimaryDomain = targetMatchedIssuer?.domain
+        let targetPrimaryDomain = targetMatchedIssuer?.domain ?? IssuerRegistry.inferDomain(for: target.issuer)
 
         let targetDate = ISO8601Timestamp.date(from: target.receivedAt) ?? Date()
         let windowDays: Double = (mode == .offerDedup) ? 60.0 : 120.0
@@ -259,8 +267,8 @@ public enum HardCandidateFilter {
             : extractCJK2GramsAndTokens(targetNormTitleForWindow)
         let targetCardType = target.cardType ?? inferCardType(from: "\(target.title) \(target.text)")
         let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(target.text)")
-        let factTargetBankKey: String? = (mode == .factAttribution)
-            ? targetMatchedIssuer.flatMap { $0.domain == .bank ? $0.key : nil }
+        let factTargetBankKey: String? = (mode == .factAttribution && targetPrimaryDomain == .bank && !targetPrimaryKey.isEmpty)
+            ? targetPrimaryKey
             : nil
 
         // Stage 1: Deterministic entity-set pool + hard exclusions
@@ -276,10 +284,17 @@ public enum HardCandidateFilter {
                 return false
             }
 
-            // Historical aliases may recall reposts, but cannot alone authorize a receipt
-            // from a bank that the user explicitly corrected away.
-            if let bankKey = factTargetBankKey, entry.issuerProtected, !entry.providers.contains(bankKey) {
-                return false
+            // Exclude unrelated banks in factAttribution whenever both target and candidate carry disjoint
+            // explicit bank keys (and keep honoring user-protected issuer corrections against stale aliases).
+            if let bankKey = factTargetBankKey {
+                if entry.issuerProtected, !entry.providers.contains(bankKey) {
+                    return false
+                }
+                if entry.primaryIssuerDomain == .bank,
+                   entry.canonicalIssuerKey != bankKey,
+                   !entry.providers.contains(bankKey) {
+                    return false
+                }
             }
 
             // Prevent payment-rail keys (wechatpay, alipay, unionpay, cloudquickpass) from flooding
@@ -322,17 +337,23 @@ public enum HardCandidateFilter {
                 }
             }
 
-            // Time window check (known long-term validity, overlapping deadline, recent 60d / 120d,
-            // or title-gated evergreen recall for undated standing/recurring offers without loosening
-            // 60d pruning for ordinary undated campaigns).
+            // Time window check (known long-term validity, undated recurring/standing offers in factAttribution,
+            // overlapping deadline, recent 60d / 120d, or title-gated evergreen recall for offerDedup).
             if entry.isLongTerm { return true }
+            let candIsUndated = cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            if mode == .factAttribution,
+               candIsUndated,
+               (!(cand.cadence?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    || Self.isStandingUndatedOffer(cand)) {
+                return true
+            }
             if let candPub = entry.publishedDate {
                 let deltaDays = abs(targetDate.timeIntervalSince(candPub)) / 86_400.0
                 if deltaDays <= windowDays { return true }
                 if mode == .offerDedup,
                    targetIsUndated,
                    !targetNormTitleForWindow.isEmpty,
-                   (cand.deadline?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   candIsUndated,
                    Self.isStandingUndatedOffer(cand) {
                     let candNormTitle = entry.normTitle()
                     if candNormTitle == targetNormTitleForWindow {
@@ -346,7 +367,8 @@ public enum HardCandidateFilter {
                     }
                 }
             }
-            if let dlDate = entry.deadlineEndDate, targetDate <= dlDate.addingTimeInterval(35 * 86_400) {
+            let postDeadlineGraceDays: Double = (mode == .factAttribution) ? windowDays : 35.0
+            if let dlDate = entry.deadlineEndDate, targetDate <= dlDate.addingTimeInterval(postDeadlineGraceDays * 86_400) {
                 return true
             }
             return false
@@ -508,7 +530,11 @@ public enum HardCandidateFilter {
         let targetGrams = extractCJK2GramsAndTokens(targetCanonicalText)
         let targetBenefitGrams = extractCJK2GramsAndTokens(targetBenefitCanonical)
         let targetTitleGrams = extractCJK2GramsAndTokens(normTargetTitle)
-        let targetProducts = extractDistinctCardProductTokens(target.title)
+        let targetProducts = extractDistinctCardProductTokens("\(target.title) \(benefit)")
+        let targetTitleMerchants = extractDistinctMerchantKeys(title: target.title, benefit: "")
+        let targetMerchants = extractDistinctMerchantKeys(title: target.title, benefit: benefit)
+        let targetTitleScenes = extractDistinctSceneTokens(target.title)
+        let targetScenes = extractDistinctSceneTokens("\(target.title) \(benefit)")
         let targetSpecificURLs = Set(target.urls.map { EntryNormalizer.normalizeURL($0) }.filter(isSpecificCampaignURL))
         let targetRegion = target.region ?? inferExplicitRegion(from: "\(target.title) \(benefit)")
 
@@ -522,43 +548,54 @@ public enum HardCandidateFilter {
                 return false
             }
 
-            let candProducts = extractDistinctCardProductTokens(cand.title)
+            let candProducts = extractDistinctCardProductTokens("\(cand.title) \(cand.benefit)")
             let productsConflict = (!targetProducts.isEmpty || !candProducts.isEmpty) && targetProducts != candProducts
+            guard !productsConflict else { return false }
+
+            let candTitleMerchants = extractDistinctMerchantKeys(title: cand.title, benefit: "")
+            if !targetTitleMerchants.isEmpty && !candTitleMerchants.isEmpty && targetTitleMerchants.isDisjoint(with: candTitleMerchants) {
+                return false
+            }
+            let candMerchants = extractDistinctMerchantKeys(title: cand.title, benefit: cand.benefit)
+            let merchantsConflict = (!targetMerchants.isEmpty || !candMerchants.isEmpty) && targetMerchants != candMerchants
+            guard !merchantsConflict else { return false }
+
+            // Check title-scoped scenes first so sibling hub tasks whose benefits mention each other in a shared-cap note
+            // (e.g. "12月加油消费返现" with "与外卖共享60元上限" vs "12月外卖消费返现" with "与加油共享60元上限") stay separate.
+            let candTitleScenes = extractDistinctSceneTokens(cand.title)
+            if !targetTitleScenes.isEmpty && !candTitleScenes.isEmpty && targetTitleScenes.isDisjoint(with: candTitleScenes) {
+                return false
+            }
+            let candScenes = extractDistinctSceneTokens("\(cand.title) \(cand.benefit)")
+            let scenesConflict = !targetScenes.isEmpty && !candScenes.isEmpty && targetScenes.isDisjoint(with: candScenes)
+            guard !scenesConflict else { return false }
 
             let normCandTitle = normalizeTitleForComparison(cand.title, issuer: cand.issuer)
             let candNums = extractNumericFingerprints("\(cand.title) \(cand.benefit)")
+            let candBenefitNums = extractNumericFingerprints(cand.benefit)
 
-            // Path 1: Exact normalized title match
+            // Path 1: Exact normalized title match — requires compatible numeric tiers AND meaningful benefit similarity.
             if normCandTitle == normTargetTitle {
-                guard !productsConflict else { return false }
-                let candBenefitNums = extractNumericFingerprints(cand.benefit)
-                if !targetBenefitNums.isEmpty && !candBenefitNums.isEmpty
-                    && targetBenefitNums.isDisjoint(with: candBenefitNums) {
+                if !targetBenefitNums.isEmpty && !candBenefitNums.isEmpty,
+                   !targetBenefitNums.isSubset(of: candBenefitNums) && !candBenefitNums.isSubset(of: targetBenefitNums) {
                     return false
                 }
-                if !targetNums.isEmpty && !candNums.isEmpty {
-                    if targetNums == candNums { return true }
-                    if targetNums.isDisjoint(with: candNums) { return false }
+                if !targetNums.isEmpty && !candNums.isEmpty,
+                   !targetNums.isSubset(of: candNums) && !candNums.isSubset(of: targetNums) {
+                    return false
                 }
                 if benefit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return true
                 }
-                let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(80)))")
-                let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
-                if jaccardSimilarity(targetGrams, candGrams) >= 0.45 {
+                let candBenefitGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals(String(cand.benefit.prefix(80))))
+                if jaccardSimilarity(targetBenefitGrams, candBenefitGrams) >= 0.35
+                    || containmentSimilarity(targetBenefitGrams, candBenefitGrams) >= 0.45 {
                     return true
-                }
-                if !targetBenefitNums.isEmpty && !candBenefitNums.isEmpty,
-                   (targetBenefitNums.isSubset(of: candBenefitNums) || candBenefitNums.isSubset(of: targetBenefitNums)) {
-                    let candBenefitGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals(String(cand.benefit.prefix(80))))
-                    return containmentSimilarity(targetBenefitGrams, candBenefitGrams) >= 0.45
                 }
                 return false
             }
 
-            guard !productsConflict else { return false }
-
-            // Path 2: Exact specific campaign landing URL match with compatible numeric thresholds
+            // Path 2: Exact specific campaign landing URL match — strictly rejects distinct sibling tasks sharing a hub URL.
             if !targetSpecificURLs.isEmpty {
                 let candSpecificURLs = Set(
                     cand.entries
@@ -567,23 +604,20 @@ public enum HardCandidateFilter {
                         .filter(isSpecificCampaignURL)
                 )
                 if !targetSpecificURLs.isDisjoint(with: candSpecificURLs) {
-                    let numbersCompatible: Bool
-                    if targetNums.isEmpty || candNums.isEmpty {
-                        numbersCompatible = true
-                    } else if targetNums.isDisjoint(with: candNums) {
-                        numbersCompatible = false
-                    } else {
-                        numbersCompatible = (targetNums == candNums)
-                            || targetNums.isSubset(of: candNums)
-                            || candNums.isSubset(of: targetNums)
-                            || jaccardSimilarity(targetNums, candNums) >= 0.40
-                    }
-                    if numbersCompatible {
+                    let benefitNumbersCompatible = targetBenefitNums.isEmpty || candBenefitNums.isEmpty
+                        || targetBenefitNums.isSubset(of: candBenefitNums)
+                        || candBenefitNums.isSubset(of: targetBenefitNums)
+                    let overallNumbersCompatible = targetNums.isEmpty || candNums.isEmpty
+                        || targetNums.isSubset(of: candNums)
+                        || candNums.isSubset(of: targetNums)
+                    if benefitNumbersCompatible && overallNumbersCompatible {
                         let candCanonicalText = normalizeChineseNumerals("\(cand.title) \(String(cand.benefit.prefix(80)))")
                         let candGrams = extractCJK2GramsAndTokens(candCanonicalText)
+                        let candBenefitGrams = extractCJK2GramsAndTokens(normalizeChineseNumerals(String(cand.benefit.prefix(80))))
                         let candTitleGrams = extractCJK2GramsAndTokens(normCandTitle)
-                        if jaccardSimilarity(targetTitleGrams, candTitleGrams) >= 0.25
-                            || blendedSimilarity(targetGrams, candGrams) >= 0.40 {
+                        if jaccardSimilarity(targetGrams, candGrams) >= 0.55
+                            || (jaccardSimilarity(targetBenefitGrams, candBenefitGrams) >= 0.55
+                                && blendedSimilarity(targetTitleGrams, candTitleGrams) >= 0.40) {
                             return true
                         }
                     }
@@ -676,23 +710,19 @@ public enum HardCandidateFilter {
         pattern: #"[（(]\s*(?:受邀|特邀|限时|邀约|专享)\s*[）)]"#
     )
     private static let commaInNumberRegex = try! NSRegularExpression(
-        pattern: #"(?<=\d),(?=\d{3}\b)"#
+        pattern: #"(?<=\d),(?=(?:\d{3})+(?!\d))"#
     )
-    private static let chineseNumeralSubstitutions: [(String, String)] = [
-        ("十万", "100000"), ("10万", "100000"),
-        ("五万", "50000"), ("5万", "50000"),
-        ("三万", "30000"), ("3万", "30000"),
-        ("两万", "20000"), ("二万", "20000"), ("2万", "20000"),
-        ("满万", "满10000"), ("一万", "10000"), ("1万", "10000"),
-        ("五千", "5000"), ("5千", "5000"),
-        ("三千", "3000"), ("3千", "3000"),
-        ("两千", "2000"), ("二千", "2000"), ("2千", "2000"),
-        ("一千", "1000"), ("1千", "1000"), ("满千", "满1000"),
-        ("二十五", "25"), ("十五", "15"),
-        ("五十", "50"), ("三十", "30"), ("二十", "20"),
-        ("十倍", "10倍"), ("六倍", "6倍"), ("五倍", "5倍"), ("三倍", "3倍"), ("双倍", "2倍"),
-        ("五折", "5折"), ("半价", "5折"),
-    ]
+    private static let arabicMagnitudeUnitRegex = try! NSRegularExpression(
+        pattern: #"(\d+(?:\.\d+)?)(千万|百万|十万|万(?!事达|豪|象|达|里|宁|科|能)|千|百(?!货|夫|度|姓|分))"#
+    )
+    private static let chineseSub10kPattern = #"(?:[一二两三四五六七八九]千(?:(?:零?[一二两三四五六七八九]百)?(?:零?(?:[一二两三四五六七八九]?十[一二三四五六七八九]?)|零[一二三四五六七八九])?)?|[一二两三四五六七八九]百(?:零?(?:[一二两三四五六七八九]?十[一二三四五六七八九]?)|零[一二三四五六七八九])?|[二三四五六七八九]十[一二三四五六七八九]?|十[一二三四五六七八九])"#
+    private static let chineseWanPrefixPattern = #"(?:[一二两三四五六七八九]千|[一二两三四五六七八九]百(?:[一二两三四五六七八九]?十[一二三四五六七八九]?)?|[二三四五六七八九]十[一二三四五六七八九]?|十[一二三四五六七八九]?|[一二两三四五六七八九])"#
+    private static let chineseCompoundNumeralRegex = try! NSRegularExpression(
+        pattern: #"(?:"# + chineseWanPrefixPattern + #"万(?!事达|豪|象|达|里|宁|科|能)(?:零?"# + chineseSub10kPattern + #"|零[一二三四五六七八九])?|"# + chineseSub10kPattern + #")"#
+    )
+    private static let chineseUnitDigitRegex = try! NSRegularExpression(
+        pattern: #"([一二两三四五六七八九十])([倍折])"#
+    )
     private static let genericTitleSuffixes: [String] = [
         "优惠活动", "专项活动", "活动", "优惠",
     ]
@@ -702,14 +732,137 @@ public enum HardCandidateFilter {
         "希尔顿", "万豪", "洲际", "华住", "星青年", "沃德", "优享白", "臻萃", "悦卡", "超然",
         "全球支付", "黑金", "大山白", "正青春", "星座", "航司白",
     ]
+    private static let merchantIssuerKeys: Set<String> = Set(
+        IssuerRegistry.allIssuers.filter { $0.domain == .merchant }.map(\.key)
+    )
+    private static let distinctSceneMarkers: [String] = [
+        "加油", "外卖", "餐饮", "商超", "超市", "百货", "出行", "打车", "网约车",
+        "充电", "电影", "影音", "酒店", "机票", "航空", "话费", "水电", "缴费",
+        "境外", "海淘", "旅游", "景区", "门票", "咖啡", "茶饮", "快递", "医保", "还款",
+    ]
+
+    private static func parseChineseSub10k(_ s: String) -> Int? {
+        let digits: [Character: Int] = [
+            "零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+            "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+        ]
+        let units: [Character: Int] = ["十": 10, "百": 100, "千": 1000]
+        var total = 0
+        var current: Int?
+        for ch in s {
+            if let d = digits[ch] {
+                current = (d == 0) ? nil : d
+            } else if let u = units[ch] {
+                let factor = current ?? (u == 10 ? 1 : 0)
+                guard factor > 0 else { return nil }
+                total += factor * u
+                current = nil
+            } else {
+                return nil
+            }
+        }
+        if let c = current {
+            total += c
+        }
+        return total > 0 ? total : nil
+    }
+
+    private static func parseChineseCompoundInteger(_ s: String) -> Int? {
+        if let wanIdx = s.firstIndex(of: "万") {
+            let left = String(s[..<wanIdx])
+            let right = String(s[s.index(after: wanIdx)...])
+            guard let leftVal = parseChineseSub10k(left) else { return nil }
+            if right.isEmpty {
+                return leftVal * 10_000
+            }
+            guard let rightVal = parseChineseSub10k(right) else { return nil }
+            return leftVal * 10_000 + rightVal
+        }
+        return parseChineseSub10k(s)
+    }
+
+    private static func formatScaledNumber(_ value: Double) -> String {
+        let rounded = value.rounded()
+        if abs(value - rounded) < 1e-9, rounded >= 0, rounded < Double(Int.max) {
+            return String(Int(rounded))
+        }
+        var formatted = String(format: "%.4f", value)
+        while formatted.contains(".") && (formatted.hasSuffix("0") || formatted.hasSuffix(".")) {
+            formatted.removeLast()
+        }
+        return formatted
+    }
+
+    private static func replaceRegexMatches(
+        in text: String,
+        regex: NSRegularExpression,
+        transform: (NSTextCheckingResult, String) -> String?
+    ) -> String {
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text))
+        guard !matches.isEmpty else { return text }
+        var out = ""
+        out.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        for match in matches {
+            guard let r = Range(match.range, in: text) else { continue }
+            out += text[cursor..<r.lowerBound]
+            if let replacement = transform(match, text) {
+                out += replacement
+            } else {
+                out += text[r]
+            }
+            cursor = r.upperBound
+        }
+        out += text[cursor..<text.endIndex]
+        return out
+    }
 
     public static func normalizeChineseNumerals(_ text: String) -> String {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var result = commaInNumberRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
-        for (src, dst) in chineseNumeralSubstitutions {
-            if result.contains(src) {
-                result = result.replacingOccurrences(of: src, with: dst)
+        if result.contains("半价") { result = result.replacingOccurrences(of: "半价", with: "5折") }
+        if result.contains("双倍") { result = result.replacingOccurrences(of: "双倍", with: "2倍") }
+        if result.contains("满万") { result = result.replacingOccurrences(of: "满万", with: "满10000") }
+        if result.contains("满千") { result = result.replacingOccurrences(of: "满千", with: "满1000") }
+
+        result = replaceRegexMatches(in: result, regex: arabicMagnitudeUnitRegex) { match, source in
+            guard let rNum = Range(match.range(at: 1), in: source),
+                  let rUnit = Range(match.range(at: 2), in: source),
+                  let base = Double(source[rNum]) else {
+                return nil
             }
+            let multiplier: Double
+            switch source[rUnit] {
+            case "千万": multiplier = 10_000_000
+            case "百万": multiplier = 1_000_000
+            case "十万": multiplier = 100_000
+            case "万": multiplier = 10_000
+            case "千": multiplier = 1_000
+            case "百": multiplier = 100
+            default: return nil
+            }
+            return formatScaledNumber(base * multiplier)
+        }
+
+        result = replaceRegexMatches(in: result, regex: chineseCompoundNumeralRegex) { match, source in
+            guard let r = Range(match.range, in: source),
+                  let parsed = parseChineseCompoundInteger(String(source[r])) else {
+                return nil
+            }
+            return String(parsed)
+        }
+
+        let singleMap: [Substring: String] = [
+            "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
+            "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10",
+        ]
+        result = replaceRegexMatches(in: result, regex: chineseUnitDigitRegex) { match, source in
+            guard let rDig = Range(match.range(at: 1), in: source),
+                  let rUnit = Range(match.range(at: 2), in: source),
+                  let d = singleMap[source[rDig]] else {
+                return nil
+            }
+            return d + source[rUnit]
         }
         return result
     }
@@ -760,9 +913,20 @@ public enum HardCandidateFilter {
         return norm
     }
 
-    private static func extractDistinctCardProductTokens(_ title: String) -> Set<String> {
-        let lowered = title.lowercased()
+    private static func extractDistinctCardProductTokens(_ text: String) -> Set<String> {
+        let lowered = text.lowercased()
         return Set(distinctCardProductMarkers.filter { lowered.contains($0) })
+    }
+
+    private static func extractDistinctMerchantKeys(title: String, benefit: String) -> Set<String> {
+        Set(
+            IssuerRegistry.extractEntityKeys(issuer: "", title: title, text: benefit)
+                .filter { merchantIssuerKeys.contains($0) }
+        )
+    }
+
+    private static func extractDistinctSceneTokens(_ text: String) -> Set<String> {
+        Set(distinctSceneMarkers.filter { text.contains($0) })
     }
 
     private static func jaccardSimilarity(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
@@ -834,6 +998,8 @@ public enum HardCandidateFilter {
     // MARK: - Signal & Hard-Exclusion Helpers
 
     private static let numberRegex = try! NSRegularExpression(pattern: #"\d+(?:\.\d+)?%?"#)
+    private static let singleDigitRewardUnits: Set<Character> = ["元", "块", "折", "倍", "次", "张", "笔", "点"]
+    private static let singleDigitRewardLeadChars: Set<Character> = ["减", "返", "送", "得", "领", "满"]
 
     public static func extractNumericFingerprints(_ text: String) -> Set<String> {
         extractNumericFingerprintsNormalized(normalizeChineseNumerals(text))
@@ -845,17 +1011,29 @@ public enum HardCandidateFilter {
         for match in numberRegex.matches(in: normalized, range: range) {
             if let r = Range(match.range, in: normalized) {
                 let val = String(normalized[r])
-                // Ignore trivial single digits like "1" or calendar years
-                guard val.count >= 2 && val != "2024" && val != "2025" && val != "2026" && val != "2027" && val != "2028" else {
+                guard val != "2024" && val != "2025" && val != "2026" && val != "2027" && val != "2028" else {
                     continue
                 }
-                // Ignore bare calendar month/day tokens (e.g. "12月", "31日", "10号") so unrelated December promos don't collide.
-                if r.upperBound < normalized.endIndex {
-                    let nextChar = normalized[r.upperBound]
-                    if (nextChar == "月" || nextChar == "日" || nextChar == "号" || nextChar == "年")
-                        && !val.contains("%") && !val.contains(".") {
-                        continue
+                let nextChar: Character? = r.upperBound < normalized.endIndex ? normalized[r.upperBound] : nil
+                // Ignore bare calendar month/day/year tokens (e.g. "12月", "31日", "10号") so unrelated promos don't collide.
+                if let nextChar,
+                   (nextChar == "月" || nextChar == "日" || nextChar == "号" || nextChar == "年"),
+                   !val.contains("%") && !val.contains(".") {
+                    continue
+                }
+                if val.count == 1 {
+                    // Retain single-digit reward/quota numbers tied to explicit units (`5元`, `8元`, `3倍`, `1次`, `5折`)
+                    // or directly preceded by reward verbs (`减5`, `返8`) so distinct single-digit tiers stay distinct.
+                    if let nextChar, singleDigitRewardUnits.contains(nextChar) {
+                        let unit = (nextChar == "块") ? "元" : String(nextChar)
+                        out.insert("\(val)\(unit)")
+                    } else if r.lowerBound > normalized.startIndex {
+                        let prevChar = normalized[normalized.index(before: r.lowerBound)]
+                        if singleDigitRewardLeadChars.contains(prevChar) {
+                            out.insert("\(val)元")
+                        }
                     }
+                    continue
                 }
                 out.insert(val)
             }
@@ -927,8 +1105,17 @@ public enum HardCandidateFilter {
         return standingOfferMarkers.contains { combined.contains($0) }
     }
 
-    private static func inferExplicitRegion(from text: String) -> String? {
-        let found = IssuerRegistry.chineseExplicitRegions.filter { text.contains($0) }
+    private static let cityNamedInstitutionRegex = try! NSRegularExpression(
+        pattern: "(?:\(IssuerRegistry.chineseMainlandRegions.joined(separator: "|")))[省市]?(?:浦东发展银行|农村商业银行|农商联合银行|农商银行|农商行|农信社|农信银行|农信|华兴银行|发展银行|商业银行|银行|航空|航司)"
+    )
+
+    static func inferExplicitRegion(from text: String) -> String? {
+        let stripped = cityNamedInstitutionRegex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(text.startIndex..<text.endIndex, in: text),
+            withTemplate: ""
+        )
+        let found = IssuerRegistry.chineseExplicitRegions.filter { stripped.contains($0) }
         return found.count == 1 ? found[0] : nil
     }
 }

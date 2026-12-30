@@ -381,6 +381,7 @@ public enum AirlineWebScraper {
             storedCookies = Self.mergeDocumentCookies(
                 docCookieString,
                 defaultDomain: ".\(rootDomain)",
+                pageHost: host,
                 into: storedCookies
             )
         }
@@ -446,6 +447,16 @@ public enum AirlineWebScraper {
     ) -> (credential: AirlineAuthSessionCredential?, liveSnapshot: ParsedMileageSnapshot?) {
         let adapter = AirlineMileageAdapterRegistry.adapter(for: issuerName)
         var mergedAuthHeaders: [String: String] = [:]
+        var authHeaderKeyByLowercase: [String: String] = [:]
+        func setMergedAuthHeader(key: String, value: String) {
+            let lk = key.lowercased()
+            if let existingKey = authHeaderKeyByLowercase[lk], existingKey != key {
+                mergedAuthHeaders.removeValue(forKey: existingKey)
+            }
+            authHeaderKeyByLowercase[lk] = key
+            mergedAuthHeaders[key] = value
+        }
+
         var endpointsByKey: [String: AirlineCapturedEndpoint] = [:]
         var parsedSnapshots: [ParsedMileageSnapshot] = []
 
@@ -454,6 +465,10 @@ public enum AirlineWebScraper {
                   AirlineMileageAPIClient.isAllowedAirlineURL(url, for: issuerName) else {
                 continue
             }
+            let isAuthExpired = adapter.isAuthExpiredResponse(statusCode: 200, finalURL: url, bodyText: req.responseText)
+                || AirlineMileageAPIClient.isAuthExpiredJSONResponse(req.responseText)
+            guard !isAuthExpired else { continue }
+
             let method = req.method.uppercased()
             let safeHeaders = AirlineMileageAPIClient.sanitizeCapturedHeaders(req.headers)
             let body = req.body
@@ -463,7 +478,7 @@ public enum AirlineWebScraper {
                 if lk == "authorization" || lk.contains("token") || lk.contains("auth")
                     || lk == "blackbox" || lk == "skypearl-csrf"
                     || lk == "client_id" || lk == "client_secret" || lk == "x-api-key" {
-                    mergedAuthHeaders[k] = v
+                    setMergedAuthHeader(key: k, value: v)
                 }
             }
 
@@ -475,9 +490,6 @@ public enum AirlineWebScraper {
             )
             let matchesAdapter = adapter.matchesKnownEndpoint(req.url)
             let hasProfileData = (parsed.tierName != nil || parsed.memberNumber != nil)
-            let isAuthExpired = adapter.isAuthExpiredResponse(statusCode: 200, finalURL: url, bodyText: req.responseText)
-                || AirlineMileageAPIClient.isAuthExpiredJSONResponse(req.responseText)
-            guard !isAuthExpired else { continue }
             guard parsed.hasUsefulData || parsed.expiryBatchesVerified || (matchesAdapter && hasProfileData) || matchesAdapter else {
                 continue
             }
@@ -502,19 +514,19 @@ public enum AirlineWebScraper {
         }
 
         // Preserve Tongdun / TrustDecision `fmOptData` as `blackbox` when not yet captured on an XHR header.
-        let hasObservedBlackbox = mergedAuthHeaders.keys.contains { $0.caseInsensitiveCompare("blackbox") == .orderedSame }
+        let hasObservedBlackbox = authHeaderKeyByLowercase["blackbox"] != nil
         if !hasObservedBlackbox,
            let fmData = storageTokens.first(where: {
                $0.key.caseInsensitiveCompare("fmOptData") == .orderedSame
                    || $0.key.caseInsensitiveCompare("blackbox") == .orderedSame
            })?.value.trimmingCharacters(in: .whitespacesAndNewlines),
            !fmData.isEmpty {
-            mergedAuthHeaders["blackbox"] = fmData
+            setMergedAuthHeader(key: "blackbox", value: fmData)
         }
 
         // Only synthesize `Authorization: Bearer` from web storage when no real Authorization header was
         // observed on captured API traffic AND the value looks like a genuine 3-segment JWT (`eyJ...`).
-        let hasObservedAuthorization = mergedAuthHeaders.keys.contains { $0.lowercased() == "authorization" }
+        let hasObservedAuthorization = authHeaderKeyByLowercase["authorization"] != nil
         if !hasObservedAuthorization {
             for (k, v) in storageTokens {
                 let lk = k.lowercased()
@@ -525,7 +537,7 @@ public enum AirlineWebScraper {
                     ? String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
                     : trimmed
                 if looksLikeJWT(rawToken) {
-                    mergedAuthHeaders["Authorization"] = "Bearer \(rawToken)"
+                    setMergedAuthHeader(key: "Authorization", value: "Bearer \(rawToken)")
                     break
                 }
             }
@@ -547,7 +559,9 @@ public enum AirlineWebScraper {
             }
             // Only keep previous authHeaders if the fresh login produced neither cookies nor new auth headers.
             if storedCookies.isEmpty && mergedAuthHeaders.isEmpty {
-                mergedAuthHeaders = existing.authHeaders
+                for (k, v) in existing.authHeaders {
+                    setMergedAuthHeader(key: k, value: v)
+                }
             }
         }
 
@@ -656,23 +670,51 @@ public enum AirlineWebScraper {
             : nil
     }
 
-    /// Merges live `document.cookie` pairs into `existing` whenever a cookie name has not yet flushed
-    /// from WebKit's WebContent process into `WKHTTPCookieStore.allCookies()`.
+    /// Merges live `document.cookie` pairs into `existing`, overwriting stale same-named non-HttpOnly cookies
+    /// on matching domains/hosts when `WKHTTPCookieStore.allCookies()` lags behind WebKit IPC after login.
     public nonisolated static func mergeDocumentCookies(
         _ documentCookie: String,
         defaultDomain: String,
-        into existing: [StoredHTTPCookie]
+        pageHost: String? = nil,
+        into existing: [StoredHTTPCookie],
+        now: Date = Date()
     ) -> [StoredHTTPCookie] {
         guard !documentCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return existing }
         var result = existing
-        var existingNames = Set(existing.map { $0.name.lowercased() })
+        let cleanDefault = normalizeCookieDomain(defaultDomain)
+        let normalizedPageHost = pageHost.map(normalizeCookieDomain).flatMap { $0.isEmpty ? nil : $0 }
+        var seenDocNames = Set<String>()
+
         for part in documentCookie.split(separator: ";") {
             let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
             let name = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
             let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, !value.isEmpty else { continue }
-            if existingNames.insert(name.lowercased()).inserted {
+            guard seenDocNames.insert(name.lowercased()).inserted else { continue }
+
+            var matchedAnyDomain = false
+            var matchedHTTPOnly = false
+            for idx in result.indices {
+                guard result[idx].name.caseInsensitiveCompare(name) == .orderedSame else { continue }
+                guard cookieDomainMatchesDocumentScope(
+                    existingDomain: result[idx].domain,
+                    defaultDomain: cleanDefault,
+                    pageHost: normalizedPageHost
+                ) else { continue }
+                matchedAnyDomain = true
+                if result[idx].isHTTPOnly {
+                    matchedHTTPOnly = true
+                } else {
+                    result[idx].name = name
+                    result[idx].value = value
+                    if let exp = result[idx].expiresDate, exp <= now {
+                        result[idx].expiresDate = nil
+                    }
+                }
+            }
+
+            if !matchedAnyDomain && !matchedHTTPOnly {
                 result.append(StoredHTTPCookie(
                     name: name,
                     value: value,
@@ -685,6 +727,27 @@ public enum AirlineWebScraper {
             }
         }
         return result
+    }
+
+    private nonisolated static func normalizeCookieDomain(_ raw: String) -> String {
+        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered.hasPrefix(".") ? String(lowered.dropFirst()) : lowered
+    }
+
+    private nonisolated static func cookieDomainMatchesDocumentScope(
+        existingDomain: String,
+        defaultDomain: String,
+        pageHost: String?
+    ) -> Bool {
+        let cleanExisting = normalizeCookieDomain(existingDomain)
+        guard !cleanExisting.isEmpty else { return false }
+        if let pageHost {
+            return pageHost == cleanExisting || pageHost.hasSuffix(".\(cleanExisting)")
+        }
+        guard !defaultDomain.isEmpty else { return false }
+        return cleanExisting == defaultDomain
+            || cleanExisting.hasSuffix(".\(defaultDomain)")
+            || defaultDomain.hasSuffix(".\(cleanExisting)")
     }
 
     private nonisolated static func looksLikeJWT(_ raw: String) -> Bool {

@@ -2,26 +2,32 @@ import Foundation
 
 /// Only transaction descriptions are evidence. A provider mentioned in a promotional footer is not.
 struct SpendChannelEvidence: Hashable, Sendable {
-    enum Method: Hashable, Sendable { case weChat, alipay, quickPass, online, offline, unknown }
+    enum Method: String, Codable, Hashable, Sendable { case weChat, alipay, quickPass, online, offline, unknown }
     static let primaryOnlineOrOverseas = "主卡境内线上或境外万事达清算"
+    private static let posWordRegex = try! NSRegularExpression(pattern: #"(?<![A-Z0-9])POS(?![A-Z0-9])"#)
     let method: Method
     let overseas: Bool
     let domestic: Bool
     let masterCardClearing: Bool
     let primary: Bool?
 
-    init(transaction: String, merchant: String?) {
+    init(transaction: String, merchant: String?, explicitMethod: Method? = nil) {
         let text = (transaction + " " + (merchant ?? "")).uppercased()
         func has(_ tokens: String...) -> Bool { tokens.contains(where: text.contains) }
+        func hasPOSWord() -> Bool {
+            let ns = text as NSString
+            return Self.posWordRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) != nil
+        }
         overseas = has("境外", "海外", "跨境")
         domestic = has("境内", "境內", "国内")
         masterCardClearing = has("万事达清算", "万事达卡清算", "MASTERCARD清算", "万事达通道")
         primary = has("附属卡", "附卡", "副卡") ? false : (has("主卡尾号", "主卡消费", "主卡交易") ? true : nil)
-        if has("POS", "线下", "实体刷卡", "刷卡机") { method = .offline }
+        if let explicitMethod { method = explicitMethod }
         else if has("财付通", "微信支付", "微信快捷") { method = .weChat }
         else if has("支付宝") { method = .alipay }
         else if has("云闪付") { method = .quickPass }
-        else if has("线上", "网络支付", "网付", "网上支付", "快捷支付", "网上消费") { method = .online }
+        else if hasPOSWord() || has("线下", "实体刷卡", "刷卡机") { method = .offline }
+        else if has("线上", "网络支付", "网付", "网上支付", "快捷支付", "网上消费", "网上交易") { method = .online }
         else { method = .unknown }
     }
 
@@ -66,7 +72,8 @@ extension ParticipationRecord {
                 : day.addingDays(1).date(in: zone.identifier, hour: 0)?.addingTimeInterval(-1)
             guard let latest, latest < cutoff else { return false }
         }
-        guard rules.enrollmentMode == .manual || rules.enrollmentMode == .unknown else { return true }
+        let effectiveMode = rules.enrollmentMode ?? .unknown
+        guard effectiveMode != .none && effectiveMode != .auto else { return true }
         guard let confirmed = confirmedSignupAt else { return false }
         if notice.hasExactTimeOfDay {
             return FieldClock.key(notice.occurredTimestamp) >= FieldClock.key(confirmed)

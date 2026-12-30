@@ -734,7 +734,7 @@ extension OfferRecord {
     func canStillAbsorb(matched base: OfferRecord) -> Bool {
         let current = userFieldTimestamps, previous = base.userFieldTimestamps
         // A lock can change the proposed result without changing the text being reviewed.
-        guard ["title", "benefit", "deadline", "cadence", "path", "audience", "category", "provider_keys_json"].allSatisfy({
+        guard ["issuer", "title", "benefit", "deadline", "cadence", "path", "audience", "category", "provider_keys_json"].allSatisfy({
             current[$0] == previous[$0]
         }) else { return false }
         return deletedAt == nil && base.deletedAt == nil && issuer == base.issuer && title == base.title

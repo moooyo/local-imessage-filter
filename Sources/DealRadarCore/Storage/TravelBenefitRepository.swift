@@ -68,6 +68,7 @@ public final class TravelBenefitRepository: Sendable {
         loungeEntries: [TravelLoungeEntryRecord] = [],
         transferEntries: [TravelTransferEntryRecord] = [],
         mode: TravelImportMode,
+        preserveExistingLinksWhenEmpty: Bool = true,
         now: String = ISO8601Timestamp.string()
     ) throws -> TravelImportOutcome {
         try db.write { db in
@@ -90,8 +91,12 @@ public final class TravelBenefitRepository: Sendable {
                 }
                 if mode == .replaceProgram {
                     old.rules = draftProgram.rules
-                    old.linkedHoldingIds = draftProgram.linkedHoldingIds
-                    old.linkedEntitlementIds = draftProgram.linkedEntitlementIds
+                    if !draftProgram.linkedHoldingIds.isEmpty || !preserveExistingLinksWhenEmpty {
+                        old.linkedHoldingIds = draftProgram.linkedHoldingIds
+                    }
+                    if !draftProgram.linkedEntitlementIds.isEmpty || !preserveExistingLinksWhenEmpty {
+                        old.linkedEntitlementIds = draftProgram.linkedEntitlementIds
+                    }
                 } else {
                     old.rules = old.rules.merged(with: draftProgram.rules)
                     if !draftProgram.linkedHoldingIds.isEmpty {
@@ -139,14 +144,33 @@ public final class TravelBenefitRepository: Sendable {
                 }()
 
                 var seenInBatch = Set<String>()
+                var seenLocationsByBaseKey: [String: Set<String>] = [:]
                 for rawEntry in loungeEntries {
                     var entry = rawEntry
                     entry.programId = targetProgramId
                     entry.updatedAt = now
-                    guard seenInBatch.insert(entry.dedupKey).inserted else { continue }
+                    let baseKey = entry.dedupKey
+                    let normLocation = entry.locationDetail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+                    if seenInBatch.contains(baseKey) {
+                        guard !normLocation.isEmpty,
+                              !(seenLocationsByBaseKey[baseKey]?.contains(normLocation) ?? false) else {
+                            continue
+                        }
+                        let disambiguatedKey = "\(baseKey)|loc:\(normLocation)"
+                        guard seenInBatch.insert(disambiguatedKey).inserted else { continue }
+                        entry.dedupKey = disambiguatedKey
+                        seenLocationsByBaseKey[baseKey, default: []].insert(normLocation)
+                    } else {
+                        seenInBatch.insert(baseKey)
+                        if !normLocation.isEmpty {
+                            seenLocationsByBaseKey[baseKey, default: []].insert(normLocation)
+                        }
+                    }
+
                     if let old = existingByKey[entry.dedupKey] {
-                        entry.id = old.id
-                        try entry.update(db)
+                        let merged = old.mergedIncremental(with: entry, now: now)
+                        try merged.update(db)
                         updatedCount += 1
                     } else {
                         try entry.insert(db)
@@ -184,8 +208,8 @@ public final class TravelBenefitRepository: Sendable {
                     entry.updatedAt = now
                     guard seenInBatch.insert(entry.dedupKey).inserted else { continue }
                     if let old = existingByKey[entry.dedupKey] {
-                        entry.id = old.id
-                        try entry.update(db)
+                        let merged = old.mergedIncremental(with: entry, now: now)
+                        try merged.update(db)
                         updatedCount += 1
                     } else {
                         try entry.insert(db)

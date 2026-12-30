@@ -62,26 +62,44 @@ enum FieldClock {
 
 /// Local idempotent set-union helpers for embedded arrays (logs, attachments, evidence).
 public enum LocalMerge {
+    private static func mergeSpendEvidence(
+        _ lhs: [AutoSpendEvidence]?,
+        _ rhs: [AutoSpendEvidence]?
+    ) -> [AutoSpendEvidence]? {
+        guard lhs != nil || rhs != nil else { return nil }
+        var bySource: [String: AutoSpendEvidence] = [:]
+        for item in (lhs ?? []) + (rhs ?? []) {
+            if let old = bySource[item.sourceId] {
+                if AutoSpendEvidence.preferredTime(item, old) {
+                    bySource[item.sourceId] = item
+                }
+            } else {
+                bySource[item.sourceId] = item
+            }
+        }
+        return bySource.values.sorted(by: AutoSpendEvidence.preferredTime)
+    }
+
     public static func mergeProgressLogs(_ a: [ProgressSnapshot], _ b: [ProgressSnapshot]) -> [ProgressSnapshot] {
         var byKey: [String: ProgressSnapshot] = [:]
         for item in a + b {
             let key = item.mergeKey
             if let existing = byKey[key] {
+                let unionEvidence = mergeSpendEvidence(existing.spendEvidence, item.spendEvidence)
                 var value = FieldClock.pick(existing, item, at: existing.createdAt, item.createdAt)
                 if existing.origin == .official, item.origin == .official,
                    existing.sourceId == item.sourceId,
                    existing.progressKind == item.progressKind || existing.value == nil || item.value == nil {
                     if existing.value == nil, item.value != nil { value = item }
                     if item.value == nil, existing.value != nil { value = existing }
-                    let evidence = value.spendEvidence ?? existing.spendEvidence ?? item.spendEvidence
                     value = ProgressSnapshot(
                         id: value.id, originKey: value.originKey, label: value.label,
                         value: value.value ?? existing.value ?? item.value, progressKind: value.progressKind,
                         cutoffDate: value.cutoffDate ?? existing.cutoffDate ?? item.cutoffDate, origin: value.origin,
                         sourceId: value.sourceId, sourceBlock: value.sourceBlock, createdAt: value.createdAt
                     )
-                    value.spendEvidence = evidence
                 }
+                value.spendEvidence = unionEvidence
                 value.deletedAt = FieldClock.latest(existing.deletedAt, item.deletedAt)
                 byKey[key] = value
             } else {
@@ -168,7 +186,13 @@ public enum LocalMerge {
         }
         if merged.enrollmentState != .enrolled {
             merged.enrollmentConfirmedAt = nil
-        } else if local.enrollmentState != .enrolled || (!local.enrollmentLocked && incoming.enrollmentLocked) {
+        } else if local.enrollmentState == .enrolled && incoming.enrollmentState == .enrolled {
+            merged.enrollmentConfirmedAt = FieldClock.earliest(
+                [local.enrollmentConfirmedAt, incoming.enrollmentConfirmedAt].compactMap { $0 }
+            )
+        } else if local.enrollmentState == .enrolled {
+            merged.enrollmentConfirmedAt = local.enrollmentConfirmedAt
+        } else {
             merged.enrollmentConfirmedAt = incoming.enrollmentConfirmedAt
         }
         merged.enrollmentLocked = local.enrollmentLocked || incoming.enrollmentLocked
@@ -236,8 +260,70 @@ extension HoldingRecord {
         try apply("card_type", \.cardType)
         try apply("last4", \.last4)
         try apply("region", \.region)
-        try apply("metadata_json", \.metadataJSON)
+        try applyMetadataChanges(from: draft.holdingMetadata, basedOn: base.holdingMetadata)
         try apply("active", \.active)
         canonicalInstitution = IssuerRegistry.canonicalName(for: institution)
+    }
+
+    private static func metadataIgnoringSyncWatermark(_ meta: HoldingMetadata) -> HoldingMetadata {
+        var copy = meta
+        copy.billingCycle?.lastSyncedSourceAt = nil
+        return copy
+    }
+
+    /// Returns `true` when `current` only differs from `base` by background SMS sync confirmations
+    /// (`lastSyncedSourceAt` and/or an `observedDueDate` that confirms the exact same due date as `base`'s `dueRule`).
+    private static func isBackgroundBillingConfirmationOnly(current: HoldingMetadata, base: HoldingMetadata) -> Bool {
+        var normCur = metadataIgnoringSyncWatermark(current)
+        var normBase = metadataIgnoringSyncWatermark(base)
+        if normCur == normBase { return true }
+        if let curCycle = normCur.billingCycle,
+           let baseCycle = normBase.billingCycle,
+           curCycle.observedDueDate != baseCycle.observedDueDate,
+           let observed = curCycle.observedDueDate,
+           baseCycle.dueRule != nil,
+           baseCycle.currentDueDate(asOf: observed) == observed {
+            normCur.billingCycle?.observedDueDate = baseCycle.observedDueDate
+            return normCur == normBase
+        }
+        return false
+    }
+
+    private mutating func applyMetadataChanges(from draft: HoldingMetadata, basedOn base: HoldingMetadata) throws {
+        let current = holdingMetadata
+        let draftMeaningful = Self.metadataIgnoringSyncWatermark(draft)
+        let baseMeaningful = Self.metadataIgnoringSyncWatermark(base)
+        let currentMeaningful = Self.metadataIgnoringSyncWatermark(current)
+
+        if draftMeaningful != baseMeaningful {
+            guard draftMeaningful != currentMeaningful else { return }
+            guard Self.isBackgroundBillingConfirmationOnly(current: current, base: base) else {
+                throw WriteConflict.stale("metadata_json")
+            }
+            var next = draft
+            if var nextCycle = next.billingCycle {
+                nextCycle.lastSyncedSourceAt = FieldClock.latest(current.billingCycle?.lastSyncedSourceAt, nextCycle.lastSyncedSourceAt)
+                // Preserve a background-confirmed observedDueDate when the user did not change dueRule or observedDueDate.
+                if nextCycle.observedDueDate == base.billingCycle?.observedDueDate,
+                   nextCycle.dueRule == base.billingCycle?.dueRule,
+                   let confirmedObserved = current.billingCycle?.observedDueDate {
+                    nextCycle.observedDueDate = confirmedObserved
+                }
+                next.billingCycle = nextCycle
+            }
+            holdingMetadata = next
+            return
+        }
+
+        if draft.billingCycle?.lastSyncedSourceAt != base.billingCycle?.lastSyncedSourceAt,
+           var nextCycle = current.billingCycle {
+            let latest = FieldClock.latest(nextCycle.lastSyncedSourceAt, draft.billingCycle?.lastSyncedSourceAt)
+            if nextCycle.lastSyncedSourceAt != latest {
+                nextCycle.lastSyncedSourceAt = latest
+                var next = current
+                next.billingCycle = nextCycle
+                holdingMetadata = next
+            }
+        }
     }
 }

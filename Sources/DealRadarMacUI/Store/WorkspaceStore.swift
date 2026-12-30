@@ -19,11 +19,17 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     public let libraryRootURL: URL?
 
     @ObservationIgnored private let fixedReferenceDate: CivilDate?
-    @ObservationIgnored private let activeZone: TimeZone
+    @ObservationIgnored private let customTimeZone: TimeZone?
     @ObservationIgnored private let sidebarBankKeysOverride: [String]?
     @ObservationIgnored private let sidebarAirlineKeysOverride: [String]?
     @ObservationIgnored private let resetHandler: (() -> (DatabaseContainer, OfferRepository, WalletRepository, SourceRepository))?
     @ObservationIgnored private let defaultSelection: (offerId: String?, trackedOfferId: String?, walletRowId: String?)
+
+    private var activeZone: TimeZone {
+        customTimeZone ?? (fixedReferenceDate != nil
+            ? (TimeZone(identifier: "Asia/Shanghai") ?? .autoupdatingCurrent)
+            : .autoupdatingCurrent)
+    }
 
     public var referenceDate: CivilDate {
         fixedReferenceDate ?? CalendarPlanner.civilDate(of: Date(), in: activeZone)
@@ -364,14 +370,21 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         deferInitialLoad: Bool = false,
         resetHandler: (() -> (DatabaseContainer, OfferRepository, WalletRepository, SourceRepository))? = nil
     ) {
-        let resolvedZone = timeZone ?? (fixedReferenceDate != nil ? (TimeZone(identifier: "Asia/Shanghai") ?? .current) : .current)
+        let resolvedZone = timeZone ?? (fixedReferenceDate != nil
+            ? (TimeZone(identifier: "Asia/Shanghai") ?? .autoupdatingCurrent)
+            : .autoupdatingCurrent)
         let initialDate = fixedReferenceDate ?? CalendarPlanner.civilDate(of: Date(), in: resolvedZone)
 
         self.isSyntheticPreview = isSyntheticPreview
         self.runtime = runtime
         self.libraryRootURL = libraryRootURL
         self.fixedReferenceDate = fixedReferenceDate
-        self.activeZone = resolvedZone
+        self.customTimeZone = timeZone
+        self.lastLocalDay = initialDate
+        self.lastZoneIdentifier = resolvedZone.identifier
+        self.lastBusinessDay = ISO8601Timestamp.civilDate(
+            from: fixedReferenceDate?.date(in: resolvedZone.identifier, hour: 10, minute: 15) ?? Date()
+        )
         self.catalog = catalog
         self.sidebarBankKeysOverride = sidebarBankKeysOverride
         self.sidebarAirlineKeysOverride = sidebarAirlineKeysOverride
@@ -2427,7 +2440,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         // 2. Split verified airline validity events via real `CalendarPlanner.planAirlineValidityEvents`
         let airlineEvents = CalendarPlanner.planAirlineValidityEvents(
             entitlements: entitlements,
-            localTimeZone: previewZone
+            localTimeZone: previewZone,
+            asOf: previewInstant
         )
         for air in airlineEvents {
             if let instFilter, !instFilter.isEmpty, !matchesInstitution(air.issuer, filterKey: instFilter) {
@@ -2839,7 +2853,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
         let allEvents = CalendarPlanner.planAirlineValidityEvents(
             entitlements: entitlements,
-            localTimeZone: previewZone
+            localTimeZone: previewZone,
+            asOf: previewInstant
         )
         let result = entitlements
             .filter { ent in
@@ -3485,10 +3500,15 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
         }
 
+        let expectedBatchID = WalletRepository.rollingSpendBatchID(
+            offerId: offerId,
+            periodKey: part.periodKey,
+            subjectHoldingId: part.subjectHoldingId
+        )
         var syncedPoolSummary: String?
         for pool in updatedPools {
             applyUpdatedEntitlement(pool)
-            guard let batch = pool.buckets.first(where: { $0.batchID == "spend:\(offerId):\(part.periodKey)" }),
+            guard let batch = pool.buckets.first(where: { $0.batchID == expectedBatchID }),
                   let grant = batch.availableFrom, let expiry = batch.expiresAt else { continue }
             syncedPoolSummary = "预计 \(batch.quantity.formattedString)（\(grant.month)月\(grant.day)日到账 · \(expiry.month)月\(expiry.day)日到期）"
         }
@@ -4621,19 +4641,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func purgeOffer(id: String) throws {
-        try offerRepo.purgeOffer(offerId: id)
+        try offerRepo.purgeOffer(offerId: id, attachmentStore: runtime?.attachmentStore)
         reload()
         activeToast = WorkspaceToast(message: "已彻底删除活动（独立权益已保留）")
     }
 
     public func purgeEntitlement(id: String) throws {
-        try walletRepo.purgeEntitlement(id: id, now: nextTimestamp())
+        try walletRepo.purgeEntitlement(id: id, now: nextTimestamp(), attachmentStore: runtime?.attachmentStore)
         reload()
         activeToast = WorkspaceToast(message: "已彻底删除权益")
     }
 
     public func emptyTrash() throws {
-        let res = try offerRepo.emptyTrash(now: nextTimestamp())
+        let res = try offerRepo.emptyTrash(now: nextTimestamp(), attachmentStore: runtime?.attachmentStore)
         reload()
         activeToast = WorkspaceToast(message: "已清空回收站（活动 \(res.offersPurged) 条 · 权益 \(res.entitlementsPurged) 项）")
     }
@@ -4820,6 +4840,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 async let snapshotTask: Void = self.reloadAsync()
                 async let runtimeTask: Void = self.runtime?.start() ?? ()
                 await snapshotTask
+                if self.needsAnotherAsyncReload {
+                    self.needsAnotherAsyncReload = false
+                    await self.reloadAsync()
+                }
                 self.populateInitialSelectionsIfNeeded()
                 self.isInitialLoading = false
                 Task { @MainActor [weak self] in
@@ -4891,8 +4915,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         }
     }
 
-    public func latestAirlineSMSVerificationCode(forIssuer issuerName: String) async -> AirlineSMSVerificationCodeMatch? {
-        await runtime?.latestAirlineSMSVerificationCode(forIssuer: issuerName)
+    public func latestAirlineSMSVerificationCode(
+        forIssuer issuerName: String,
+        since: Date? = nil
+    ) async -> AirlineSMSVerificationCodeMatch? {
+        await runtime?.latestAirlineSMSVerificationCode(forIssuer: issuerName, since: since)
     }
 
     @discardableResult
@@ -5392,11 +5419,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         case .wallet:
             computed = 0
         case .benefits:
-            computed = entitlements.reduce(into: 0) { count, raw in
-                if WalletStatusFilter.current.matches(effectiveWalletEntitlement(raw).state) {
-                    count += 1
-                }
-            }
+            computed = benefitStatusCount(.current, institutionKey: "")
         }
         counts[space] = computed
         cachedSidebarBadgeCounts = (rev, today, counts)
@@ -6114,7 +6137,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
 
         case .aiCommitOffer(let offerId, let wasNew):
             guard wasNew else { return false }
-            reverted = (try? offerRepo.purgeOffer(offerId: offerId)) != nil
+            reverted = (try? offerRepo.purgeOffer(offerId: offerId, attachmentStore: runtime?.attachmentStore)) != nil
 
         case .aiCommitHolding(let holdingId):
             reverted = (try? walletRepo.deleteHolding(id: holdingId, now: now)) != nil
@@ -6124,6 +6147,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 reverted = (try? sourceRepo.flagSourceError(id: sourceId, category: prevCategory, note: prevNote, now: now)) != nil
             } else {
                 reverted = (try? sourceRepo.clearSourceError(id: sourceId, now: now)) != nil
+            }
+            if reverted {
+                cachedSourceRecordsByID.removeValue(forKey: sourceId)
+                sourcesStateVersion += 1
+                refreshSourceHealthStats()
             }
 
         case .manualProgress(let participationId, let snapshotId):
@@ -6364,6 +6392,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private func applyUpdatedUserProfile(_ updated: UserProfileRecord) {
         scheduleNotificationReconcile()
         reloadGeneration &+= 1
+        searchEngine.advanceGeneration(reloadGeneration)
         userProfile = updated
         invalidateDerivedCaches()
         revision += 1
@@ -6372,11 +6401,11 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     private func applyReloadSnapshot(_ snap: WalletRepository.WorkspaceReloadSnapshot, forceRevisionBump: Bool) {
         reloadGeneration &+= 1
         var anyDataChanged = false
-        if holdings != snap.holdings { holdings = snap.holdings; anyDataChanged = true }
-        if userProfile != snap.userProfile { userProfile = snap.userProfile; anyDataChanged = true }
-        if participations != snap.participations { participations = snap.participations; anyDataChanged = true }
-        if entitlements != snap.entitlements { entitlements = snap.entitlements; anyDataChanged = true }
-        if anyDataChanged { scheduleNotificationReconcile() }
+        var shouldReconcileNotifications = false
+        if holdings != snap.holdings { holdings = snap.holdings; anyDataChanged = true; shouldReconcileNotifications = true }
+        if userProfile != snap.userProfile { userProfile = snap.userProfile; anyDataChanged = true; shouldReconcileNotifications = true }
+        if participations != snap.participations { participations = snap.participations; anyDataChanged = true; shouldReconcileNotifications = true }
+        if entitlements != snap.entitlements { entitlements = snap.entitlements; anyDataChanged = true; shouldReconcileNotifications = true }
         if offers != snap.offers {
             // Selectively invalidate only offers whose `attachmentsJSON` changed or were removed,
             // avoiding flushing the whole `cachedPosterURLByOfferID` and re-running FileManager.fileExists().
@@ -6398,7 +6427,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             }
             offers = snap.offers
             anyDataChanged = true
+            shouldReconcileNotifications = true
         }
+        if shouldReconcileNotifications { scheduleNotificationReconcile() }
         if pendingSources != snap.pendingSources { pendingSources = snap.pendingSources; anyDataChanged = true }
         if trashedOffers != snap.trashedOffers { trashedOffers = snap.trashedOffers; anyDataChanged = true }
         if trashedEntitlements != snap.trashedEntitlements { trashedEntitlements = snap.trashedEntitlements; anyDataChanged = true }
@@ -6439,12 +6470,19 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     @ObservationIgnored private var lastBusinessDay = ISO8601Timestamp.civilDate(from: Date())
+    @ObservationIgnored private var lastLocalDay = CalendarPlanner.civilDate(of: Date(), in: .autoupdatingCurrent)
+    @ObservationIgnored private var lastZoneIdentifier = TimeZone.autoupdatingCurrent.identifier
 
-    /// Refresh even without incoming messages. Existing progress and awards are not reset in place.
+    /// Refresh even without incoming messages (on local midnight, Shanghai business-day midnight, or timezone change).
+    /// Existing progress and awards are not reset in place.
     public func refreshCalendarDayIfNeeded() {
-        let day = ISO8601Timestamp.civilDate(from: previewInstant)
-        guard day != lastBusinessDay else { return }
-        lastBusinessDay = day
+        let localDay = referenceDate
+        let businessDay = ISO8601Timestamp.civilDate(from: previewInstant)
+        let zoneID = activeZone.identifier
+        guard localDay != lastLocalDay || businessDay != lastBusinessDay || zoneID != lastZoneIdentifier else { return }
+        lastLocalDay = localDay
+        lastBusinessDay = businessDay
+        lastZoneIdentifier = zoneID
         invalidateDerivedCaches()
         revision += 1
         scheduleAsyncReload()
@@ -6462,51 +6500,70 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             return
         }
         asyncReloadTask = Task { @MainActor [weak self] in
+            defer { self?.asyncReloadTask = nil }
             while let self {
                 self.needsAnotherAsyncReload = false
-                await self.reloadAsync()
+                await self.performReloadAsyncPass()
                 if !self.needsAnotherAsyncReload { break }
             }
-            self?.asyncReloadTask = nil
         }
     }
 
     public func reloadAsync() async {
+        scheduleAsyncReload()
+        while let task = asyncReloadTask {
+            await task.value
+        }
+    }
+
+    private func performReloadAsyncPass() async {
         // Reserve a distinct generation before yielding: a read begun before rollover or rollback
-        // must not commit first and invalidate a newer, post-mutation snapshot.
+        // must not mutate `searchEngine` or commit first and invalidate a newer, post-mutation snapshot.
         reloadGeneration &+= 1
         let startGen = reloadGeneration
         let walletRepo = self.walletRepo
         let searchEngine = self.searchEngine
-        let range = SourceRepository.localDayUTCRange(for: referenceDate)
+        let today = referenceDate
+        let range = SourceRepository.localDayUTCRange(for: today)
         let instant = previewInstant
 
-        let snap = await Task.detached(priority: .userInitiated) {
-            guard let loaded = Self.loadReloadSnapshot(
-                walletRepo: walletRepo,
-                instant: instant,
-                includeSourceStats: true,
-                todayRange: range
-            ) else {
-                return nil as WalletRepository.WorkspaceReloadSnapshot?
-            }
-            searchEngine.rebuildWorkspace(
-                offers: loaded.offers,
-                participations: loaded.participations,
-                entitlements: loaded.entitlements,
-                holdings: loaded.holdings,
-                generation: startGen
-            )
-            return loaded
-        }.value
+        let preparedResult: (WalletRepository.WorkspaceReloadSnapshot, LocalSearchEngine.PreparedWorkspaceSnapshot?)? =
+            await Task.detached(priority: .userInitiated) {
+                guard let loaded = Self.loadReloadSnapshot(
+                    walletRepo: walletRepo,
+                    instant: instant,
+                    includeSourceStats: true,
+                    todayRange: range
+                ) else {
+                    return nil
+                }
+                let prepared = searchEngine.prepareWorkspace(
+                    offers: loaded.offers,
+                    participations: loaded.participations,
+                    entitlements: loaded.entitlements,
+                    holdings: loaded.holdings,
+                    generation: startGen,
+                    asOf: today
+                )
+                return (loaded, prepared)
+            }.value
 
-        // If a synchronous mutation `reload()` already ran while we were loading, discard this stale snapshot.
-        guard let snap, reloadGeneration == startGen else { return }
+        guard let (snap, prepared) = preparedResult else { return }
+        // If a concurrent local mutation incremented `reloadGeneration` while this read was in flight,
+        // do NOT commit the stale search index (preventing split-brain) and loop for a clean follow-up pass.
+        guard reloadGeneration == startGen else {
+            needsAnotherAsyncReload = true
+            return
+        }
+        if let prepared {
+            searchEngine.commitPreparedWorkspace(prepared, generation: startGen)
+        }
         applyReloadSnapshot(snap, forceRevisionBump: false)
     }
 
     public func reload(includeSourceStats: Bool = false) {
-        let range = SourceRepository.localDayUTCRange(for: referenceDate)
+        let today = referenceDate
+        let range = SourceRepository.localDayUTCRange(for: today)
         let shouldIncludeStats = includeSourceStats || revision == 0
         guard let snap = Self.loadReloadSnapshot(
             walletRepo: walletRepo,
@@ -6523,7 +6580,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             participations: snap.participations,
             entitlements: snap.entitlements,
             holdings: snap.holdings,
-            generation: gen
+            generation: gen,
+            asOf: today
         )
         applyReloadSnapshot(snap, forceRevisionBump: true)
     }

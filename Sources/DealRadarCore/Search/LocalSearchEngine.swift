@@ -114,7 +114,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let isPinyinEligible: Bool
     }
 
-    private struct IndexedText {
+    fileprivate struct IndexedText: Sendable {
         let simplifiedLower: String
         let pinyinFull: String
         let pinyinInitials: String
@@ -123,14 +123,14 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let providerKeys: Set<String>
     }
 
-    private struct IndexedOffer {
+    fileprivate struct IndexedOffer: Sendable {
         let offer: OfferRecord
         let fitPredicate: FitPredicate?
         let publishedSortKey: String
         let text: IndexedText
     }
 
-    private struct IndexedTracking {
+    fileprivate struct IndexedTracking: Sendable {
         let participation: ParticipationRecord
         let offer: OfferRecord
         let holding: HoldingRecord?
@@ -138,16 +138,25 @@ public final class LocalSearchEngine: @unchecked Sendable {
         let text: IndexedText
     }
 
-    private struct IndexedEntitlement {
+    fileprivate struct IndexedEntitlement: Sendable {
         let entitlement: EntitlementRecord
         let linkedHoldingSignature: String
         let createdSortKey: String
         let text: IndexedText
     }
 
-    private struct IndexedHolding {
+    fileprivate struct IndexedHolding: Sendable {
         let holding: HoldingRecord
+        let indexedDay: CivilDate
         let text: IndexedText
+    }
+
+    public struct PreparedWorkspaceSnapshot: Sendable {
+        fileprivate let offers: [IndexedOffer]
+        fileprivate let tracking: [IndexedTracking]
+        fileprivate let entitlements: [IndexedEntitlement]
+        fileprivate let holdings: [IndexedHolding]
+        fileprivate let activeHoldings: [HoldingRecord]
     }
 
     private struct IssuerAliasCacheEntry {
@@ -207,13 +216,24 @@ public final class LocalSearchEngine: @unchecked Sendable {
         }
     }
 
-    public func rebuildWorkspace(
+    public func advanceGeneration(_ generation: UInt64) {
+        lock.withLock {
+            if generation > self.committedGeneration {
+                self.committedGeneration = generation
+            }
+        }
+    }
+
+    /// Builds an immutable workspace index off `@MainActor` without mutating the live engine until
+    /// `commitPreparedWorkspace(_:generation:)` runs atomically alongside `WorkspaceStore` state swaps.
+    public func prepareWorkspace(
         offers: [OfferRecord],
         participations: [ParticipationRecord],
         entitlements: [EntitlementRecord],
         holdings: [HoldingRecord],
-        generation: UInt64? = nil
-    ) {
+        generation: UInt64? = nil,
+        asOf referenceDate: CivilDate = CalendarPlanner.civilDate(of: Date(), in: .autoupdatingCurrent)
+    ) -> PreparedWorkspaceSnapshot? {
         let (prevOffers, prevTracking, prevEntitlements, prevHoldings, alreadyStale) = lock.withLock {
             let stale = generation.map { $0 < self.committedGeneration } ?? false
             return (
@@ -224,7 +244,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 stale
             )
         }
-        guard !alreadyStale else { return }
+        guard !alreadyStale else { return nil }
 
         let activeOffers = offers.filter { $0.deletedAt == nil }
         let activeOffersByID = Dictionary(uniqueKeysWithValues: activeOffers.map { ($0.id, $0) })
@@ -270,23 +290,53 @@ public final class LocalSearchEngine: @unchecked Sendable {
                 return buildEntitlementEntry(for: ent, holdingsByID: holdingsByID, holdingSignature: sig)
             }
         let builtHoldings = activeHoldings.map { holding -> IndexedHolding in
-            if let cached = prevHoldings[holding.id], cached.holding == holding {
+            if let cached = prevHoldings[holding.id],
+               cached.holding == holding,
+               cached.indexedDay == referenceDate {
                 return cached
             }
-            return buildHoldingEntry(for: holding)
+            return buildHoldingEntry(for: holding, asOf: referenceDate)
         }
+        return PreparedWorkspaceSnapshot(
+            offers: builtOffers,
+            tracking: builtTracking,
+            entitlements: builtEntitlements,
+            holdings: builtHoldings,
+            activeHoldings: activeHoldings
+        )
+    }
 
+    public func commitPreparedWorkspace(_ prepared: PreparedWorkspaceSnapshot, generation: UInt64? = nil) {
         lock.withLock {
             if let generation {
                 guard generation >= self.committedGeneration else { return }
                 self.committedGeneration = generation
             }
-            self.index = builtOffers
-            self.trackingIndex = builtTracking
-            self.entitlementIndex = builtEntitlements
-            self.holdingIndex = builtHoldings
-            self.holdingsSnapshot = activeHoldings
+            self.index = prepared.offers
+            self.trackingIndex = prepared.tracking
+            self.entitlementIndex = prepared.entitlements
+            self.holdingIndex = prepared.holdings
+            self.holdingsSnapshot = prepared.activeHoldings
         }
+    }
+
+    public func rebuildWorkspace(
+        offers: [OfferRecord],
+        participations: [ParticipationRecord],
+        entitlements: [EntitlementRecord],
+        holdings: [HoldingRecord],
+        generation: UInt64? = nil,
+        asOf referenceDate: CivilDate = CalendarPlanner.civilDate(of: Date(), in: .autoupdatingCurrent)
+    ) {
+        guard let prepared = prepareWorkspace(
+            offers: offers,
+            participations: participations,
+            entitlements: entitlements,
+            holdings: holdings,
+            generation: generation,
+            asOf: referenceDate
+        ) else { return }
+        commitPreparedWorkspace(prepared, generation: generation)
     }
 
     /// Incrementally updates only the tracking index (and optionally one offer) without re-scanning all offers/entitlements.
@@ -906,7 +956,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         )
     }
 
-    private func buildHoldingEntry(for holding: HoldingRecord) -> IndexedHolding {
+    private func buildHoldingEntry(for holding: HoldingRecord, asOf today: CivilDate) -> IndexedHolding {
         let currentCanonicalInstitution = IssuerRegistry.canonicalName(for: holding.institution)
         let cachedAliases = Self.cachedIssuerAliases(for: currentCanonicalInstitution)
         var providerKeys = Set(
@@ -942,7 +992,6 @@ public final class LocalSearchEngine: @unchecked Sendable {
 
         let annualFeeLabel: String = {
             guard holding.kind == .card, let fee = holding.annualFee else { return "" }
-            let today = CalendarPlanner.civilDate(of: Date(), in: .current)
             switch fee.policy {
             case .free:
                 return "年费 免年费 终身免年费"
@@ -981,6 +1030,7 @@ public final class LocalSearchEngine: @unchecked Sendable {
         )
         return IndexedHolding(
             holding: holding,
+            indexedDay: today,
             text: IndexedText(
                 simplifiedLower: "\(issuerSimple) \(nameSimple) \(restSimple)",
                 pinyinFull: cachedAliases.pinyinFull.isEmpty ? dynamicPy.full : "\(dynamicPy.full)\(cachedAliases.pinyinFull)",

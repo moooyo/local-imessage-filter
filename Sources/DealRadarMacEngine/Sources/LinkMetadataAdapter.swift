@@ -101,14 +101,40 @@ public final class LinkMetadataAdapter: Sendable {
             }
         }
 
-        // Inspect path segments for embedded JWTs or high-entropy personal tokens
+        // Inspect path segments for matrix session params (`;jsessionid=...`), embedded JWTs,
+        // or high-entropy personal tokens.
         for segment in comps.path.split(separator: "/") {
-            if isHighEntropyOpaqueToken(String(segment)) {
+            let segStr = String(segment)
+            if segStr.contains(";") {
+                let matrixParts = segStr.split(separator: ";", omittingEmptySubsequences: false)
+                if let baseSeg = matrixParts.first, !baseSeg.isEmpty, isHighEntropyOpaqueToken(String(baseSeg)) {
+                    return .blocked(reason: "high_entropy_path_token")
+                }
+                for param in matrixParts.dropFirst() where !param.isEmpty {
+                    let kv = param.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                    let keyLower = String(kv[0]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if sensitiveParamKeys.contains(keyLower) || sensitiveKeySubstrings.contains(where: { keyLower.contains($0) }) {
+                        return .blocked(reason: "personal_matrix_param:\(keyLower)")
+                    }
+                    if kv.count == 2 {
+                        let val = String(kv[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if isHighEntropyOpaqueToken(val) {
+                            return .blocked(reason: "high_entropy_matrix_param:\(keyLower)")
+                        }
+                    }
+                }
+                continue
+            }
+            if isHighEntropyOpaqueToken(segStr) {
                 return .blocked(reason: "high_entropy_path_token")
             }
         }
 
         return .allowed
+    }
+
+    private enum FetchError: Error {
+        case blockedRedirect(String)
     }
 
     // MARK: - Guarded OpenGraph Fetch (Stage 1 -> Stage 2 -> 64 KB Read-Only GET)
@@ -130,13 +156,16 @@ public final class LinkMetadataAdapter: Sendable {
             return cached
         }
 
-        // Stage 1: zero-network deterministic check
+        // Stage 1: zero-network deterministic check (permanent guard block is cached)
         guard Self.evaluateDeterministicURLGuard(rawURL) == .allowed else {
             storePreviewCache(key: cacheKey, value: nil)
             return nil
         }
 
+        guard !Task.isCancelled else { return nil }
+
         // Stage 2: local AI one-time / personal-link gate (fail-closed), routed through InferenceQueue when provided.
+        // Never poison the negative cache on AI rejection / offline AI / cancellation.
         let targetQueue = (decisionTransport != nil) ? (decisionQueue ?? inferenceQueue) : inferenceQueue
         let aiSafe: Bool
         if let targetQueue {
@@ -160,13 +189,12 @@ public final class LinkMetadataAdapter: Sendable {
                 decisionTransport: decisionTransport
             )
         }
-        guard aiSafe, let url = URL(string: rawURL) else {
-            storePreviewCache(key: cacheKey, value: nil)
+        guard aiSafe, !Task.isCancelled, let url = URL(string: rawURL) else {
             return nil
         }
 
         // Stage 3: minimal read-only HTTPS GET capped strictly at 64 KB using chunked delegate reads
-        // (avoids 65,536 single-byte AsyncBytes suspends while still cancelling oversized responses at 64 KB).
+        // (validates every redirect target before following and cancels oversized responses at 64 KB).
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 8
@@ -181,18 +209,23 @@ public final class LinkMetadataAdapter: Sendable {
                 return nil
             }
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                storePreviewCache(key: cacheKey, value: nil)
                 return nil
             }
-            let html = String(data: bounded, encoding: .utf8)
+            let safeUTF8Data = Self.trimmingIncompleteTrailingUTF8(bounded)
+            let html = String(data: safeUTF8Data, encoding: .utf8)
                 ?? String(data: bounded, encoding: .isoLatin1)
                 ?? ""
             let preview = Self.parseOpenGraph(fromHTML: html)
             let resolved: OpenGraphPreview? = (preview.title == nil && preview.description == nil && preview.imageURL == nil) ? nil : preview
-            storePreviewCache(key: cacheKey, value: resolved)
+            if let resolved {
+                storePreviewCache(key: cacheKey, value: resolved)
+            }
             return resolved
-        } catch {
+        } catch FetchError.blockedRedirect {
             storePreviewCache(key: cacheKey, value: nil)
+            return nil
+        } catch {
+            // Do not poison the negative cache on transient network errors or cancellation.
             return nil
         }
     }
@@ -204,6 +237,7 @@ public final class LinkMetadataAdapter: Sendable {
             private var buffer = Data()
             private var response: URLResponse?
             private var hitLimit = false
+            private var blockedRedirectReason: String?
             private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
 
             init(maxBytes: Int, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
@@ -219,6 +253,29 @@ public final class LinkMetadataAdapter: Sendable {
                     return c
                 }
                 cont?.resume(with: result)
+            }
+
+            func urlSession(
+                _ session: URLSession,
+                task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping (URLRequest?) -> Void
+            ) {
+                guard let targetURL = request.url?.absoluteString else {
+                    lock.withLock { blockedRedirectReason = "missing_redirect_url" }
+                    completionHandler(nil)
+                    task.cancel()
+                    return
+                }
+                switch LinkMetadataAdapter.evaluateDeterministicURLGuard(targetURL) {
+                case .allowed:
+                    completionHandler(request)
+                case .blocked(let reason):
+                    lock.withLock { blockedRedirectReason = reason }
+                    completionHandler(nil)
+                    task.cancel()
+                }
             }
 
             func urlSession(
@@ -249,7 +306,13 @@ public final class LinkMetadataAdapter: Sendable {
             }
 
             func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-                let (buf, resp, reachedLimit) = lock.withLock { (buffer, response, hitLimit) }
+                let (buf, resp, reachedLimit, redirectBlock) = lock.withLock {
+                    (buffer, response, hitLimit, blockedRedirectReason)
+                }
+                if let redirectBlock {
+                    finish(.failure(FetchError.blockedRedirect(redirectBlock)))
+                    return
+                }
                 if let resp, reachedLimit || error == nil {
                     finish(.success((buf, resp)))
                 } else {
@@ -300,21 +363,60 @@ public final class LinkMetadataAdapter: Sendable {
         return OpenGraphPreview(title: ogTitle, description: ogDesc, imageURL: ogImage)
     }
 
-    // MARK: - Private Token / IP / HTML Helpers
+    // MARK: - Private Token / IP / UTF-8 / HTML Helpers
+
+    /// Trims a trailing incomplete UTF-8 multi-byte sequence caused by truncating a byte stream at `maxHTMLBytes`
+    /// so UTF-8 decoding succeeds instead of falling back to ISO-Latin-1 mojibake.
+    static func trimmingIncompleteTrailingUTF8(_ data: Data) -> Data {
+        guard !data.isEmpty else { return data }
+        let tail = Array(data.suffix(4))
+        let n = tail.count
+        var leadPos = n - 1
+        var contCount = 0
+        while leadPos > 0 && (tail[leadPos] & 0xC0) == 0x80 && contCount < 3 {
+            leadPos -= 1
+            contCount += 1
+        }
+        let lead = tail[leadPos]
+        let actualLen = n - leadPos
+        let expectedLen: Int
+        if (lead & 0x80) == 0 {
+            expectedLen = 1
+        } else if (lead & 0xE0) == 0xC0 {
+            expectedLen = 2
+        } else if (lead & 0xF0) == 0xE0 {
+            expectedLen = 3
+        } else if (lead & 0xF8) == 0xF0 {
+            expectedLen = 4
+        } else {
+            return data
+        }
+        return actualLen < expectedLen ? data.dropLast(actualLen) : data
+    }
+
+    private static let webPageExtensions: [String] = [
+        ".shtml", ".html", ".aspx", ".htm", ".php", ".jsp",
+    ]
 
     private static func isHighEntropyOpaqueToken(_ val: String) -> Bool {
         if val.hasPrefix("eyJ") && val.contains(".") && val.count >= 20 { return true }
-        guard val.count >= 24 else { return false }
+        var candidate = val
+        let lowered = candidate.lowercased()
+        for ext in webPageExtensions where lowered.hasSuffix(ext) {
+            candidate = String(candidate.dropLast(ext.count))
+            break
+        }
+        guard candidate.count >= 24 else { return false }
         let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-")
-        guard val.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        guard candidate.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
         let hexChars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        if val.unicodeScalars.allSatisfy({ hexChars.contains($0) }) { return true }
+        if candidate.unicodeScalars.allSatisfy({ hexChars.contains($0) }) { return true }
 
-        let hasAlpha = val.contains(where: \.isLetter)
-        let hasDigit = val.contains(where: \.isNumber)
-        let hasUpper = val.contains(where: \.isUppercase)
-        let hasLower = val.contains(where: \.isLowercase)
-        if hasAlpha && hasDigit && ((hasUpper && hasLower) || shannonEntropy(val) >= 3.8) {
+        let hasAlpha = candidate.contains(where: \.isLetter)
+        let hasDigit = candidate.contains(where: \.isNumber)
+        let hasUpper = candidate.contains(where: \.isUppercase)
+        let hasLower = candidate.contains(where: \.isLowercase)
+        if hasAlpha && hasDigit && ((hasUpper && hasLower) || shannonEntropy(candidate) >= 3.8) {
             return true
         }
         return false
@@ -331,29 +433,62 @@ public final class LinkMetadataAdapter: Sendable {
         }
     }
 
-    private static func isNonPublicIPAddress(_ host: String) -> Bool {
-        let cleaned = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    private static func isNonPublicIPv4(_ addr: UInt32) -> Bool {
+        let b0 = (addr >> 24) & 0xFF
+        let b1 = (addr >> 16) & 0xFF
+        if b0 == 127 || b0 == 10 || b0 == 0 { return true }
+        if b0 == 100 && (64...127).contains(b1) { return true } // RFC 6598 CGNAT
+        if b0 == 172 && (16...31).contains(b1) { return true }
+        if b0 == 192 && b1 == 168 { return true }
+        if b0 == 169 && b1 == 254 { return true }
+        if b0 >= 224 { return true }
+        return false
+    }
+
+    private static func parseNumericIPv4(_ host: String) -> UInt32? {
         var ipv4 = in_addr()
-        if inet_pton(AF_INET, cleaned, &ipv4) == 1 {
-            let addr = UInt32(bigEndian: ipv4.s_addr)
-            let b0 = (addr >> 24) & 0xFF
-            let b1 = (addr >> 16) & 0xFF
-            if b0 == 127 || b0 == 10 || b0 == 0 { return true }
-            if b0 == 172 && (16...31).contains(b1) { return true }
-            if b0 == 192 && b1 == 168 { return true }
-            if b0 == 169 && b1 == 254 { return true }
-            if b0 >= 224 { return true }
-            return false
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            return UInt32(bigEndian: ipv4.s_addr)
+        }
+        // POSIX inet_aton handles shorthand ("127.1"), decimal ("2130706433"),
+        // hexadecimal ("0x7f000001"), and octal ("0177.0.0.1") IPv4 literals.
+        if inet_aton(host, &ipv4) == 1 {
+            return UInt32(bigEndian: ipv4.s_addr)
+        }
+        return nil
+    }
+
+    private static func isNonPublicIPAddress(_ host: String) -> Bool {
+        var cleaned = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let pct = cleaned.firstIndex(of: "%") {
+            cleaned = String(cleaned[..<pct])
+        }
+        if let v4 = parseNumericIPv4(cleaned) {
+            return isNonPublicIPv4(v4)
         }
         var ipv6 = in6_addr()
         if inet_pton(AF_INET6, cleaned, &ipv6) == 1 {
-            if cleaned == "::1" || cleaned == "::" { return true }
-            let firstByte = withUnsafeBytes(of: ipv6) { $0[0] }
-            let secondByte = withUnsafeBytes(of: ipv6) { $0[1] }
-            // fc00::/7 unique local, fe80::/10 link-local, ff00::/8 multicast
-            if (firstByte & 0xFE) == 0xFC { return true }
-            if firstByte == 0xFE && (secondByte & 0xC0) == 0x80 { return true }
-            if firstByte == 0xFF { return true }
+            let bytes = withUnsafeBytes(of: ipv6) { Array($0) }
+            // Unspecified (::) and loopback (::1) in any compressed/expanded form (e.g. 0:0:0:0:0:0:0:1)
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) {
+                return true
+            }
+            // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), and NAT64 well-known (64:ff9b::/96)
+            let isIPv4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF
+            let isIPv4Compat = bytes[0..<12].allSatisfy({ $0 == 0 })
+            let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+                && bytes[4..<12].allSatisfy({ $0 == 0 })
+            if isIPv4Mapped || isIPv4Compat || isNAT64 {
+                let embeddedV4 = (UInt32(bytes[12]) << 24)
+                    | (UInt32(bytes[13]) << 16)
+                    | (UInt32(bytes[14]) << 8)
+                    | UInt32(bytes[15])
+                return isNonPublicIPv4(embeddedV4)
+            }
+            // fc00::/7 unique local, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast
+            if (bytes[0] & 0xFE) == 0xFC { return true }
+            if bytes[0] == 0xFE && ((bytes[1] & 0xC0) == 0x80 || (bytes[1] & 0xC0) == 0xC0) { return true }
+            if bytes[0] == 0xFF { return true }
         }
         return false
     }
@@ -364,8 +499,8 @@ public final class LinkMetadataAdapter: Sendable {
         func makePair(property: String, attrName: String) -> [NSRegularExpression] {
             let escaped = NSRegularExpression.escapedPattern(for: property)
             return [
-                try! NSRegularExpression(pattern: #"(?is)<meta[^>]*\#(attrName)\s*=\s*["']\#(escaped)["'][^>]*content\s*=\s*["']([^"']+)["']"#),
-                try! NSRegularExpression(pattern: #"(?is)<meta[^>]*content\s*=\s*["']([^"']+)["'][^>]*\#(attrName)\s*=\s*["']\#(escaped)["']"#),
+                try! NSRegularExpression(pattern: #"(?is)<meta[^>]*\#(attrName)\s*=\s*(?:"\#(escaped)"|'\#(escaped)')[^>]*content\s*=\s*(?:"([^"]+)"|'([^']+)')"#),
+                try! NSRegularExpression(pattern: #"(?is)<meta[^>]*content\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*\#(attrName)\s*=\s*(?:"\#(escaped)"|'\#(escaped)')"#),
             ]
         }
         return [
@@ -383,17 +518,20 @@ public final class LinkMetadataAdapter: Sendable {
         } else {
             let escaped = NSRegularExpression.escapedPattern(for: property)
             regexes = [
-                #"(?is)<meta[^>]*\#(attrName)\s*=\s*["']\#(escaped)["'][^>]*content\s*=\s*["']([^"']+)["']"#,
-                #"(?is)<meta[^>]*content\s*=\s*["']([^"']+)["'][^>]*\#(attrName)\s*=\s*["']\#(escaped)["']"#,
+                #"(?is)<meta[^>]*\#(attrName)\s*=\s*(?:"\#(escaped)"|'\#(escaped)')[^>]*content\s*=\s*(?:"([^"]+)"|'([^']+)')"#,
+                #"(?is)<meta[^>]*content\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*\#(attrName)\s*=\s*(?:"\#(escaped)"|'\#(escaped)')"#,
             ].compactMap { try? NSRegularExpression(pattern: $0) }
         }
         let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
         for regex in regexes {
-            if let m = regex.firstMatch(in: html, range: nsRange),
-               m.numberOfRanges >= 2,
-               let r = Range(m.range(at: 1), in: html) {
-                let val = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !val.isEmpty { return val }
+            if let m = regex.firstMatch(in: html, range: nsRange) {
+                for groupIdx in 1..<m.numberOfRanges {
+                    let gr = m.range(at: groupIdx)
+                    if gr.location != NSNotFound, let r = Range(gr, in: html) {
+                        let val = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !val.isEmpty { return val }
+                    }
+                }
             }
         }
         return nil

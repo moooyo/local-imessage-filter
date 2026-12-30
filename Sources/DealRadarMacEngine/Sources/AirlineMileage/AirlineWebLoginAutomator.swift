@@ -542,21 +542,27 @@ public enum AirlineWebLoginAutomator {
 
       // 3. Check general visible authentication error messages (including Element Plus `.el-message` / `.el-message-box`
       //    and CSS-module hashed error leaves such as Air China's Preact SSO validation/popover nodes).
-      const errorPatterns = [
+      //    Agreement checkbox prompts and input format hints are matched ONLY inside semantic error/toast/alert
+      //    elements so static agreement copy or helper text in regular leaf nodes never triggers a false error.
+      const strongAuthErrorPatterns = [
         /密码(?:输入)?错误|密码与登录名不匹配|登录名有误|登录名或者?密码|用户名或者?密码|账号或者?密码|卡号或者?密码|账号密码错误|密码有误/,
         /账号不存在|账户不存在|用户不存在|会员不存在|会员已停用|尚未注册/,
         /对应多个会员账号|对应多个明珠卡号|请选择卡号登录|最大登录次数/,
         /账号已冻结|账户已冻结|账户已被锁定|账号被锁定|已被锁定|被锁定|账号锁定|账户锁定|冻结该账号|冻结4小时/,
-        /请先同意|请勾选.*协议|请阅读并同意|请先阅读/,
         /验证失败|验证码错误|验证码有误|验证码已过期|验证码已超时/,
-        /错误密码输入次数|格式错误.*密码|需要重新设置密码|密码格式错误|请输入正确的|手机号码格式|登录失败|账户异常|网络繁忙/,
+        /错误密码输入次数|格式错误.*密码|需要重新设置密码|密码格式错误|登录失败|账户异常|网络繁忙/,
         /incorrect password|invalid password|account is frozen|account does not exist/i
       ];
-      function matchErrorMessage(nodes) {
+      const strictSemanticOnlyErrorPatterns = [
+        /请先同意|请勾选.*协议|请阅读并同意|请先阅读/,
+        /请输入正确的|手机号码格式/
+      ];
+      const allErrorPatterns = strongAuthErrorPatterns.concat(strictSemanticOnlyErrorPatterns);
+      function matchErrorMessage(nodes, patterns) {
         for (const node of nodes) {
           const txt = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
           if (txt.length < 3 || txt.length > 140) continue;
-          for (const re of errorPatterns) {
+          for (const re of patterns) {
             if (re.test(txt)) {
               return txt;
             }
@@ -565,19 +571,26 @@ public enum AirlineWebLoginAutomator {
         return null;
       }
       for (const doc of docs) {
-        const semanticNodes = Array.from(doc.querySelectorAll(
-          '[class*="err"], [class*="error"], [class*="tip"], [class*="toast"], [class*="alert"], [class*="msg"], .el-message, .el-message__content, .el-message-box__message, [role="alert"], #J_ErrorMsg'
+        const strictSemanticNodes = Array.from(doc.querySelectorAll(
+          '[role="alert"], .el-message, .el-message__content, .el-message-box__message, [class*="err"], [class*="toast"], [class*="alert"], #J_ErrorMsg'
         )).filter(isVisible);
-        const semanticHit = matchErrorMessage(semanticNodes);
-        if (semanticHit) {
-          return JSON.stringify({ state: 'error', message: semanticHit });
+        const strictHit = matchErrorMessage(strictSemanticNodes, allErrorPatterns);
+        if (strictHit) {
+          return JSON.stringify({ state: 'error', message: strictHit });
+        }
+        const generalSemanticNodes = Array.from(doc.querySelectorAll(
+          '[class*="tip"], [class*="msg"]'
+        )).filter(isVisible);
+        const generalHit = matchErrorMessage(generalSemanticNodes, strongAuthErrorPatterns);
+        if (generalHit) {
+          return JSON.stringify({ state: 'error', message: generalHit });
         }
         const leafNodes = Array.from(doc.querySelectorAll('div, span, p')).filter(el => {
           if (!isVisible(el) || el.children.length > 1) return false;
           if (el.closest('a, button, label, header, footer, nav')) return false;
           return true;
         });
-        const leafHit = matchErrorMessage(leafNodes);
+        const leafHit = matchErrorMessage(leafNodes, strongAuthErrorPatterns);
         if (leafHit) {
           return JSON.stringify({ state: 'error', message: leafHit });
         }
@@ -622,7 +635,8 @@ public enum AirlineWebLoginAutomator {
     """
 
     /// Generates a React/Vue-safe script to fill a detected SMS verification code into the visible OTP input
-    /// across top-level document and same-origin iframes.
+    /// across top-level document and same-origin iframes, strictly excluding disabled/readOnly inputs,
+    /// country/dial code boxes (`+86`), and graphical CAPTCHA inputs.
     public static func makeFillSMSCodeScript(code: String) -> String {
         let codeLit = jsonLiteral(code)
         return """
@@ -632,9 +646,45 @@ public enum AirlineWebLoginAutomator {
             if (!el) return false;
             const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
             const style = win.getComputedStyle(el);
-            if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+              return false;
+            }
             const r = el.getBoundingClientRect();
             return r.width > 4 && r.height > 4;
+          }
+          function isEligibleSMSInput(el) {
+            if (!isVisible(el) || el.disabled || el.readOnly) return false;
+            const type = (el.type || 'text').toLowerCase();
+            if (!['text', 'tel', 'number', 'search', ''].includes(type)) return false;
+            const val = (el.value || '').trim();
+            if (val.startsWith('+')) return false;
+            const placeholder = (el.placeholder || '').trim();
+            if (placeholder.startsWith('+')) return false;
+            const cls = (el.className || '').toString();
+            const hint = (
+              placeholder + ' ' +
+              (el.name || '') + ' ' +
+              (el.id || '') + ' ' +
+              cls + ' ' +
+              (el.getAttribute('aria-label') || '') + ' ' +
+              (el.getAttribute('autocomplete') || '')
+            ).toLowerCase();
+            if (/(country[-_]?code|area[-_]?code|dial[-_]?code|nation[-_]?code|intl[-_]?code|region[-_]?code|calling[-_]?code|区号|国家码|promo(?:tion)?[-_]?code|coupon[-_]?code|zip[-_]?code|postal[-_]?code|促销|优惠码)/i.test(hint)) {
+              return false;
+            }
+            if (/(图形验证码|图片验证码|图形码|captcha|valid[-_]?code|img[-_]?code|pic[-_]?code|verify[-_]?img|image[-_]?code|graph[-_]?code)/i.test(hint)) {
+              return false;
+            }
+            return true;
+          }
+          function inputHint(el) {
+            return (
+              (el.placeholder || '') + ' ' +
+              (el.name || '') + ' ' +
+              (el.id || '') + ' ' +
+              (el.getAttribute('aria-label') || '') + ' ' +
+              (el.getAttribute('autocomplete') || '')
+            ).toLowerCase();
           }
           const docs = [document];
           for (const frame of Array.from(document.querySelectorAll('iframe'))) {
@@ -642,12 +692,14 @@ public enum AirlineWebLoginAutomator {
             try { if (frame.contentDocument && frame.contentDocument.body) docs.push(frame.contentDocument); } catch (e) {}
           }
           for (const doc of docs) {
-            const inputs = Array.from(doc.querySelectorAll('input')).filter(isVisible);
-            const target = inputs.find(el => {
-              const hint = ((el.placeholder || '') + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-              return /(验证码|动态码|verify|sms|dynamicpwd|otp|code)/i.test(hint)
-                && !/(图形验证码|validcode|imgcode)/i.test(hint);
-            });
+            const inputs = Array.from(doc.querySelectorAll('input')).filter(isEligibleSMSInput);
+            const target =
+              inputs.find(el => {
+                const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                if (ac === 'one-time-code') return true;
+                return /(短信验证码|手机验证码|动态密码|动态码|校验码|sms[-_]?code|verify[-_]?code|dynamic[-_]?pwd|check[-_]?code|one[-_]?time|otp)/i.test(inputHint(el));
+              }) ||
+              inputs.find(el => /(验证码|verify|sms|code)/i.test(inputHint(el)));
             if (!target) continue;
             const win = (target.ownerDocument && target.ownerDocument.defaultView) || window;
             const proto = win.HTMLInputElement && win.HTMLInputElement.prototype;
@@ -694,7 +746,15 @@ public enum AirlineWebLoginAutomator {
         }
     }
 
+    private static let nonOTPCodeModifiers: Set<String> = [
+        "promo", "promotion", "coupon", "discount", "error", "status",
+        "airport", "flight", "zip", "postal", "area", "country",
+        "booking", "order", "pnr", "invite", "referral"
+    ]
+
     /// Extracts a 4–8 digit SMS verification code when an inbound message matches the given airline.
+    /// Excludes airline/bank customer-service hotlines and prioritizes digits directly following
+    /// or closest to the OTP keyword across both Chinese and English templates.
     public static func extractVerificationCode(
         fromSMS text: String,
         sender: String,
@@ -705,31 +765,254 @@ public enum AirlineWebLoginAutomator {
         let combined = "\(sender) \(trimmed)".lowercased()
 
         let hasOTPWord = combined.contains("验证码")
+            || combined.contains("驗證碼")
             || combined.contains("动态码")
+            || combined.contains("動態碼")
+            || combined.contains("动态密码")
+            || combined.contains("動態密碼")
             || combined.contains("校验码")
+            || combined.contains("校驗碼")
             || combined.contains("verification code")
+            || combined.contains("security code")
+            || combined.contains("passcode")
             || combined.contains("one-time")
-            || combined.contains("otp")
+            || matchesIsolatedWord("otp", in: combined)
+            || hasEnglishCodeValuePhrase(in: combined)
         guard hasOTPWord else { return nil }
 
-        let keywords = airlineSMSKeywords(for: issuerName)
-        guard keywords.contains(where: { combined.contains($0) }) else { return nil }
+        guard matchesAirlineSMS(combined, issuerName: issuerName) else { return nil }
 
-        let patterns = [
-            #"(?:验证码|动态码|校验码|verification code|code)[：:\s为是]*([0-9]{4,8})\b"#,
-            #"\b([0-9]{4,8})\b(?=.{0,18}(?:验证码|动态码|校验码|分钟|有效|minutes))"#
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
-                if let match = regex.firstMatch(in: trimmed, range: range),
-                   match.numberOfRanges >= 2,
-                   let codeRange = Range(match.range(at: 1), in: trimmed) {
-                    return String(trimmed[codeRange])
+        let anchors = findOTPAnchors(in: trimmed)
+        guard !anchors.isEmpty else { return nil }
+
+        let candidates = findValidDigitCandidates(in: trimmed)
+        guard !candidates.isEmpty else { return nil }
+
+        struct ScoredCandidate {
+            let code: String
+            let anchorStrengthRank: Int
+            let tier: Int
+            let distance: Int
+            let offset: Int
+        }
+
+        let parentheticalRegex = try? NSRegularExpression(pattern: #"[（(][^）)]{0,24}[）)]"#, options: [])
+        let directConnectorRegex = try? NSRegularExpression(
+            pattern: #"^\s*[：:=\-\s]*(?:is|are|为|是|為)?\s*[：:=\-【\[「“"'\s]*$"#,
+            options: [.caseInsensitive]
+        )
+
+        var best: ScoredCandidate?
+        for cand in candidates {
+            let candOffset = trimmed.distance(from: trimmed.startIndex, to: cand.range.lowerBound)
+            for anchor in anchors {
+                let strengthRank = anchor.isStrong ? 0 : 1
+                let tier: Int
+                let distance: Int
+                if cand.range.lowerBound >= anchor.range.upperBound {
+                    let between = String(trimmed[anchor.range.upperBound..<cand.range.lowerBound])
+                    let betweenNSRange = NSRange(between.startIndex..<between.endIndex, in: between)
+                    let stripped = parentheticalRegex?.stringByReplacingMatches(
+                        in: between,
+                        range: betweenNSRange,
+                        withTemplate: ""
+                    ) ?? between
+                    let strippedNSRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+                    let isDirect = directConnectorRegex?.firstMatch(in: stripped, range: strippedNSRange) != nil
+                    if isDirect {
+                        tier = 0
+                        distance = between.count
+                    } else if between.count <= 28, !between.contains(where: { ".。!！;；".contains($0) }) {
+                        tier = 1
+                        distance = between.count
+                    } else if between.count <= 48 {
+                        tier = 3
+                        distance = between.count
+                    } else {
+                        continue
+                    }
+                } else if cand.range.upperBound <= anchor.range.lowerBound {
+                    let between = String(trimmed[cand.range.upperBound..<anchor.range.lowerBound])
+                    if between.count <= 22, !between.contains(where: { ".。!！;；".contains($0) }) {
+                        tier = 2
+                        distance = between.count
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
+
+                let scored = ScoredCandidate(
+                    code: cand.code,
+                    anchorStrengthRank: strengthRank,
+                    tier: tier,
+                    distance: distance,
+                    offset: candOffset
+                )
+                if let currentBest = best {
+                    let currentKey = (currentBest.anchorStrengthRank, currentBest.tier, currentBest.distance, currentBest.offset)
+                    let newKey = (scored.anchorStrengthRank, scored.tier, scored.distance, scored.offset)
+                    if newKey < currentKey {
+                        best = scored
+                    }
+                } else {
+                    best = scored
                 }
             }
         }
-        return nil
+        return best?.code
+    }
+
+    private struct OTPAnchor {
+        let range: Range<String.Index>
+        let isStrong: Bool
+    }
+
+    private struct DigitCandidate {
+        let code: String
+        let range: Range<String.Index>
+    }
+
+    private static func matchesRegex(_ pattern: String, in text: String) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return false
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, range: range) != nil
+    }
+
+    private static func matchesIsolatedWord(_ word: String, in text: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: word)
+        return matchesRegex("(?<![a-z0-9])\(escaped)(?![a-z0-9])", in: text)
+    }
+
+    private static func hasEnglishCodeValuePhrase(in lowercased: String) -> Bool {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?:(?<![a-z0-9])([a-z0-9]+)\s+)?(?<![a-z0-9])code\s*(?:is|[:：=])\s*[0-9]{4,8}(?![0-9])"#,
+            options: []
+        ) else {
+            return false
+        }
+        let range = NSRange(lowercased.startIndex..<lowercased.endIndex, in: lowercased)
+        for match in regex.matches(in: lowercased, range: range) {
+            if match.range(at: 1).location != NSNotFound,
+               let modRange = Range(match.range(at: 1), in: lowercased),
+               nonOTPCodeModifiers.contains(String(lowercased[modRange])) {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func findOTPAnchors(in text: String) -> [OTPAnchor] {
+        var anchors: [OTPAnchor] = []
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+
+        if let strongRegex = try? NSRegularExpression(
+            pattern: #"(?:验证码|驗證碼|动态密码|動態密碼|动态码|動態碼|校验码|校驗碼|verification\s+code|security\s+code|one[- ]?time\s+(?:passcode|password|code)|passcode|(?<![a-z0-9])otp(?![a-z0-9]))"#,
+            options: [.caseInsensitive]
+        ) {
+            for match in strongRegex.matches(in: text, range: fullRange) {
+                if let range = Range(match.range, in: text) {
+                    anchors.append(OTPAnchor(range: range, isStrong: true))
+                }
+            }
+        }
+
+        if let weakRegex = try? NSRegularExpression(
+            pattern: #"(?:(?<![a-z0-9])([a-z0-9]+)\s+)?(?<![a-z0-9])(code)(?![a-z0-9])"#,
+            options: [.caseInsensitive]
+        ) {
+            for match in weakRegex.matches(in: text, range: fullRange) {
+                guard let codeRange = Range(match.range(at: 2), in: text) else { continue }
+                if anchors.contains(where: { $0.range.overlaps(codeRange) }) { continue }
+                if match.range(at: 1).location != NSNotFound,
+                   let modRange = Range(match.range(at: 1), in: text),
+                   nonOTPCodeModifiers.contains(text[modRange].lowercased()) {
+                    continue
+                }
+                anchors.append(OTPAnchor(range: codeRange, isStrong: false))
+            }
+        }
+        return anchors
+    }
+
+    private static func findValidDigitCandidates(in text: String) -> [DigitCandidate] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?<![0-9])([0-9]{4,8})(?![0-9])"#,
+            options: []
+        ) else {
+            return []
+        }
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        var results: [DigitCandidate] = []
+        for match in regex.matches(in: text, range: fullRange) {
+            guard match.numberOfRanges >= 2,
+                  let range = Range(match.range(at: 1), in: text) else { continue }
+            let code = String(text[range])
+            if isExcludedNumberCandidate(code, range: range, in: text) {
+                continue
+            }
+            results.append(DigitCandidate(code: code, range: range))
+        }
+        return results
+    }
+
+    private static func isExcludedNumberCandidate(
+        _ code: String,
+        range: Range<String.Index>,
+        in text: String
+    ) -> Bool {
+        // Exclude Chinese airline/bank customer-service hotlines (`955xx`, `953xx`, `400xxx`, `800xxx`).
+        if matchesRegex(#"^(?:955\d{2}|953\d{2}|400\d{3,5}|800\d{3,5})$"#, in: code) {
+            return true
+        }
+
+        let prefixStart = text.index(range.lowerBound, offsetBy: -14, limitedBy: text.startIndex) ?? text.startIndex
+        let prefix = String(text[prefixStart..<range.lowerBound])
+        let suffixEnd = text.index(range.upperBound, offsetBy: 14, limitedBy: text.endIndex) ?? text.endIndex
+        let suffix = String(text[range.upperBound..<suffixEnd])
+
+        // Exclude digits immediately preceded by customer-service / phone / card-tail labels.
+        if matchesRegex(#"(?:客服|热线|熱線|电话|電話|致电|致電|拨打|撥打|详询|詳詢|hotline|tel|call)\s*[：:(\（\-]?\s*$"#, in: prefix) {
+            return true
+        }
+        if matchesRegex(#"(?:尾号|尾號|卡号|卡號|会员号|會員號|订单号|訂單號)\s*[：:\-\s]*$"#, in: prefix) {
+            return true
+        }
+
+        // Exclude segments of hyphenated 400/800 phone numbers or calendar dates (`YYYY-MM-DD` / `YYYY年`).
+        if matchesRegex(#"(?:400|800)[-\s](?:\d{3,4}[-\s])?$"#, in: prefix)
+            || matchesRegex(#"^[-\s]\d{3,4}[-\s]\d{3,4}"#, in: suffix) {
+            return true
+        }
+        if matchesRegex(#"^(?:年|[-/]\d{1,2}[-/]\d{1,2})"#, in: suffix) {
+            return true
+        }
+
+        // Exclude numeric amounts followed by time, mileage, or currency units.
+        if matchesRegex(#"^\s*(?:分钟|分鐘|小时|小時|秒|元|公里|里程|积分|積分|(?:miles|points|minutes|mins|hours|seconds)(?![a-z]))"#, in: suffix) {
+            return true
+        }
+
+        return false
+    }
+
+    private static func matchesAirlineSMS(_ combinedLowercased: String, issuerName: String) -> Bool {
+        let canonical = IssuerRegistry.canonicalName(for: issuerName)
+        let key = IssuerRegistry.canonicalKey(for: canonical)
+        if key == "ana" {
+            let explicitPhrases = ["全日空", "all nippon", "ana mileage", "ana.co.jp"]
+            if explicitPhrases.contains(where: { combinedLowercased.contains($0) }) {
+                return true
+            }
+            return matchesIsolatedWord("ana", in: combinedLowercased)
+                || matchesIsolatedWord("amc", in: combinedLowercased)
+        }
+        let keywords = airlineSMSKeywords(for: issuerName)
+        return keywords.contains(where: { combinedLowercased.contains($0) })
     }
 
     private static func airlineSMSKeywords(for issuerName: String) -> [String] {
@@ -755,9 +1038,9 @@ public enum AirlineWebLoginAutomator {
         case "springair":
             return ["春秋航空", "绿翼", "ch.com", "95524"]
         case "cathaypacific":
-            return ["国泰", "國泰", "亚洲万里通", "亞洲萬里通", "cathay"]
+            return ["国泰", "國泰", "亚洲万里通", "亞洲萬里通", "cathay", "asia miles"]
         case "ana":
-            return ["全日空", "ana"]
+            return ["全日空", "all nippon", "ana mileage", "amc"]
         default:
             return [canonical.lowercased()]
         }

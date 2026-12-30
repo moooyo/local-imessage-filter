@@ -72,13 +72,19 @@ extension WalletRepository {
             if rec.family == .voucherInstance, entry.unit != .count || entry.deltaMinorUnits != -100 {
                 throw WriteConflict.invalidQuantity
             }
-            let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt)
-                ?? ISO8601Timestamp.civilDate(from: now)
+            let today = ISO8601Timestamp.civilDate(from: now)
                 ?? CalendarPlanner.civilDate(of: Date(), in: ISO8601Timestamp.shanghaiTimeZone)
+            let effectiveDay = ISO8601Timestamp.civilDate(from: entry.effectiveAt) ?? today
             if rec.family == .allowancePool {
-                guard let balance = rec.effectivePoolBalance(asOf: effectiveDay),
-                      balance.unit == entry.unit, balance.minorUnits >= -entry.deltaMinorUnits else {
-                    throw WriteConflict.invalidQuantity
+                if rec.usesRollingBatches {
+                    guard Self.validateRollingPoolUse(for: rec, entry: entry, asOf: today) else {
+                        throw WriteConflict.invalidQuantity
+                    }
+                } else {
+                    guard let balance = rec.effectivePoolBalance(asOf: effectiveDay),
+                          balance.unit == entry.unit, balance.minorUnits >= -entry.deltaMinorUnits else {
+                        throw WriteConflict.invalidQuantity
+                    }
                 }
                 try Self.validateMonthlyRedemptionCap(for: rec, entry: entry, effectiveDay: effectiveDay)
             }
@@ -92,11 +98,89 @@ extension WalletRepository {
             } else if rec.family == .pointsMilesAccount {
                 Self.reconcileAirlineCalibrationMetadata(&rec)
             } else if rec.usesRollingBatches {
-                Self.syncRollingPoolExpiry(&rec, asOf: effectiveDay)
+                Self.syncRollingPoolExpiry(&rec, asOf: today)
             }
             try rec.update(db)
             return try Self.resolved(rec, in: db)
         }
+    }
+
+    /// Validates a proposed rolling-pool `.use` entry by replaying all active uses chronologically in FIFO order
+    /// across the pool's batches without overdraft, allowing valid backdated redemptions while blocking overdrafts.
+    private static func validateRollingPoolUse(
+        for rec: EntitlementRecord,
+        entry: EntitlementLogEntry,
+        asOf today: CivilDate,
+        timeZoneIdentifier: String = "Asia/Shanghai"
+    ) -> Bool {
+        let rawBatches = rec.buckets.filter { $0.kind == .redeemableExpiry && $0.quantity.minorUnits > 0 }
+        let unit = rec.rewardMetadata.rollingExpiryRule?.unit
+            ?? rawBatches.first?.quantity.unit
+            ?? BalanceCalculator.remainingBalance(from: rec.logs)?.unit
+            ?? .points
+        guard entry.unit == unit else { return false }
+
+        struct MutableBatch {
+            let bucket: EntitlementBucket
+            var remaining: Int64
+        }
+
+        var working: [MutableBatch] = rawBatches
+            .sorted { lhs, rhs in
+                switch (lhs.expiresAt, rhs.expiresAt) {
+                case let (l?, r?) where l != r: return l < r
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default:
+                    if lhs.availableFrom != rhs.availableFrom {
+                        return (lhs.availableFrom ?? CivilDate(year: 1970, month: 1, day: 1))
+                            < (rhs.availableFrom ?? CivilDate(year: 1970, month: 1, day: 1))
+                    }
+                    return (lhs.batchID ?? lhs.label) < (rhs.batchID ?? rhs.label)
+                }
+            }
+            .map { MutableBatch(bucket: $0, remaining: $0.quantity.minorUnits) }
+
+        let proposedLogs = LocalMerge.mergeEntitlementLogs(rec.ledger, [entry])
+        let activeUses = proposedLogs
+            .filter { $0.deletedAt == nil && $0.kind == .use && $0.deltaMinorUnits < 0 && $0.unit == unit }
+            .sorted(by: EntitlementLogEntry.chronological)
+
+        for useEntry in activeUses {
+            var toConsume = -useEntry.deltaMinorUnits
+            let useDay = ISO8601Timestamp.civilDate(from: useEntry.effectiveAt, timeZoneIdentifier: timeZoneIdentifier) ?? today
+            var consumedInPass1 = false
+
+            for idx in working.indices where toConsume > 0 && working[idx].remaining > 0 {
+                let b = working[idx].bucket
+                let isAvailable = b.availableFrom.map { $0 <= useDay } ?? true
+                let isNotExpired = b.expiresAt.map { $0 >= useDay } ?? true
+                guard isAvailable && isNotExpired else { continue }
+                let take = min(working[idx].remaining, toConsume)
+                working[idx].remaining -= take
+                toConsume -= take
+                consumedInPass1 = true
+            }
+
+            if toConsume > 0 && !consumedInPass1 {
+                let earlyWindowEnd = useDay.addingDays(5)
+                let horizon = max(today, useDay)
+                for idx in working.indices where toConsume > 0 && working[idx].remaining > 0 {
+                    let b = working[idx].bucket
+                    let isNotExpiredOnUseDay = b.expiresAt.map { $0 >= useDay } ?? true
+                    let isWithinEarlyWindow = b.availableFrom.map { $0 <= horizon && $0 <= earlyWindowEnd } ?? true
+                    guard isNotExpiredOnUseDay && isWithinEarlyWindow else { continue }
+                    let take = min(working[idx].remaining, toConsume)
+                    working[idx].remaining -= take
+                    toConsume -= take
+                }
+            }
+
+            if toConsume > 0 {
+                return false
+            }
+        }
+        return true
     }
 
     private static func validateMonthlyRedemptionCap(
@@ -237,6 +321,20 @@ extension WalletRepository {
         }
     }
 
+    /// Canonical `EntitlementBucket.batchID` for a spend-earned rolling batch.
+    /// Scopes per `subjectHoldingId` when present so multiple cards tracking the same offer on a shared
+    /// rolling pool maintain independent batches without overwriting one another.
+    public static func rollingSpendBatchID(
+        offerId: String,
+        periodKey: String,
+        subjectHoldingId: String?
+    ) -> String {
+        if let holdingID = subjectHoldingId?.trimmingCharacters(in: .whitespacesAndNewlines), !holdingID.isEmpty {
+            return "spend:\(offerId):\(periodKey):\(holdingID)"
+        }
+        return "spend:\(offerId):\(periodKey)"
+    }
+
     /// Synchronizes all rolling-expiry allowance pools linked to `offer` based on the effective spend progress
     /// of `participation`, inside an existing GRDB write transaction.
     @discardableResult
@@ -256,9 +354,10 @@ extension WalletRepository {
             .filter(Column("linked_offer_id") == offer.id)
             .fetchAll(db)
             .filter { pool in
-                guard pool.rewardMetadata.rollingExpiryRule != nil else { return false }
-                guard let card = participation.subjectHoldingId else { return pool.linkedHoldingIds.isEmpty }
-                return pool.linkedHoldingIds.isEmpty || pool.linkedHoldingIds.contains(card)
+                guard pool.rewardMetadata.rollingExpiryRule != nil,
+                      !pool.isFormerlyLimitedAllowancePool else { return false }
+                guard let card = participation.subjectHoldingId else { return pool.isUnrestrictedAllowancePool }
+                return pool.isUnrestrictedAllowancePool || pool.linkedHoldingIds.contains(card)
             }
         guard !linkedPools.isEmpty else { return [] }
 
@@ -270,11 +369,32 @@ extension WalletRepository {
         let periodParts = participation.periodKey.split(separator: "-")
         let periodYear = (periodParts.count == 2 ? Int(periodParts[0]) : nil) ?? effectiveCutoff.year
         let periodMonthLabel = (periodParts.count == 2 ? Int(periodParts[1]).map { "\($0)月达标" } : nil) ?? "消费达标"
-        let batchID = "spend:\(offer.id):\(participation.periodKey)"
+        let batchID = Self.rollingSpendBatchID(
+            offerId: offer.id,
+            periodKey: participation.periodKey,
+            subjectHoldingId: participation.subjectHoldingId
+        )
+        let legacyBatchID = "spend:\(offer.id):\(participation.periodKey)"
+        let cardScopedPartCount: Int? = try {
+            guard participation.subjectHoldingId != nil else { return nil }
+            return try ParticipationRecord
+                .filter(Column("offer_id") == offer.id && Column("period_key") == participation.periodKey && Column("subject_holding_id") != nil)
+                .fetchCount(db)
+        }()
 
         var updated: [(record: EntitlementRecord, appliedQuantity: ScaledQuantity?)] = []
-        for pool in linkedPools {
+        for var pool in linkedPools {
             guard let rule = pool.rewardMetadata.rollingExpiryRule else { continue }
+            if let holdingID = participation.subjectHoldingId,
+               batchID != legacyBatchID,
+               (pool.linkedHoldingIds == [holdingID] || cardScopedPartCount == 1) {
+                try Self.migrateLegacySpendBatchIfPresent(
+                    on: &pool,
+                    from: legacyBatchID,
+                    to: batchID,
+                    in: db
+                )
+            }
             let grantDate = rule.grantDate(forPeriodKey: participation.periodKey, fallback: effectiveCutoff)
             let expDate = rule.expiryDate(fromGrantDate: grantDate)
             let result = try syncSpendEarnedRollingBatchInTransaction(
@@ -293,6 +413,60 @@ extension WalletRepository {
             updated.append(result)
         }
         return updated
+    }
+
+    /// Seamlessly rewrites a legacy unscoped `"spend:<offerId>:<period>"` bucket & grant log to the per-card
+    /// `"spend:<offerId>:<period>:<holdingId>"` identity on single-card pools.
+    private static func migrateLegacySpendBatchIfPresent(
+        on pool: inout EntitlementRecord,
+        from legacyBatchID: String,
+        to scopedBatchID: String,
+        in db: Database
+    ) throws {
+        let legacyLogKey = "rolling-grant:\(legacyBatchID)"
+        let scopedLogKey = "rolling-grant:\(scopedBatchID)"
+        var buckets = pool.buckets
+        var logs = pool.ledger
+        var changed = false
+
+        let alreadyHasScopedBucket = buckets.contains { $0.kind == .redeemableExpiry && $0.batchID == scopedBatchID }
+        if !alreadyHasScopedBucket,
+           let idx = buckets.firstIndex(where: { $0.kind == .redeemableExpiry && $0.batchID == legacyBatchID }) {
+            let old = buckets[idx]
+            buckets[idx] = EntitlementBucket(
+                label: old.label,
+                quantity: old.quantity,
+                availableFrom: old.availableFrom,
+                expiresAt: old.expiresAt,
+                kind: old.kind,
+                batchID: scopedBatchID
+            )
+            changed = true
+        }
+        let alreadyHasScopedLog = logs.contains { $0.originKey == scopedLogKey }
+        if !alreadyHasScopedLog,
+           let logIdx = logs.firstIndex(where: { $0.originKey == legacyLogKey }) {
+            let old = logs[logIdx]
+            logs[logIdx] = EntitlementLogEntry(
+                id: old.id,
+                originKey: scopedLogKey,
+                kind: old.kind,
+                deltaMinorUnits: old.deltaMinorUnits,
+                unit: old.unit,
+                effectiveAt: old.effectiveAt,
+                origin: old.origin,
+                sourceId: old.sourceId,
+                sourceBlock: old.sourceBlock,
+                createdAt: old.createdAt,
+                deletedAt: old.deletedAt
+            )
+            changed = true
+        }
+        if changed {
+            pool.buckets = buckets
+            pool.ledger = logs
+            try pool.update(db)
+        }
     }
 
     @discardableResult
@@ -444,12 +618,40 @@ extension WalletRepository {
             ].compactMap { $0 }.reduce(nil as String?) { FieldClock.latest($0, $1) }
             let observation = FieldClock.next(now, after: latestPrior)
             if var metadata = verifiedMetadata {
+                let tzID: String = {
+                    if let configured = metadata.accountTimeZone, TimeZone(identifier: configured) != nil {
+                        return configured
+                    }
+                    if let prior = priorMeta.accountTimeZone, TimeZone(identifier: prior) != nil {
+                        return prior
+                    }
+                    return ISO8601Timestamp.shanghaiTimeZone.identifier
+                }()
+                let accountToday = ISO8601Timestamp.civilDate(from: observation, timeZoneIdentifier: tzID)
+                    ?? ISO8601Timestamp.civilDate(from: now, timeZoneIdentifier: tzID)
+                    ?? CalendarPlanner.civilDate(of: Date(), in: TimeZone(identifier: tzID) ?? ISO8601Timestamp.shanghaiTimeZone)
+
+                if let cutoff = metadata.qualifyingEvaluationCutoff, cutoff < accountToday {
+                    metadata.qualifyingEvaluationCutoff = nil
+                }
+
                 metadata.calibratedAt = priorMeta.calibratedAt
                 metadata.redeemableVerifiedAt = priorMeta.redeemableVerifiedAt
                 metadata.redeemableInvalidatedAt = priorMeta.redeemableInvalidatedAt
                 metadata.redeemableBatchesPendingVerification = priorMeta.redeemableBatchesPendingVerification
                 metadata.sessionNeedsReauth = false
                 metadata.lastRefreshedAt = observation
+
+                // Prune past-date qualifying roll-off & evaluation-cutoff buckets relative to the account's current civil date.
+                rec.buckets = rec.buckets.filter { bucket in
+                    switch bucket.kind {
+                    case .qualifyingMilesRolloff, .qualifyingSegmentsRolloff, .qualifyingEvaluationCutoff:
+                        guard let exp = bucket.expiresAt else { return true }
+                        return exp >= accountToday
+                    case .redeemableExpiry:
+                        return true
+                    }
+                }
                 if let redeemableBatches {
                     rec.buckets = rec.buckets.filter { $0.kind != .redeemableExpiry } + redeemableBatches
                     metadata.redeemableVerifiedAt = observation
@@ -586,6 +788,7 @@ extension WalletRepository {
             guard rec.deletedAt == nil else { throw WriteConflict.inactive }
             rec.deletedAt = now
             try rec.update(db)
+            try Self.pruneTravelProgramEntitlementLinks([rec.id], in: db, now: now)
 
             var deactivated: [String] = []
             if rec.family == .pointsMilesAccount {
@@ -607,6 +810,7 @@ extension WalletRepository {
                         holding.active = false
                         holding.updatedAt = now
                         try holding.update(db)
+                        try Self.deactivateHoldingRelationships(holdingId, in: db, now: now)
                         deactivated.append(holdingId)
                     }
                 }
@@ -731,7 +935,7 @@ extension WalletRepository {
                         .map(\.effectiveAt)
                         .max { FieldClock.key($0) < FieldClock.key($1) },
                 ].compactMap { $0 }.reduce(nil as String?) { FieldClock.latest($0, $1) }
-                let stamped = FieldClock.next(FieldClock.latest(checkpoint.effectiveAt, now) ?? now, after: prior)
+                let stamped = FieldClock.next(FieldClock.latest(checkpoint.effectiveAt, now), after: prior)
                 if stamped != checkpoint.effectiveAt {
                     storedCheckpoint = EntitlementLogEntry(
                         id: checkpoint.id,
@@ -743,7 +947,7 @@ extension WalletRepository {
                         origin: checkpoint.origin,
                         sourceId: checkpoint.sourceId,
                         sourceBlock: checkpoint.sourceBlock,
-                        createdAt: FieldClock.latest(checkpoint.createdAt, stamped) ?? stamped,
+                        createdAt: FieldClock.latest(checkpoint.createdAt, stamped),
                         deletedAt: checkpoint.deletedAt
                     )
                 }

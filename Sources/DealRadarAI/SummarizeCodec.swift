@@ -54,7 +54,7 @@ public enum SummarizeCodec {
         return sanitizeMarkdown(resp.content)
     }
 
-    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: #"</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>"#)
     private static let unsafeSchemeRegex = try! NSRegularExpression(pattern: #"(?i)\b(javascript|file|data):[^\s)\]]+"#)
 
     /// Strips `<think>...</think>`, raw HTML tags, and unsafe URL schemes (`javascript:`, `file:`, `data:`).

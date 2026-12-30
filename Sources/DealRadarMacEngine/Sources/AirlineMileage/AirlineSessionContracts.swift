@@ -517,6 +517,8 @@ public struct AirlineSilentReauthState: Sendable {
     }
 
     /// Evaluates `inspectPageStateScript` both before and after `hasSubmittedForm`.
+    /// Pre-submit `.error` states are ignored until autofill has filled credentials, ticked agreement
+    /// checkboxes, and submitted the form, while `.captcha` and `.smsCode` are handled immediately.
     public mutating func evaluatePageState(
         _ state: AirlineLoginPageState,
         canonicalIssuer: String
@@ -525,6 +527,9 @@ public struct AirlineSilentReauthState: Sendable {
         case .captcha:
             return .needsInteractiveVerification(reason: "\(canonicalIssuer)需要完成滑块人机验证，请手动验证一次")
         case .error(let msg):
+            guard hasSubmittedForm else {
+                return .continuePolling
+            }
             return .invalidCredentials(message: msg)
         case .smsCode:
             if hasSubmittedForm {
@@ -573,6 +578,110 @@ public struct AirlineSilentReauthState: Sendable {
     }
 }
 
+/// Pure decision helpers shared by `AirlineWebLoginSheet` so auto-save, SMS OTP freshness,
+/// and post-redirect extraction fallbacks are deterministically unit-testable.
+public enum AirlineWebLoginSheetPolicy {
+    public enum NativeExtractionOutcome: Equatable, Sendable {
+        case succeeded
+        case skipped
+        case missingCredential
+        case missingEndpoints
+        case authRequired(String)
+        case failed(String)
+    }
+
+    public struct InteractiveFallbackPlan: Equatable, Sendable {
+        public let hint: String
+        public let statusMessage: String?
+        public let isErrorStatus: Bool
+
+        public init(hint: String, statusMessage: String?, isErrorStatus: Bool) {
+            self.hint = hint
+            self.statusMessage = statusMessage
+            self.isErrorStatus = isErrorStatus
+        }
+    }
+
+    /// Determines whether `AirlineWebLoginSheet` should schedule an automatic credential extraction.
+    /// Live captured API payloads (`fromCapturedData == true`) are allowed even during modal/QR re-logins
+    /// on non-login portal URLs where `sawLoginPage` and `userInitiatedSubmission` are both `false`.
+    public static func shouldScheduleAutoSave(
+        isNativeFormMode: Bool,
+        userInitiatedSubmission: Bool,
+        sawLoginPage: Bool,
+        isOnLoginOrAuthURL: Bool,
+        urlString: String,
+        lastAutoSaveAttemptURL: String?,
+        fromCapturedData: Bool
+    ) -> Bool {
+        if isNativeFormMode && !userInitiatedSubmission {
+            return false
+        }
+        guard !urlString.isEmpty, !isOnLoginOrAuthURL else {
+            return false
+        }
+        if !fromCapturedData {
+            guard sawLoginPage || userInitiatedSubmission else { return false }
+            guard lastAutoSaveAttemptURL != urlString else { return false }
+        }
+        return true
+    }
+
+    /// Accepts an inbound SMS OTP match only when received at or after `challengeStartedAt`;
+    /// returns `nil` when stale or expired so stale OTP banners clear automatically.
+    public static func resolveDetectedSMSCode(
+        polledMatch: AirlineSMSVerificationCodeMatch?,
+        challengeStartedAt: Date
+    ) -> AirlineSMSVerificationCodeMatch? {
+        guard let polledMatch, polledMatch.receivedAt >= challengeStartedAt else {
+            return nil
+        }
+        return polledMatch
+    }
+
+    /// Produces a visible interactive-web fallback plan whenever a native login redirect
+    /// attempts automatic extraction and does not succeed, preventing a silent reset to idle.
+    public static func interactiveFallbackAfterNativeExtractionFailure(
+        outcome: NativeExtractionOutcome,
+        canonicalIssuer: String
+    ) -> InteractiveFallbackPlan? {
+        switch outcome {
+        case .succeeded:
+            return nil
+        case .missingEndpoints:
+            return InteractiveFallbackPlan(
+                hint: "已返回\(canonicalIssuer)官网，但尚未捕获里程接口，请点上方「里程页」打开积分/里程详情后自动保存。",
+                statusMessage: nil,
+                isErrorStatus: false
+            )
+        case .missingCredential:
+            return InteractiveFallbackPlan(
+                hint: "页面已返回\(canonicalIssuer)官网，但尚未检测到有效登录态，请在下方确认登录状态或完成验证。",
+                statusMessage: "未能从\(canonicalIssuer)官网读取到有效登录 Cookie 或 Token，请在下方确认已登录后点击保存。",
+                isErrorStatus: true
+            )
+        case .authRequired(let reason):
+            return InteractiveFallbackPlan(
+                hint: "官网登录态校验未通过（\(reason)），请在下方完成登录或验证后自动保存。",
+                statusMessage: "\(reason)。请在下方确认已完成登录或进入里程页后再保存。",
+                isErrorStatus: true
+            )
+        case .failed(let message):
+            return InteractiveFallbackPlan(
+                hint: "登录态同步失败（\(message)），请在下方确认页面状态后点击保存重试。",
+                statusMessage: "自动同步失败：\(message)",
+                isErrorStatus: true
+            )
+        case .skipped:
+            return InteractiveFallbackPlan(
+                hint: "请确认下方\(canonicalIssuer)官网已完成登录，然后点击右下角保存会话。",
+                statusMessage: "未能自动保存\(canonicalIssuer)登录态，请在下方官网页面确认后点击保存。",
+                isErrorStatus: true
+            )
+        }
+    }
+}
+
 /// Mac-only bridge applying official airline API replay snapshots directly into `WalletRepository`.
 public final class AirlineMileageRefreshService: Sendable {
     private let walletRepo: WalletRepository
@@ -597,7 +706,8 @@ public final class AirlineMileageRefreshService: Sendable {
         expectedCredentialCapturedAt: Date? = nil,
         now: Date = Date()
     ) async throws -> (outcome: AirlineDirectAPIRefreshOutcome, updatedCredential: AirlineAuthSessionCredential?) {
-        let loadedCred = explicitCredential ?? credentialStore.load(entitlementId: entitlementId)
+        let storedAtStart = credentialStore.load(entitlementId: entitlementId)
+        let loadedCred = explicitCredential ?? storedAtStart
         guard let credential = loadedCred else {
             return (
                 .needsWebLogin(reason: "尚未登录该航司官网，请先登录提取凭证"),
@@ -607,7 +717,7 @@ public final class AirlineMileageRefreshService: Sendable {
 
         let baselineCapturedAt = expectedCredentialCapturedAt ?? credential.capturedAt
         let baselineRefreshedAt = (try? walletRepo.fetchEntitlement(id: entitlementId))?.airlineMetadata.lastRefreshedAt
-        let requireStorePresence = (explicitCredential == nil)
+        let requireStorePresence = (explicitCredential == nil) || (storedAtStart != nil)
 
         let (outcome, updatedCred) = await client.refresh(credential: credential, timeoutSeconds: 20)
 
@@ -618,7 +728,7 @@ public final class AirlineMileageRefreshService: Sendable {
         )
 
         // Only persist rolling Set-Cookie updates on a verified `.success` when no newer login credential
-        // replaced the session while the network request was in flight.
+        // replaced or cleared the session while the network request was in flight.
         if persistCredential, !credentialSuperseded, case .success = outcome {
             try? credentialStore.save(updatedCred, entitlementId: entitlementId)
         }
@@ -662,7 +772,7 @@ public final class AirlineMileageRefreshService: Sendable {
             break
         }
 
-        return (outcome, updatedCred)
+        return (outcome, credentialSuperseded ? nil : updatedCred)
     }
 
     /// Sends a lightweight keep-alive probe for short-idle airline sessions (e.g. Air China),
@@ -681,12 +791,13 @@ public final class AirlineMileageRefreshService: Sendable {
               !existing.airlineMetadata.sessionNeedsReauth else {
             return .skipped
         }
-        guard let credential = explicitCredential ?? credentialStore.load(entitlementId: entitlementId) else {
+        let storedAtStart = credentialStore.load(entitlementId: entitlementId)
+        guard let credential = explicitCredential ?? storedAtStart else {
             return .skipped
         }
         let baselineCapturedAt = expectedCredentialCapturedAt ?? credential.capturedAt
         let baselineRefreshedAt = existing.airlineMetadata.lastRefreshedAt
-        let requireStorePresence = (explicitCredential == nil)
+        let requireStorePresence = (explicitCredential == nil) || (storedAtStart != nil)
 
         if expectedCredentialCapturedAt != nil,
            isCredentialSuperseded(
