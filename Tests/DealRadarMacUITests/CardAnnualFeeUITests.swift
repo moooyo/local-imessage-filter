@@ -732,4 +732,187 @@ final class CardAnnualFeeUITests: XCTestCase {
         }
         XCTAssertEqual(opaqueRows, rep.pixelsHigh)
     }
+
+    func testTierlessMonthlyTaskShowsRecordedSpendAllowsManualTargetAndAchievedUndo() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let refDay = CivilDate(year: 2026, month: 12, day: 31)
+        let offerRepo = OfferRepository(container: container)
+        let walletRepo = WalletRepository(container: container)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: refDay)
+
+        let card = try store.createManualHolding(
+            kind: .card, institution: "中国农业银行", name: "悦卡·悦享生活信用卡",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "5781", region: nil
+        )
+        var offer = OfferRecord(
+            id: "track-monthly-abc-yueka-5781",
+            issuer: "中国农业银行",
+            title: "农行悦卡·悦享生活(5781) · 悦享生活 · 核对 12 月消费次年领奖资格",
+            benefit: "12 月消费次年领奖资格待核对",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            trackingState: .explicitTracked,
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        offer.planningRules = OfferPlanningRules(
+            enrollmentMode: EnrollmentMode.none,
+            enrollmentCycle: .monthly
+        )
+        _ = try offerRepo.insertOffer(offer)
+        let part = try walletRepo.enableTrackingAndReminders(
+            offerId: offer.id, periodKey: "2026-12", subjectHoldingId: card.id,
+            reminderLevel: .off, now: "2026-12-01T00:00:00Z"
+        )
+        _ = try walletRepo.recordManualProgress(
+            ProgressSnapshot(
+                label: "已累计 ¥11,892",
+                value: ScaledQuantity(minorUnits: 1_189_200, unit: .cny),
+                progressKind: .total,
+                cutoffDate: CivilDate(year: 2026, month: 12, day: 26),
+                origin: .manualMac,
+                createdAt: "2026-12-18T01:00:00Z"
+            ),
+            basedOn: part,
+            now: "2026-12-18T01:00:00Z"
+        )
+        store.reload()
+
+        // 1. Tier-less task with recorded spend surfaces the actual spent amount in its card badge.
+        let initialSummary = store.walletCardTodoSummary(for: card.id)
+        XCTAssertTrue(initialSummary.hasIncompleteTask)
+        XCTAssertEqual(initialSummary.incompleteBadges.map(\.text), ["已刷 ¥11,892"])
+        let initialRow = try XCTUnwrap(store.trackedCampaign(offerId: offer.id))
+        XCTAssertFalse(initialRow.isSpendAchieved)
+
+        // 2. Setting a personal target evaluates completion immediately without silently enabling auto-spend.
+        try store.setManualSpendTarget(
+            offerId: offer.id,
+            target: ScaledQuantity(minorUnits: 888_800, unit: .cny)
+        )
+        let afterTargetRow = try XCTUnwrap(store.trackedCampaign(offerId: offer.id))
+        XCTAssertEqual(afterTargetRow.offer.planningRules?.tiers?.first?.threshold.minorUnits, 888_800)
+        XCTAssertEqual(afterTargetRow.offer.planningRules?.autoTrackSpendProgress, false)
+        let afterTargetSummary = store.walletCardTodoSummary(for: card.id)
+        XCTAssertFalse(afterTargetSummary.hasIncompleteTask)
+        XCTAssertEqual(afterTargetSummary.badges.map(\.text), ["本月达标"])
+        XCTAssertTrue(afterTargetRow.isSpendAchieved)
+        XCTAssertEqual(afterTargetRow.listStatus(fitStatus: .eligible, currentAwards: []), "已达标")
+
+        // 3. Clearing the personal target returns to un-tiered state cleanly.
+        try store.setManualSpendTarget(offerId: offer.id, target: nil)
+        XCTAssertTrue(store.walletCardTodoSummary(for: card.id).hasIncompleteTask)
+        XCTAssertEqual(store.walletCardTodoSummary(for: card.id).incompleteBadges.map(\.text), ["已刷 ¥11,892"])
+
+        // 4. Marking achieved directly clears incomplete status; unmarking clears it even on an earlier cutoff and undo restores it.
+        try store.recordProgress(
+            offerId: offer.id,
+            label: "已达标 · ¥11,892",
+            value: ScaledQuantity(minorUnits: 1_189_200, unit: .cny),
+            cutoffDate: CivilDate(year: 2026, month: 12, day: 31),
+            progressKind: .achieved
+        )
+        XCTAssertFalse(store.walletCardTodoSummary(for: card.id).hasIncompleteTask)
+        XCTAssertEqual(store.walletCardTodoSummary(for: card.id).badges.map(\.text), ["本月达标"])
+
+        try store.recordProgress(
+            offerId: offer.id,
+            label: "重新核对 ¥5,000",
+            value: ScaledQuantity(minorUnits: 500_000, unit: .cny),
+            cutoffDate: CivilDate(year: 2026, month: 12, day: 27),
+            progressKind: .total,
+            clearManualAchievements: true
+        )
+        XCTAssertTrue(store.walletCardTodoSummary(for: card.id).hasIncompleteTask)
+        XCTAssertEqual(store.walletCardTodoSummary(for: card.id).incompleteBadges.map(\.text), ["已刷 ¥5,000"])
+
+        store.undoActiveToastIfAvailable()
+        XCTAssertFalse(store.walletCardTodoSummary(for: card.id).hasIncompleteTask)
+        XCTAssertEqual(store.walletCardTodoSummary(for: card.id).badges.map(\.text), ["本月达标"])
+
+        // 5. Multi-tier official schedules reject single-target overwrite.
+        var multiTierOffer = OfferRecord(
+            id: "offer-multi-tier-guard",
+            issuer: "中信银行",
+            title: "36+1 新生活",
+            benefit: "三档点数",
+            category: .taskCampaign,
+            deadline: "2026-12-31",
+            trackingState: .explicitTracked,
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+        multiTierOffer.planningRules = OfferPlanningRules(
+            enrollmentMode: EnrollmentMode.none,
+            enrollmentCycle: .monthly,
+            tiers: [
+                SpendTier(threshold: ScaledQuantity(minorUnits: 200_000, unit: .cny), reward: "1 点"),
+                SpendTier(threshold: ScaledQuantity(minorUnits: 600_000, unit: .cny), reward: "3 点")
+            ]
+        )
+        _ = try offerRepo.insertOffer(multiTierOffer)
+        store.reload()
+        XCTAssertThrowsError(try store.setManualSpendTarget(
+            offerId: multiTierOffer.id,
+            target: ScaledQuantity(minorUnits: 500_000, unit: .cny)
+        ))
+    }
+
+    func testDepletedAllowancePoolSuppressesExpiryDisplayAndAlerts() throws {
+        let container = try DatabaseContainer(inMemory: true)
+        let refDay = CivilDate(year: 2026, month: 12, day: 31)
+        let walletRepo = WalletRepository(container: container)
+        let store = WorkspaceStore(container: container, fixedReferenceDate: refDay)
+        let ts = "2026-12-20T10:00:00Z"
+
+        let card = try store.createManualHolding(
+            kind: .card, institution: "中国建设银行", name: "龙卡尊享白金信用卡（大山白）",
+            network: .unionpay, tier: .platinum, cardType: .credit, last4: "9043", region: nil
+        )
+        let depletedTransfer = EntitlementRecord(
+            id: "ent-depleted-transfer",
+            family: .allowancePool,
+            issuer: "中国建设银行",
+            title: "境内机场接送机",
+            valueDisplay: "3次/年",
+            linkedHoldingIds: [card.id],
+            expiresAt: "2026-12-31",
+            logs: [
+                EntitlementLogEntry(kind: .grant, deltaMinorUnits: 300, unit: .count, effectiveAt: ts, origin: .manualMac, createdAt: ts),
+                EntitlementLogEntry(kind: .use, deltaMinorUnits: -300, unit: .count, effectiveAt: "2026-12-22T03:27:40Z", origin: .manualMac, createdAt: "2026-12-22T03:27:40Z")
+            ],
+            state: .available,
+            createdAt: ts
+        )
+        let activeMedical = EntitlementRecord(
+            id: "ent-active-medical",
+            family: .allowancePool,
+            issuer: "中国建设银行",
+            title: "三甲医院专家挂号 & 陪同",
+            valueDisplay: "3次/年",
+            linkedHoldingIds: [card.id],
+            expiresAt: "2026-12-31",
+            logs: [
+                EntitlementLogEntry(kind: .grant, deltaMinorUnits: 300, unit: .count, effectiveAt: ts, origin: .manualMac, createdAt: ts)
+            ],
+            state: .available,
+            createdAt: ts
+        )
+        _ = try walletRepo.grantEntitlements([depletedTransfer, activeMedical], now: ts)
+        store.reload()
+
+        let group = try XCTUnwrap(store.walletCardGroups(statusFilter: .current, institutionKey: nil).first(where: { $0.holding?.id == card.id }))
+        let transferRow = try XCTUnwrap(group.rows.first(where: { $0.entitlement.id == depletedTransfer.id }))
+        let medicalRow = try XCTUnwrap(group.rows.first(where: { $0.entitlement.id == activeMedical.id }))
+
+        XCTAssertEqual(transferRow.balance?.minorUnits, 0)
+        XCTAssertNil(transferRow.expiryDisplay)
+        XCTAssertTrue(isDepletedAllowancePool(transferRow.entitlement, balance: transferRow.balance))
+
+        XCTAssertEqual(medicalRow.balance?.minorUnits, 300)
+        XCTAssertEqual(medicalRow.expiryDisplay, "12月31日 到期")
+        XCTAssertFalse(isDepletedAllowancePool(medicalRow.entitlement, balance: medicalRow.balance))
+
+        let todo = store.walletCardTodoSummary(for: card.id, linkedRows: group.rows)
+        XCTAssertEqual(todo.expiringSoonRows.map(\.entitlement.id), [activeMedical.id])
+        XCTAssertEqual(store.walletExpiryRows().map(\.entitlementID), [activeMedical.id])
+    }
 }

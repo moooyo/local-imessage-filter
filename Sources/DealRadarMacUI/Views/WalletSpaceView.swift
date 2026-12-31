@@ -310,6 +310,7 @@ public struct WalletEntitlementRowView: View {
                 }
 
                 let expiringBatch = earliestAirlineExpiringBatch
+                let isDepletedPool = isDepletedAllowancePool(row.entitlement, balance: row.balance)
                 HStack(spacing: 6) {
                     if row.entitlement.family == .pointsMilesAccount && row.entitlement.airlineMetadata.sessionNeedsReauth {
                         SemanticTag("需重新登录", tone: .warning)
@@ -318,6 +319,8 @@ public struct WalletEntitlementRowView: View {
                             ? "今天到期"
                             : (batch.daysRemaining <= 30 ? "\(batch.daysRemaining) 天后" : "即将到期")
                         SemanticTag(urgencyLabel, tone: .warning)
+                    } else if isDepletedPool {
+                        SemanticTag("已用完", tone: .neutral)
                     } else if row.entitlement.family == .allowancePool && row.sharedCardCount > 1 {
                         SemanticTag("共享", tone: .accent)
                     } else {
@@ -336,9 +339,10 @@ public struct WalletEntitlementRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             if let compactValue = compactTrailingValue {
+                let isDepletedTrailing = isDepletedAllowancePool(row.entitlement, balance: row.balance)
                 Text(compactValue)
                     .font(DRFont.rowTitle.weight(.bold))
-                    .foregroundStyle(DRColor.ink)
+                    .foregroundStyle(isDepletedTrailing ? DRColor.dim : DRColor.ink)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
@@ -892,7 +896,8 @@ public struct WalletDetailView: View {
                             genericEntitlementBody(detail)
                         }
 
-                        if canToggleWalletMute(detail.entitlement) {
+                        if canToggleWalletMute(detail.entitlement)
+                            && !isDepletedAllowancePool(detail.entitlement, balance: detail.remainingBalance) {
                             expiryReminderRow(detail.entitlement)
                         }
                     }
@@ -1109,6 +1114,8 @@ public struct WalletDetailView: View {
                     Group {
                         if isStaleAirline {
                             SemanticTag("需重新登录", tone: .warning)
+                        } else if isDepletedAllowancePool(ent, balance: detail.remainingBalance) {
+                            SemanticTag("已用完", tone: .neutral)
                         } else {
                             EntitlementStateBadge(state: ent.state)
                         }
@@ -1126,6 +1133,8 @@ public struct WalletDetailView: View {
                 HStack(spacing: 8) {
                     if isStaleAirline {
                         SemanticTag("需重新登录", tone: .warning)
+                    } else if isDepletedAllowancePool(ent, balance: detail.remainingBalance) {
+                        SemanticTag("已用完", tone: .neutral)
                     } else {
                         EntitlementStateBadge(state: ent.state)
                     }
@@ -2233,6 +2242,13 @@ func canMarkWalletVoucherUsed(_ entitlement: EntitlementRecord) -> Bool {
 func canToggleWalletMute(_ entitlement: EntitlementRecord) -> Bool {
     [.available, .claimable, .promised].contains(entitlement.state)
         && (entitlement.expiresAt != nil || entitlement.expectedPayoutDeadline != nil || entitlement.family == .pointsMilesAccount)
+}
+
+func isDepletedAllowancePool(_ entitlement: EntitlementRecord, balance: ScaledQuantity?) -> Bool {
+    entitlement.family == .allowancePool
+        && !entitlement.usesRollingBatches
+        && entitlement.state == .available
+        && (balance.map { $0.minorUnits <= 0 } ?? false)
 }
 
 private func logKindTitle(_ entry: EntitlementLogEntry) -> String {

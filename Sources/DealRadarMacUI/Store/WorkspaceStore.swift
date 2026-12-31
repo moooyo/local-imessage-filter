@@ -1847,16 +1847,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
     }
 
     public func isTaskSpendAchieved(_ task: TrackedCampaignRow) -> Bool {
-        if task.headlineProgress?.isAchieved == true { return true }
-        let tiers = task.offer.planningRules?.tiers ?? []
-        if let target = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits }),
-           target.minorUnits > 0,
-           let cur = task.headlineProgress?.value,
-           cur.unit == target.unit,
-           cur.minorUnits >= target.minorUnits {
-            return true
-        }
-        return false
+        task.isSpendAchieved
     }
 
     public func taskNeedsSpend(_ task: TrackedCampaignRow) -> Bool {
@@ -2025,6 +2016,9 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         if let target = highestTarget, target.minorUnits > 0 {
             return WalletCardTodoBadge(text: "\(spendPrefix) \(compactSpendTarget(target))", tone: .spend)
         }
+        if let cur = currentVal, cur.minorUnits > 0 {
+            return WalletCardTodoBadge(text: "已刷 \(compactSpendTarget(cur))", tone: .spend)
+        }
         return WalletCardTodoBadge(text: isMonthly ? "月刷任务" : "刷卡任务", tone: .spend)
     }
 
@@ -2036,6 +2030,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 return "¥\(Int(val / 10_000))万"
             }
             return "¥\(Int(val.rounded()).formatted(.number.grouping(.automatic)))"
+        case .usd:
+            return "$\(Int(val.rounded()).formatted(.number.grouping(.automatic)))"
+        case .hkd:
+            return "HK$\(Int(val.rounded()).formatted(.number.grouping(.automatic)))"
         case .count:
             return "\(Int(val.rounded()))笔"
         default:
@@ -3457,6 +3455,8 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
         label: String,
         value: ScaledQuantity?,
         cutoffDate: CivilDate?,
+        progressKind: DealRadarCore.ProgressKind = .total,
+        clearManualAchievements: Bool = false,
         editingParticipationID: String? = nil
     ) throws {
         guard let offer = offersByIDMap()[offerId] else { throw WorkspaceWriteError.recordNotFound("未找到对应活动。") }
@@ -3483,19 +3483,25 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 throw WorkspaceWriteError.invalidQuantity("截至日期须在当前跟踪周期内，且不能晚于今天。")
             }
         }
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultLabel = progressKind == .achieved ? "已达标" : "手动记录进度"
         let snapshot = ProgressSnapshot(
-            label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "手动记录进度" : label,
+            label: trimmedLabel.isEmpty ? defaultLabel : trimmedLabel,
             value: value,
-            progressKind: .total,
+            progressKind: progressKind,
             cutoffDate: cutoff,
             origin: .manualMac,
             createdAt: now
         )
-        let updatedPools: [EntitlementRecord]
+        let outcome: (participation: ParticipationRecord, updatedEntitlements: [EntitlementRecord], clearedAchievementIds: [String])
         do {
-            updatedPools = try walletRepo.recordManualProgressWithRewards(
-                snapshot, basedOn: part, asOf: referenceDate, now: now
-            ).updatedEntitlements
+            outcome = try walletRepo.recordManualProgressWithRewards(
+                snapshot,
+                basedOn: part,
+                asOf: referenceDate,
+                clearManualAchievements: clearManualAchievements,
+                now: now
+            )
         } catch {
             throw mapCoreError(error, defaultMessage: "保存进度失败，请刷新后重试。")
         }
@@ -3506,7 +3512,7 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             subjectHoldingId: part.subjectHoldingId
         )
         var syncedPoolSummary: String?
-        for pool in updatedPools {
+        for pool in outcome.updatedEntitlements {
             applyUpdatedEntitlement(pool)
             guard let batch = pool.buckets.first(where: { $0.batchID == expectedBatchID }),
                   let grant = batch.availableFrom, let expiry = batch.expiresAt else { continue }
@@ -3519,15 +3525,113 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
             if parts.count == 2, let m = Int(parts[1]) { return "\(m)月" }
             return ""
         }()
-        let token = TargetedUndoToken(kind: .manualProgress(participationId: part.id, snapshotId: snapshot.id))
+        let token = TargetedUndoToken(kind: .manualProgress(
+            participationId: part.id,
+            snapshotId: snapshot.id,
+            clearedAchievementIds: outcome.clearedAchievementIds
+        ))
         let valueText = value.map(formattedGroupedQuantity) ?? label
-        let toastText = syncedPoolSummary.map {
-            "已记录 \(periodShort)进度 \(valueText) · \($0)"
-        } ?? "已记录 \(periodShort)进度 \(valueText) · 截至 \(cutoff.month)月\(cutoff.day)日"
+        let toastText: String = {
+            if let syncedPoolSummary {
+                return "已记录 \(periodShort)进度 \(valueText) · \(syncedPoolSummary)"
+            }
+            if progressKind == .achieved {
+                return value != nil
+                    ? "已标记 \(periodShort)达标 · \(valueText)"
+                    : "已标记 \(periodShort)达标"
+            }
+            return "已记录 \(periodShort)进度 \(valueText) · 截至 \(cutoff.month)月\(cutoff.day)日"
+        }()
         activeToast = WorkspaceToast(
             message: toastText,
             undoToken: token
         )
+    }
+
+    public func setManualSpendTarget(
+        offerId: String,
+        target: ScaledQuantity?,
+        autoTrackSpendProgress: Bool? = nil,
+        showToastMessage: Bool = true
+    ) throws {
+        guard let base = offers.first(where: { $0.id == offerId && $0.deletedAt == nil }) else {
+            throw WorkspaceWriteError.recordNotFound("未找到对应活动。")
+        }
+        let existingTiers = base.planningRules?.tiers ?? []
+        guard existingTiers.count <= 1 && existingTiers.first?.rewardQuantity == nil else {
+            throw WorkspaceWriteError.invalidQuantity("该活动已有多档官方规则，请保留原档位设置。")
+        }
+        let now = nextTimestamp()
+        var rules = base.planningRules ?? OfferPlanningRules()
+        if let target, target.minorUnits > 0 {
+            let existingReward = existingTiers.first?.reward.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rewardLabel = (existingReward?.isEmpty == false) ? existingReward! : "自设达标目标"
+            rules.tiers = [SpendTier(threshold: target, reward: rewardLabel, highestOnly: true)]
+            if let autoTrackSpendProgress {
+                rules.autoTrackSpendProgress = autoTrackSpendProgress
+            } else if existingTiers.isEmpty && rules.autoTrackSpendProgress == nil {
+                // Adding a personal target to a previously tier-less task should not silently enable auto-spend.
+                rules.autoTrackSpendProgress = false
+            }
+        } else {
+            rules.tiers = nil
+            if let autoTrackSpendProgress {
+                rules.autoTrackSpendProgress = autoTrackSpendProgress
+            }
+        }
+
+        let updatedOffer: OfferRecord
+        do {
+            updatedOffer = try offerRepo.updateOfferFields(
+                offerId: offerId,
+                patch: OfferFieldPatch(planningRules: .some(rules)),
+                basedOn: base,
+                now: now
+            )
+        } catch {
+            throw mapCoreError(error, defaultMessage: "更新达标目标失败，请刷新后重试。")
+        }
+        applyUpdatedOffer(updatedOffer)
+
+        let autoEnabledNow = (rules.tiers?.isEmpty == false) && rules.isAutoSpendProgressEnabled
+        let wasAutoEnabled = !existingTiers.isEmpty && (base.planningRules?.isAutoSpendProgressEnabled ?? true)
+        if !autoEnabledNow && wasAutoEnabled {
+            if let part = activeParticipation(for: offerId) {
+                let cleared = try walletRepo.clearAutoSpendProgressSnapshots(
+                    participationId: part.id,
+                    asOf: referenceDate,
+                    now: now
+                )
+                for ent in cleared.updatedEntitlements {
+                    applyUpdatedEntitlement(ent)
+                }
+            }
+            reloadTrackingMutation(affectedOfferId: offerId)
+        } else if autoEnabledNow && !wasAutoEnabled {
+            let synced = (try? CardSpendProgressNoticeParser.rescanStoredBankNotices(
+                sourceRepository: sourceRepo,
+                walletRepository: walletRepo,
+                filterOfferIds: [offerId],
+                referenceDate: referenceDate,
+                now: now
+            )) ?? []
+            if synced.contains(where: { !$0.updatedRollingEntitlementIds.isEmpty }) {
+                reload()
+                scheduleNotificationReconcile()
+            } else {
+                reloadTrackingMutation(affectedOfferId: offerId)
+            }
+        } else {
+            reloadTrackingMutation(affectedOfferId: offerId)
+        }
+
+        if showToastMessage {
+            if let target, target.minorUnits > 0 {
+                activeToast = WorkspaceToast(message: "已设置达标目标 \(formattedGroupedQuantity(target))")
+            } else {
+                activeToast = WorkspaceToast(message: "已清除达标目标")
+            }
+        }
     }
 
     func setMonthlySpendReset(_ enabled: Bool, for row: TrackedCampaignRow) throws {
@@ -6154,8 +6258,14 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 refreshSourceHealthStats()
             }
 
-        case .manualProgress(let participationId, let snapshotId):
-            reverted = (try? walletRepo.softDeleteProgressSnapshot(participationId: participationId, snapshotId: snapshotId, asOf: referenceDate, now: now)) != nil
+        case .manualProgress(let participationId, let snapshotId, let clearedAchievementIds):
+            reverted = (try? walletRepo.softDeleteProgressSnapshot(
+                participationId: participationId,
+                snapshotId: snapshotId,
+                restoreSnapshotIds: clearedAchievementIds,
+                asOf: referenceDate,
+                now: now
+            )) != nil
         }
 
         if reverted {
@@ -6787,6 +6897,10 @@ public final class WorkspaceStore: RewardsWorkspaceContract {
                 }
                 let yPrefix = d.year == refYear ? "" : "\(d.year)年"
                 return "预计 \(yPrefix)\(d.month)月\(d.day)日前"
+            }
+            if item.family == .allowancePool, item.state == .available,
+               let balance, balance.minorUnits <= 0 {
+                return nil
             }
             guard let rawExpiry = item.expiresAt, let parsed = CalendarPlanner.parseDeadline(rawExpiry) else {
                 return nil

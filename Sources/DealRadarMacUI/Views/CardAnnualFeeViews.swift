@@ -1657,7 +1657,7 @@ public struct WalletCardDetailView: View {
         let tiers = (task.offer.planningRules?.tiers ?? []).sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
         let highestTarget = tiers.last?.threshold
         let currentVal = task.headlineProgress?.value
-        let isAchieved = task.headlineProgress?.isAchieved == true
+        let isAchieved = store.isTaskSpendAchieved(task)
         let progressRatio: Double = {
             if isAchieved { return 1.0 }
             guard let target = highestTarget, target.minorUnits > 0,
@@ -1785,7 +1785,8 @@ public struct WalletCardDetailView: View {
             }
 
             if let target = highestTarget, target.minorUnits > 0 {
-                let curDisplay = currentVal.map(formatScaledQuantity) ?? "¥0"
+                let curDisplay = currentVal.map(formatScaledQuantity)
+                    ?? formatScaledQuantity(ScaledQuantity(minorUnits: 0, unit: target.unit))
                 let targetDisplay = formatScaledQuantity(target)
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
@@ -1794,8 +1795,12 @@ public struct WalletCardDetailView: View {
                             .foregroundStyle(DRColor.ink)
                             .monospacedDigit()
                         Spacer()
-                        if let nextTier, nextTier.threshold.minorUnits < target.minorUnits,
-                           nextTier.threshold.unit == target.unit {
+                        if isAchieved || remainingMinor == 0 {
+                            Text("已达标 ✓")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.good)
+                        } else if let nextTier, nextTier.threshold.minorUnits < target.minorUnits,
+                                  nextTier.threshold.unit == target.unit {
                             let gap = max(0, nextTier.threshold.minorUnits - currentMinorForUnit)
                             let gapQty = ScaledQuantity(minorUnits: gap, unit: target.unit)
                             let rewardHint = nextTier.rewardQuantity.map { "→ \($0.formattedString)" } ?? ""
@@ -1804,17 +1809,11 @@ public struct WalletCardDetailView: View {
                                 .foregroundStyle(DRColor.accent)
                                 .monospacedDigit()
                         } else if let rem = remainingMinor {
-                            if rem == 0 {
-                                Text("已达标 ✓")
-                                    .font(DRFont.captionStrong)
-                                    .foregroundStyle(DRColor.good)
-                            } else {
-                                let remQty = ScaledQuantity(minorUnits: rem, unit: target.unit)
-                                Text(verbatim: "还差 \(formatScaledQuantity(remQty))")
-                                    .font(DRFont.captionStrong)
-                                    .foregroundStyle(DRColor.accent)
-                                    .monospacedDigit()
-                            }
+                            let remQty = ScaledQuantity(minorUnits: rem, unit: target.unit)
+                            Text(verbatim: "还差 \(formatScaledQuantity(remQty))")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.accent)
+                                .monospacedDigit()
                         }
                     }
                     GeometryReader { geo in
@@ -1853,6 +1852,40 @@ public struct WalletCardDetailView: View {
                                 )
                             }
                         }
+                    }
+                }
+            } else if task.headlineProgress != nil || isAchieved
+                        || (!needsEnrollment && task.offer.planningRules?.enrollmentMode != .manual) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let cur = currentVal {
+                        let cutoffSuffix = task.headlineProgress?.cutoffDate.map { " · 截至 \($0.month)月\($0.day)日" } ?? ""
+                        Text(verbatim: "\(isMonthlyCycle ? "本月已刷" : "当期已刷") \(formatScaledQuantity(cur))\(cutoffSuffix)")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                    } else if let progress = task.headlineProgress {
+                        let cleaned = progress.label
+                            .replacingOccurrences(of: "手动记录 · ", with: "")
+                            .replacingOccurrences(of: "官方进度 · ", with: "")
+                        let cutoffSuffix = progress.cutoffDate.map { " · 截至 \($0.month)月\($0.day)日" } ?? ""
+                        Text(verbatim: "\(cleaned)\(cutoffSuffix)")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.ink)
+                            .monospacedDigit()
+                    } else {
+                        Text(verbatim: isMonthlyCycle ? "本月暂未记进度" : "当期暂未记进度")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                    }
+                    Spacer(minLength: 8)
+                    if isAchieved {
+                        Text("已达标 ✓")
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.good)
+                    } else {
+                        Text("未设达标门槛")
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.gold)
                     }
                 }
             }
@@ -2072,7 +2105,12 @@ public struct WalletCardDetailView: View {
                     && (row.balance?.minorUnits ?? 0) >= ScaledQuantity.scaleFactor
                 let rollingEarliest = ent.earliestRollingExpiryBatch(asOf: today)
                 let rollingPending = ent.usesRollingBatches ? ent.resolvedRollingBatches(asOf: today).pending : []
+                let isDepleted = ent.state == .used
+                    || (ent.family == .allowancePool
+                        && (row.balance.map { $0.minorUnits <= 0 } ?? false)
+                        && !(ent.usesRollingBatches && !rollingPending.isEmpty))
                 let isSoon: Bool = {
+                    if isDepleted { return false }
                     if ent.usesRollingBatches {
                         return (rollingEarliest?.daysRemaining ?? Int.max) <= 14
                     }
@@ -2092,7 +2130,7 @@ public struct WalletCardDetailView: View {
                     if showValueInline {
                         Text(verbatim: trimmedValue)
                             .font(DRFont.footnoteStrong)
-                            .foregroundStyle(DRColor.ink)
+                            .foregroundStyle(isDepleted ? DRColor.dim : DRColor.ink)
                             .monospacedDigit()
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -2138,7 +2176,16 @@ public struct WalletCardDetailView: View {
                     }
 
                     HStack(spacing: 6) {
-                        if let exp = row.expiryDisplay {
+                        if isDepleted {
+                            Text("已用完")
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(DRColor.dim)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(DRColor.hover, in: Capsule())
+                        } else if let exp = row.expiryDisplay {
                             Text(verbatim: exp)
                                 .font(DRFont.captionStrong)
                                 .foregroundStyle(isSoon ? DRColor.gold : DRColor.dim)

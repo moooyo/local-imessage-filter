@@ -452,7 +452,8 @@ public enum TargetedUndoKind: Hashable, Sendable {
     )
     case manualProgress(
         participationId: String,
-        snapshotId: String
+        snapshotId: String,
+        clearedAchievementIds: [String] = []
     )
 }
 
@@ -790,6 +791,19 @@ public struct TrackedCampaignRow: Identifiable, Hashable, Sendable {
     public let nextDropSummary: String?
 
     public var isHistoryOnly: Bool { phases == [.history] && priorPeriodNote == nil }
+
+    public var isSpendAchieved: Bool {
+        if headlineProgress?.isAchieved == true { return true }
+        let tiers = offer.planningRules?.tiers ?? []
+        if let target = tiers.map(\.threshold).max(by: { $0.minorUnits < $1.minorUnits }),
+           target.minorUnits > 0,
+           let cur = headlineProgress?.value,
+           cur.unit == target.unit,
+           cur.minorUnits >= target.minorUnits {
+            return true
+        }
+        return false
+    }
 
     var canSetMonthlySpendReset: Bool {
         !isStopped && currentParticipation.subjectHoldingId != nil && currentParticipation.periodKey.count == 7

@@ -487,8 +487,10 @@ extension WalletRepository {
 
     public func recordManualProgressWithRewards(
         _ snapshot: ProgressSnapshot, basedOn base: ParticipationRecord,
-        asOf referenceDay: CivilDate? = nil, now: String = ISO8601Timestamp.string()
-    ) throws -> (participation: ParticipationRecord, updatedEntitlements: [EntitlementRecord]) {
+        asOf referenceDay: CivilDate? = nil,
+        clearManualAchievements: Bool = false,
+        now: String = ISO8601Timestamp.string()
+    ) throws -> (participation: ParticipationRecord, updatedEntitlements: [EntitlementRecord], clearedAchievementIds: [String]) {
         guard snapshot.origin.isUserConfirmed, snapshot.deletedAt == nil else {
             throw WriteConflict.invalidQuantity
         }
@@ -498,6 +500,7 @@ extension WalletRepository {
             let cutoff = snapshot.cutoffDate ?? today
             if base.subjectHoldingId != nil, CalendarPlanner.periodBounds(for: base.periodKey) != nil,
                !base.acceptsSpend(on: cutoff, offer: offer) { throw WriteConflict.stale("period_key") }
+            var clearedIds: [String] = []
             let row = try Self.upsertParticipation(offerId: base.offerId, periodKey: base.periodKey,
                                                 subjectHoldingId: base.subjectHoldingId, now: now, in: db) { rec in
                 guard rec.trackingEnabled, rec.enrollmentState != .skipped else { throw WriteConflict.inactive }
@@ -508,11 +511,22 @@ extension WalletRepository {
                       base.trackingGeneration == rec.trackingGeneration else {
                     throw WriteConflict.stale("progress")
                 }
+                if clearManualAchievements && snapshot.progressKind != .achieved {
+                    var logs = rec.logs
+                    for idx in logs.indices where logs[idx].deletedAt == nil
+                        && logs[idx].origin.isUserConfirmed && logs[idx].progressKind == .achieved {
+                        logs[idx].deletedAt = now
+                        clearedIds.append(logs[idx].id)
+                    }
+                    if !clearedIds.isEmpty {
+                        rec.logs = logs
+                    }
+                }
                 rec.appendProgress(snapshot)
             }
             let pools = try Self.syncLinkedRollingPoolsInTransaction(for: offer, participation: row,
                 fallbackCutoff: cutoff, asOf: today, origin: .manualMac, now: now, in: db)
-            return (row, pools.map(\.record))
+            return (row, pools.map(\.record), clearedIds)
         }
     }
 
@@ -717,6 +731,7 @@ extension WalletRepository {
     public func softDeleteProgressSnapshot(
         participationId: String,
         snapshotId: String,
+        restoreSnapshotIds: [String] = [],
         asOf referenceDay: CivilDate? = nil,
         now: String = ISO8601Timestamp.string()
     ) throws -> ParticipationRecord {
@@ -729,6 +744,12 @@ extension WalletRepository {
                 return rec
             }
             logs[idx].deletedAt = now
+            if !restoreSnapshotIds.isEmpty {
+                let restoreSet = Set(restoreSnapshotIds)
+                for i in logs.indices where restoreSet.contains(logs[i].id) {
+                    logs[i].deletedAt = nil
+                }
+            }
             rec.logs = logs
             try rec.update(db)
             if let offer = try OfferRecord.fetchOne(db, key: rec.offerId), offer.deletedAt == nil,

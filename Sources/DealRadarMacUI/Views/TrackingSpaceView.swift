@@ -170,13 +170,14 @@ public struct TrackedCampaignRowView: View {
             if fitStatus == .ineligible { return ("不适用", .neutral) }
             return ("待报名", .warning)
         }
-        if awards.contains(where: { $0.state == .claimable }) || row.phases.contains(.claimable) {
+        if awards.contains(where: { $0.state == .claimable }) {
             return ("待领取", .warning)
         }
         if awards.contains(where: { $0.state == .promised }) || row.phases.contains(.promised) {
             return ("待发放", .warning)
         }
-        if row.headlineProgress?.isAchieved == true { return ("已达标", .positive) }
+        if row.isSpendAchieved { return ("已达标", .positive) }
+        if row.phases.contains(.claimable) { return ("待领取", .warning) }
         if row.phases.contains(.history) { return ("本期已结束", .neutral) }
         return ("进行中", .accent)
     }
@@ -357,7 +358,7 @@ extension TrackedCampaignRow {
         }
         if currentAwards.contains(where: { $0.state == .claimable }) { return "待领取" }
         if currentAwards.contains(where: { $0.state == .promised }) { return "待发放" }
-        if headlineProgress?.isAchieved == true { return "已达标" }
+        if isSpendAchieved { return "已达标" }
         if canRecordProgress {
             guard let progress = headlineProgress else { return "待完成" }
             let prefix = progress.origin == .official ? "官方进度 · " : "手动记录 · "
@@ -1547,6 +1548,16 @@ public struct TrackingDetailView: View {
                             .font(.system(size: 14))
                             .foregroundStyle(DRColor.dim)
                             .monospacedDigit()
+                    } else if !row.isSpendAchieved
+                                && tiers.isEmpty
+                                && row.offer.planningRules?.periodQuota == nil
+                                && explicitProgressRatio(in: progress.label) == nil {
+                        Text("未设达标门槛")
+                            .font(DRFont.captionStrong)
+                            .foregroundStyle(DRColor.gold)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(DRColor.sand, in: Capsule())
                     }
 
                     Spacer(minLength: 4)
@@ -1588,8 +1599,13 @@ public struct TrackingDetailView: View {
             linkedAwards(for: row, periodKey: row.currentParticipation.periodKey)
 
             if !row.isStopped {
+                let canEditProgress = row.canRecordProgress
+                    || (row.headlineProgress?.isAchieved == true
+                        && award == nil
+                        && !row.phases.contains(.history)
+                        && row.offer.category == .taskCampaign)
                 HStack(spacing: 8) {
-                    if row.canRecordProgress {
+                    if canEditProgress {
                         Button("记录进度") { showProgressSheet = true }
                             .buttonStyle(.drCompactPrimary)
                     } else if award == nil, row.openOccurrence == nil {
@@ -2118,9 +2134,12 @@ public struct TrackingDetailView: View {
                 return (fitStatus == .pending ? "待核对" : "待报名", .warning)
             }
         }
+        let currentAwards = store.linkedEntitlements(offerId: row.id, periodKey: row.currentParticipation.periodKey)
+        if currentAwards.contains(where: { $0.state == .claimable }) { return ("待领取", .warning) }
+        if currentAwards.contains(where: { $0.state == .promised }) || row.phases.contains(.promised) { return ("待发放", .warning) }
+        if row.isSpendAchieved { return ("已达标", .positive) }
         if row.phases.contains(.claimable) { return ("待领取", .warning) }
         if row.phases.contains(.inProgress) { return ("进行中", .accent) }
-        if row.phases.contains(.promised) { return ("待发放", .warning) }
         return (row.statusText, .neutral)
     }
 
@@ -2389,13 +2408,24 @@ public struct ManualProgressEditorSheet: View {
     let offerId: String
     let offerTitle: String
     private let currencyUnit: MeasureUnit
-    private let supportsAutoSpendProgress: Bool
+    private let hasSubjectCard: Bool
+    private let canEditTarget: Bool
+    private let officialTiers: [SpendTier]
+    private let hadExistingTiers: Bool
+    private let hadHeadlineProgress: Bool
+    private let initialTargetQuantity: ScaledQuantity?
+    private let initialProgressQuantity: ScaledQuantity?
+    private let initialMarkAchieved: Bool
+    private let initialAutoSpendEnabled: Bool
     @State private var editingParticipationID: String?
     @Environment(\.dismiss) private var dismiss
 
     @State private var unitMode: UnitMode
     @State private var amountText: String
     @State private var countValue: Int
+    @State private var targetAmountText: String
+    @State private var targetCountText: String
+    @State private var markAchieved: Bool
     @State private var label = ""
     @State private var cutoffDate: Date
     @State private var autoSpendEnabled: Bool
@@ -2418,11 +2448,28 @@ public struct ManualProgressEditorSheet: View {
 
         let tracked = store.trackedCampaign(offerId: offerId)
         _editingParticipationID = State(initialValue: tracked?.currentParticipation.id)
-        self.supportsAutoSpendProgress = (tracked?.currentParticipation.subjectHoldingId != nil)
-            && !(tracked?.offer.planningRules?.tiers ?? []).isEmpty
-        _autoSpendEnabled = State(initialValue: tracked?.offer.planningRules?.isAutoSpendProgressEnabled ?? true)
+        let sortedTiers = (tracked?.offer.planningRules?.tiers ?? []).sorted { $0.threshold.minorUnits < $1.threshold.minorUnits }
+        self.officialTiers = sortedTiers
+        self.hadExistingTiers = !sortedTiers.isEmpty
+        self.hasSubjectCard = tracked?.currentParticipation.subjectHoldingId != nil
+        self.canEditTarget = sortedTiers.count <= 1 && sortedTiers.first?.rewardQuantity == nil
+        self.hadHeadlineProgress = tracked?.headlineProgress != nil
+        self.initialProgressQuantity = tracked?.headlineProgress?.value
+        self.initialTargetQuantity = sortedTiers.count == 1 ? sortedTiers.first?.threshold : nil
+        let isCurrentlyAchieved = tracked?.headlineProgress?.isAchieved == true
+        self.initialMarkAchieved = isCurrentlyAchieved
+        _markAchieved = State(initialValue: isCurrentlyAchieved)
+
+        let initialAuto: Bool = if let explicit = tracked?.offer.planningRules?.autoTrackSpendProgress {
+            explicit
+        } else {
+            !sortedTiers.isEmpty
+        }
+        self.initialAutoSpendEnabled = initialAuto
+        _autoSpendEnabled = State(initialValue: initialAuto)
+
         let existingValue = tracked?.headlineProgress?.value
-        let tierUnit = tracked?.offer.planningRules?.tiers?.first?.threshold.unit
+        let tierUnit = sortedTiers.first?.threshold.unit
         let detectedUnit = existingValue?.unit ?? tierUnit
 
         let resolvedCurrency: MeasureUnit = switch detectedUnit {
@@ -2439,15 +2486,7 @@ public struct ManualProgressEditorSheet: View {
         _unitMode = State(initialValue: startsMonetary ? .monetary : .count)
 
         if let val = existingValue, val.unit == .cny || val.unit == .usd || val.unit == .hkd {
-            let whole = val.minorUnits / 100
-            let frac = abs(val.minorUnits % 100)
-            if frac == 0 {
-                _amountText = State(initialValue: "\(whole)")
-            } else if frac % 10 == 0 {
-                _amountText = State(initialValue: "\(whole).\(frac / 10)")
-            } else {
-                _amountText = State(initialValue: String(format: "%lld.%02lld", whole, frac))
-            }
+            _amountText = State(initialValue: Self.plainDecimalString(minorUnits: val.minorUnits))
         } else {
             _amountText = State(initialValue: "")
         }
@@ -2457,6 +2496,34 @@ public struct ManualProgressEditorSheet: View {
         } else {
             _countValue = State(initialValue: 1)
         }
+
+        if let singleTarget = sortedTiers.count == 1 ? sortedTiers.first?.threshold : nil {
+            if singleTarget.unit == .cny || singleTarget.unit == .usd || singleTarget.unit == .hkd {
+                _targetAmountText = State(initialValue: Self.plainDecimalString(minorUnits: singleTarget.minorUnits))
+                _targetCountText = State(initialValue: "")
+            } else if singleTarget.unit == .count {
+                _targetAmountText = State(initialValue: "")
+                _targetCountText = State(initialValue: "\(max(0, Int((Double(singleTarget.minorUnits) / 100.0).rounded())))")
+            } else {
+                _targetAmountText = State(initialValue: "")
+                _targetCountText = State(initialValue: "")
+            }
+        } else {
+            _targetAmountText = State(initialValue: "")
+            _targetCountText = State(initialValue: "")
+        }
+    }
+
+    private static func plainDecimalString(minorUnits: Int64) -> String {
+        let whole = minorUnits / 100
+        let frac = abs(minorUnits % 100)
+        if frac == 0 {
+            return "\(whole)"
+        }
+        if frac % 10 == 0 {
+            return "\(whole).\(frac / 10)"
+        }
+        return String(format: "%lld.%02lld", whole, frac)
     }
 
     private var currencySymbol: String {
@@ -2478,6 +2545,70 @@ public struct ManualProgressEditorSheet: View {
         return value
     }
 
+    private var trimmedTargetText: String {
+        let raw = unitMode == .monetary ? targetAmountText : targetCountText
+        return raw
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "¥", with: "")
+            .replacingOccurrences(of: "HK$", with: "")
+            .replacingOccurrences(of: "$", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var parsedTargetQuantity: ScaledQuantity? {
+        let cleaned = trimmedTargetText
+        guard !cleaned.isEmpty else { return nil }
+        switch unitMode {
+        case .monetary:
+            guard let value = Double(cleaned), value > 0 else { return nil }
+            return ScaledQuantity(minorUnits: Int64((value * 100).rounded()), unit: currencyUnit)
+        case .count:
+            guard let value = Int(cleaned), value > 0 else { return nil }
+            return ScaledQuantity(minorUnits: Int64(value) * 100, unit: .count)
+        }
+    }
+
+    private var hasInvalidTargetInput: Bool {
+        canEditTarget && !trimmedTargetText.isEmpty && parsedTargetQuantity == nil
+    }
+
+    private var effectiveTargetQuantity: ScaledQuantity? {
+        if canEditTarget {
+            return parsedTargetQuantity
+        }
+        let activeUnit: MeasureUnit = unitMode == .monetary ? currencyUnit : .count
+        return officialTiers.filter { $0.threshold.unit == activeUnit }.last?.threshold ?? officialTiers.last?.threshold
+    }
+
+    private var currentEnteredQuantity: ScaledQuantity? {
+        switch unitMode {
+        case .monetary:
+            guard let amount = parsedAmount else { return nil }
+            return ScaledQuantity(minorUnits: Int64((amount * 100).rounded()), unit: currencyUnit)
+        case .count:
+            return ScaledQuantity(minorUnits: Int64(countValue) * 100, unit: .count)
+        }
+    }
+
+    private var liveTargetStatus: (text: String, isAchieved: Bool)? {
+        guard let target = effectiveTargetQuantity,
+              let cur = currentEnteredQuantity,
+              cur.unit == target.unit else { return nil }
+        if cur.minorUnits >= target.minorUnits {
+            return ("已达标 ✓", true)
+        }
+        let gap = ScaledQuantity(minorUnits: target.minorUnits - cur.minorUnits, unit: target.unit)
+        return ("还差 \(formattedGroupedQuantity(gap))", false)
+    }
+
+    private var showsAutoSpendToggle: Bool {
+        hasSubjectCard && effectiveTargetQuantity != nil
+    }
+
+    private var showsMarkAchievedToggle: Bool {
+        effectiveTargetQuantity == nil || markAchieved
+    }
+
     private var autoLabelPreview: String {
         switch unitMode {
         case .monetary:
@@ -2485,14 +2616,14 @@ public struct ManualProgressEditorSheet: View {
                 let qty = ScaledQuantity(minorUnits: Int64((amount * 100).rounded()), unit: currencyUnit)
                 return "已累计 \(formattedGroupedQuantity(qty))"
             }
-            return "已累计 \(currencySymbol)0"
+            return markAchieved ? "已达标" : "已累计 \(currencySymbol)0"
         case .count:
             return "已记 \(countValue) 笔"
         }
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 11) {
             Text("记录当期进度")
                 .font(DRFont.sheetTitle)
 
@@ -2511,7 +2642,7 @@ public struct ManualProgressEditorSheet: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 if unitMode == .monetary {
                     HStack(spacing: 8) {
                         Text("当前累计")
@@ -2559,11 +2690,74 @@ public struct ManualProgressEditorSheet: View {
                         }
                     }
                 }
+
+                if canEditTarget {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text("达标目标")
+                                .font(DRFont.footnote)
+                                .foregroundStyle(DRColor.dim)
+                            if let status = liveTargetStatus {
+                                Text(verbatim: status.text)
+                                    .font(DRFont.captionStrong)
+                                    .foregroundStyle(status.isAchieved ? DRColor.good : DRColor.accent)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 6)
+                        if unitMode == .monetary {
+                            HStack(spacing: 4) {
+                                Text(currencySymbol)
+                                    .font(DRFont.metric)
+                                    .foregroundStyle(DRColor.dim)
+                                TextField("达标目标", text: $targetAmountText, prompt: Text("选填"))
+                                    .labelsHidden()
+                                    .font(DRFont.calloutStrong)
+                                    .monospacedDigit()
+                                    .multilineTextAlignment(.trailing)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 140)
+                            }
+                        } else {
+                            HStack(spacing: 4) {
+                                TextField("目标笔数", text: $targetCountText, prompt: Text("选填"))
+                                    .labelsHidden()
+                                    .font(DRFont.calloutStrong)
+                                    .monospacedDigit()
+                                    .multilineTextAlignment(.trailing)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 84)
+                                Text("笔")
+                                    .font(DRFont.footnote)
+                                    .foregroundStyle(DRColor.dim)
+                            }
+                        }
+                    }
+                } else if !officialTiers.isEmpty {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    HStack(spacing: 8) {
+                        let tierText = officialTiers.map { formattedGroupedQuantity($0.threshold) }.joined(separator: " / ")
+                        Text(verbatim: "目标档位 \(tierText)")
+                            .font(DRFont.caption)
+                            .foregroundStyle(DRColor.dim)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        if let status = liveTargetStatus {
+                            Text(verbatim: status.text)
+                                .font(DRFont.captionStrong)
+                                .foregroundStyle(status.isAchieved ? DRColor.good : DRColor.accent)
+                                .monospacedDigit()
+                        }
+                    }
+                }
             }
-            .padding(14)
+            .padding(12)
             .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("补充说明")
                         .font(DRFont.footnote)
@@ -2572,8 +2766,28 @@ public struct ManualProgressEditorSheet: View {
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                 }
-                DatePicker("截至日期", selection: $cutoffDate, displayedComponents: .date)
-                if supportsAutoSpendProgress {
+                HStack {
+                    Text("截至日期")
+                        .font(DRFont.footnote)
+                        .foregroundStyle(DRColor.dim)
+                    Spacer()
+                    DatePicker("截至日期", selection: $cutoffDate, displayedComponents: .date)
+                        .labelsHidden()
+                }
+                if showsMarkAchievedToggle {
+                    Rectangle().fill(DRColor.line).frame(height: 1)
+                    HStack {
+                        Text("标记本期已达标")
+                            .font(DRFont.footnote)
+                            .foregroundStyle(DRColor.ink)
+                        Spacer()
+                        Toggle("标记本期已达标", isOn: $markAchieved)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+                if showsAutoSpendToggle {
                     Rectangle().fill(DRColor.line).frame(height: 1)
                     VStack(alignment: .leading, spacing: 2) {
                         Toggle(
@@ -2582,20 +2796,13 @@ public struct ManualProgressEditorSheet: View {
                                 get: { autoSpendEnabled },
                                 set: { next in
                                     autoSpendEnabled = next
+                                    guard hadExistingTiers else { return }
                                     do {
                                         try store.setAutoSpendProgressEnabled(offerId: offerId, enabled: next)
                                         errorMessage = nil
                                         if let refreshed = store.trackedCampaign(offerId: offerId)?.headlineProgress?.value {
                                             if refreshed.unit == .cny || refreshed.unit == .usd || refreshed.unit == .hkd {
-                                                let whole = refreshed.minorUnits / 100
-                                                let frac = abs(refreshed.minorUnits % 100)
-                                                if frac == 0 {
-                                                    amountText = "\(whole)"
-                                                } else if frac % 10 == 0 {
-                                                    amountText = "\(whole).\(frac / 10)"
-                                                } else {
-                                                    amountText = String(format: "%lld.%02lld", whole, frac)
-                                                }
+                                                amountText = Self.plainDecimalString(minorUnits: refreshed.minorUnits)
                                             } else if refreshed.unit == .count {
                                                 countValue = max(0, Int((Double(refreshed.minorUnits) / 100.0).rounded()))
                                             }
@@ -2617,7 +2824,7 @@ public struct ManualProgressEditorSheet: View {
                     }
                 }
             }
-            .padding(14)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(DRColor.popoverCard, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
@@ -2638,11 +2845,13 @@ public struct ManualProgressEditorSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(22)
+        .padding(18)
         .frame(width: 410)
         .frame(maxHeight: .infinity, alignment: .top)
         .drOpaqueSheetSurface()
         .onChange(of: amountText) { _, _ in errorMessage = nil }
+        .onChange(of: targetAmountText) { _, _ in errorMessage = nil }
+        .onChange(of: targetCountText) { _, _ in errorMessage = nil }
         .onChange(of: unitMode) { _, _ in errorMessage = nil }
     }
 
@@ -2663,40 +2872,81 @@ public struct ManualProgressEditorSheet: View {
         let base = parsedAmount ?? 0
         let updated = base + delta
         let minor = Int64((updated * 100).rounded())
-        let whole = minor / 100
-        let frac = abs(minor % 100)
-        if frac == 0 {
-            amountText = "\(whole)"
-        } else if frac % 10 == 0 {
-            amountText = "\(whole).\(frac / 10)"
-        } else {
-            amountText = String(format: "%lld.%02lld", whole, frac)
-        }
+        amountText = Self.plainDecimalString(minorUnits: minor)
         errorMessage = nil
     }
 
     private func saveProgress() {
-        let civil = CalendarPlanner.civilDate(of: cutoffDate, in: .current)
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let qty: ScaledQuantity
-        let finalLabel: String
-
-        switch unitMode {
-        case .monetary:
-            guard let amount = parsedAmount else {
-                errorMessage = "请输入有效的累计金额。"
-                return
-            }
-            qty = ScaledQuantity(minorUnits: Int64((amount * 100).rounded()), unit: currencyUnit)
-            finalLabel = trimmed.isEmpty ? "已累计 \(formattedGroupedQuantity(qty))" : trimmed
-        case .count:
-            qty = ScaledQuantity(minorUnits: Int64(countValue) * 100, unit: .count)
-            finalLabel = trimmed.isEmpty ? "已记 \(countValue) 笔" : trimmed
+        if hasInvalidTargetInput {
+            errorMessage = "请输入大于 0 的达标目标，或留空不设门槛。"
+            return
         }
 
+        let civil = CalendarPlanner.civilDate(of: cutoffDate, in: .current)
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newTarget = canEditTarget ? parsedTargetQuantity : initialTargetQuantity
+        let targetChanged = canEditTarget && newTarget != initialTargetQuantity
+        let autoSettingChanged = showsAutoSpendToggle && !hadExistingTiers && autoSpendEnabled != initialAutoSpendEnabled
+
+        let shouldMarkAchieved = effectiveTargetQuantity == nil && markAchieved
+        let clearManual = initialMarkAchieved && !shouldMarkAchieved
+        let progressInputUnchanged = trimmed.isEmpty
+            && shouldMarkAchieved == initialMarkAchieved
+            && currentEnteredQuantity == initialProgressQuantity
+        let targetOnlyEdit = (targetChanged || autoSettingChanged)
+            && progressInputUnchanged
+            && (hadHeadlineProgress || (unitMode == .monetary && amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+
         do {
-            try store.recordProgress(offerId: offerId, label: finalLabel, value: qty, cutoffDate: civil,
-                                     editingParticipationID: editingParticipationID)
+            if targetChanged || autoSettingChanged {
+                try store.setManualSpendTarget(
+                    offerId: offerId,
+                    target: newTarget,
+                    autoTrackSpendProgress: showsAutoSpendToggle ? autoSpendEnabled : nil,
+                    showToastMessage: targetOnlyEdit
+                )
+            }
+
+            if targetOnlyEdit {
+                store.scheduleNotificationReconcile()
+                dismiss()
+                return
+            }
+
+            let qty: ScaledQuantity?
+            let finalLabel: String
+            switch unitMode {
+            case .monetary:
+                if let amount = parsedAmount {
+                    let parsedQty = ScaledQuantity(minorUnits: Int64((amount * 100).rounded()), unit: currencyUnit)
+                    qty = parsedQty
+                    finalLabel = trimmed.isEmpty
+                        ? (shouldMarkAchieved ? "已达标 · \(formattedGroupedQuantity(parsedQty))" : "已累计 \(formattedGroupedQuantity(parsedQty))")
+                        : trimmed
+                } else if shouldMarkAchieved {
+                    qty = nil
+                    finalLabel = trimmed.isEmpty ? "已达标" : trimmed
+                } else {
+                    errorMessage = "请输入有效的累计金额。"
+                    return
+                }
+            case .count:
+                let countQty = ScaledQuantity(minorUnits: Int64(countValue) * 100, unit: .count)
+                qty = countQty
+                finalLabel = trimmed.isEmpty
+                    ? (shouldMarkAchieved ? "已达标 · \(countValue) 笔" : "已记 \(countValue) 笔")
+                    : trimmed
+            }
+
+            try store.recordProgress(
+                offerId: offerId,
+                label: finalLabel,
+                value: qty,
+                cutoffDate: civil,
+                progressKind: shouldMarkAchieved ? .achieved : .total,
+                clearManualAchievements: clearManual,
+                editingParticipationID: editingParticipationID
+            )
             store.scheduleNotificationReconcile()
             dismiss()
         } catch {
